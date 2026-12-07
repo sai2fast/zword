@@ -2905,6 +2905,9 @@ pub struct SweepRunner {
     context: Arc<CandidateContext>,
     synced_plan_path: OnceLock<()>,
     synced_object_path: OnceLock<()>,
+    /// Set once a pack commit has made the pack directory's ancestors durable.
+    /// Later commits of this sweep sync only the leaf directory.
+    packs_chain_synced: OnceLock<()>,
     summary: SweepProgress,
     writable: bool,
     batched: bool,
@@ -3693,6 +3696,7 @@ impl SweepRunner {
             }),
             synced_plan_path: OnceLock::new(),
             synced_object_path: OnceLock::new(),
+            packs_chain_synced: OnceLock::new(),
             addresses,
             export_plan: seal.zip(manifest.inventory).map(export::ExportPlan::new),
             summary,
@@ -4111,7 +4115,13 @@ impl SweepRunner {
         packs: Option<&mut batch_pack::BatchWriter>,
     ) -> Result<()> {
         if let Some(packs) = packs {
-            packs.commit()?;
+            if self.packs_chain_synced.get().is_some() {
+                packs.commit_leaf_only()?;
+            } else if packs.commit()?.is_some() {
+                // Only a commit that published a container synced the
+                // ancestors. An empty writer returns `None` without syncing.
+                let _ = self.packs_chain_synced.set(());
+            }
         }
         if let Some((_, pinned)) = rows.iter().find(|(_, row)| row.graph_artifact_id.is_some()) {
             self.sync_function_paths(pinned.address)?;

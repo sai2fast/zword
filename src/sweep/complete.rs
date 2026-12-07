@@ -2804,6 +2804,49 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_pack_commit_does_not_skip_the_ancestor_sync() -> Result<()> {
+        use crate::store::SYNCED_DIRECTORIES;
+
+        let store = Store::new(1);
+        let runner = store.runner(None);
+
+        // A group with no packs commits nothing and must not claim the
+        // ancestors are durable.
+        let mut empty = BatchWriter::new(&store.root, &store.binary_id)?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut empty))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert!(synced.is_empty(), "empty commit synced {synced:?}");
+
+        // The first container syncs the leaf and its four ancestors.
+        let mut first = BatchWriter::new(&store.root, &store.binary_id)?;
+        first.append(crate::batch_pack::EntryEncoder::derived(
+            0x1000,
+            Kind::Graph,
+            [7; 32],
+            b"first",
+        ))?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut first))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert_eq!(synced.len(), 5, "first commit synced {synced:?}");
+
+        // Later containers only need the directory that gained a name.
+        let mut second = BatchWriter::new(&store.root, &store.binary_id)?;
+        second.append(crate::batch_pack::EntryEncoder::derived(
+            0x2000,
+            Kind::Graph,
+            [8; 32],
+            b"second",
+        ))?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut second))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert_eq!(synced.len(), 1, "later commit synced {synced:?}");
+        Ok(())
+    }
+
+    #[test]
     fn grouped_publication_keeps_each_linked_prefix_and_exact_batch_bytes() -> Result<()> {
         for (functions, batches, linked_prefix) in
             [(35, 2, 1), (110, 4, 1), (110, 4, 2), (110, 4, 3)]

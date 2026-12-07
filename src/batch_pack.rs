@@ -1183,6 +1183,17 @@ impl BatchWriter {
     /// discarded instead, every later call fails, and the rows that needed
     /// these packs stay unpublished until their candidates are staged again.
     pub(crate) fn commit(&mut self) -> Result<Option<&Path>> {
+        self.commit_mode(false)
+    }
+
+    /// Commit a container whose directory's ancestors were made durable by an
+    /// earlier commit of the same sweep. Only the directory that gains the new
+    /// name is synced.
+    pub(crate) fn commit_leaf_only(&mut self) -> Result<Option<&Path>> {
+        self.commit_mode(true)
+    }
+
+    fn commit_mode(&mut self, leaf_only: bool) -> Result<Option<&Path>> {
         if let WriterState::Failed(cause) = self.state {
             return Err(BatchPacksDiscarded(cause.map(io::Error::from)).into());
         }
@@ -1311,9 +1322,14 @@ impl BatchWriter {
                 let published = File::open(&destination)?;
                 crate::windows_path_trust::windows_profile::verify_private_file(&published)?;
             }
-            // New names need the barrier. Ancestors that are already durable
-            // cost one clean directory sync each.
-            crate::store::sync_store_path(&self.root, &self.directory)?;
+            // New names need the barrier. The ancestors were synced by the
+            // sweep's first pack commit and do not change again, so later
+            // commits sync only the directory that gained a name.
+            if leaf_only {
+                crate::store::sync_directory(&self.directory)?;
+            } else {
+                crate::store::sync_store_path(&self.root, &self.directory)?;
+            }
             self.state = WriterState::Durable;
             forget_listing(&self.directory);
             fault_at(PublicationStep::DirectorySynced);
