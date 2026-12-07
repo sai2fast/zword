@@ -176,6 +176,9 @@ struct ImageTables {
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
+    /// Callee summaries computed from this image's bytes, shared by every
+    /// handle that reads the same capture.
+    callee_summaries: std::sync::Mutex<crate::callee_effects::Cache>,
     /// Set once a read of the capture failed: the tables above may then hold
     /// "nothing there" for what could not be read. See
     /// [`Image::capture_failure`]. Never set for a handle on a plain file.
@@ -593,6 +596,12 @@ impl Image {
         // Kept with the capture's tables, not behind the input lock: a panic
         // that poisons the lock must not hide the mark.
         self.function_evidence.capture_failure.get().cloned()
+    }
+
+    /// The callee summaries computed from this image's bytes. Handles that
+    /// read one verified capture share them.
+    pub(crate) fn callee_summaries(&self) -> &std::sync::Mutex<crate::callee_effects::Cache> {
+        &self.function_evidence.tables.callee_summaries
     }
 
     fn open_input(path: &Path, mut source: ImageInput) -> Result<Self> {

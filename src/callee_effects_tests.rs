@@ -294,31 +294,37 @@ fn a_register_the_callee_computes_is_still_written() {
 
 #[test]
 fn a_cached_summary_is_not_reused_for_a_patched_copy() {
-    // Two images with one layout and the same entry bytes; their callee at
-    // 0x1010 starts with 64 one-byte NOPs in both, then is RET in the first
-    // and `mov ecx, 6; ret` in the second. Under System V the first hands
-    // RCX back; the second does not.
+    // One image whose layout and entry bytes stay the same while its callee
+    // at 0x1010 changes from RET to `mov ecx, 6; ret`. The cache key stays
+    // the same; the fingerprint must reject the old entry.
     let mut code = vec![0xcc_u8; 0x70];
     code[..6].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
     code[0x10..0x50].fill(0x90);
-    let mut original = code.clone();
-    original[0x50] = 0xc3;
-    let mut patched = code;
+    code[0x50] = 0xc3;
+    let (path, image) = elf_image(&code);
+    let key = image_key(&image);
+    let kept_first = summarize(&image, key, 0x1010);
+    assert!(kept_first.kept.contains(&"rcx"), "{kept_first:?}");
+    assert_eq!(
+        summarize(&image, key, 0x1010),
+        kept_first,
+        "the second call is served from the cache"
+    );
+
+    // Same file, same key, different callee bytes.
+    let mut patched = code.clone();
     patched[0x50..0x56].copy_from_slice(&[0xb9, 6, 0, 0, 0, 0xc3]);
-    let (first_path, first) = elf_image(&original);
-    let (second_path, second) = elf_image(&patched);
-    let key = image_key(&first);
-    assert_eq!(key, image_key(&second), "the images share a cache key");
-    let kept_first = summarize(&first, key, 0x1010).kept;
-    let kept_second = summarize(&second, key, 0x1010).kept;
-    // And back: the first image's summary is computed again.
-    let kept_again = summarize(&first, key, 0x1010).kept;
-    drop((first, second));
-    let _ = std::fs::remove_file(first_path);
-    let _ = std::fs::remove_file(second_path);
-    assert!(kept_first.contains(&"rcx"), "{kept_first:?}");
-    assert!(!kept_second.contains(&"rcx"), "{kept_second:?}");
-    assert_eq!(kept_again, kept_first);
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(0x100 + 0x50)).unwrap();
+    file.write_all(&patched[0x50..0x56]).unwrap();
+    file.sync_all().unwrap();
+
+    assert_eq!(image_key(&image), key, "layout and entry bytes unchanged");
+    let kept_second = summarize(&image, key, 0x1010);
+    drop(image);
+    let _ = std::fs::remove_file(path);
+    assert!(!kept_second.kept.contains(&"rcx"), "{kept_second:?}");
 }
 
 /// The image of `path` read through a paged verified capture of it.
@@ -357,15 +363,16 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
     assert_ne!(first.verified_capture_id(), second.verified_capture_id());
     assert_eq!(file_image.verified_capture_id(), None);
 
-    let held = || {
-        CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let entry = cache.summaries.get(&(0x1010, NESTED_DEPTH)).cloned();
-            (cache.capture, cache.bytes, entry)
-        })
+    let held = |image: &crate::image::Image| {
+        let cache = image
+            .callee_summaries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.summaries.get(&(0x1010, NESTED_DEPTH)).cloned();
+        (cache.capture, cache.bytes, entry)
     };
     let from_file = summarize(&file_image, key, 0x1010);
-    let (capture, bytes, entry) = held();
+    let (capture, bytes, entry) = held(&file_image);
     assert_eq!(capture, None);
     assert!(bytes >= 0x41, "a file's summary keeps the callee's bytes");
     assert_eq!(entry.map(|(fingerprint, _)| fingerprint.len()), Some(1));
@@ -374,7 +381,7 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
     let kept_first = summarize(&first, key, 0x1010);
     assert_eq!(kept_first, from_file);
     assert!(kept_first.kept.contains(&"rcx"), "{kept_first:?}");
-    let (capture, bytes, entry) = held();
+    let (capture, bytes, entry) = held(&first);
     assert_eq!(capture, first.verified_capture_id());
     assert_eq!(bytes, 0);
     assert_eq!(
@@ -386,7 +393,7 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
     // back computes the first again.
     let kept_second = summarize(&second, key, 0x1010);
     assert!(!kept_second.kept.contains(&"rcx"), "{kept_second:?}");
-    assert_eq!(held().0, second.verified_capture_id());
+    assert_eq!(held(&second).0, second.verified_capture_id());
     assert_eq!(summarize(&first, key, 0x1010), kept_first);
 
     // A second handle of one capture reuses the entry even after the file
@@ -394,10 +401,10 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
     drop(first);
     let _ = std::fs::remove_file(&first_path);
     let _ = std::fs::remove_file(&second_path);
-    let before = held();
+    let before = held(&worker);
     assert_eq!(before.0, worker.verified_capture_id());
     assert_eq!(summarize(&worker, key, 0x1010), kept_first);
-    assert_eq!(held(), before);
+    assert_eq!(held(&worker), before);
 }
 
 #[test]
@@ -422,10 +429,12 @@ fn a_summary_computed_while_a_read_failed_is_not_cached() {
     let _ = std::fs::remove_file(&path);
     let key = image_key(&image);
     let cached = |target: u64| {
-        CACHE.with(|cache| {
-            let cache = cache.borrow();
-            cache.summaries.contains_key(&(target, NESTED_DEPTH))
-        })
+        image
+            .callee_summaries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .summaries
+            .contains_key(&(target, NESTED_DEPTH))
     };
     assert_eq!(image.capture_failure(), None);
 
