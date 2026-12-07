@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
 const DIGEST_BYTES: usize = 32;
 const MAX_SECTIONS: usize = 16;
@@ -105,9 +105,9 @@ fn parse(bytes: Vec<u8>, magic: &[u8; 8], max_bytes: u64) -> Result<Loaded> {
     );
     ensure!(&bytes[..8] == magic, "file has a different magic");
     let body = bytes.len() - DIGEST_BYTES;
-    let digest = Sha256::digest(&bytes[..body]);
+    let digest = FastSha256::digest(&bytes[..body]);
     ensure!(
-        digest.as_slice() == &bytes[body..],
+        digest[..] == bytes[body..],
         "content does not match its digest"
     );
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -126,7 +126,7 @@ fn parse(bytes: Vec<u8>, magic: &[u8; 8], max_bytes: u64) -> Result<Loaded> {
     }
     ensure!(at == body, "file has bytes outside its sections");
     Ok(Loaded {
-        id: format!("{digest:x}"),
+        id: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
         bytes,
         sections,
     })
@@ -161,12 +161,12 @@ pub(crate) fn pack(magic: &[u8; 8], parts: &[&[u8]], max_bytes: u64) -> Result<L
         bytes.extend_from_slice(part);
         sections.push(start..bytes.len());
     }
-    let digest = Sha256::digest(&bytes);
+    let digest = FastSha256::digest(&bytes);
     bytes.extend_from_slice(&digest);
     Ok(Loaded {
         bytes,
         sections,
-        id: format!("{digest:x}"),
+        id: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
     })
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn publish_loaded(path: &Path, loaded: &Loaded) -> Result<()> {
 pub(crate) fn write(path: &Path, magic: &[u8; 8], sections: &[&[u8]]) -> Result<String> {
     let head = header(magic, sections)?;
     publish(path, |file| {
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         hasher.update(&head);
         file.write_all(&head)?;
         for section in sections {
@@ -188,7 +188,7 @@ pub(crate) fn write(path: &Path, magic: &[u8; 8], sections: &[&[u8]]) -> Result<
         }
         let digest = hasher.finalize();
         file.write_all(&digest)?;
-        Ok(format!("{digest:x}"))
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     })
 }
 
@@ -229,6 +229,7 @@ pub(crate) fn u64_at(bytes: &[u8], at: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(

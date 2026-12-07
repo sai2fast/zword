@@ -64,6 +64,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
 /// Version 3 added the MAC. Earlier records are ignored and replaced.
 const RECORD_VERSION: u32 = 3;
@@ -195,7 +196,7 @@ fn sample_digest(file: &mut File, size: u64, key: &[u8]) -> std::io::Result<Stri
     let pages = size.div_ceil(PAGE).max(1);
     let mut offsets = vec![0, (pages - 1) * PAGE];
     for index in 0..RANDOM_PAGES {
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         hasher.update(key);
         hasher.update(index.to_le_bytes());
         let word = u64::from_le_bytes(hasher.finalize()[..8].try_into().unwrap());
@@ -203,7 +204,7 @@ fn sample_digest(file: &mut File, size: u64, key: &[u8]) -> std::io::Result<Stri
     }
     offsets.sort_unstable();
     offsets.dedup();
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     hasher.update(key);
     let mut page = vec![0u8; PAGE as usize];
     for offset in offsets {
@@ -414,7 +415,7 @@ pub(crate) fn accepts_with_record(
 pub(crate) fn hash_file(file: &File) -> std::io::Result<(String, u64)> {
     let mut reader = file;
     reader.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buffer = vec![0_u8; 1 << 20];
     let mut bytes = 0_u64;
     loop {
@@ -464,8 +465,22 @@ pub fn matches(path: &Path, metadata: &Metadata, digest: &str) -> std::io::Resul
     FULL_HASHES.fetch_add(1, Ordering::Relaxed);
     let proven = SystemTime::now();
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let bytes = std::io::copy(&mut (&mut file).take(size.saturating_add(1)), &mut hasher)?;
+    let mut hasher = FastSha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut bytes = 0_u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes + count as u64 > size {
+            return Ok(false);
+        }
+        hasher.update(&buffer[..count]);
+        bytes += count as u64;
+    }
     let ok = bytes == size && hex(&hasher.finalize()) == digest;
     if ok {
         record_verified(path, digest, proven);
@@ -581,6 +596,25 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         set_modified(&path, modified);
         assert!(!matches(&path, &meta(), &id).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_rejects_a_file_that_grew_past_the_metadata_size() {
+        let dir = scratch("grown");
+        let path = dir.join("input.bin");
+        fs::write(&path, b"snapshot").unwrap();
+        set_modified(&path, SystemTime::now() - Duration::from_secs(60));
+        let id = digest(b"snapshot");
+        let metadata = fs::metadata(&path).unwrap();
+        assert!(matches(&path, &metadata, &id).unwrap());
+
+        // Grow the file after the metadata was taken. The record's identity
+        // no longer matches, so matches() falls back to the full hash and
+        // must refuse the larger file.
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"extra").unwrap();
+        assert!(!matches(&path, &metadata, &id).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
