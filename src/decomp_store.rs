@@ -13,6 +13,7 @@ use base64::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
 use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::batch_pack;
@@ -1617,7 +1618,7 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
     let mut scratch = [0u8; 64 * 1024];
     for blob in manifest.hashed_blobs() {
         let mut source = storage.seek_blob(blob, 0)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         let mut remaining = blob.bytes;
         while remaining > 0 {
             let bytes = remaining.min(scratch.len() as u64) as usize;
@@ -1625,8 +1626,13 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
             hasher.update(&scratch[..bytes]);
             remaining -= bytes as u64;
         }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         ensure!(
-            format!("{:x}", hasher.finalize()) == blob.sha256,
+            digest == blob.sha256,
             "SHA-256 verification failed for semantic blob {}",
             blob.sha256
         );
