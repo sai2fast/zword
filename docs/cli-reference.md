@@ -152,8 +152,29 @@ zword kernel <path> [--view summary|kexts|syscalls|mach-traps|mig|classes|names|
 zword kernel-sweep <path> [--kext BUNDLE_ID]... [--workers N] [--time-budget S] [--store DIR]
 zword dyld-cache <cache> <action> ...
 zword firmware <operation> <input> ...
+zword firmware inspect <flash.bin> --arch cortex-m --base <address>
+zword firmware select <flash.bin> --arch cortex-m --base <address> [--store DIR]
 zword apple <path> <operation> [--member NAME] [--aea-key KEY] [--aea-private-key PEM] ...
 ```
+
+For a little-endian Cortex-M flash dump with its vector table at file offset zero,
+pass the address corresponding to that offset. For example, for an STM32 dump
+starting at `0x08000000`:
+
+```sh
+zword firmware inspect flash.bin --arch cortex-m --base 0x08000000
+view=$(zword firmware select flash.bin --arch cortex-m --base 0x08000000)
+id=$(printf '%s' "$view" | jq -r .binary_id)
+entry=$(printf '0x%x' "$(printf '%s' "$view" | jq -r .view.entry)")
+zword analyze-id "$id" --address "$entry"
+zword read "$id" "$entry"
+```
+
+The first two words are the initial stack pointer and Thumb reset vector. The
+view clears bit 0 of the vector for its entry address and records Thumb mode.
+Flash after the first two words can contain code, data, and more vectors; no
+other handlers or RAM regions are inferred. `--arch arm` retains its existing
+raw ARM instruction interpretation.
 
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
 

@@ -1000,7 +1000,7 @@ impl Image {
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata {
                 arm32,
-                arm32_entry_mode: arm32.then_some(ArmMode::Arm),
+                arm32_entry_mode: arm32.then_some(view.entry_mode.unwrap_or(ArmMode::Arm)),
                 ..ElfMetadata::default()
             },
             function_evidence: FunctionEvidence::default(),

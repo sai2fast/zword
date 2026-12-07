@@ -1,4 +1,4 @@
-//! Raw Apple firmware: loading (IM4P unwrap, decompression, user-keyed
+//! Raw Cortex-M flash dumps and Apple firmware: loading (IM4P unwrap, decompression, user-keyed
 //! decryption), inspection, and analysis views.
 //!
 //! A raw firmware view is a small store object (`ZWRFV001` + JSON) naming a
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    arm32::ArmMode,
     devicetree,
     firmware_base::RawArch,
     iboot, iboot_symbols, img4,
@@ -54,6 +55,8 @@ pub struct RawFirmwareView {
     pub label: String,
     pub architecture: String,
     pub entry: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_mode: Option<ArmMode>,
     pub base: Option<u64>,
     /// `inferred`, `user_supplied`, or `declared` (embedded Mach-O).
     pub base_state: String,
@@ -687,6 +690,7 @@ pub fn select(
                     ),
                     architecture: architecture.to_owned(),
                     entry: child.entry,
+                    entry_mode: None,
                     base: child.vm_address,
                     base_state: if declared { "declared" } else { "app_table" }.to_owned(),
                     base_confidence: if declared { "declared" } else { "table" }.to_owned(),
@@ -707,6 +711,14 @@ pub fn select(
             &mut report,
         )?,
     };
+    publish_view(root, view, report)
+}
+
+fn publish_view(
+    root: &Path,
+    view: RawFirmwareView,
+    mut report: Value,
+) -> Result<(store::Snapshot, RawFirmwareView, Value)> {
     validate_view(&view)?;
     let snapshot = native_view::publish(root, &encode_view(&view)?)?;
     report["status"] = json!("complete");
@@ -759,6 +771,7 @@ fn raw_view(
         label,
         architecture: architecture.name().to_owned(),
         entry: Some(base),
+        entry_mode: None,
         base: Some(base),
         base_state: inspection.base.state.to_owned(),
         base_confidence: inspection.base.confidence.to_owned(),
@@ -769,6 +782,74 @@ fn raw_view(
     report["layout"] = serde_json::to_value(&layout)?;
     report["banner"] = serde_json::to_value(&inspection.banner)?;
     Ok(view)
+}
+
+/// Inspect an explicitly selected little-endian Cortex-M dump. When selecting,
+/// pin the same validated mapping for native analysis.
+pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>) -> Result<Value> {
+    let vectors = bytes
+        .first_chunk::<8>()
+        .context("truncated Cortex-M vector table")?;
+    let initial_sp = u32::from_le_bytes(vectors[..4].try_into()?);
+    let reset_vector = u32::from_le_bytes(vectors[4..].try_into()?);
+    let entry = u64::from(reset_vector & !1);
+    let size = bytes.len() as u64;
+    ensure!(
+        base.is_multiple_of(4) && base.checked_add(size).is_some_and(|end| end <= 1 << 32),
+        "Cortex-M flash mapping needs a word-aligned base and must fit in the 32-bit address space"
+    );
+    ensure!(
+        initial_sp != 0 && initial_sp.is_multiple_of(4),
+        "invalid Cortex-M initial stack pointer"
+    );
+    ensure!(
+        reset_vector & 1 != 0,
+        "Cortex-M reset vector is missing the Thumb bit"
+    );
+    ensure!(
+        entry >= base + 8 && entry + 2 <= base + size,
+        "Cortex-M reset handler is outside the mapped flash payload; check --base"
+    );
+
+    let report = json!({
+        "status": "complete", "payload_kind": "cortex_m", "input_size": size, "payload_size": size,
+        "origin": {"container": "raw", "transform": "none"},
+        "cortex_m": {"base": base, "base_state": "user_supplied", "initial_sp": initial_sp,
+            "reset_vector": reset_vector, "entry": entry, "entry_mode": ArmMode::Thumb},
+    });
+    let Some((root, parent_id)) = selection else {
+        return Ok(report);
+    };
+    // Only the first two vector words are known. Other handlers may precede reset.
+    let segments = [
+        ("initial_vectors", 0, 8, false),
+        ("flash", 8, size - 8, true),
+    ]
+    .into_iter()
+    .map(|(name, offset, length, executable)| ViewSegment {
+        name: name.to_owned(),
+        address: base + offset,
+        file_offset: offset,
+        file_size: length,
+        memory_size: length,
+        executable,
+        writable: false,
+    })
+    .collect();
+    let view = RawFirmwareView {
+        version: 1,
+        parent_binary_id: parent_id.to_ascii_lowercase(),
+        label: "Cortex-M flash".to_owned(),
+        architecture: "arm".to_owned(),
+        entry: Some(entry),
+        entry_mode: Some(ArmMode::Thumb),
+        base: Some(base),
+        base_state: "user_supplied".to_owned(),
+        base_confidence: "user".to_owned(),
+        layout_state: "flat_flash".to_owned(),
+        segments,
+    };
+    Ok(publish_view(root, view, report)?.2)
 }
 
 /// Warnings an analysis of a view must carry: what was inferred.
@@ -782,7 +863,12 @@ pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
             view.base_confidence
         ));
     }
-    if view.layout_state != "declared" {
+    if view.layout_state == "flat_flash" {
+        warnings.push(
+            "raw Cortex-M flash: memory after the initial vectors may contain both code and data"
+                .to_owned(),
+        );
+    } else if view.layout_state != "declared" {
         warnings.push(
             "raw firmware view: the code/data split is an inferred layout (page classification)"
                 .to_owned(),
@@ -803,6 +889,7 @@ mod tests {
             label: "iBoot".into(),
             architecture: "aarch64".into(),
             entry: Some(0x1000),
+            entry_mode: None,
             base: Some(0x1000),
             base_state: "inferred".into(),
             base_confidence: "high".into(),
@@ -831,6 +918,23 @@ mod tests {
         bad.parent_binary_id = "A".repeat(64);
         assert!(validate_view(&bad).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn invalid_cortex_m_mappings_are_not_selected() {
+        let base = 0x0800_0000;
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&0x2000_8000_u32.to_le_bytes());
+        for vector in [base + 8, base + 5, base + 13, base - 1] {
+            bytes[4..8].copy_from_slice(&(vector as u32).to_le_bytes());
+            assert!(cortex_m(&bytes, base, None).is_err());
+        }
+        bytes[4..8].copy_from_slice(&((base + 9) as u32).to_le_bytes());
+        assert!(cortex_m(&bytes[..7], base, None).is_err());
+        assert!(cortex_m(&bytes[..9], base, None).is_err());
+        assert!(cortex_m(&bytes, u64::MAX - 3, None).is_err());
+        bytes[0] = 1;
+        assert!(cortex_m(&bytes, base, None).is_err());
     }
 
     use crate::img4_crypt::tests::{der, im4p};

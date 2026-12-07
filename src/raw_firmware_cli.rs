@@ -26,7 +26,7 @@ pub struct FirmwareArgs {
     #[arg(long)]
     #[serde(default)]
     pub base: Option<String>,
-    /// aarch64 or arm, overriding the first-instruction guess.
+    /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw flash.
     #[arg(long)]
     #[serde(default)]
     pub arch: Option<String>,
@@ -173,7 +173,9 @@ fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
         None => None,
         Some("aarch64" | "arm64") => Some(RawArch::Aarch64),
         Some("arm" | "arm32" | "armv7") => Some(RawArch::Arm32),
-        Some(other) => bail!("unknown architecture {other:?}; use aarch64 or arm"),
+        Some(other) => {
+            bail!("unknown architecture {other:?}; use aarch64, arm, or cortex-m (raw flash)")
+        }
     })
 }
 
@@ -198,6 +200,18 @@ pub fn run_operation(
     store: &Path,
     args: &FirmwareArgs,
 ) -> Result<Value> {
+    if args.arch.as_deref() == Some("cortex-m") {
+        let selection = match operation {
+            Operation::Inspect => None,
+            Operation::Select if args.child.is_none() => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => bail!("--arch cortex-m is for inspect or select on a whole raw flash dump"),
+        };
+        let base = parse_u64(&args.base, "base")?.context("--arch cortex-m needs --base")?;
+        return raw_firmware::cortex_m(&raw_firmware::read_input(input)?, base, selection);
+    }
     let options = inspect_options(args)?;
     match operation {
         Operation::Inspect => raw_firmware::inspect(raw_firmware::read_input(input)?, &options),

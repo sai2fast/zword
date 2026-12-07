@@ -2504,7 +2504,7 @@ struct AppleFirmwareRequest {
     /// Load base (0x...) overriding inference for raw images.
     #[serde(default)]
     base: Option<String>,
-    /// aarch64 or arm.
+    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select.
     #[serde(default)]
     arch: Option<String>,
     /// Unwrapped AES IV followed by the key, hex. Never searched for.
