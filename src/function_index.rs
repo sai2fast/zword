@@ -705,6 +705,20 @@ fn index_path(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
     Ok(object_directory(root, binary_id, create)?.join(FILE_NAME))
 }
 
+/// Drop the cached index so the next query rebuilds with newly defined starts.
+pub fn invalidate(root: &Path, binary_id: &str) -> Result<()> {
+    if let Ok(path) = index_path(root, binary_id, false) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("remove {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn profile_for_format(format: &str) -> &'static str {
     if format == crate::xbe::FORMAT {
         XBE_FUNCTION_INDEX_PROFILE
@@ -1513,6 +1527,25 @@ fn build_index(
                 inferred_from: None,
                 name,
                 address: candidate.address,
+                kind: NameKind::Function,
+            });
+        }
+    }
+
+    // Starts a trusted symbol list defined; discovery alone may not see them.
+    for (address, name) in crate::user_functions::load(root, binary_id)? {
+        functions.entry(address).or_insert(PendingFunction {
+            declared_size: None,
+            confidence: CandidateConfidence::SymbolTable,
+            arm_mode: None,
+            evidence: evidence::SYMBOL,
+        });
+        if let Some(name) = name.as_deref().and_then(bounded_name) {
+            names.push(PendingName {
+                detail: demangled(&name, macho),
+                inferred_from: None,
+                name,
+                address,
                 kind: NameKind::Function,
             });
         }

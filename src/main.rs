@@ -1970,6 +1970,20 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::AnnotateArgs,
     },
+    /// Define a function start at an address from a trusted symbol list.
+    DefineFunction {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// The function start, hex with or without 0x.
+        #[arg(long)]
+        address: Option<String>,
+        /// The trusted name for the start.
+        #[arg(long)]
+        name: Option<String>,
+        /// A JSON array of {"address", "name"} rows, or @FILE.
+        #[arg(long)]
+        edits: Option<String>,
+    },
     /// List or search a binary's saved annotations, or the history of one.
     Annotations {
         #[command(flatten)]
@@ -4484,6 +4498,37 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Annotate { target, args } => {
             target.run(|session| zword::annotations::cli::annotate(session, &args))?
+        }
+        Command::DefineFunction {
+            target,
+            address,
+            name,
+            edits,
+        } => {
+            let rows = if let Some(edits) = edits {
+                let text = match edits.strip_prefix('@') {
+                    Some(path) => std::fs::read_to_string(path)
+                        .map_err(|error| anyhow::anyhow!("read {path}: {error}"))?,
+                    None => edits,
+                };
+                let rows: Vec<zword::user_functions::UserFunction> =
+                    serde_json::from_str(&text)
+                        .map_err(|error| anyhow::anyhow!("parse --edits JSON: {error}"))?;
+                rows.into_iter()
+                    .filter_map(|row| {
+                        parse_address(&row.address)
+                            .ok()
+                            .map(|address| (address, row.name))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let address = address
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("--address or --edits is required"))?;
+                let address = parse_address(address).map_err(anyhow::Error::msg)?;
+                vec![(address, name)]
+            };
+            target.run(|session| zword::user_functions::define_many(session, rows))?
         }
         Command::Annotations { target, args } => {
             target.run(|session| zword::annotations::cli::list(session, &args))?
