@@ -190,6 +190,9 @@ jobs:
       - name: Test (Windows/macOS)
         if: runner.os != 'Linux'
         run: cargo test --release --locked --no-fail-fast
+      - name: Verify packaged ARM64e evidence contract
+        if: runner.os == 'Linux'
+        run: python scripts/verify-arm64e-call-coverage.py target/release/zword --expect restored
       - name: Worker isolation hooks (debug macOS)
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.rust.outcome == 'success' }}
         run: *worker-isolation-command

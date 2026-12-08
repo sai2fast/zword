@@ -275,7 +275,8 @@ def verify_arm64e_coverage(cli, env):
         [sys.executable, verifier, cli, "--expect", "restored"],
         capture_output=True, text=True, encoding="utf-8", env=env, cwd=cli.parent, timeout=TIMEOUT,
     )
-    require(result.returncode == 0, f"packaged CLI failed ARM64e coverage: {result.stderr.strip()}")
+    require(result.returncode == 0,
+            f"packaged CLI failed ARM64e coverage: {result.stderr.strip()}\n{result.stdout.strip()}")
     observed = json.loads(result.stdout)
     require_restored_arm64e_coverage(observed)
     return observed

@@ -197,7 +197,13 @@ def guarded_result_store(lines, ssa, register="x21"):
             return False
         store_line = lines[guard_index + 1]
         start = 0
-    store = re.compile(rf"\s*(?P<deref>\*\(uint64_t\*\))x0\s*=\s*{binding}\s*;\s*")
+    dereference = r"\*\(uint64_t\*\)"
+    # A typed x0 parameter needs no cast at the store. Only admit *x0 if
+    # the signature itself establishes that this is still a 64-bit store.
+    typed_parameter = r"\s*\w+\s+\w+\(\s*uint64_t\s*\*\s*x0\s*(?:,|\))"
+    if any(re.match(typed_parameter, line["text"]) for line in lines[:calls[0]]):
+        dereference = rf"(?:{dereference}|\*)"
+    store = re.compile(rf"\s*(?P<deref>{dereference})x0\s*=\s*{binding}\s*;\s*")
     write = store.fullmatch(store_line["text"], pos=start)
     return write is not None and cites(store_line, ssa, STORE, *write.span("deref"))
 
