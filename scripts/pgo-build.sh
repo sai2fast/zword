@@ -108,8 +108,15 @@ if [ -z "$profdata" ]; then
 fi
 
 case "$work" in /*|[A-Za-z]:*) ;; *) work="$root/$work" ;; esac
-rm -rf "$work/raw" "$work/train" "$work/check"
-mkdir -p "$work/raw" "$work/train"
+stores="$work"
+if [ "$exe" = .exe ]; then
+  # Hosted workspaces and TEMP can have replaceable ancestors. Follow the
+  # packaged smoke tests and keep analysis stores in the user's profile.
+  stores=$(mktemp -d "$(cygpath -am "${LOCALAPPDATA:?Windows PGO requires LOCALAPPDATA}")/zw-pgo.XXXXXX")
+  trap 'rm -rf -- "$stores"' EXIT
+fi
+rm -rf "$work/raw" "$stores/train" "$stores/check"
+mkdir -p "$work/raw" "$stores/train"
 
 echo "== instrumented build ($profile, $target)"
 cargo_build "-Cprofile-generate=$work/raw" --target-dir "$work/gen" --bin zword
@@ -122,18 +129,34 @@ done
 
 sweep() { # zword, input, store, extra prepare args...
   local z=$1 input=$2 store=$3; shift 3
-  local id sweep_id
-  id=$("$z" import "$input" --store "$store" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
+  local id sweep_id reply
+  if ! reply=$("$z" import "$input" --store "$store"); then
+    printf 'PGO import of %s failed:\n%s\n' "$input" "$reply" >&2
+    return 1
+  fi
+  id=$(sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' <<< "$reply" | head -n1)
   [ -n "$id" ] || { echo "import of $input printed no binary_id" >&2; return 1; }
-  sweep_id=$("$z" sweep-prepare "$id" --store "$store" "$@" |
-    sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
+  if ! reply=$("$z" sweep-prepare "$id" --store "$store" "$@"); then
+    printf 'PGO sweep-prepare for %s failed:\n%s\n' "$input" "$reply" >&2
+    return 1
+  fi
+  sweep_id=$(sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' <<< "$reply" | head -n1)
   if [ -z "$sweep_id" ]; then
     # Inputs without native code to sweep train import and discovery only.
+    : > "$store.rows.json"
     echo "  $(basename "$input"): no sweep"
     return 0
   fi
-  "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$store.run.json" 2> /dev/null
-  "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > /dev/null
+  if ! "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$store.run.json" 2> "$store.run.log"; then
+    printf 'PGO sweep-run for %s failed:\n' "$input" >&2
+    cat "$store.run.json" "$store.run.log" >&2
+    return 1
+  fi
+  if ! "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > "$store.rows.json"; then
+    printf 'PGO sweep-page for %s failed:\n' "$input" >&2
+    cat "$store.rows.json" >&2
+    return 1
+  fi
   echo "  $(basename "$input"): $(sed -n 's/.*"complete": *\([0-9]*\).*/complete \1/p' "$store.run.json" | head -n1)"
 }
 
@@ -145,10 +168,10 @@ for input in "${inputs[@]}"; do
   sum=$( (sha256sum "$input" 2>/dev/null || shasum -a 256 "$input") | cut -d' ' -f1)
   if [ "$input" = "$gen" ]; then
     echo "$sum zword$exe (the instrumented build itself, sweep-prepare --max-candidates $candidates)" >> "$work/training.txt"
-    sweep "$gen" "$input" "$work/train/s$n" --max-candidates "$candidates"
+    sweep "$gen" "$input" "$stores/train/s$n" --max-candidates "$candidates"
   else
     echo "$sum ${input#"$root"/}" >> "$work/training.txt"
-    sweep "$gen" "$input" "$work/train/s$n"
+    sweep "$gen" "$input" "$stores/train/s$n"
   fi
 done
 
@@ -166,24 +189,16 @@ if [ "$check" = 1 ]; then
   echo "== plain build for the output check"
   cargo_build "" --target-dir "$work/plain" --bin zword
   plain="$work/plain/$target/$outdir/zword$exe"
-  mkdir -p "$work/check"
+  mkdir -p "$stores/check"
   status=0
   for input in "${inputs[@]}"; do
     [ "$input" = "$gen" ] && continue
     name=$(basename "$input")
     for build in plain pgo; do
       z=$plain; [ $build = pgo ] && z="$out/zword$exe"
-      store="$work/check/$build-$name"
-      id=$("$z" import "$input" --store "$store" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
-      sweep_id=$("$z" sweep-prepare "$id" --store "$store" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
-      if [ -n "$sweep_id" ]; then
-        "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > /dev/null 2>&1
-        "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > "$store.rows.json"
-      else
-        : > "$store.rows.json"
-      fi
+      sweep "$z" "$input" "$stores/check/$build-$name"
     done
-    if cmp -s "$work/check/plain-$name.rows.json" "$work/check/pgo-$name.rows.json"; then
+    if cmp -s "$stores/check/plain-$name.rows.json" "$stores/check/pgo-$name.rows.json"; then
       echo "  $name: rows identical"
     else
       echo "  $name: ROWS DIFFER" >&2

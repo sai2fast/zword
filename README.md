@@ -96,6 +96,8 @@ Same eight binaries, same machine, same sandbox, one core each. Zword decompiles
 
 These numbers come from the release-candidate build, measured on Linux with 32 CPUs. Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md).
 
+See [Benchmarks](benchmarks/README.md) for the rest of the evidence and reproduction guides.
+
 ## Quick start
 
 ```sh
@@ -105,7 +107,7 @@ zword-mcp setup          # adds Zword to Claude Code, Claude Desktop and Cursor
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-Building needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Prebuilt packages and every platform are covered in [docs/install.md](docs/install.md).
+Building needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Alternatively, download a [prebuilt package](docs/install.md#prebuilt-binaries) for your platform.
 
 ## Use it from your agent
 
@@ -185,7 +187,7 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 ## Documentation
 
-[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Install](docs/install.md) · [Quickstart](docs/quickstart.md#start-with-an-unfamiliar-file) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 

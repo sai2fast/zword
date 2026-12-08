@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from importlib import import_module
 from pathlib import Path
 
 from release_guides import GUIDES, stage_guides, verify_links
@@ -29,6 +30,14 @@ class ReleaseGuideTests(unittest.TestCase):
             readme = (install / "README.md").read_text(encoding="utf-8")
             self.assertIn("[Benchmarks](benchmarks/README.md)", readme)
             self.assertFalse((install / "benchmarks/competition-leaderboard.md").exists())
+
+    def test_packaged_onboarding_links_and_templates(self):
+        checkout = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            install = Path(directory)
+            stage_guides(checkout, install, "sai2fast/zword", "a" * 40)
+            members = [path for path in install.rglob("*") if path.is_file()]
+            import_module("verify-release-archive").verify_packaged_guides(members, install)
 
 
 if __name__ == "__main__":

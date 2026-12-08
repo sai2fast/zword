@@ -76,6 +76,8 @@ jobs:
       - name: Full report on failure
         if: failure()
         run: cat publication-report.txt
+      - name: Verify packaged release guides
+        run: python -m unittest discover -s scripts -p test_release_guides.py
 
   fmt:
     name: rustfmt
