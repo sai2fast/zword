@@ -95,29 +95,36 @@ jobs:
     # are errors, so this job fails on them: unsafe code outside the five
     # file-system FFI modules, unsafe operations without their own block,
     # several unsafe-pointer lints, dbg!, todo! and unimplemented!. The
-    # unsafe modules are compiled per operating system, hence the matrix.
+    # unsafe modules are compiled per operating system. macOS lints on its
+    # test runner so that both checks need only one ARM64 runner allocation.
     # Every other clippy finding is a warning: counted in the job summary,
     # not failed on, until the tree is clean.
-    name: clippy (${{ matrix.os }})
+    name: clippy and worker isolation (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: rust
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: clippy
+          key: clippy-worker
+      # Keep the debug build off the release-test critical path.
+      - name: Worker isolation hooks (debug)
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: &worker-isolation-command cargo test --locked --test worker_isolation ${{ runner.os == 'Linux' && '-j 2' || '' }}
       - name: Clippy (denied lints fail, other warnings counted)
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         shell: bash
-        run: |
+        run: &clippy-command |
           set -o pipefail
           cargo clippy --all-targets --locked --message-format=short 2>&1 | tee clippy.txt
           count=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: warning' clippy.txt || true)
@@ -156,14 +163,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        id: rust
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: ${{ runner.os == 'macOS' && 'clippy' || '' }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test-release
+          shared-key: test-release
           cache-on-failure: "true"
       - name: Linux runner resources
         if: runner.os == 'Linux'
@@ -179,12 +188,9 @@ jobs:
       - name: Test (Windows/macOS)
         if: runner.os != 'Linux'
         run: cargo test --release --locked --no-fail-fast
-      - name: Worker isolation hooks (debug Linux)
-        if: runner.os == 'Linux'
-        run: cargo test --locked --test worker_isolation -j 2
-      - name: Worker isolation hooks (debug Windows/macOS)
-        if: runner.os != 'Linux'
-        run: cargo test --locked --test worker_isolation
+      - name: Worker isolation hooks (debug macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.rust.outcome == 'success' }}
+        run: *worker-isolation-command
       - name: Version reports the commit
         shell: bash
         run: |
@@ -199,6 +205,12 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           python scripts/release_hardening.py check "target/release/zword$ext" "target/release/zword-mcp$ext"
+      # Run independently of test failures, reusing the debug dependencies
+      # built by the worker isolation step on a passing run.
+      - name: Clippy (macos-latest)
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.rust.outcome == 'success' }}
+        shell: bash
+        run: *clippy-command
 
   hostile:
     # The structured-mutation harness (tests/hostile_inputs.rs) and the store
@@ -219,7 +231,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test-release
+          shared-key: test-release
+          save-if: "false"
       - name: Seed
         shell: bash
         run: echo "ZWORD_HOSTILE_SEED=${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
