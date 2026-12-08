@@ -482,27 +482,21 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     graph.format = "elf".to_owned();
     let elf = profile::for_graph(current, &graph);
     assert!(!elf.renders_objc_messages());
-    // The other lazy twins of `current()` (constant literals, library
-    // types, readable text, inferred types, readable structure, readable
-    // declarations, named types, exact casts, struct types, propagated
-    // types, callee types, array types, cast types, names, return types) apply to every
-    // format.
-    assert_eq!(
-        elf,
-        profile::with_return_types(profile::with_names(profile::with_cast_types(
-            profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
-                profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
-                    profile::with_readable_declarations(profile::with_readable_structure(
-                        profile::with_inferred_types(profile::with_readable_text(
-                            profile::with_library_types(profile::with_constant_literals(
-                                profile::for_graph(profile::before_objc_messages(), &graph)
-                            ))
-                        ))
-                    ))
-                )))
-            )))
-        )))
-    );
+    // Only the Objective-C message layer is specific to Mach-O here.
+    let before_mba = profile::with_return_types(profile::with_names(profile::with_cast_types(
+        profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
+            profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
+                profile::with_readable_declarations(profile::with_readable_structure(
+                    profile::with_inferred_types(profile::with_readable_text(
+                        profile::with_library_types(profile::with_constant_literals(
+                            profile::for_graph(profile::before_objc_messages(), &graph),
+                        )),
+                    )),
+                )),
+            ))),
+        ))),
+    )));
+    assert_eq!(elf, profile::with_mba_add(before_mba));
     // Every published profile keeps its id and passes.
     assert_eq!(profile::before_objc_messages().id, 0x1fb052);
     assert_eq!(

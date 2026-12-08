@@ -5972,7 +5972,7 @@ mod tests {
     }
 
     #[test]
-    fn dit_profile_supersedes_an_opaque_cache_and_reopens_both_pins() -> Result<()> {
+    fn dit_profile_supersedes_older_caches_and_reopens_their_pins() -> Result<()> {
         use crate::decompile::pipeline;
 
         let root = TestStore::new()?;
@@ -6005,6 +6005,14 @@ mod tests {
         let previous = save_output(&root.0, BINARY_ID, &graph_id, &old)?;
         let lookup = || pipeline::cached_current_for_pin(&root.0, BINARY_ID, entry, &graph_id);
         assert!(lookup()?.is_none());
+        let log = CalleeLog::default();
+        let archived = pipeline::run(
+            &graph,
+            &pipeline::Context::for_profile(profile::before_mba_add()),
+        );
+        let archived_pin =
+            save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &archived, Some(&log))?;
+        assert!(lookup()?.is_none());
 
         let new = pipeline::run(&graph, &pipeline::Context::current());
         assert_eq!(
@@ -6014,11 +6022,16 @@ mod tests {
         assert!(new.profile.has_call_site_evidence());
         assert_eq!(new.ir.opaque_count, 0);
         assert!(new.decompilation.text().contains("dit"));
-        let log = CalleeLog::default();
+        assert_eq!(archived.decompilation.text(), new.decompilation.text());
         let saved = save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &new, Some(&log))?;
         assert_ne!(previous.artifact_id, saved.artifact_id);
+        assert_ne!(archived_pin.artifact_id, saved.artifact_id);
         assert_eq!(lookup()?.unwrap().artifact_id, saved.artifact_id);
-        for (artifact, expected) in [(&previous, &old.ir), (&saved, &new.ir)] {
+        for (artifact, expected) in [
+            (&previous, &old.ir),
+            (&archived_pin, &archived.ir),
+            (&saved, &new.ir),
+        ] {
             let page = read_semantic_document_page(
                 &root.0,
                 BINARY_ID,
@@ -6309,10 +6322,11 @@ mod tests {
         let output = pipeline::run(&graph, &pipeline::Context::for_profile(current));
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
+        let base = profile::with_return_types(profile::with_names(profile::with_cast_types(
+            profile::with_array_types(probe),
+        )));
         assert_eq!(
-            profile::with_return_types(profile::with_names(profile::with_cast_types(
-                profile::with_array_types(probe)
-            ))),
+            profile::with_mba_add(base),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));

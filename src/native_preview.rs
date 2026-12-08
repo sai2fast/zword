@@ -625,21 +625,7 @@ fn analyze_image(
         let profile = decompile::profile::with_explicit_call_arguments(profile);
         let profile = decompile::profile::with_aarch64_signed_add_for_graph(profile, &graph);
         let profile = decompile::profile::with_precise_noreturn_for_graph(profile, &graph);
-        let profile = decompile::profile::with_library_types(profile);
-        let profile = decompile::profile::with_readable_text(profile);
-        let profile = decompile::profile::with_inferred_types(profile);
-        let profile = decompile::profile::with_readable_structure(profile);
-        let profile = decompile::profile::with_readable_declarations(profile);
-        let profile = decompile::profile::with_named_types(profile);
-        let profile = decompile::profile::with_exact_casts(profile);
-        let profile = decompile::profile::with_struct_types(profile);
-        let profile = decompile::profile::with_propagated_types(profile);
-        let profile = decompile::profile::with_callee_types(profile);
-        let profile = decompile::profile::with_array_types(profile);
-        let profile = decompile::profile::with_cast_types(profile);
-        let profile = decompile::profile::with_names(profile);
-        let profile = decompile::profile::with_return_types(profile);
-        let profile = decompile::profile::with_mba_add(profile);
+        let profile = decompile::profile::with_current_text_layers(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

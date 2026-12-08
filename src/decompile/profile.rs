@@ -1655,6 +1655,17 @@ pub fn current() -> &'static SemanticProfile {
     with_mba_add(before_mba_add())
 }
 
+/// Add the current text layers shared by every native format. Callers
+/// select Objective-C and constant-literal layers separately.
+pub(crate) fn with_current_text_layers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    static OFFSETS: std::sync::LazyLock<ProfileId> = std::sync::LazyLock::new(|| {
+        current().id
+            & LAZY_OFFSETS
+            & !(OBJC_MESSAGES_PROFILE_OFFSET | CONSTANT_LITERALS_PROFILE_OFFSET)
+    });
+    with_offsets(base, *OFFSETS, 0)
+}
+
 pub(crate) fn before_mba_add() -> &'static SemanticProfile {
     with_return_types(before_return_types())
 }
@@ -2744,7 +2755,7 @@ mod tests {
         let before = before_names();
         let now = with_names(before);
         assert_eq!(now, before_return_types());
-        assert_eq!(current(), with_return_types(now));
+        assert_eq!(before_mba_add(), with_return_types(now));
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7_ffff_b052);
         assert_eq!(now.id, 0xf_ffff_b052);
@@ -2835,7 +2846,7 @@ mod tests {
         let before = before_cast_types();
         let now = with_cast_types(before);
         assert_eq!(now, before_names());
-        assert_eq!(current(), with_return_types(with_names(now)));
+        assert_eq!(before_mba_add(), with_return_types(with_names(now)));
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
         assert_eq!(now.id, 0x7_ffff_b052);
         assert_eq!(now.passes, before.passes.union(PassSet::CAST_TYPES));
@@ -3451,10 +3462,14 @@ mod tests {
             assert_eq!(names, with_names(casts));
             assert!(names.has_names() && !casts.has_names());
             assert_eq!(profile(names.id), Some(names));
-            // And today's: the return-types twin of that.
+            // Return-type recovery, then MBA simplification.
+            let returns = for_graph(before_mba_add(), &graph);
+            assert_eq!(returns, with_return_types(names));
+            assert!(returns.has_return_types() && !names.has_return_types());
+            assert_eq!(profile(returns.id), Some(returns));
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_return_types(names));
-            assert!(now.has_return_types() && !names.has_return_types());
+            assert_eq!(now, with_mba_add(returns));
+            assert!(now.has_mba_add() && !returns.has_mba_add());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
