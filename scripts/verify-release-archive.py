@@ -538,10 +538,11 @@ try {
 } finally {
     if ($attempted) {
         try {
-            if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) {
-                Remove-LocalUser -Name $name -ErrorAction Stop
+            $existing = Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name
+            if ($existing) {
+                Remove-LocalUser -SID $existing.SID -ErrorAction Stop
             }
-            if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) {
+            if (Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name) {
                 throw 'ephemeral account still exists'
             }
             $removed = $true
@@ -562,11 +563,17 @@ $result | ConvertTo-Json -Compress
                      ZWORD_ACCOUNT_PASSWORD=secrets.token_urlsafe(24),
                      ZWORD_SMOKE_ROOT=str(work), ZWORD_OUTPUT_DIR=str(generated),
                      ZWORD_PUBLIC_CONTROL=str(control), ZWORD_CHILD_SCRIPT=child_script)
-    cleanup = ("$ErrorActionPreference='Stop'; "
-               "if(Get-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction SilentlyContinue)"
-               "{Remove-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction Stop}; "
-               "if(Get-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction SilentlyContinue)"
-               "{exit 1}")
+    cleanup = r"""$ErrorActionPreference = 'Stop'
+$name = $env:ZWORD_ACCOUNT_NAME
+$existing = Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name
+if ($existing) {
+    Remove-LocalUser -SID $existing.SID -ErrorAction Stop
+}
+if (Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name) {
+    throw 'ephemeral account still exists'
+}
+exit 0
+"""
 
     def verify_cleanup():
         cleanup_env = probe_env.copy()
@@ -575,11 +582,13 @@ $result | ConvertTo-Json -Compress
         try:
             cleaned = subprocess.run(
                 [powershell, "-NoProfile", "-NonInteractive", "-Command", cleanup],
-                capture_output=True, text=True, encoding="utf-8", env=cleanup_env, timeout=10)
+                capture_output=True, text=True, encoding="utf-8", env=cleanup_env, timeout=TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as cleanup_error:
-            raise ValueError("Windows alternate-account cleanup could not be confirmed") from cleanup_error
+            raise ValueError(f"Windows alternate-account cleanup could not be confirmed: "
+                             f"{cleanup_error}") from cleanup_error
         require(cleaned.returncode == 0 and not cleaned.stderr,
-                "Windows alternate-account cleanup could not be confirmed")
+                f"Windows alternate-account cleanup could not be confirmed "
+                f"(exit {cleaned.returncode}): {cleaned.stderr.strip()}")
 
     try:
         result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
@@ -1234,7 +1243,7 @@ def boundary_http_concurrency(mcp, fixture, env, work):
     samples = work / "http-samples"
     store = work / "http-store"
     samples.mkdir()
-    store.mkdir()
+    store.mkdir(mode=0o700)
     sample = samples / "sample.dylib"
     shutil.copyfile(fixture, sample)
     token = "zword-release-boundary-token-2026"
@@ -1333,7 +1342,7 @@ def boundary_debugger_paths(mcp, fixture, env, work):
     samples = work / "debug-samples"
     store = work / "debug-store"
     samples.mkdir()
-    store.mkdir()
+    store.mkdir(mode=0o700)
     sample = samples / "sample.dylib"
     shutil.copyfile(fixture, sample)
     sentinel = work / "debug-profile-spawned"
@@ -1451,21 +1460,14 @@ def boundary_windows_store_state(mcp, fixture, env, work, allow_hosted_accounts=
     case_env = dict(env, ZWORD_STATE_DIR=str(state))
     with server(mcp, samples, store, case_env, scope / "mcp-store-state.stderr") as client:
         binary_id = client.call("import_artifact", path=source.name)["binary_id"]
-        sweep_id = client.call("prepare_sweep", binary_id=binary_id)["sweep_id"]
-        for _ in range(8):
-            progress = client.call("run_sweep_slice", binary_id=binary_id,
-                                   sweep_id=sweep_id, max_candidates=8)
-            if progress["pending"] == 0:
-                break
-        require(progress["pending"] == 0 and progress["failed"] == 0,
-                "Windows store boundary sweep did not complete")
-        rows = sweep_rows(client, binary_id, sweep_id)
-        row = next((entry for entry in rows
-                    if entry is not None and int(str(entry["address"]), 0) == 0x450), None)
-        require(row is not None and row.get("graph_artifact_id"),
+        # Exercise a standalone cached function. A sweep can pack its
+        # graphs into batches, which have no per-function ACL to change.
+        graph_id = client.call("decompile", binary_id=binary_id, address="0x450")[
+            "decompilation"]["graph_artifact_id"]
+        require(isinstance(graph_id, str) and graph_id,
                 "Windows store boundary lacks its independent function witness")
         read_arguments = {"binary_id": binary_id, "address": "0x450",
-                          "artifact_id": row["graph_artifact_id"], "offset": 0, "limit": 4}
+                          "artifact_id": graph_id, "offset": 0, "limit": 4}
         client.call("read_function", **read_arguments)
         require(client.call("import_artifact", path=wasm_source.name)["binary_id"] == wasm_id,
                 "Windows managed boundary imported unexpected bytes")
@@ -1692,6 +1694,11 @@ def server(executable, samples, store, env, stderr, *, force_stop=False, extra_a
             else:
                 process.stdin.close()
                 require(process.wait(timeout=TIMEOUT) == 0, "MCP exited unsuccessfully")
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            with stderr.open("rb") as diagnostics:
+                detail = diagnostics.read(4096).decode("utf-8", errors="replace").strip()
+            suffix = f"\n{detail}" if detail else ""
+            raise ValueError(f"{stderr.name}: {error}{suffix}") from error
         finally:
             if process.poll() is None:
                 process.kill()
@@ -1792,7 +1799,7 @@ def sweep_rows(client, binary_id, sweep_id):
 
 
 def interrupt_and_resume(mcp, samples, store, env, work, source, binary_id, sweep_id, control):
-    store.mkdir()
+    store.mkdir(mode=0o700)
     remaining = len(control) - 1
     with server(mcp, samples, store, env, work / "mcp-interrupt.stderr", force_stop=True) as client:
         require(client.call("import_artifact", path=source.name)["binary_id"] == binary_id,
@@ -1836,7 +1843,7 @@ def check_detached(cli, mcp, samples, store, env, stderr, binary_id, rows, first
 def smoke(cli, mcp, fixture, work, env):
     samples, store = work / "samples", work / "store"
     samples.mkdir()
-    store.mkdir()
+    store.mkdir(mode=0o700)
     source = samples / "sample.dylib"
     shutil.copyfile(fixture, source)
     inventory = checked_cli(cli, env, "inspect", source, "--limit", "4")

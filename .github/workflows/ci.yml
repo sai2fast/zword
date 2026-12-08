@@ -157,8 +157,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple silicon (arm64).
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Match the release's native Apple silicon runner.
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -212,7 +212,7 @@ jobs:
           python scripts/release_hardening.py check "target/release/zword$ext" "target/release/zword-mcp$ext"
       # Run independently of test failures, reusing the debug dependencies
       # built by the worker isolation step on a passing run.
-      - name: Clippy (macos-latest)
+      - name: Clippy (macOS)
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.rust.outcome == 'success' }}
         shell: bash
         run: *clippy-command
