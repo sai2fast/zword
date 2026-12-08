@@ -1244,6 +1244,7 @@ pub(crate) fn native(
                     constants: true,
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                    mba_add: profile.has_mba_add(),
                 };
                 let stats = simplify::run(&mut function, &options);
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);

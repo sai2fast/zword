@@ -612,6 +612,12 @@ fn arithmetic_cases() -> Vec<Case> {
             s.bin(BinaryOp::Subtract, inner, c1, bits)
         })
     }));
+    cases.push(case(MBA_ADD, "(x & y) + (y | x)", 0, |s, bits, _| {
+        let (x, y) = (s.int(bits), s.int(bits));
+        let and = s.bin(BinaryOp::And, x, y, bits);
+        let or = s.bin(BinaryOp::Or, y, x, bits);
+        Some(s.bin(BinaryOp::Add, and, or, bits))
+    }));
     for op in SHIFTS {
         cases.push(case(
             SHIFT_ZERO_COUNT,
@@ -1544,6 +1550,7 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
     let root = (case.build)(&mut sketch, bits, constants)?;
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
+        mba_add: case.rule == MBA_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1646,6 +1653,7 @@ fn random(
     let root = (case.build)(&mut sketch, bits, constants)?;
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
+        mba_add: case.rule == MBA_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);

@@ -183,6 +183,8 @@ impl PassSet {
     /// its returns show no value. Archived profiles keep their old text.
     /// Applied last, over `NAMES` (profile bit 36).
     pub const RETURN_TYPES: Self = Self(1 << 29);
+    /// Recover addition from `(x & y) + (x | y)` in the simplifier.
+    pub const MBA_ADD: Self = Self(1 << 30);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -437,6 +439,10 @@ impl SemanticProfile {
     pub const fn has_return_types(&self) -> bool {
         self.passes.contains(PassSet::RETURN_TYPES)
     }
+
+    pub(crate) const fn has_mba_add(&self) -> bool {
+        self.passes.contains(PassSet::MBA_ADD)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -623,13 +629,16 @@ const NAMES_PROFILE_OFFSET: ProfileId = 1 << 35;
 /// semantic key after the names key: a twin of every row, for every
 /// format, applied last, over the names layer (bit 36).
 const RETURN_TYPES_PROFILE_OFFSET: ProfileId = 1 << 36;
+/// Addition recovery for the semantic key after return types (bit 37).
+const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 37;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 37`, then `1 << 38`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 38`, then `1 << 39`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
     | NAMES_PROFILE_OFFSET
-    | RETURN_TYPES_PROFILE_OFFSET;
+    | RETURN_TYPES_PROFILE_OFFSET
+    | MBA_ADD_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1008,6 +1017,9 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         if lazy & RETURN_TYPES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::RETURN_TYPES);
         }
+        if lazy & MBA_ADD_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::MBA_ADD);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1272,6 +1284,14 @@ pub(crate) fn with_return_types(base: &'static SemanticProfile) -> &'static Sema
 
 pub(crate) fn without_return_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RETURN_TYPES_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, MBA_ADD_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, MBA_ADD_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1632,6 +1652,10 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_mba_add(before_mba_add())
+}
+
+pub(crate) fn before_mba_add() -> &'static SemanticProfile {
     with_return_types(before_return_types())
 }
 
@@ -2013,6 +2037,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_mba_add() {
+        return with_mba_add(for_graph_with_callees(
+            without_mba_add(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_return_types() {
         return with_return_types(for_graph_with_callees(
             without_return_types(requested),
@@ -2384,6 +2415,9 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_mba_add() {
+        return with_mba_add(for_graph(without_mba_add(requested), graph));
+    }
     if requested.has_return_types() {
         return with_return_types(for_graph(without_return_types(requested), graph));
     }
@@ -2660,7 +2694,7 @@ mod tests {
         let probe = with_callee_types(current);
         assert_eq!(probe, before_array_types());
         assert_eq!(
-            super::current(),
+            before_mba_add(),
             with_return_types(with_names(with_cast_types(with_array_types(probe))))
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
@@ -2697,7 +2731,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 37)), None);
+        assert_eq!(profile(current.id | (1 << 38)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -2747,7 +2781,7 @@ mod tests {
     fn the_return_types_layer_is_bit_36_over_names() {
         let before = before_return_types();
         let now = with_return_types(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_mba_add());
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0xf_ffff_b052);
         assert_eq!(now.id, 0x1f_ffff_b052);
@@ -2999,7 +3033,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b052);
         assert_eq!(
             current().id,
-            RETURN_TYPES_PROFILE_OFFSET
+            MBA_ADD_PROFILE_OFFSET
+                + RETURN_TYPES_PROFILE_OFFSET
                 + NAMES_PROFILE_OFFSET
                 + CAST_TYPES_PROFILE_OFFSET
                 + ARRAY_TYPES_PROFILE_OFFSET
@@ -3450,6 +3485,7 @@ mod tests {
             CAST_TYPES_PROFILE_OFFSET,
             NAMES_PROFILE_OFFSET,
             RETURN_TYPES_PROFILE_OFFSET,
+            MBA_ADD_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -3463,10 +3499,15 @@ mod tests {
             if twin_slot(row.id) != Some(row) {
                 continue;
             }
-            for lazy in 1..=(LAZY_OFFSETS >> 21) {
+            let twin = with_mba_add(row);
+            assert_eq!(twin.id, row.id | MBA_ADD_PROFILE_OFFSET);
+            assert_eq!(twin.passes, row.passes.union(PassSet::MBA_ADD));
+            assert_eq!(without_mba_add(twin), row);
+            let archived = LAZY_OFFSETS & !MBA_ADD_PROFILE_OFFSET;
+            for lazy in 1..=(archived >> 21) {
                 let lazy = lazy << 21;
                 // Only combinations of assigned offsets.
-                if lazy & !LAZY_OFFSETS != 0 {
+                if lazy & !archived != 0 {
                     continue;
                 }
                 let twin = profile(row.id | lazy).expect("lazy twin");
@@ -3546,7 +3587,7 @@ mod tests {
         // library types over literals over Objective-C messages; the ids do
         // not depend on the order.
         assert_eq!(
-            current(),
+            before_mba_add(),
             with_return_types(with_names(with_cast_types(with_array_types(
                 with_callee_types(with_propagated_types(with_struct_types(with_exact_casts(
                     with_named_types(with_readable_declarations(with_readable_structure(
@@ -3569,7 +3610,7 @@ mod tests {
                     )))
                 )))
             ))),
-            current()
+            before_mba_add()
         );
         assert_eq!(before_objc_messages().id, 0x1f_b052);
         assert_eq!(before_readable_text().id, 0xff_b052);
@@ -3585,7 +3626,9 @@ mod tests {
         assert_eq!(before_cast_types().id, 0x3_ffff_b052);
         assert_eq!(before_names().id, 0x7_ffff_b052);
         assert_eq!(before_return_types().id, 0xf_ffff_b052);
-        assert_eq!(current().id, 0x1f_ffff_b052);
+        assert_eq!(before_mba_add().id, 0x1f_ffff_b052);
+        assert_eq!(current().id, 0x3f_ffff_b052);
+        assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -3628,7 +3671,11 @@ mod tests {
         );
         assert_eq!(without_cast_types(before_names()), before_cast_types());
         assert_eq!(without_names(before_return_types()), before_names());
-        assert_eq!(without_return_types(current()), before_return_types());
+        assert_eq!(
+            without_return_types(before_mba_add()),
+            before_return_types()
+        );
+        assert_eq!(without_mba_add(current()), before_mba_add());
     }
 
     #[test]

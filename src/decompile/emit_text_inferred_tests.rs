@@ -103,6 +103,69 @@ fn a_parameter_read_only_at_32_bits_is_declared_at_32_bits() {
 }
 
 #[test]
+fn mixed_boolean_add_keeps_the_native_sum_and_its_citations() {
+    use super::pipeline::{Context, run};
+    use super::structure_check::{TextCheck, check};
+
+    // mov rax, rcx; and rax, rdx; or rdx, rcx; add rax, rdx; ret
+    let and = [0x48, 0x21, 0xd0];
+    let or = [0x48, 0x09, 0xca];
+    let add = [0x48, 0x01, 0xd0];
+    let other_or = [0x4c, 0x09, 0xc2]; // or rdx, r8
+    let reverse_add = [0x48, 0x01, 0xc2]; // add rdx, rax
+    let move_result = [0x48, 0x89, 0xd0]; // mov rax, rdx
+    let mov = [0x48, 0x89, 0xc8];
+    for (instructions, simplifies) in [
+        (&[&mov[..], &and, &or, &add, RET][..], true),
+        (
+            &[&mov[..], &and, &or, &reverse_add, &move_result, RET][..],
+            true,
+        ),
+        (&[&mov[..], &and, &other_or, &add, RET][..], false),
+        (&[&mov[..], &[0x21, 0xd0], &or, &add, RET][..], false),
+    ] {
+        let graph = block(instructions);
+        let before = run(&graph, &Context::for_profile(profile::before_mba_add()));
+        let after = run(&graph, &Context::for_profile(profile::current()));
+        let original = before.decompilation.text();
+        let simplified = after.decompilation.text();
+        assert!(
+            original.contains(" & ") && original.contains(" | "),
+            "{original}"
+        );
+        if simplifies {
+            has(&simplified, "return rcx + rdx;");
+            let provenance = after.provenance.as_ref().unwrap();
+            let plus = after
+                .decompilation
+                .lines
+                .iter()
+                .find_map(|line| {
+                    line.tokens.iter().find(|token| {
+                        let start = token.start as usize;
+                        line.text.get(start..start + usize::from(token.len)) == Some("+")
+                    })
+                })
+                .expect("the simplified addition cites its inputs");
+            let addresses: Vec<_> = provenance
+                .members(plus.origin)
+                .iter()
+                .map(|&index| provenance.instructions[index as usize].0)
+                .collect();
+            for offset in [3, 6, 9] {
+                assert!(addresses.contains(&(ENTRY + offset)), "{addresses:x?}");
+            }
+        } else {
+            assert_eq!(simplified, original);
+        }
+        assert_eq!(
+            check(&after.ir, &after, 1..65),
+            TextCheck::Passed { compared: 64 }
+        );
+    }
+}
+
+#[test]
 fn a_parameter_read_at_one_width_is_a_pointer_to_it() {
     // mov eax, [rcx+8]; add eax, [rcx+0xc]; ret
     let (before, after, _) = texts(&[&[0x8b, 0x41, 0x08], &[0x03, 0x41, 0x0c], RET]);

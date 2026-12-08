@@ -790,6 +790,11 @@ fn newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(latest_semantic_key(key))
 }
 
+/// The v125 key before addition recovery. Existing plans retain this key.
+fn return_types_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(return_types_semantic_key(key))
+}
+
 /// The key of a v125 plan made before the readable-text layer: the typed
 /// (library-types) semantic key with the v125 discovery marker. Such plans
 /// keep it and their bytes.
@@ -1199,7 +1204,7 @@ fn names_newest_key(key: ProfileKey) -> ProfileKey {
 /// their bytes. The layer asks the callee source a new question
 /// (`CalleeSource::unread_result`), so the callee sources take its own
 /// digest.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+fn return_types_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = names_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_return_types(semantic);
@@ -1209,9 +1214,30 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = return_types_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_mba_add(semantic).id;
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
-    let newest = newest_key(key.clone());
+    let previous = return_types_semantic_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let newest = with_stub_padding_discovery(latest.clone());
+    let changed = latest != previous;
+    [
+        (changed && newest != latest).then_some(newest),
+        changed.then_some(latest),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(return_types_and_older_keys(key))
+}
+
+fn return_types_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    let newest = return_types_newest_key(key.clone());
+    let latest = return_types_semantic_key(key.clone());
     let names = names_semantic_key(key.clone());
     let names_marked = names_newest_key(key.clone());
     let cast_types = cast_types_semantic_key(key.clone());
@@ -3514,6 +3540,8 @@ impl SweepRunner {
                         || *key == cast_types_newest_key(profile(&key.name))
                         || *key == names_semantic_key(profile(&key.name))
                         || *key == names_newest_key(profile(&key.name))
+                        || *key == return_types_semantic_key(profile(&key.name))
+                        || *key == return_types_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -5740,6 +5768,8 @@ mod tests {
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
                             || detached == super::newest_key(key.clone())
+                            || detached == super::return_types_semantic_key(key.clone())
+                            || detached == super::return_types_newest_key(key.clone())
                             || detached == super::callee_semantic_key(key.clone())
                             || detached == super::callee_newest_key(key.clone())
                             || detached == super::array_semantic_key(key.clone())
@@ -7642,13 +7672,13 @@ mod tests {
             );
             assert_ne!(latest.callee_sources, literal.callee_sources);
             assert_ne!(literal.callee_sources, qualified.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             // v98 plans from v125 on carry the discovery marker first, over
             // the named-types key, and the readable-declarations,
             // readable-structure, inferred-types, readable-text and typed
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7663,7 +7693,7 @@ mod tests {
                 assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
                 assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[0], latest_semantic_key(profile(name)));
+            assert_eq!(keys[0], return_types_semantic_key(profile(name)));
             assert_eq!(keys[5], propagated_semantic_key(profile(name)));
             assert_eq!(keys[6], structs_semantic_key(profile(name)));
             assert_eq!(keys[7], casts_semantic_key(profile(name)));
@@ -7704,12 +7734,12 @@ mod tests {
                 typed.semantic_profile
             );
             assert_eq!(latest.callee_sources, typed.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             // The v125 discovery-marked keys (ELF x86-64 v98 here) come
             // first and after the named-types, readable-declarations,
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7755,9 +7785,9 @@ mod tests {
                 readable.semantic_profile
             );
             assert_eq!(latest.callee_sources, readable.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7804,9 +7834,9 @@ mod tests {
                 inferred.semantic_profile
             );
             assert_ne!(latest.callee_sources, inferred.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7853,9 +7883,9 @@ mod tests {
                 structure.semantic_profile
             );
             assert_eq!(latest.callee_sources, structure.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7902,9 +7932,9 @@ mod tests {
                 declarations.semantic_profile
             );
             assert_eq!(latest.callee_sources, declarations.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -7951,9 +7981,9 @@ mod tests {
                 named.semantic_profile
             );
             assert_eq!(latest.callee_sources, named.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8000,9 +8030,9 @@ mod tests {
                 casts.semantic_profile
             );
             assert_eq!(latest.callee_sources, casts.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8049,9 +8079,9 @@ mod tests {
                 structs.semantic_profile
             );
             assert_eq!(latest.callee_sources, structs.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8100,9 +8130,9 @@ mod tests {
                 propagated.semantic_profile
             );
             assert_ne!(callee.callee_sources, propagated.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8141,9 +8171,9 @@ mod tests {
                 callee.semantic_profile
             );
             assert_eq!(latest.callee_sources, callee.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8180,9 +8210,9 @@ mod tests {
                 array.semantic_profile
             );
             assert_eq!(latest.callee_sources, array.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), array_newest_key(profile(name)));
@@ -8217,9 +8247,9 @@ mod tests {
                 cast_types.semantic_profile
             );
             assert_ne!(latest.callee_sources, cast_types.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
                 assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
             }
@@ -8243,7 +8273,7 @@ mod tests {
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let latest = return_types_semantic_key(profile(name));
             let names = names_semantic_key(profile(name));
             assert_eq!(latest.name, names.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
@@ -8253,9 +8283,9 @@ mod tests {
                 names.semantic_profile
             );
             assert_ne!(latest.callee_sources, names.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = return_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(0), return_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(1), names_newest_key(profile(name)));
             }
             assert_eq!(keys[0], latest);
@@ -8285,9 +8315,23 @@ mod tests {
                 profile_id_for(limits, &latest)?
             );
             // Earlier plans stay findable after the marked key.
-            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
-            assert_eq!(keys[0], newest);
-            assert_eq!(keys[1], latest);
+            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            assert_eq!(keys.remove(0), newest);
+            assert_eq!(keys.remove(0), latest);
+            let previous = return_types_semantic_key(profile(name));
+            let semantic = semantic_profile_of(Some(&latest));
+            assert!(semantic.has_mba_add());
+            assert_eq!(
+                semantic_profiles::without_mba_add(semantic).id,
+                previous.semantic_profile
+            );
+            assert_eq!(latest.callee_sources, previous.callee_sources);
+            assert_eq!(keys[0], return_types_newest_key(profile(name)));
+            assert_eq!(keys[1], previous);
+            assert_ne!(
+                profile_id_for(limits, &newest)?,
+                profile_id_for(limits, &keys[0])?
+            );
             // A v125 plan made before the return-types layer: the names
             // key with the marker.
             let names = names_newest_key(profile(name));

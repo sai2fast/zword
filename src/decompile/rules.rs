@@ -41,14 +41,16 @@ pub enum Kind {
     Select,
     /// A result of an intrinsic.
     Result,
+    Add,
 }
 
 /// One past the index of the last kind.
-pub const KIND_COUNT: usize = Kind::Result as usize + 1;
+pub const KIND_COUNT: usize = Kind::Add as usize + 1;
 
 pub fn kind_of(op: &Op) -> Option<Kind> {
     Some(match op {
         Op::Phi { .. } => Kind::Phi,
+        Op::Bin(BinaryOp::Add, ..) => Kind::Add,
         Op::Bin(..) => Kind::Bin,
         Op::Not(_) => Kind::Not,
         Op::Neg(_) => Kind::Neg,
@@ -140,9 +142,10 @@ pub const COND_X86_BIT_TEST: RuleId = 99;
 pub const COND_COMPARE_EXCHANGE: RuleId = 100;
 pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
+pub const MBA_ADD: RuleId = 103;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 103;
+pub const RULE_ID_LIMIT: usize = 104;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -175,6 +178,7 @@ pub static RULES: &[Rule] = &[
     rule!(SUB_SELF, Bin, sub_self),
     rule!(SUB_CONSTANT, Bin, sub_constant),
     rule!(ADD_ADD_CONSTANT, Bin, add_add_constant),
+    rule!(MBA_ADD, Add, mba_add),
     rule!(XOR_SELF, Bin, xor_self),
     rule!(XOR_ZERO, Bin, xor_zero),
     rule!(AND_SELF, Bin, and_self),
@@ -539,6 +543,36 @@ fn add_add_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     cx.consume(outer_constant);
     let sum = cx.make_const(inner.wrapping_add(outer) & low_mask(bits), bits)?;
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, sum)))
+}
+
+/// At each bit, AND plus OR counts the set input bits, just like x + y.
+/// Summing their weighted contributions gives the same fixed-width sum.
+fn mba_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (BinaryOp::Add, left, right) = cx.bin(v)? else {
+        return None;
+    };
+    let (left_op @ (BinaryOp::And | BinaryOp::Or), a, b) = cx.bin(left)? else {
+        return None;
+    };
+    let (right_op, c, d) = cx.bin(right)?;
+    let (x, y) = match (left_op, right_op) {
+        (BinaryOp::And, BinaryOp::Or) => (a, b),
+        (BinaryOp::Or, BinaryOp::And) => (c, d),
+        _ => return None,
+    };
+    if !((a == c && b == d) || (a == d && b == c)) {
+        return None;
+    }
+    let bits = cx.bits(v);
+    if [left, right, x, y]
+        .into_iter()
+        .any(|id| cx.bits(id) != bits)
+    {
+        return None;
+    }
+    cx.consume(left);
+    cx.consume(right);
+    Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, y)))
 }
 
 fn xor_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {

@@ -94,6 +94,8 @@ pub struct Options {
     pub conditions: bool,
     /// Signed A64 comparisons recovered from addition with a known operand.
     pub aarch64_signed_add: bool,
+    /// Recover addition hidden by mixed Boolean-arithmetic.
+    pub mba_add: bool,
 }
 
 impl Default for Options {
@@ -103,6 +105,7 @@ impl Default for Options {
             constants: true,
             conditions: true,
             aarch64_signed_add: false,
+            mba_add: false,
         }
     }
 }
@@ -255,16 +258,23 @@ fn kind_index(kind: Kind) -> usize {
 
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
-fn rule_buckets(conditions: bool, signed_add: bool) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 3] = [const { OnceLock::new() }; 3];
-    let index = usize::from(conditions) + usize::from(conditions && signed_add);
+fn rule_buckets(options: &Options) -> &'static RuleBuckets {
+    static BUCKETS: [OnceLock<RuleBuckets>; 6] = [const { OnceLock::new() }; 6];
+    let conditions = options.conditions;
+    let signed_add = conditions && options.aarch64_signed_add;
+    let index =
+        usize::from(conditions) + usize::from(signed_add) + 3 * usize::from(options.mba_add);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
             if (!rule.condition || conditions)
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
+                && (rule.id != rules::MBA_ADD || options.mba_add)
             {
                 buckets[kind_index(rule.kind)].push(rule);
+                if rule.kind == Kind::Bin {
+                    buckets[kind_index(Kind::Add)].push(rule);
+                }
             }
         }
         buckets
@@ -374,7 +384,7 @@ impl<'a> Cx<'a> {
             spilled: Vec::new(),
             arg_lists: HashMap::new(),
             constants: HashMap::new(),
-            by_kind: rule_buckets(options.conditions, options.aarch64_signed_add),
+            by_kind: rule_buckets(options),
             current: 0,
             consumed: Vec::new(),
             created: Vec::new(),
