@@ -90,9 +90,10 @@ cargo_build() {
   if [ -n "$phase_flag" ]; then
     flags="${flags:+$flags$flag_separator}$phase_flag"
   fi
-  # --target keeps rustflags off build scripts and proc macros.
-  CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --profile "$profile" --target "$target" \
-    "${jobs[@]+"${jobs[@]}"}" "$@"
+  # Share intermediate host artifacts without overwriting the final
+  # executables from the other phases. --target keeps PGO flags off the host.
+  CARGO_BUILD_BUILD_DIR="$work/build" CARGO_ENCODED_RUSTFLAGS="$flags" \
+    cargo build --locked --profile "$profile" --target "$target" "${jobs[@]+"${jobs[@]}"}" "$@"
 }
 
 # Cargo puts the dev profile in target/<triple>/debug.
