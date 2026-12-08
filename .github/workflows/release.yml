@@ -496,6 +496,7 @@ jobs:
             dist/zword-*.zip
             dist/zword-*.sha256
             dist/verification-${{ matrix.target }}.json
+          compression-level: 0 # Packages are already compressed.
           if-no-files-found: error
 
   qualify:
@@ -766,6 +767,7 @@ jobs:
         with:
           name: release-candidate
           path: staged/*
+          compression-level: 0 # Candidate payload is dominated by package archives.
           if-no-files-found: error
 
   attest:

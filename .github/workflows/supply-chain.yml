@@ -58,8 +58,8 @@ jobs:
       - name: Advisories, bans, sources and licences (cargo deny)
         shell: bash
         env:
-          # The runner's stable compiler builds cargo-deny and answers its
-          # `cargo metadata` call; rust-toolchain.toml is not needed here.
+          # cargo-deny uses Cargo metadata; use the runner toolchain even
+          # for historical release inputs with a different toolchain pin.
           RUSTUP_TOOLCHAIN: stable
         run: |
           if [[ ! -f deny.toml ]]; then
@@ -70,9 +70,16 @@ jobs:
             echo "::warning::this build-only commit predates deny.toml"
             exit 0
           fi
-          # Built from the crates.io release with its own lock file.
-          cargo install --locked --root "$RUNNER_TEMP/cargo-deny" cargo-deny@0.22.2
-          if ! "$RUNNER_TEMP/cargo-deny/bin/cargo-deny" --locked check advisories bans sources licenses; then
+          # Use the pinned upstream binary rather than rebuilding the tool
+          # on the critical path of every CI and release run.
+          directory=cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          tool="$RUNNER_TEMP/$directory.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$directory.tar.gz" \
+            --output "$tool"
+          printf '%s  %s\n' 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf "$tool" | sha256sum --check
+          tar -xzf "$tool" -C "$RUNNER_TEMP" "$directory/cargo-deny"
+          if ! "$RUNNER_TEMP/$directory/cargo-deny" --locked check advisories bans sources licenses; then
             if [[ "$GATE" == true ]]; then
               exit 1
             fi

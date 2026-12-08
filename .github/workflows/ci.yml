@@ -24,6 +24,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Keep release-mode assertions and test cases, but spend less time in LLVM
+  # when compiling the test suite. Release packages use their own PGO profile.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+  # The worker isolation hooks still need debug assertions, not debug symbols.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   RUST_BACKTRACE: "1"
   # Must equal `channel` in rust-toolchain.toml (checked by the toolchain job).
   RUST_TOOLCHAIN: "1.98.1"
@@ -168,29 +173,26 @@ jobs:
           nproc
           free -h
           df -h / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        run: cargo build --release --locked --all-targets -j 1
-      - name: Build (Windows/macOS)
-        if: runner.os != 'Linux'
-        run: cargo build --release --locked --all-targets
       - name: Test (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --release --locked --no-fail-fast -j 1
+        run: cargo test --release --locked --no-fail-fast -j 2
       - name: Test (Windows/macOS)
         if: runner.os != 'Linux'
         run: cargo test --release --locked --no-fail-fast
       - name: Worker isolation hooks (debug Linux)
         if: runner.os == 'Linux'
-        run: cargo test --locked --test worker_isolation -j 1
+        run: cargo test --locked --test worker_isolation -j 2
       - name: Worker isolation hooks (debug Windows/macOS)
         if: runner.os != 'Linux'
         run: cargo test --locked --test worker_isolation
       - name: Version reports the commit
         shell: bash
         run: |
-          cargo run --release --locked --bin zword -- --version
-          cargo run --release --locked --bin zword -- --version | grep -q "commit ${GITHUB_SHA:0:12}"
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          version=$("target/release/zword$ext" --version)
+          echo "$version"
+          grep -Fq "commit ${GITHUB_SHA:0:12}" <<< "$version"
       - name: Exploit mitigations of the built executables
         shell: bash
         run: |
