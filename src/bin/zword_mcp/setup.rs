@@ -1,5 +1,5 @@
 //! `zword-mcp setup`: add zword-mcp to the MCP configuration of Claude Code,
-//! Claude Desktop and Cursor in one step.
+//! Claude Desktop, Cursor and Pi in one step.
 //!
 //! The entry names this executable, a store and an import root by absolute
 //! path; setup creates both directories. An entry that already exists under
@@ -69,16 +69,23 @@ pub enum Client {
     ClaudeCode,
     ClaudeDesktop,
     Cursor,
+    Pi,
 }
 
 impl Client {
-    const ALL: [Client; 3] = [Client::ClaudeCode, Client::ClaudeDesktop, Client::Cursor];
+    const ALL: [Client; 4] = [
+        Client::ClaudeCode,
+        Client::ClaudeDesktop,
+        Client::Cursor,
+        Client::Pi,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Client::ClaudeCode => "Claude Code",
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Cursor => "Cursor",
+            Client::Pi => "Pi",
         }
     }
 }
@@ -91,6 +98,8 @@ pub struct Environment {
     pub appdata: Option<PathBuf>,
     /// `$XDG_CONFIG_HOME` elsewhere.
     pub xdg_config: Option<PathBuf>,
+    /// `$PI_CODING_AGENT_DIR`; `~/.pi/agent` when unset.
+    pub pi_agent_dir: Option<PathBuf>,
     /// `std::env::consts::OS`.
     pub os: &'static str,
     pub current_dir: PathBuf,
@@ -113,6 +122,9 @@ impl Environment {
             home,
             appdata: std::env::var_os("APPDATA").map(PathBuf::from),
             xdg_config: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            pi_agent_dir: std::env::var_os("PI_CODING_AGENT_DIR")
+                .filter(|directory| !directory.is_empty())
+                .map(PathBuf::from),
             os: std::env::consts::OS,
             current_dir: std::env::current_dir()?,
             executable: std::env::current_exe().context("finding the zword-mcp executable")?,
@@ -155,6 +167,16 @@ impl Environment {
                 let file = directory.join("mcp.json");
                 (directory, file)
             }
+            // User-level, like `pi mcp add`: a project's .pi/mcp.json needs
+            // project trust.
+            Client::Pi => {
+                let directory = self
+                    .pi_agent_dir
+                    .clone()
+                    .unwrap_or_else(|| self.home.join(".pi").join("agent"));
+                let file = directory.join("mcp.json");
+                (directory, file)
+            }
         }
     }
 
@@ -162,6 +184,12 @@ impl Environment {
         match client {
             Client::ClaudeCode => {
                 self.home.join(".claude").is_dir() || self.home.join(".claude.json").is_file()
+            }
+            // Any of ~/.pi, the agent directory, or the env override.
+            Client::Pi => {
+                self.config(client, &self.current_dir).0.is_dir()
+                    || self.pi_agent_dir.is_some()
+                    || self.home.join(".pi").is_dir()
             }
             _ => self.config(client, &self.current_dir).0.is_dir(),
         }
@@ -439,8 +467,8 @@ pub fn run(
     if clients.is_empty() {
         writeln!(
             out,
-            "No Claude Code, Claude Desktop or Cursor configuration directory was found, so no \
-             file was changed. Add this entry under \"mcpServers\" in your client's MCP \
+            "No Claude Code, Claude Desktop, Cursor or Pi configuration directory was found, so \
+             no file was changed. Add this entry under \"mcpServers\" in your client's MCP \
              configuration, or rerun with --client:"
         )?;
         writeln!(
@@ -480,6 +508,16 @@ pub fn run(
             writeln!(
                 out,
                 "  Claude Code reads {} in that project. For every project, run: {line}",
+                file.display()
+            )?;
+        }
+        if client == Client::Pi {
+            writeln!(
+                out,
+                "  Pi reads {} in every project and loads it at start-up (or after /reload). \
+                 For one project only, add the same entry to .pi/mcp.json there; Pi reads a \
+                 project's MCP servers after it is granted project trust. `pi mcp list` shows \
+                 whether the server connected.",
                 file.display()
             )?;
         }
@@ -530,6 +568,7 @@ mod tests {
             home: root.join("home"),
             appdata: Some(root.join("appdata")),
             xdg_config: None,
+            pi_agent_dir: None,
             os,
             current_dir: root.join("project"),
             executable: root.join("bin").join("zword-mcp"),
@@ -653,7 +692,12 @@ mod tests {
             let scratch = Scratch::new(&format!("formats-{os}"));
             let environment = environment(&scratch.0, os);
             let (outcomes, report) = run_quiet(
-                &args(&[Client::ClaudeCode, Client::ClaudeDesktop, Client::Cursor]),
+                &args(&[
+                    Client::ClaudeCode,
+                    Client::ClaudeDesktop,
+                    Client::Cursor,
+                    Client::Pi,
+                ]),
                 &environment,
             );
             assert!(
@@ -694,11 +738,56 @@ mod tests {
                 read(&environment.home.join(".cursor").join("mcp.json")),
                 json!({"mcpServers": {"zword": {"command": command, "args": arguments}}})
             );
+            assert_eq!(
+                read(&environment.home.join(".pi").join("agent").join("mcp.json")),
+                json!({"mcpServers": {"zword": {"command": command, "args": arguments}}})
+            );
             assert!(
                 report.contains("claude mcp add --scope user zword --"),
                 "{report}"
             );
+            assert!(
+                report.contains("Pi reads") && report.contains(".pi/mcp.json"),
+                "{report}"
+            );
         }
+    }
+
+    /// Pi writes to the agent directory from PI_CODING_AGENT_DIR or
+    /// ~/.pi/agent, with no "type", and is found by ~/.pi alone.
+    #[test]
+    fn pi_uses_its_agent_directory() {
+        let scratch = Scratch::new("pi");
+        let mut environment = environment(&scratch.0, "linux");
+        environment.pi_agent_dir = Some(scratch.0.join("elsewhere"));
+        let (outcomes, report) = run_quiet(&args(&[]), &environment);
+        assert_eq!(outcomes, [(Client::Pi, Outcome::Written)], "{report}");
+        let entry = read(&scratch.0.join("elsewhere").join("mcp.json"));
+        assert_eq!(
+            entry["mcpServers"]["zword"]["command"],
+            json!(environment.executable.to_string_lossy())
+        );
+        assert!(
+            entry["mcpServers"]["zword"].get("type").is_none(),
+            "Pi infers stdio from command: {entry}"
+        );
+        assert!(!environment.home.join(".pi").exists());
+
+        let plain = Scratch::new("pi-default");
+        let plain_environment = super::tests::environment(&plain.0, "linux");
+        fs::create_dir_all(plain.0.join("home").join(".pi")).unwrap();
+        let (outcomes, report) = run_quiet(&args(&[]), &plain_environment);
+        assert_eq!(outcomes, [(Client::Pi, Outcome::Written)], "{report}");
+        assert!(
+            plain
+                .0
+                .join("home")
+                .join(".pi")
+                .join("agent")
+                .join("mcp.json")
+                .is_file(),
+            "{report}"
+        );
     }
 
     /// Other servers and settings stay; a second run changes nothing; an
@@ -756,7 +845,12 @@ mod tests {
     fn print_is_a_dry_run() {
         let scratch = Scratch::new("print");
         let environment = environment(&scratch.0, "windows");
-        let mut dry = args(&[Client::ClaudeCode, Client::ClaudeDesktop, Client::Cursor]);
+        let mut dry = args(&[
+            Client::ClaudeCode,
+            Client::ClaudeDesktop,
+            Client::Cursor,
+            Client::Pi,
+        ]);
         dry.print = true;
         dry.tools = Some("core".to_owned());
         let (outcomes, report) = run_quiet(&dry, &environment);

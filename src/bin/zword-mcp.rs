@@ -809,7 +809,7 @@ mod security;
     version = VERSION,
     args_conflicts_with_subcommands = true,
     about = "Serve a shared zword analysis store over MCP (stdio by default, Streamable HTTP with --listen)",
-    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop and Cursor (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
+    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor and Pi (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
 )]
 struct Cli {
     /// Streamable HTTP socket on a loopback address (never another one).
@@ -957,10 +957,10 @@ struct Cli {
 #[derive(clap::Subcommand)]
 enum CliCommand {
     /// Add this server to the MCP configuration of Claude Code, Claude
-    /// Desktop and Cursor: an entry with absolute paths to this executable,
-    /// a store and an import root, which setup creates. Detects installed
-    /// clients; never replaces an existing entry without --force; --print
-    /// shows every action and writes nothing. Uses no network.
+    /// Desktop, Cursor and Pi: an entry with absolute paths to this
+    /// executable, a store and an import root, which setup creates. Detects
+    /// installed clients; never replaces an existing entry without --force;
+    /// --print shows every action and writes nothing. Uses no network.
     Setup(setup::SetupArgs),
 }
 

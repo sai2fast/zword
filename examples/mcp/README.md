@@ -8,6 +8,7 @@ Copy the file for your client and replace every `/abs/path/to/...` with an absol
 | `claude-code-http.mcp.json` | Claude Code, shared HTTP server | `.mcp.json` in the project root |
 | `claude_desktop_config.json` | Claude Desktop (stdio) | Settings, Developer, Edit Config |
 | `cursor-mcp.json` | Cursor (one stdio and one HTTP entry; keep the one you use) | `~/.cursor/mcp.json` or `.cursor/mcp.json` |
+| `pi-mcp.json` | Pi (stdio) | `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`), or `.pi/mcp.json` in a trusted project |
 | `vscode-mcp.json` | VS Code (HTTP) | `.vscode/mcp.json` |
 
 The HTTP examples expect a server started with:

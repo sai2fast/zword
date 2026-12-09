@@ -101,7 +101,7 @@ These numbers come from the release-candidate build, measured on Linux with 32 C
 **Download a prebuilt package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
 
 ```sh
-zword-mcp setup          # adds Zword to Claude Code, Claude Desktop and Cursor
+zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor and Pi
 ```
 
 **Or build from source.** This needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Every platform is covered in [docs/install.md](docs/install.md).
@@ -117,7 +117,7 @@ Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#star
 
 ## Use it from your agent
 
-`zword-mcp setup` finds the MCP clients installed on your machine. It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
+`zword-mcp setup` finds the MCP clients installed on your machine (Claude Code, Claude Desktop, Cursor and Pi). It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
 
 To register Zword with Claude Code by hand:
 
