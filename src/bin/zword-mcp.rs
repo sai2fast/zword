@@ -6742,7 +6742,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Find an exact Android method name in a DEX or across an APK's standard DEX members. Optional class_descriptor disambiguates classes; optional image restricts to one member. In an APK-wide result, use the row's binary_id, class_index and method_index for decompile_dex_method. Overloads are separate; external references are excluded. Follow next_offset first, then use next_member_offset with offset zero. Check apk_search for skipped or remaining members."
+        description = "Find an exact Android method name in a DEX or across an APK's standard DEX members. Optional class_descriptor disambiguates classes; optional image restricts to one member. In an APK-wide result, use the row's binary_id, class_index and method_index for decompile_dex_method. Overloads are separate; external references are excluded. Follow next_offset first, then use next_member_offset with offset zero. Use apk_search.container_binary_id to continue against the same snapshot. Check apk_search for skipped or remaining members."
     )]
     async fn find_dex_methods(
         &self,
@@ -6783,29 +6783,23 @@ impl Zword {
         };
         let offset = request.offset.unwrap_or(0);
         self.run(Lane::Heavy, None, id.clone(), move |state, snapshot| {
-            let pinned = if snapshot.is_none() {
-                Some(
-                    state
-                        .pin_import_file(
-                            request.path.as_deref().context("missing path")?,
-                            state.max_input_bytes,
-                        )?
-                        .1,
-                )
-            } else {
-                None
-            };
-            let path = match snapshot {
-                Some(snapshot) => snapshot,
-                None => pinned
-                    .as_ref()
-                    .context("missing pinned import")?
-                    .path()
-                    .to_owned(),
+            let (id, path) = match (id, snapshot) {
+                (Some(id), Some(snapshot)) => (id, snapshot),
+                (None, None) => {
+                    let target =
+                        state.import_target(request.path.as_deref().context("missing path")?)?;
+                    let snapshot = match target.snapshot {
+                        Some(snapshot) => snapshot,
+                        None => tokio::runtime::Handle::current()
+                            .block_on(state.open_snapshot(&target.binary_id))?,
+                    };
+                    (target.binary_id, snapshot)
+                }
+                _ => anyhow::bail!("missing verified snapshot"),
             };
             let archive = is_zip(&path)?;
             if archive && request.image.is_none() {
-                return dex_search::archive(&request, state, &path, id.as_deref(), limit, budget);
+                return dex_search::archive(&request, state, &path, Some(&id), limit, budget);
             }
             ensure!(
                 request.member_offset.is_none(),
@@ -6814,20 +6808,13 @@ impl Zword {
             let mut selection = None;
             let (id, path) = if let Some(image) = request.image {
                 ensure!(archive, "image requires a ZIP-family archive");
-                let (member, details) = select_archive_member(state, &path, id.as_deref(), &image)?;
+                let (member, details) = select_archive_member(state, &path, Some(&id), &image)?;
                 selection = Some(details);
                 let snapshot =
                     tokio::runtime::Handle::current().block_on(state.open_snapshot(&member))?;
                 (member, snapshot)
-            } else if let Some(id) = id {
-                (id, path)
             } else {
-                let target =
-                    state.import_target(request.path.as_deref().context("missing path")?)?;
-                (
-                    target.binary_id,
-                    target.snapshot.context("missing verified snapshot")?,
-                )
+                (id, path)
             };
             let mut value = dex_result(&id, &path, |bytes| {
                 dex::find_defined_methods(
@@ -15739,7 +15726,40 @@ mod tests {
             by_path["methods"][0]["binary_id"],
             first["methods"][0]["binary_id"]
         );
-        assert!(by_path["apk_search"]["container_binary_id"].is_null());
+        assert_eq!(by_path["apk_search"]["container_binary_id"], parent);
+        let by_path_origin = store::read_child_origin(
+            &root,
+            by_path["methods"][0]["member"]["origin_id"]
+                .as_str()
+                .context("origin ID")?,
+        )?;
+        assert_eq!(by_path_origin["parent_binary_id"], parent);
+        let mut selected_request = request(0).0;
+        selected_request.binary_id = None;
+        selected_request.path = Some("sample.apk".into());
+        selected_request.image = Some("classes.dex".into());
+        let selected = structured(service.find_dex_methods(Parameters(selected_request)).await);
+        assert_eq!(selected["image_selection"]["container_binary_id"], parent);
+        assert_eq!(
+            selected["methods"][0]["method_index"],
+            first["methods"][0]["method_index"]
+        );
+
+        fs::write(scratch.0.join("single.dex"), &dex)?;
+        let mut standalone_request = request(0).0;
+        standalone_request.binary_id = None;
+        standalone_request.path = Some("single.dex".into());
+        let standalone = structured(
+            service
+                .find_dex_methods(Parameters(standalone_request))
+                .await,
+        );
+        assert_eq!(
+            standalone["methods"][0]["method_index"],
+            first["methods"][0]["method_index"]
+        );
+        assert_eq!(standalone["binary_id"], first["methods"][0]["binary_id"]);
+        fs::write(&apk, b"changed after the first page")?;
         let second = structured(service.find_dex_methods(request(1)).await);
         let method = &second["methods"][0];
         assert_eq!(method["member"]["name"], "classes3.dex");
