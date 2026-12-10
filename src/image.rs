@@ -3297,6 +3297,21 @@ impl Image {
     /// Original compact-unwind entries that conflict with reclassifying a
     /// discovered ARM64 Mach-O address as inline data.
     pub(crate) fn macho_unwind_starts_for_inline_data(&self) -> Result<BTreeSet<u64>> {
+        self.macho_compact_unwind_starts(crate::macho_unwind::function_starts)
+    }
+
+    /// Function-entry rows of the compact-unwind index of an ARM64 Mach-O
+    /// image, for discovery. The rows are read without the LSDA descriptor
+    /// checks that [`Self::macho_unwind_starts_for_inline_data`] keeps: a
+    /// row starts a function whether or not its descriptor can be matched.
+    pub(crate) fn macho_unwind_function_starts(&self) -> Result<BTreeSet<u64>> {
+        self.macho_compact_unwind_starts(crate::macho_unwind::function_row_starts)
+    }
+
+    fn macho_compact_unwind_starts(
+        &self,
+        read: impl FnOnce(u64, crate::macho_unwind::Section<'_>) -> Result<BTreeSet<u64>, &'static str>,
+    ) -> Result<BTreeSet<u64>> {
         if self.info.format != "macho"
             || self.info.architecture != "aarch64"
             || self.fileset_header.is_some()
@@ -3325,8 +3340,7 @@ impl Image {
             &metadata.sections,
             compact.map_err(|reason| anyhow!(reason))?,
         )?;
-        let mut starts = crate::macho_unwind::function_starts(base, compact)
-            .map_err(|reason| anyhow!(reason))?;
+        let mut starts = read(base, compact).map_err(|reason| anyhow!(reason))?;
         let mut code: Vec<_> = metadata
             .sections
             .into_values()

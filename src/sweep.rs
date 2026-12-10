@@ -875,8 +875,9 @@ struct ProfileKey {
     /// relocations, and PE x86-64 alignment padding never starts a
     /// function. Absent from every key made before v125, which keeps its
     /// sweep id and the discovery it was planned with. Mach-O arm64 plans
-    /// carry the marker of sweep v136 instead
-    /// ([`MACHO_METADATA_STARTS_DISCOVERY`]).
+    /// carry the marker of sweep v138 instead
+    /// ([`MACHO_UNWIND_STARTS_DISCOVERY`]), or that of v136 when they were
+    /// made under it ([`MACHO_METADATA_STARTS_DISCOVERY`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery: Option<String>,
     /// The digest of the user's function definitions the plan's discovery
@@ -901,19 +902,42 @@ const STUB_PADDING_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-
 /// keep their keys and discovery.
 const MACHO_METADATA_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v136");
 
+/// Sweep v138: the discovery marker new Mach-O arm64 (v117) plans carry in
+/// place of the v136 marker. Discovery seeds the functions the metadata
+/// lists, as v136 does, and also the function-entry rows of the compact
+/// unwind index (`DiscoveryPolicy::macho_unwind_starts`). Plans made under
+/// v136 keep its marker, their sweep ids and their candidates.
+const MACHO_UNWIND_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v138");
+
 /// The key of a new plan: the latest semantic key, plus the discovery
 /// marker of the formats whose discovery a later sweep version changes
-/// (v125 for ELF x86-64 and PE32+ x64, v136 for Mach-O arm64). The v136
-/// marker came with the XOR-and-carry addition key, so no plan carries it
+/// (v125 for ELF x86-64 and PE32+ x64, v138 for Mach-O arm64). The Mach-O
+/// markers came with the XOR-and-carry addition key, so no plan carries one
 /// under an earlier semantic key: the keys of plans made before that layer
 /// (`*_newest_key`) take the v125 marker alone. When a later layer moves
 /// this key to the plans made before it, it keeps both markers.
 fn newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_unwind_starts_discovery(with_stub_padding_discovery(latest_semantic_key(key)))
+}
+
+/// The key of a Mach-O arm64 plan made under v136, before the compact
+/// unwind rows were seeded: the latest semantic key with the v136 marker.
+/// Such plans keep it and their candidates.
+fn metadata_starts_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(latest_semantic_key(key)))
 }
 
-/// The v136 discovery marker for the Mach-O arm64 profile new plans take
+/// The v138 discovery marker for the Mach-O arm64 profile new plans take
 /// (v117); every other key as it is.
+fn with_macho_unwind_starts_discovery(mut key: ProfileKey) -> ProfileKey {
+    if key.name == MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE {
+        key.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned());
+    }
+    key
+}
+
+/// The v136 discovery marker for the Mach-O arm64 profile (v117); every
+/// other key as it is.
 fn with_macho_metadata_starts_discovery(mut key: ProfileKey) -> ProfileKey {
     if key.name == MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE {
         key.discovery = Some(MACHO_METADATA_STARTS_DISCOVERY.to_owned());
@@ -1569,10 +1593,13 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
+    let metadata_starts = metadata_starts_newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
     let carry = mba_carry_add_semantic_key(key.clone());
     [
-        (newest != latest).then_some(newest),
+        (newest != latest).then_some(newest.clone()),
+        // A Mach-O arm64 plan made under v136: the v136 marker.
+        (metadata_starts != newest && metadata_starts != latest).then_some(metadata_starts),
         (latest != carry).then_some(latest),
     ]
     .into_iter()
@@ -3036,8 +3063,12 @@ fn prepare_sweep_plan<'a, T>(
                     pe_any_size_runtime_table: profile.name
                         == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE,
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
-                    macho_metadata_starts: profile.discovery.as_deref()
-                        == Some(MACHO_METADATA_STARTS_DISCOVERY),
+                    macho_metadata_starts: matches!(
+                        profile.discovery.as_deref(),
+                        Some(MACHO_METADATA_STARTS_DISCOVERY | MACHO_UNWIND_STARTS_DISCOVERY)
+                    ),
+                    macho_unwind_starts: profile.discovery.as_deref()
+                        == Some(MACHO_UNWIND_STARTS_DISCOVERY),
                     objc_tail_stubs: matches!(
                         profile.name.as_str(),
                         MACHO_SELECTOR_TAIL_SWEEP_PROFILE
@@ -4181,6 +4212,7 @@ impl SweepRunner {
                         || *key == unoptimized_switches_semantic_key(profile(&key.name))
                         || *key == unoptimized_switches_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
+                        || *key == metadata_starts_newest_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
@@ -6738,6 +6770,7 @@ mod tests {
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
                             || detached == super::newest_key(key.clone())
+                            || detached == super::metadata_starts_newest_key(key.clone())
                             || detached == super::callee_semantic_key(key.clone())
                             || detached == super::callee_newest_key(key.clone())
                             || detached == super::array_semantic_key(key.clone())
@@ -10440,6 +10473,10 @@ mod tests {
             if newest_key(profile(name)) != latest {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
             }
+            // A Mach-O arm64 plan made under v136 follows the newest.
+            if metadata_starts_newest_key(profile(name)) != newest_key(profile(name)) {
+                assert_eq!(keys.remove(0), metadata_starts_newest_key(profile(name)));
+            }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer.
             let older: Vec<ProfileKey> = mba_carry_add_and_older_keys(profile(name)).collect();
@@ -10457,12 +10494,55 @@ mod tests {
     }
 
     #[test]
-    fn v136_discovery_marks_new_macho_arm64_plans_only() -> Result<()> {
+    fn v138_discovery_marks_new_macho_arm64_plans_and_keeps_those_of_v136() -> Result<()> {
+        let limits = DiscoveryLimits::default();
+        assert!(MACHO_UNWIND_STARTS_DISCOVERY.ends_with("+image-sweep-v138"));
+        let name = MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE;
+        let latest = latest_semantic_key(profile(name));
+        let v136 = metadata_starts_newest_key(profile(name));
+        let newest = newest_key(profile(name));
+        assert_eq!(
+            newest.discovery.as_deref(),
+            Some(MACHO_UNWIND_STARTS_DISCOVERY)
+        );
+        // Only the marker differs from the plan of v136 and from the key
+        // without a marker.
+        let mut unmarked = newest.clone();
+        unmarked.discovery = None;
+        assert_eq!(unmarked, latest);
+        unmarked.discovery = v136.discovery.clone();
+        assert_eq!(unmarked, v136);
+        // The three plans have their own sweep ids, and each is still found.
+        let ids = [
+            profile_id_for(limits, &newest)?,
+            profile_id_for(limits, &v136)?,
+            profile_id_for(limits, &latest)?,
+        ];
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        let detached: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+        assert_eq!(detached[..3], [newest, v136, latest]);
+        // The other formats list no key twice.
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE,
+        ] {
+            assert_eq!(
+                metadata_starts_newest_key(profile(name)),
+                newest_key(profile(name)),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v136_discovery_marks_the_macho_arm64_plans_made_under_it() -> Result<()> {
         let limits = DiscoveryLimits::default();
         assert!(MACHO_METADATA_STARTS_DISCOVERY.ends_with("+image-sweep-v136"));
         let name = MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE;
         let latest = latest_semantic_key(profile(name));
-        let newest = newest_key(profile(name));
+        let newest = metadata_starts_newest_key(profile(name));
         assert_eq!(
             newest.discovery.as_deref(),
             Some(MACHO_METADATA_STARTS_DISCOVERY)
@@ -10478,8 +10558,8 @@ mod tests {
             profile_id_for(limits, &latest)?
         );
         let detached: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
-        assert_eq!(detached[0], newest);
-        assert_eq!(detached[1], latest);
+        assert_eq!(detached[1], newest);
+        assert_eq!(detached[2], latest);
         // Earlier Mach-O profiles and the other formats keep their keys.
         for name in [
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,

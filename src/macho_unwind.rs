@@ -280,9 +280,12 @@ fn read_index(bytes: &[u8]) -> Result<CompactIndex<'_>, &'static str> {
 }
 
 impl CompactIndex<'_> {
-    fn visit_rows(
+    /// The rows of every second-level page, with the first-level rows that
+    /// bound the page. The index ordering and each page are checked; the
+    /// LSDA descriptors are not read.
+    fn visit_pages(
         &self,
-        mut visit: impl FnMut(&UnwindRow, u32, Option<usize>) -> Result<(), &'static str>,
+        mut visit: impl FnMut(&FirstLevel, &FirstLevel, &[UnwindRow]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let bytes = self.bytes;
         for pair in self.first_level.windows(2) {
@@ -310,6 +313,17 @@ impl CompactIndex<'_> {
                 &bytes[self.common.clone()],
                 self.personalities.len() / 4,
             )?;
+            visit(here, next, &rows)?;
+        }
+        Ok(())
+    }
+
+    fn visit_rows(
+        &self,
+        mut visit: impl FnMut(&UnwindRow, u32, Option<usize>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let bytes = self.bytes;
+        self.visit_pages(|here, next, rows| {
             let mut descriptors = bytes
                 .get(here.lsda_index..next.lsda_index)
                 .ok_or("compact-unwind LSDA index is out of bounds")?
@@ -336,8 +350,8 @@ impl CompactIndex<'_> {
             if descriptors.next().is_some() {
                 return Err("unmatched or conflicting compact-unwind LSDA descriptor");
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -352,6 +366,28 @@ pub(crate) fn function_starts(
     read_index(compact.bytes)?.visit_rows(|row, _, _| {
         if row.encoding != 0 && row.encoding & NOT_FUNCTION_START == 0 {
             starts.insert(image_address(image_base, row.function_offset)?);
+        }
+        Ok(())
+    })?;
+    Ok(starts)
+}
+
+/// Nonzero compact-unwind function-entry rows, read from the index and its
+/// second-level pages alone. [`function_starts`] also requires every LSDA
+/// descriptor to agree with its row, which the owners of cleanup code need;
+/// a row starts a function whether or not its descriptor can be matched.
+/// The caller checks the executable mapping of each address.
+pub(crate) fn function_row_starts(
+    image_base: u64,
+    compact: Section<'_>,
+) -> Result<BTreeSet<u64>, &'static str> {
+    check_section(image_base, compact)?;
+    let mut starts = BTreeSet::new();
+    read_index(compact.bytes)?.visit_pages(|_, _, rows| {
+        for row in rows {
+            if row.encoding != 0 && row.encoding & NOT_FUNCTION_START == 0 {
+                starts.insert(image_address(image_base, row.function_offset)?);
+            }
         }
         Ok(())
     })?;
@@ -673,6 +709,34 @@ mod tests {
             }
             put32(&mut bytes, 60, 0x104); // LSDA descriptor owner disagrees.
             assert!(starts(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn function_row_starts_do_not_depend_on_the_lsda_descriptors() {
+        let rows = |bytes: &[u8]| {
+            function_row_starts(
+                BASE,
+                Section {
+                    address: BASE + 0x200,
+                    file_offset: 0x8200,
+                    bytes,
+                },
+            )
+        };
+        for compressed in [false, true] {
+            let mut bytes = compact(compressed);
+            let both = BTreeSet::from([BASE + 0x100, BASE + 0x120]);
+            assert_eq!(rows(&bytes).unwrap(), both);
+            put32(&mut bytes, 60, 0x104); // LSDA descriptor owner disagrees.
+            assert_eq!(rows(&bytes).unwrap(), both);
+            // A row that is no function start is still left out, and a
+            // page that is not in order still fails.
+            let encoding = if compressed { 28 } else { 88 };
+            put32(&mut bytes, encoding, 0x0200_0000 | NOT_FUNCTION_START);
+            assert_eq!(rows(&bytes).unwrap(), BTreeSet::from([BASE + 0x100]));
+            put32(&mut bytes, 36, 0x400); // First-level rows out of order.
+            assert!(rows(&bytes).is_err());
         }
     }
 
