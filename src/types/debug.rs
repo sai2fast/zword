@@ -32,6 +32,9 @@ use crate::{
 
 /// Bytes of a debug file read.
 pub const MAX_DEBUG_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum PDB size hashed or pinned for an import.
+pub const MAX_PDB_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Bytes of one decompressed DWARF section.
 const MAX_SECTION_BYTES: u64 = 1024 * 1024 * 1024;
 /// Decompressed bytes of all DWARF sections of one file together (TP-M1,
@@ -139,21 +142,6 @@ fn identity_json(identity: &DebugIdentity) -> Value {
     value
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    file.seek(SeekFrom::Start(0))?;
-    let length = file.metadata()?.len();
-    anyhow::ensure!(
-        length <= MAX_DEBUG_FILE_BYTES,
-        "{} is {length} bytes; debug files of at most {MAX_DEBUG_FILE_BYTES} bytes are read",
-        path.display()
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_DEBUG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 /// A file read in the ranges a parser asks for (each range read once and
 /// kept), within [`MAX_DEBUG_FILE_BYTES`].
 type CachedFile = object::read::ReadCache<fs::File>;
@@ -170,22 +158,36 @@ fn open_cached(path: &Path) -> Result<CachedFile> {
     Ok(object::read::ReadCache::new(file))
 }
 
+/// Size bound for an admitted debug file, chosen before copying or hashing.
+pub fn debug_file_limit(file: &mut fs::File) -> Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut signature = Vec::new();
+    (&mut *file).take(16).read_to_end(&mut signature)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(if signature.starts_with(b"Microsoft C/C++ ") {
+        MAX_PDB_FILE_BYTES
+    } else {
+        MAX_DEBUG_FILE_BYTES
+    })
+}
+
 /// The SHA-256 of a file (hexadecimal), its size and its first 16 bytes,
 /// read in pieces.
-fn digest_file(path: &Path) -> Result<(String, usize, Vec<u8>)> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, u64, Vec<u8>)> {
     file.seek(SeekFrom::Start(0))?;
     let length = file.metadata()?.len();
+    let max = debug_file_limit(file)?;
     anyhow::ensure!(
-        length <= MAX_DEBUG_FILE_BYTES,
-        "{} is {length} bytes; debug files of at most {MAX_DEBUG_FILE_BYTES} bytes are read",
+        length <= max,
+        "{} is {length} bytes; debug files of this format are limited to {max} bytes",
         path.display()
     );
-    let mut reader = file.take(MAX_DEBUG_FILE_BYTES + 1);
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = file.take(max + 1);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     let mut head = Vec::new();
-    let mut size = 0usize;
+    let mut size = 0u64;
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -196,8 +198,9 @@ fn digest_file(path: &Path) -> Result<(String, usize, Vec<u8>)> {
             head.extend_from_slice(&buffer[..take]);
         }
         hasher.update(&buffer[..read]);
-        size += read;
+        size += read as u64;
     }
+    anyhow::ensure!(size == length, "{} changed while hashing", path.display());
     Ok((hex(&hasher.finalize()), size, head))
 }
 
@@ -655,11 +658,12 @@ pub fn load_debug_info_with_display(
                 true,
             ),
         };
-        let (sha256, size, head) = digest_file(debug_path)?;
-        let limits = DebugLimits::default();
-        let is_pdb = head.starts_with(b"Microsoft C/C++ ");
-        let (info, file_identity, extra_problems) = if is_pdb {
-            let bytes = &read_file(debug_path)?;
+        let mut debug_source = fs::File::open(debug_path)
+            .with_context(|| format!("opening {}", debug_path.display()))?;
+        let mut signature = Vec::new();
+        (&mut debug_source).take(16).read_to_end(&mut signature)?;
+        let is_pdb = signature.starts_with(b"Microsoft C/C++ ");
+        let pdb_identity = if is_pdb {
             if target.format != "pe" {
                 return Ok(json!({
                     "status": "unsupported",
@@ -667,7 +671,12 @@ pub fn load_debug_info_with_display(
                     "message": format!("a PDB describes a PE image; this binary is {}", target.format),
                 }));
             }
-            let file_identity = match pdb::identity(bytes) {
+            let length = debug_source.metadata()?.len();
+            anyhow::ensure!(
+                length <= MAX_PDB_FILE_BYTES,
+                "{path_shown} is {length} bytes; PDBs are limited to {MAX_PDB_FILE_BYTES} bytes"
+            );
+            Some(match pdb::identity_file(&mut debug_source) {
                 Ok(identity) => identity,
                 Err(message) => {
                     return Ok(json!({
@@ -677,7 +686,13 @@ pub fn load_debug_info_with_display(
                         "message": message,
                     }));
                 }
-            };
+            })
+        } else {
+            None
+        };
+        let (sha256, size, head) = digest_file(&mut debug_source, Path::new(&path_shown))?;
+        let limits = DebugLimits::default();
+        let (info, file_identity, extra_problems) = if let Some(file_identity) = pdb_identity {
             if !request.force
                 && let Err(reason) = matches(&binary, &file_identity, "pdb")
             {
@@ -713,7 +728,7 @@ pub fn load_debug_info_with_display(
                 _ => pdb::Machine::Other,
             };
             (
-                pdb::read(bytes, layout.as_ref(), machine, &limits),
+                pdb::read_file(&mut debug_source, layout.as_ref(), machine, &limits),
                 file_identity,
                 Vec::new(),
             )
@@ -1134,6 +1149,28 @@ mod pinned_tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn oversized_pdb_reports_the_shown_path_and_size() -> Result<()> {
+        use std::io::Write;
+        let scratch = crate::strings::fixtures::Scratch::new("oversized-debug-pdb");
+        let path = scratch.0.join("large.pdb");
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"Microsoft C/C++ ")?;
+        file.set_len(MAX_PDB_FILE_BYTES + 1)?;
+        drop(file);
+        let shown = Path::new("shown.pdb");
+        let error = digest_file(&mut fs::File::open(&path)?, shown)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shown.pdb"), "{error}");
+        assert!(
+            error.contains(&(MAX_PDB_FILE_BYTES + 1).to_string()),
+            "{error}"
+        );
+        assert!(!error.contains(&path.display().to_string()), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn debug_digest_keeps_admitted_bytes_after_path_swap() -> Result<()> {
         use crate::strings::fixtures::Scratch;
 
@@ -1145,7 +1182,7 @@ mod pinned_tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb/t64.pdb"),
             &source,
         )?;
-        let expected = digest_file(&source)?;
+        let expected = digest_file(&mut fs::File::open(&source)?, &source)?;
         let outside = scratch.0.join("outside.pdb");
         fs::write(&outside, b"replacement debug file")?;
         let root = imports.canonicalize()?;
@@ -1158,7 +1195,7 @@ mod pinned_tests {
         )?;
         fs::rename(&source, imports.join("saved.pdb"))?;
         symlink(&outside, &source)?;
-        let observed = digest_file(pinned.path())?;
+        let observed = digest_file(&mut fs::File::open(pinned.path())?, pinned.path())?;
         assert_eq!(observed, expected);
         Ok(())
     }

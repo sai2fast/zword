@@ -28,7 +28,7 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Seek, SeekFrom},
     path::{Component, Path, PathBuf, Prefix},
     time::{Duration, Instant},
 };
@@ -358,24 +358,15 @@ fn candidate_identity(file: &mut File) -> std::result::Result<([u8; 16], u32), (
         .metadata()
         .map_err(|error| (false, error.to_string()))?
         .len();
-    if length > debug::MAX_DEBUG_FILE_BYTES {
+    let max = debug::MAX_PDB_FILE_BYTES;
+    if length > max {
         return Err((
             false,
-            format!(
-                "{length} bytes; debug files of at most {} bytes are read",
-                debug::MAX_DEBUG_FILE_BYTES
-            ),
+            format!("{length} bytes; PDBs are limited to {max} bytes"),
         ));
     }
-    let mut bytes = Vec::new();
-    file.take(debug::MAX_DEBUG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| (false, error.to_string()))?;
-    if !bytes.starts_with(b"Microsoft C/C++ ") {
-        return Err((false, "not a PDB (no MSF signature)".to_owned()));
-    }
-    let identity =
-        pdb::identity(&bytes).map_err(|message| (message.starts_with("unsupported"), message))?;
+    let identity = pdb::identity_file(file)
+        .map_err(|message| (message.starts_with("unsupported"), message))?;
     match (identity.pdb_guid, identity.pdb_age) {
         (Some(guid), Some(age)) => Ok((guid, age)),
         _ => Err((false, "the PDB states no GUID or age".to_owned())),
@@ -673,7 +664,9 @@ fn try_auto_load(
         add_located(&mut value, &located);
         return Ok(Some(value));
     };
-    let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_DEBUG_FILE_BYTES)?;
+    let length = found.file.metadata()?.len();
+    let pinned = store::pin_input_from_file(found.file, store_root, debug::MAX_PDB_FILE_BYTES)
+        .with_context(|| format!("pinning {} ({length} bytes)", found.path.display()))?;
     let writer = Writer {
         by: Source::Agent,
         author: Some(AUTHOR.to_owned()),
@@ -946,6 +939,48 @@ mod tests {
         add_located(&mut reply, &located);
         assert_eq!(reply["guid"], guid_text(&record.guid));
         assert_eq!(reply["path_basename"], "t64.pdb");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_sparse_candidate_checks_guid_and_age() {
+        let scratch = Scratch::new("symbols-large-candidate");
+        let root = scratch.0.join("symbols");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("t64.pdb");
+        fs::copy(fixture("t64.pdb"), &path).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((1u64 << 32) + 4096).unwrap();
+        drop(file);
+        let symbols = symbol_path(&[&root]);
+        let search = Search {
+            symbols: Some(&symbols),
+            ..Default::default()
+        };
+        let record = record();
+        assert_eq!(locate(&record, &search).state, State::Matched);
+        let mut wrong_guid = record.clone();
+        wrong_guid.guid[0] ^= 1;
+        assert_eq!(locate(&wrong_guid, &search).state, State::FoundMismatched);
+        let mut wrong_age = record;
+        wrong_age.age = wrong_age.age.wrapping_add(1);
+        assert_eq!(locate(&wrong_age, &search).state, State::FoundMismatched);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(debug::MAX_PDB_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let located = locate(&wrong_age, &search);
+        let row = located
+            .searched
+            .iter()
+            .find(|row| row["result"] == "unreadable")
+            .unwrap();
+        assert!(row["path"].as_str().unwrap().ends_with("t64.pdb"));
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&(debug::MAX_PDB_FILE_BYTES + 1).to_string())
+        );
     }
 
     #[test]

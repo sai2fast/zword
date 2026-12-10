@@ -12861,8 +12861,17 @@ impl Zword {
             Err(error) => return failure(error),
         };
         let (path, pinned) = match request.debug_path.as_deref().map(|path| {
-            self.state
-                .pin_import_file(path, zword::types::debug::MAX_DEBUG_FILE_BYTES)
+            let (path, mut admitted) = self.state.import_file(path)?;
+            let max = zword::types::debug::debug_file_limit(&mut admitted)?;
+            let length = admitted.metadata()?.len();
+            anyhow::ensure!(
+                length <= max,
+                "{} is {length} bytes; debug files of this format are limited to {max} bytes",
+                path.display()
+            );
+            let pinned = store::pin_input_from_file(admitted, &self.state.store, max)
+                .with_context(|| format!("pinning {} ({length} bytes)", path.display()))?;
+            Ok::<_, anyhow::Error>((path, pinned))
         }) {
             Some(Ok((path, pinned))) => (Some(path), Some(pinned)),
             Some(Err(error)) => return failure(error),
