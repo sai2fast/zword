@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::{
     c::{self, Resolver},
     dwarf, layout,
-    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, TypeDef},
+    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, Ty, TypeDef},
     pdb,
     store::{self},
     tools::{self, Target},
@@ -471,8 +471,22 @@ fn convert(
             skip(&mut import, kept);
             continue;
         }
-        let mut value =
-            store::signature_to_json(Some(&function.name), &function.signature, store::DEBUG_INFO);
+        // A procedure record without a type (CodeView `T_NOTYPE`, common
+        // in stripped PDBs) and without variables states only the name: it
+        // is stored as a name, not as an unknown-returning prototype.
+        let untyped = matches!(function.signature.ret, Some(Ty::Unknown { .. }))
+            && function.signature.params.is_empty()
+            && function.params.is_empty()
+            && function.locals.is_empty();
+        let mut value = if untyped {
+            json!({
+                "source": store::DEBUG_INFO,
+                "name": function.name,
+                "name_only": true,
+            })
+        } else {
+            store::signature_to_json(Some(&function.name), &function.signature, store::DEBUG_INFO)
+        };
         value["debug_file"] = json!(debug_file);
         mark(&mut value);
         if let Some(linkage) = &function.linkage_name {
@@ -515,6 +529,47 @@ fn convert(
         // location lists) are counted only, to keep large imports small.
         if !function.locals.is_empty() {
             value["locals_count"] = json!(function.locals.len());
+        }
+        if !import.push(store::SIGNATURE, key, value) {
+            break;
+        }
+    }
+    // Functions with only a public symbol: the name, and the prototype a
+    // decorated C++ name states. A C name states none, so its entry is
+    // marked `name_only`: it names the function and its call sites, and
+    // is never read as a prototype without parameters.
+    for function in &info.public_functions {
+        if import.truncated {
+            break;
+        }
+        let key = address_key(function.address);
+        let kept = keep(store::SIGNATURE, &key);
+        if kept != Keep::Write {
+            skip(&mut import, kept);
+            continue;
+        }
+        let mut value = match &function.signature {
+            Some(signature) => {
+                let mut value =
+                    store::signature_to_json(Some(&function.name), signature, store::DEBUG_INFO);
+                value["prototype"] = json!(store::PROTOTYPE_DECORATED_NAME);
+                value
+            }
+            None => json!({
+                "source": store::DEBUG_INFO,
+                "name": function.name,
+                "name_only": true,
+            }),
+        };
+        value["public"] = json!(true);
+        value["debug_file"] = json!(debug_file);
+        mark(&mut value);
+        if let Some(linkage) = &function.linkage_name {
+            value["linkage_name"] = json!(linkage);
+        }
+        if function.alias_count > 0 {
+            value["aliases"] = json!(function.aliases);
+            value["alias_count"] = json!(function.alias_count);
         }
         if !import.push(store::SIGNATURE, key, value) {
             break;
@@ -831,6 +886,8 @@ pub fn load_debug_info_with_display(
     let counts = json!({
         "types": info.types.len(),
         "functions": info.functions.len(),
+        "public_functions": info.public_functions.len(),
+        "public_prototypes": info.public_functions.iter().filter(|f| f.signature.is_some()).count(),
         "globals": info.globals.len(),
         "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
         "units": info.units,

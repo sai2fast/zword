@@ -43,6 +43,10 @@ pub const DEBUG_INFO: &str = "debug_info";
 /// import. The entry carries `from` and `origin`.
 pub const IMPORTED: &str = "imported";
 pub const BUILTIN: &str = "builtin";
+/// The `prototype` of a debug-info signature read from the function's
+/// decorated (mangled) C++ name rather than from a type record: the
+/// parameter and return types the name encodes, with no parameter names.
+pub const PROTOTYPE_DECORATED_NAME: &str = "decorated_name";
 
 /// Bytes of the C text kept in an entry's `decl`.
 const MAX_DECL_BYTES: usize = 16 * 1024;
@@ -635,6 +639,9 @@ pub fn signature_to_json(name: Option<&str>, signature: &Signature, source: &str
 
 pub fn signature_from_json(value: &Value) -> Result<Signature, String> {
     let value = &*unpack(value);
+    if value["name_only"] == true {
+        return Err("the entry names the function but states no prototype".to_owned());
+    }
     let ret = ty_from_json(&value["return"])?;
     let mut params = Vec::new();
     for param in value["params"].as_array().map(Vec::as_slice).unwrap_or(&[]) {

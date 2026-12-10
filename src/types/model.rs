@@ -299,6 +299,31 @@ pub struct Function {
     pub external: bool,
 }
 
+/// A function a debug file names only by a public symbol: a PDB `S_PUB32`
+/// record for code with no procedure record at its address, which is all a
+/// stripped ("public") PDB such as those of Microsoft's symbol server has
+/// for most functions. There are no locals and no stated end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicFunction {
+    /// The qualified name of a decorated C++ symbol, else the symbol.
+    pub name: String,
+    /// The decorated name when it differs from `name`.
+    pub linkage_name: Option<String>,
+    /// Entry address as a virtual address of the image.
+    pub address: u64,
+    /// The prototype the decorated name states, when it is one zword reads
+    /// in full ([`crate::demangle_msvc::function_signature`]); `None` for a
+    /// C name, which states none.
+    pub signature: Option<Signature>,
+    /// Other public names at the same address (identical code folded by
+    /// the linker), at most [`MAX_ALIASES`]; `alias_count` counts all.
+    pub aliases: Vec<String>,
+    pub alias_count: usize,
+}
+
+/// Other names kept for one [`PublicFunction`].
+pub const MAX_ALIASES: usize = 8;
+
 /// A global variable at a fixed address.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Global {
@@ -334,6 +359,9 @@ pub struct DebugInfo {
     /// (`name#2`) and a problem is reported.
     pub types: Vec<TypeDef>,
     pub functions: Vec<Function>,
+    /// Functions with only a public symbol (PDB): names, and prototypes
+    /// read from decorated names.
+    pub public_functions: Vec<PublicFunction>,
     pub globals: Vec<Global>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.

@@ -15,7 +15,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    MAX_ALIASES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, PublicFunction, Signature, Ty,
+    TypeDef, Variable,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -185,6 +186,9 @@ const S_BPREL32: u16 = 0x110b;
 const S_LDATA32: u16 = 0x110c;
 const S_GDATA32: u16 = 0x110d;
 const S_PUB32: u16 = 0x110e;
+/// `S_PUB32` flags: the symbol is code, and it is a function.
+const CVPSF_CODE: u32 = 0x1;
+const CVPSF_FUNCTION: u32 = 0x2;
 const S_LPROC32: u16 = 0x110f;
 const S_GPROC32: u16 = 0x1110;
 const S_REGREL32: u16 = 0x1111;
@@ -748,6 +752,35 @@ fn base(name: &str, size: u32, encoding: Encoding) -> Ty {
         name: name.to_string(),
         size,
         encoding,
+    }
+}
+
+/// A function named only by public symbols: `raw` is the name kept and
+/// `others` the rest at its address. A decorated C++ name gives the
+/// qualified name and, when it is read in full, the prototype.
+fn public_function(
+    raw: String,
+    address: u64,
+    others: Vec<String>,
+    pointer_size: u32,
+) -> PublicFunction {
+    let signature = crate::demangle_msvc::function_signature(&raw, pointer_size);
+    let qualified = crate::demangle_msvc::qualified_name(&raw);
+    let display =
+        |name: &String| crate::demangle_msvc::qualified_name(name).unwrap_or_else(|| name.clone());
+    let alias_count = others.len();
+    let aliases = others.iter().take(MAX_ALIASES).map(display).collect();
+    let (name, linkage_name) = match qualified {
+        Some(name) => (name, Some(raw)),
+        None => (raw, None),
+    };
+    PublicFunction {
+        name,
+        linkage_name,
+        address,
+        signature,
+        aliases,
+        alias_count,
     }
 }
 
@@ -1570,7 +1603,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn items(&self) -> usize {
-        self.info.types.len() + self.info.functions.len() + self.info.globals.len()
+        self.info.types.len()
+            + self.info.functions.len()
+            + self.info.public_functions.len()
+            + self.info.globals.len()
     }
 
     fn room(&mut self) -> bool {
@@ -2489,11 +2525,18 @@ fn read_bounded(
         global_at.entry(g.address).or_insert(i);
     }
     let mut untyped = Vec::new();
+    // Code publics with no procedure record, by address: a stripped PDB's
+    // only names for most functions.
+    let mut code: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
     for (raw, flags, off, seg) in publics {
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
         let name = ctx.name(raw);
+        if flags & (CVPSF_CODE | CVPSF_FUNCTION) != 0 && !func_at.contains_key(&address) {
+            code.entry(address).or_default().push(name);
+            continue;
+        }
         if let Some(&i) = func_at.get(&address) {
             if let Some(f) = ctx.info.functions.get_mut(i)
                 && f.linkage_name.is_none()
@@ -2518,6 +2561,20 @@ fn read_bounded(
             size: None,
         };
         ctx.add_global(name, address, ty);
+    }
+    let pointer_size = if ctx.machine == Machine::X86 { 4 } else { 8 };
+    for (address, mut names) in code {
+        if !ctx.room() {
+            break;
+        }
+        // Folded code has several names: the one kept is the first in
+        // byte order, so the choice does not depend on the record order.
+        names.sort();
+        names.dedup();
+        let raw = names.remove(0);
+        ctx.info
+            .public_functions
+            .push(public_function(raw, address, names, pointer_size));
     }
 
     if ctx.bad_addresses > 0 {
@@ -3977,6 +4034,96 @@ mod tests {
         assert!(!h.external);
         assert!(matches!(h.signature.ret, Some(Ty::Unknown { .. })));
         assert!(info.problems.iter().any(|p| p.contains("IPI")));
+    }
+
+    /// A stripped ("public") PDB: no modules and only `S_PUB32` records in
+    /// the symbol record stream, as Microsoft's symbol server serves them.
+    #[test]
+    fn stripped_pdbs_name_functions_from_their_public_symbols() {
+        let public = |flags: u32, off: u32, name: &str| {
+            let mut b = le32(flags).to_vec();
+            b.extend(le32(off));
+            b.extend(1u16.to_le_bytes());
+            b.extend(name.as_bytes());
+            b.push(0);
+            rec(S_PUB32, &b)
+        };
+        let symrec: Vec<u8> = [
+            public(2, 0x10, "?AddDevice@DXGPROCESS@@QEAAXPEAVDXGDEVICE@@@Z"),
+            public(2, 0x20, "DxgkCreateAllocation"),
+            // Folded code: two names at one address, the first in byte
+            // order kept.
+            public(2, 0x30, "W32kStub_B"),
+            public(2, 0x30, "W32kStub_A"),
+            // A template: named by its decorated name, no prototype.
+            public(2, 0x40, "??$Make@H@@YAXXZ"),
+            // Data stays an untyped global.
+            public(0, 0x80, "g_count"),
+        ]
+        .concat();
+        let mut dbi = dbi_stream(&[], 1, 6);
+        dbi[20..22].copy_from_slice(&5u16.to_le_bytes());
+        let mut section = vec![0u8; 40];
+        section[12..16].copy_from_slice(&le32(0x1000));
+        let pdb = msf(&[
+            None,
+            Some(info_stream()),
+            Some(tpi(&[])),
+            Some(dbi),
+            None,
+            Some(symrec),
+            Some(section),
+        ]);
+        let info = survive(&pdb);
+        assert!(info.functions.is_empty());
+        let names: Vec<(&str, u64)> = info
+            .public_functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.address))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("DXGPROCESS::AddDevice", 0x1010),
+                ("DxgkCreateAllocation", 0x1020),
+                ("W32kStub_A", 0x1030),
+                ("??$Make@H@@YAXXZ", 0x1040),
+            ]
+        );
+        let add = &info.public_functions[0];
+        assert_eq!(
+            add.linkage_name.as_deref(),
+            Some("?AddDevice@DXGPROCESS@@QEAAXPEAVDXGDEVICE@@@Z")
+        );
+        let signature = add.signature.as_ref().unwrap();
+        assert_eq!(
+            signature.params,
+            [
+                (
+                    "this".to_string(),
+                    ptr(named(DefKind::Struct, "DXGPROCESS"), 8)
+                ),
+                (String::new(), ptr(named(DefKind::Struct, "DXGDEVICE"), 8)),
+            ]
+        );
+        let c = &info.public_functions[1];
+        assert_eq!(
+            (c.linkage_name.as_deref(), c.signature.as_ref()),
+            (None, None)
+        );
+        let folded = &info.public_functions[2];
+        assert_eq!(
+            (folded.aliases.as_slice(), folded.alias_count),
+            (&["W32kStub_B".to_string()][..], 1)
+        );
+        assert_eq!(info.public_functions[3].signature, None);
+        assert_eq!(
+            info.globals
+                .iter()
+                .map(|g| (g.name.as_str(), g.address))
+                .collect::<Vec<_>>(),
+            [("g_count", 0x1080)]
+        );
     }
 
     // ---- security review 2026-12-02 ----

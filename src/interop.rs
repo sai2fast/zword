@@ -1661,10 +1661,13 @@ fn plan(
     let (mut prototypes, mut promoted, mut typedefs) = (0u64, 0u64, 0u64);
     // A saved type a user, an agent or a debug file stated is never
     // replaced by an import, whatever on_conflict says.
+    // A debug file's name without a prototype (`name_only`, a stripped
+    // PDB's public symbol) states no types, so another tool's prototype
+    // may still be promoted there.
     let stated_here = |kind: &str, key: &str| {
-        current
-            .get(kind, key)
-            .is_some_and(|entry| entry.value["source"] != type_store::IMPORTED)
+        current.get(kind, key).is_some_and(|entry| {
+            entry.value["source"] != type_store::IMPORTED && entry.value["name_only"] != true
+        })
     };
     for (address, item) in &placed_items {
         let Item::Type { c, .. } = item else {
