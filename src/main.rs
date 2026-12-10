@@ -770,6 +770,22 @@ impl SearchPaging {
 enum Command {
     /// Inspect an artifact or list archive members without extracting them.
     Inspect(InspectArgs),
+    /// Inspect read-only IDA database functions, names, types, records, ranges, or flags.
+    I64Inspect {
+        path: PathBuf,
+        /// Read a previously imported binary ID from this store and persist pages.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Database section to page.
+        #[arg(long, default_value = "ranges", value_parser = ["records", "ranges", "flags", "functions", "names", "types"])]
+        section: String,
+        /// Starting ordinal within the section.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of entries (1–256).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=256))]
+        limit: u64,
+    },
     /// Inspect Mach-O metadata at one dyld cache image index.
     DyldImage(DyldInput),
     /// Pin a dyld cache image and its verified companions for native analysis.
@@ -2776,6 +2792,23 @@ fn persisted_native_store(command: &mut Command) -> Option<&mut PathBuf> {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
+        Command::I64Inspect {
+            path,
+            store,
+            section,
+            offset,
+            limit,
+        } => {
+            let page = if let Some(store) = store {
+                let id = path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("binary ID is not UTF-8"))?;
+                zword::i64::query_store(&store, id, &section, offset, limit as usize)?
+            } else {
+                zword::i64::query(&path, &section, offset, limit as usize)?
+            };
+            println!("{}", serde_json::to_string(&page)?);
+        }
         Command::Inspect(InspectArgs {
             path,
             offset,

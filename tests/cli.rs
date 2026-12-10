@@ -23,6 +23,7 @@ fn command_help_runs_through_executable_entry_point() {
         "dex-read-decompilation",
         "dex-sweep-prepare",
         "dex-sweep-page",
+        "i64-inspect",
         "jvm-decompile",
         "jvm-read-decompilation",
         "jvm-sweep-prepare",
@@ -37,4 +38,119 @@ fn command_help_runs_through_executable_entry_point() {
     ] {
         assert!(stdout.contains(command));
     }
+}
+
+#[test]
+fn i64_inspect_pages_the_database_without_modifying_it() {
+    let mut tree = vec![0; 256];
+    tree[4..6].copy_from_slice(&128u16.to_le_bytes());
+    tree[6..10].copy_from_slice(&1u32.to_le_bytes());
+    tree[10..14].copy_from_slice(&1u32.to_le_bytes());
+    tree[14..18].copy_from_slice(&1u32.to_le_bytes());
+    tree[19..29].copy_from_slice(b"B-tree v2\0");
+    tree[132..134].copy_from_slice(&1u16.to_le_bytes());
+    tree[138..140].copy_from_slice(&100u16.to_le_bytes());
+    tree[228..230].copy_from_slice(&1u16.to_le_bytes());
+    tree[230] = b'k';
+    tree[231..233].copy_from_slice(&1u16.to_le_bytes());
+    tree[233] = b'v';
+    let mut flags = vec![0; 0x4000];
+    flags[..4].copy_from_slice(b"VA*\0");
+    flags[4..8].copy_from_slice(&3u32.to_le_bytes());
+    flags[8..12].copy_from_slice(&1u32.to_le_bytes());
+    flags[12..16].copy_from_slice(&2048u32.to_le_bytes());
+    flags[16..20].copy_from_slice(&2u32.to_le_bytes());
+    flags[20..28].copy_from_slice(&0x1000u64.to_le_bytes());
+    flags[28..36].copy_from_slice(&0x1001u64.to_le_bytes());
+    flags[0x2000..0x2004].copy_from_slice(&0x190u32.to_le_bytes());
+    let mut data = vec![0; 96];
+    data[..4].copy_from_slice(b"IDA2");
+    data[6..14].copy_from_slice(&96u64.to_le_bytes());
+    data[14..22].copy_from_slice(&(105u64 + tree.len() as u64).to_le_bytes());
+    data[26..30].copy_from_slice(b"\xdd\xcc\xbb\xaa");
+    data[30..32].copy_from_slice(&6u16.to_le_bytes());
+    for section in [&tree, &flags] {
+        data.push(0);
+        data.extend_from_slice(&(section.len() as u64).to_le_bytes());
+        data.extend_from_slice(section);
+    }
+    let path = std::env::temp_dir().join(format!("zword-cli-i64-{}", std::process::id()));
+    std::fs::write(&path, &data).unwrap();
+    for (args, section, offset, limit) in [
+        (vec![], "ranges", 0, 100),
+        (
+            vec!["--section", "records", "--offset", "1", "--limit", "1"],
+            "records",
+            1,
+            1,
+        ),
+        (
+            vec!["--section", "flags", "--limit", "256"],
+            "flags",
+            0,
+            256,
+        ),
+        (vec!["--section", "names"], "names", 0, 100),
+        (vec!["--section", "types"], "types", 0, 100),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .arg("i64-inspect")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            answer,
+            zword::i64::query(&path, section, offset, limit).unwrap()
+        );
+        if section == "types" {
+            assert_eq!(answer["availability"], "no_til_section");
+        }
+    }
+    for args in [
+        vec!["--section", "unknown"],
+        vec!["--limit", "0"],
+        vec!["--limit", "257"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .arg("i64-inspect")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    let store = path.with_extension("store");
+    let imported = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .arg("import")
+        .arg(&path)
+        .arg("--store")
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(imported.status.success());
+    let imported: serde_json::Value = serde_json::from_slice(&imported.stdout).unwrap();
+    let id = imported["binary_id"].as_str().unwrap();
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .arg("i64-inspect")
+            .arg(id)
+            .arg("--store")
+            .arg(&store)
+            .args(["--section", "records"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page, zword::i64::query(&path, "records", 0, 100).unwrap());
+    }
+    std::fs::remove_dir_all(store).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    std::fs::remove_file(path).unwrap();
 }

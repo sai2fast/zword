@@ -136,6 +136,7 @@ pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
 pub mod firmware_base;
+pub mod i64;
 pub mod iboot;
 pub mod iboot_symbols;
 pub mod im4m;

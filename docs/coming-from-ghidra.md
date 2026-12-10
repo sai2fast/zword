@@ -1,6 +1,6 @@
 # Coming from Ghidra or IDA
 
-Zword can import names, comments, and function prototypes from a Ghidra XML export, then export saved annotations as a script for a Ghidra project. It reads the exchange files as data; it does not execute imported code or read a Ghidra or IDA database. This is a workflow guide, not a current peer comparison. [Evidence status](../benchmarks/evidence-status.md)
+Zword can import names, comments, and function prototypes from a Ghidra XML export, then export saved annotations as a script for a Ghidra project. It reads exchange files as data and does not execute imported code. It can also inspect raw records and bytes in supported IDA databases as described below. This is a workflow guide, not a current peer comparison. [Evidence status](../benchmarks/evidence-status.md)
 
 For a small program you own, compile this source and give the executable the name `preview` (or `preview.exe` on Windows):
 
@@ -65,7 +65,7 @@ The generated script checks the program digest, accounts for an image-base diffe
 
 ## Not carried over
 
-- Ghidra and IDA project databases are not read; export a supported exchange file first.
+- Interchange does not import directly from Ghidra or IDA project databases; export a supported exchange file first.
 - The other decompiler's local and register variable names, bookmarks, equates, and references are not imported.
 - Enum and function-pointer declarations can remain text when their types cannot be promoted.
 - Structure layouts can be stored as text without applying their fields to pseudocode.
@@ -75,3 +75,22 @@ The generated script checks the program digest, accounts for an image-base diffe
 ## IDA
 
 `zword interop-import` reads an IDC dump or MAP export, and `zword interop-export --format idapython` writes a script to review and run in IDA. The IDA route has been checked as text against documented syntax; no licensed IDA execution or current matched peer result is claimed here. Unknown prototype types remain text under the same rule as Ghidra XML.
+
+To inspect a 64-bit IDA database in format version 6 without IDA:
+
+```text
+zword i64-inspect ./project.i64
+zword i64-inspect ./project.i64 --section records --offset 0 --limit 100
+zword i64-inspect ./project.i64 --section flags --offset 0 --limit 100
+zword i64-inspect ./project.i64 --section functions
+zword i64-inspect ./project.i64 --section names
+zword i64-inspect ./project.i64 --section types
+```
+
+The MCP tool `i64_inspect` offers the same paged views. First import the database with `import_artifact`; then use its `binary_id` or the already-imported path. `functions` lists IDA-stated entry ranges and their names; `names` lists names in stored address ranges; `types` lists local TIL types. Supported primitive, pointer, array, function, structure, union and enum types are rendered as normalized C declarations; fixed-width integer names use `<stdint.h>`, and 128-bit integers use the `__int128` compiler extension. Local ordinal references and aliases are resolved where their target and kind are unambiguous. Unsupported or unresolved encodings retain their type and field bytes as base64 with a null declaration and a reason. `ranges` lists address ranges, `records` returns base64-encoded raw ID0 keys and values, and `flags` gives per-address ID1 flags and byte values. Follow `next_offset` for further pages. These are database-derived observations, not verified original executable bytes. This interface does not decompile code.
+
+The path-only CLI reads the database again on each invocation. For reusable pages, run `zword import ./project.i64 --store .zword`, then `zword i64-inspect <binary_id> --store .zword --section records`; the MCP tool uses the same store-backed pages. Each requested section is cached separately under the verified snapshot ID. Cache size limits are reported as partial results. Like other stored derived results, cache integrity does not authenticate the producer of a received store.
+
+Function boundaries and names are claims recorded in the database, whether produced by IDA analysis or edited by a user; they are not verified facts about the original file. A `partial` result includes `partial_reasons`; totals and pagination then cover only the retained inventory. Oversized inventory rows may be shortened and marked `truncated`.
+
+The format-version check is for the database header, not an IDA product version; no mapping from format 6 to specific IDA releases is established here. The parser tests use synthetic data. Their examples reference [python-idb's kernel32 fixture collection](https://github.com/williballenthin/python-idb/tree/master/tests/data/kernel32) and [idb-rs's gcc.til snapshot](https://github.com/Vector35/idb-rs/blob/1ef0859c7120d0b89f4feb4b197c66d8064a2469/src/snapshots/parse_til%40gcc.til__til.snap). The corresponding public files in that idb-rs revision are [`resources/tils/gcc.til`](https://github.com/Vector35/idb-rs/blob/1ef0859c7120d0b89f4feb4b197c66d8064a2469/resources/tils/gcc.til) and [`resources/idbs/kernel32/kernel32-v7.5.i64`](https://github.com/Vector35/idb-rs/blob/1ef0859c7120d0b89f4feb4b197c66d8064a2469/resources/idbs/kernel32/kernel32-v7.5.i64). These references do not establish end-to-end testing against those databases or the identity of the public TIL mentioned in the original pull request. No claim is made here about tested IDA releases or independently validated real databases.

@@ -57,6 +57,7 @@ pub fn families() -> Vec<Family> {
         family("elf", corpus::elf_seeds, check_native, 1_400),
         family("go_pclntab", corpus::go_seeds, check_native, 1_000),
         family("pe", corpus::pe_seeds, check_pe, 1_000),
+        family("i64", i64_seeds, check_i64, 1_000),
         family("managed_pe", corpus::managed_seeds, check_managed_pe, 1_000),
         family("macho", corpus::macho_seeds, check_native, 1_200),
         family("fat_macho", corpus::fat_seeds, check_fat_macho, 1_000),
@@ -113,6 +114,37 @@ pub fn family_named(name: &str) -> Family {
         .into_iter()
         .find(|family| family.name == name)
         .unwrap_or_else(|| panic!("unknown parser family {name}"))
+}
+
+fn i64_seeds() -> Vec<Seed> {
+    let mut id0 = vec![0; 128];
+    id0[4..6].copy_from_slice(&128u16.to_le_bytes());
+    id0[19..29].copy_from_slice(b"B-tree v2\0");
+    let mut id1 = vec![0; 8192];
+    id1[..4].copy_from_slice(b"VA*\0");
+    id1[4..8].copy_from_slice(&3u32.to_le_bytes());
+    id1[12..16].copy_from_slice(&2048u32.to_le_bytes());
+    id1[16..20].copy_from_slice(&1u32.to_le_bytes());
+    let mut til = b"IDATIL".to_vec();
+    til.extend(0x12u32.to_le_bytes());
+    til.extend(0x10u32.to_le_bytes());
+    til.extend([0, 0, 0, 0, 4, 1, 0, 0]);
+    til.extend([0; 8]);
+    til.extend(3u32.to_le_bytes());
+    til.extend([0; 8]);
+    vec![
+        Seed::new("id0", id0),
+        Seed::new("id1", id1),
+        Seed::new("til", til),
+    ]
+}
+
+fn check_i64(_: &Scratch, bytes: &[u8]) -> Verdict {
+    Ok(if zword::i64::fuzz_sections(bytes) {
+        Outcome::Accepted
+    } else {
+        Outcome::Rejected
+    })
 }
 
 /// A writer that records when a parser emits more than its declared output

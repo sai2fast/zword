@@ -67,6 +67,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "i64"
+path = "fuzz_targets/i64.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
 test = false

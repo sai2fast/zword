@@ -27,6 +27,7 @@ One target per parser family:
 | --- | --- |
 | `elf`, `go_pclntab`, `macho` | `artifact::inspect_page`, `Image::open`, mapped and code reads, `discovery::discover`, `analysis::analyze_function` |
 | `pe` | the above plus `pe_metadata::{read_imports, read_exports, delay_imports}` |
+| `i64` | ID0, ID1 and local TIL section parsers |
 | `managed_pe` | `clr::{inspect, instructions, control_flow}`, `artifact::read_cil_instructions` |
 | `fat_macho` | `Image::open_macho_slice`, `macho_slice_view::read_bytes` |
 | `macho_fileset` | `macho_fileset::{inspect, inspect_image, read_image_bytes}`, `Image::open_fileset_image` |

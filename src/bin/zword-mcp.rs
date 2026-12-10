@@ -650,6 +650,7 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
             "list_store",
             "import_artifact",
             "inspect_artifact",
+            "i64_inspect",
             "prepare_binary",
             "preparation_status",
             "start_sweep",
@@ -2482,6 +2483,18 @@ struct PreviewNativeFunctionsRequest {
     limits: NativePreviewLimits,
     /// One to eight preferred virtual addresses in input order. Repeated addresses are allowed.
     addresses: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct I64InspectRequest {
+    /// SHA-256 of the imported IDA database.
+    binary_id: String,
+    /// functions, names, types, records, ranges (default), or flags.
+    section: Option<String>,
+    /// Zero-based row offset.
+    offset: Option<usize>,
+    /// Rows per page, 1 to 256 (default 100).
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -5633,6 +5646,37 @@ impl Zword {
                 )?,
             };
             native_preview_value(preview)
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Page IDA database claims about functions, address names, local types, records, ranges or flags from an imported .i64 version 6 database. Function bounds and names may be IDA analysis or user edits, not verified facts about the original file. Some types retain encoded bytes instead of declarations. Follow next_offset to continue."
+    )]
+    async fn i64_inspect(
+        &self,
+        Parameters(request): Parameters<I64InspectRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        let limit = match bounded(request.limit, 100, 256, "limit") {
+            Ok(limit) => limit,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
+            let _path = path.context("missing verified snapshot")?;
+            let mut result = zword::i64::query_store(
+                &state.store,
+                &id,
+                request.section.as_deref().unwrap_or("ranges"),
+                request.offset.unwrap_or(0),
+                limit,
+            )?;
+            result["binary_id"] = json!(id);
+            Ok(result)
         })
         .await
     }
@@ -15960,6 +16004,150 @@ mod tests {
         result
     }
 
+    #[tokio::test]
+    async fn i64_inspect_uses_verified_snapshot_and_read_only_path_alias() -> Result<()> {
+        let (root, _) = tiny_snapshot("mcp-i64-inspect")?;
+        let result = async {
+            let mut tree = vec![0; 256];
+            tree[4..6].copy_from_slice(&128u16.to_le_bytes());
+            tree[6..10].copy_from_slice(&1u32.to_le_bytes());
+            tree[10..14].copy_from_slice(&1u32.to_le_bytes());
+            tree[14..18].copy_from_slice(&1u32.to_le_bytes());
+            tree[19..29].copy_from_slice(b"B-tree v2\0");
+            tree[132..134].copy_from_slice(&1u16.to_le_bytes());
+            tree[138..140].copy_from_slice(&100u16.to_le_bytes());
+            tree[228..230].copy_from_slice(&1u16.to_le_bytes());
+            tree[230] = b'k';
+            tree[231..233].copy_from_slice(&1u16.to_le_bytes());
+            tree[233] = b'v';
+            let mut flags = vec![0; 0x4000];
+            flags[..4].copy_from_slice(b"VA*\0");
+            flags[4..8].copy_from_slice(&3u32.to_le_bytes());
+            flags[8..12].copy_from_slice(&1u32.to_le_bytes());
+            flags[12..16].copy_from_slice(&2048u32.to_le_bytes());
+            flags[16..20].copy_from_slice(&2u32.to_le_bytes());
+            flags[20..28].copy_from_slice(&0x1000u64.to_le_bytes());
+            flags[28..36].copy_from_slice(&0x1001u64.to_le_bytes());
+            flags[0x2000..0x2004].copy_from_slice(&0x190u32.to_le_bytes());
+            let mut data = vec![0; 96];
+            data[..4].copy_from_slice(b"IDA2");
+            data[6..14].copy_from_slice(&96u64.to_le_bytes());
+            data[14..22].copy_from_slice(&(105u64 + tree.len() as u64).to_le_bytes());
+            data[26..30].copy_from_slice(b"\xdd\xcc\xbb\xaa");
+            data[30..32].copy_from_slice(&6u16.to_le_bytes());
+            for section in [&tree, &flags] {
+                data.push(0);
+                data.extend_from_slice(&(section.len() as u64).to_le_bytes());
+                data.extend_from_slice(section);
+            }
+            let source = root.join("sample.i64");
+            fs::write(&source, &data)?;
+            let mut state = State::new(
+                root.join("i64-store"),
+                root.canonicalize()?,
+                64 * 1024,
+                WorkerLimits::new(4, None, None)?,
+            );
+            state.pin_import_root()?;
+            let service = Zword::new(Arc::new(state));
+            let aliases = RefAliases::of(Zword::tool_router().get("i64_inspect").unwrap()).unwrap();
+            assert_eq!(
+                (aliases.path, aliases.image, aliases.read_only),
+                (true, false, true)
+            );
+            let mut args = json!({"path": "sample.i64"}).as_object().unwrap().clone();
+            assert!(
+                service
+                    .resolve_ref_aliases(aliases, &mut args)
+                    .await
+                    .is_err()
+            );
+            let imported = structured(
+                service
+                    .import_artifact(Parameters(ImportRequest {
+                        path: "sample.i64".into(),
+                    }))
+                    .await,
+            );
+            let id = imported["binary_id"]
+                .as_str()
+                .context("missing binary ID")?
+                .to_owned();
+            let mut args = json!({"path": "sample.i64"}).as_object().unwrap().clone();
+            let resolved = service
+                .resolve_ref_aliases(aliases, &mut args)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?
+                .context("missing resolution")?;
+            assert_eq!(resolved["binary_id"], id);
+            fs::write(&source, b"changed")?;
+            let request = |section: Option<&str>, offset, limit| {
+                Parameters(I64InspectRequest {
+                    binary_id: id.clone(),
+                    section: section.map(str::to_owned),
+                    offset,
+                    limit,
+                })
+            };
+            let mut expected = zword::i64::query(
+                &store::open_snapshot(&service.state.store, &id)?,
+                "ranges",
+                0,
+                100,
+            )?;
+            expected["binary_id"] = json!(id);
+            assert_eq!(
+                structured(service.i64_inspect(request(None, None, None)).await),
+                expected
+            );
+            let mut expected = zword::i64::query(
+                &store::open_snapshot(&service.state.store, &id)?,
+                "flags",
+                0,
+                1,
+            )?;
+            expected["binary_id"] = json!(id);
+            assert_eq!(
+                structured(
+                    service
+                        .i64_inspect(request(Some("flags"), Some(0), Some(1)))
+                        .await
+                ),
+                expected
+            );
+            let types = structured(
+                service
+                    .i64_inspect(request(Some("types"), None, None))
+                    .await,
+            );
+            assert_eq!(types["availability"], "no_til_section");
+            let names = structured(
+                service
+                    .i64_inspect(request(Some("names"), None, None))
+                    .await,
+            );
+            assert_eq!(names["rows"], json!([]));
+            let functions = structured(
+                service
+                    .i64_inspect(request(Some("functions"), None, None))
+                    .await,
+            );
+            assert_eq!(functions["partial"], true);
+            assert_eq!(
+                service
+                    .i64_inspect(request(None, None, Some(0)))
+                    .await
+                    .structured_content
+                    .unwrap()["status"],
+                "failed"
+            );
+            Ok(())
+        }
+        .await;
+        let _ = fs::remove_dir_all(root);
+        result
+    }
+
     /// Tools that declare only binary_id take the shared path and image
     /// arguments too. A read-only tool resolves a path only to a binary the
     /// store already holds and offers no image; argument aliases agents
@@ -21201,6 +21389,7 @@ mod tests {
                 "cil_sweep_progress",
                 "dex_sweep_progress",
                 "discover_tools",
+                "i64_inspect",
                 "inspect_dyld_image",
                 "inspect_fileset_image",
                 "inspect_wasm_function",
