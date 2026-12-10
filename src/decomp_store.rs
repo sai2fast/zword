@@ -2391,37 +2391,10 @@ fn derive_document(
     .context("loading the pinned graph to derive a semantic document")?;
     let mut hasher = Sha256::new();
     // The stored detached documents are independent of the ordinary IR,
-    // SSA and HIR. Rebuild only those documents with the recorded answers.
-    let ordinary = if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
-        profile::native()
-    } else {
-        profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
-    };
-    let ordinary = if profile.has_call_site_evidence() {
-        profile::with_call_site_evidence(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.is_readable() {
-        profile::with_readable(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_explicit_call_arguments() {
-        profile::with_explicit_call_arguments(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_aarch64_signed_add() {
-        profile::with_aarch64_signed_add(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_precise_noreturn() {
-        profile::with_precise_noreturn(ordinary)
-    } else {
-        ordinary
-    };
+    // SSA and HIR. Rebuild only those documents with the recorded answers,
+    // under every twin offset and lazy layer of the recorded profile: the
+    // ordinary documents were written under all of them.
+    let ordinary = profile::ordinary_with_layers(profile);
     let context = crate::decompile::pipeline::Context::for_profile(ordinary);
     let output = match &manifest.callees {
         Some(blob) => {
@@ -6308,6 +6281,89 @@ mod tests {
         )?;
         // A damaged current pack is a miss too: the caller renders again.
         assert!(lookup()?.is_none());
+        Ok(())
+    }
+
+    /// A Go panic-recovery or Mach-O cleanup function rendered under the
+    /// current dispatcher stores its IR, SSA and HIR documents as derived:
+    /// each one is rendered again on read, and its digest checked. Every
+    /// one of them derives to the bytes the run recorded, the lazy layers
+    /// of the dispatcher included.
+    #[test]
+    fn go_recovery_and_macho_cleanup_documents_derive_under_the_current_dispatcher() -> Result<()> {
+        use crate::decompile::pipeline;
+
+        // The cleanup fixture with `and x2, x0, x1; orr x3, x0, x1;
+        // add x0, x2, x3` before its `ret`: an addition the mixed
+        // Boolean-arithmetic layer folds, so the layers change its documents.
+        let mut folded = crate::decompile::macho_cleanup::tests::fixture();
+        let entry = folded.entry;
+        let template = folded.blocks[0].instructions[0].clone();
+        let mut instructions = Vec::new();
+        for (index, bytes) in ["0200018a", "030001aa", "4000038b", "c0035fd6"]
+            .iter()
+            .enumerate()
+        {
+            let mut record = template.clone();
+            record.address = entry + 4 * index as u64;
+            record.bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).context("fixture bytes")?;
+            record.flow = if index == 3 { "return" } else { "next" }.into();
+            record.successors = if index == 3 {
+                crate::analysis::Successors::new()
+            } else {
+                smallvec::smallvec![record.address + 4]
+            };
+            instructions.push(record);
+        }
+        folded.instruction_count += instructions.len() - folded.blocks[0].instructions.len();
+        folded.blocks[0].instructions = instructions;
+        for graph in [
+            go_recovery::tests::fixture(),
+            crate::decompile::macho_cleanup::tests::fixture(),
+            folded,
+        ] {
+            let root = TestStore::new()?;
+            let owner = graph.entry;
+            let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+            let output = pipeline::run(&graph, &pipeline::Context::current());
+            assert!(output.go_recovery.is_some() || output.macho_cleanup.is_some());
+            let saved = save_output_for_sweep(
+                &root.0,
+                BINARY_ID,
+                &graph_id,
+                &output,
+                Some(&CalleeLog::default()),
+            )?;
+            let (_, manifest) = read_manifest(&root.0, BINARY_ID, owner, &saved.artifact_id)?;
+            assert!(manifest.ir.derived);
+            let documents = [
+                SemanticDocument::Ir,
+                SemanticDocument::Ssa,
+                SemanticDocument::Hir,
+            ];
+            for document in documents.into_iter().filter(|document| {
+                !matches!(document, SemanticDocument::Hir) || manifest.hir.is_some()
+            }) {
+                let mut offset = 0;
+                loop {
+                    let page = read_semantic_document_page(
+                        &root.0,
+                        BINARY_ID,
+                        owner,
+                        &saved.artifact_id,
+                        document,
+                        offset,
+                        MAX_SEMANTIC_PAGE_BYTES,
+                    )
+                    .with_context(|| format!("{document:?} of {owner:#x}"))?;
+                    match page.next_offset {
+                        Some(next) => offset = next,
+                        None => break,
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

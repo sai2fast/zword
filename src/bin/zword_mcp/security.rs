@@ -1138,18 +1138,35 @@ impl LimitedStream {
             self.tail = [0; 3];
             self.rearm(self.header_timeout);
         }
-        if matches!(self.phase, ReadPhase::Headers) {
-            let mut window = self.tail.to_vec();
-            window.extend_from_slice(bytes);
-            if window.windows(4).any(|four| four == b"\r\n\r\n") {
-                self.phase = ReadPhase::Request;
-            } else {
-                let keep = window.len().min(3);
-                self.tail = [0; 3];
-                self.tail[3 - keep..].copy_from_slice(&window[window.len() - keep..]);
-            }
+        if matches!(self.phase, ReadPhase::Headers) && headers_end(&mut self.tail, bytes) {
+            self.phase = ReadPhase::Request;
         }
     }
+}
+
+/// Whether the header block ends in `bytes`, the next bytes after those
+/// whose last three `tail` holds: `\r\n\r\n` within them or across the
+/// boundary. Otherwise `tail` takes the last three of the two together.
+/// Nothing is copied but those few bytes, on every read of the headers.
+fn headers_end(tail: &mut [u8; 3], bytes: &[u8]) -> bool {
+    const END: &[u8; 4] = b"\r\n\r\n";
+    // The windows across the boundary: up to three bytes on each side.
+    let head = bytes.len().min(3);
+    let mut joined = [0_u8; 6];
+    joined[..3].copy_from_slice(tail);
+    joined[3..3 + head].copy_from_slice(&bytes[..head]);
+    if joined[..3 + head].windows(4).any(|four| four == END)
+        || bytes.windows(4).any(|four| four == END)
+    {
+        return true;
+    }
+    if bytes.len() >= 3 {
+        tail.copy_from_slice(&bytes[bytes.len() - 3..]);
+    } else {
+        let after = &joined[head..head + 3];
+        tail.copy_from_slice(after);
+    }
+    false
 }
 
 impl tokio::io::AsyncRead for LimitedStream {
@@ -1162,8 +1179,7 @@ impl tokio::io::AsyncRead for LimitedStream {
         let before = buffer.filled().len();
         match std::pin::Pin::new(&mut this.stream).poll_read(context, buffer) {
             std::task::Poll::Ready(Ok(())) => {
-                let filled = buffer.filled()[before..].to_vec();
-                this.observe(&filled);
+                this.observe(&buffer.filled()[before..]);
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Pending
@@ -1339,6 +1355,52 @@ pub(crate) fn check_flags(enable_debugger: bool, profiles: usize, socket_dir: bo
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod header_end_tests {
+    use super::headers_end;
+
+    /// The end of the headers is found whatever the reads split it into,
+    /// and not where it is absent.
+    #[test]
+    fn the_header_end_is_found_across_any_split() {
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody";
+        let end = request
+            .windows(4)
+            .position(|four| four == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        for first in 0..=request.len() {
+            for second in first..=request.len() {
+                let mut tail = [0_u8; 3];
+                let found = [
+                    &request[..first],
+                    &request[first..second],
+                    &request[second..],
+                ]
+                .iter()
+                .position(|read| !read.is_empty() && headers_end(&mut tail, read));
+                let expected = if end <= first {
+                    0
+                } else if end <= second {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(found, Some(expected), "split at {first} and {second}");
+            }
+        }
+        let mut tail = [0_u8; 3];
+        for read in [
+            &b"GET / HTTP/1.1\r\n"[..],
+            b"\r",
+            b"X\n\r\n",
+            b"Host: x\r\n",
+        ] {
+            assert!(!headers_end(&mut tail, read), "{read:?}");
+        }
+    }
 }
 
 #[cfg(test)]

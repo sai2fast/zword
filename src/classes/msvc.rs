@@ -97,7 +97,9 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
         let first = start.next_multiple_of(4);
         let end = start + bytes.len() as u64;
         let mut at = first;
-        while !wide && at + 20 <= end {
+        // A block may end near the top of the address space: the bound is
+        // checked without overflow, and `at` stays below it.
+        while !wide && at.checked_add(20).is_some_and(|after| after <= end) {
             // The descriptor and the hierarchy must lie in the data read
             // before anything is read through them: most zero words are
             // followed by words that are not such addresses.
@@ -127,7 +129,7 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             }
             at += 4;
         }
-        while wide && at + 24 <= end {
+        while wide && at.checked_add(24).is_some_and(|after| after <= end) {
             if data.u32(at) == Some(1)
                 && let Some(own) = rva(at)
                 && data.u32(at + 20) == Some(own)
@@ -244,7 +246,10 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             let base_attributes = data.u32(entry_end - 4).unwrap_or(0);
             let direct = position == next_direct;
             if direct {
-                next_direct = position + 1 + contained as usize;
+                // `contained` is a file word: saturate on a 32-bit host.
+                next_direct = position
+                    .saturating_add(1)
+                    .saturating_add(contained as usize);
             }
             let base_class = class_of(model, base_descriptor, None);
             let Some(base_class) = base_class else {
@@ -306,7 +311,10 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
                 end = "slot_bound";
                 break;
             }
-            let at = table + step * slot;
+            let Some(at) = table.checked_add(step * slot) else {
+                end = "unreadable";
+                break;
+            };
             if headers.contains(&at) {
                 end = "next_table";
                 break;

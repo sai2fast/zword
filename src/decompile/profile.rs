@@ -2954,6 +2954,23 @@ pub(crate) fn ordinary_for_macho_cleanup(id: ProfileId) -> Option<&'static Seman
     })
 }
 
+/// The profile whose pipeline gave the ordinary IR, SSA and HIR documents of
+/// a Go panic recovery or Mach-O cleanup artifact: its ordinary row
+/// (`native()` for Go recovery, [`ordinary_for_macho_cleanup`] for a cleanup
+/// row) with every twin offset of `profile_`, so a derived document is built
+/// again under every layer it was written with. Any other profile as it is.
+pub(crate) fn ordinary_with_layers(profile_: &'static SemanticProfile) -> &'static SemanticProfile {
+    let ordinary = if base_profile_id(profile_.id) == GO_PANIC_RECOVERY_PROFILE {
+        native()
+    } else {
+        match ordinary_for_macho_cleanup(profile_.id) {
+            Some(ordinary) => ordinary,
+            None => return profile_,
+        }
+    };
+    with_offsets(ordinary, profile_.id & TWIN_OFFSETS, 0)
+}
+
 pub(crate) fn graph_has_macho_cleanup(graph: &crate::analysis::FunctionGraph) -> bool {
     graph.architecture == "aarch64"
         && graph.format == "macho"

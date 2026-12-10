@@ -81,12 +81,15 @@ impl Journal {
         );
         let staging = claims.join(format!("{STAGING_PREFIX}{unique}{SUFFIX}"));
         let path = claims.join(format!("{PREFIX}{unique}{SUFFIX}"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-            .ok()?;
+        // `create_new` refuses an existing name, a symbolic link included.
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&staging).ok()?;
         if file.try_lock().is_err() || fs::rename(&staging, &path).is_err() {
             drop(file);
             let _ = fs::remove_file(&staging);
@@ -203,30 +206,60 @@ impl InFlight {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        // Only the dead journals that mark a candidate stay open (and
+        // locked) until the statuses are read: an empty one, and a staging
+        // file a process left before naming its journal, are removed as
+        // soon as they are found, so orphans do not hold descriptors.
         let mut dead = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !name.starts_with(PREFIX) || !name.ends_with(SUFFIX) {
+            let staging = name.starts_with(STAGING_PREFIX);
+            if !(staging || name.starts_with(PREFIX)) || !name.ends_with(SUFFIX) {
                 continue;
             }
             let path = entry.path();
-            let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // A link in the claims folder is no journal of this store.
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Nor a reparse point: it is opened as itself and skipped,
+                // as the rest of the store does.
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let Ok(file) = options.open(&path) else {
                 continue;
             };
+            #[cfg(windows)]
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && !crate::store::is_redirect(&metadata))
+            {
+                continue;
+            }
             match file.try_lock() {
                 Ok(()) => {}
                 // A live process holds it, this one included.
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Error(_)) => continue,
             }
-            let mark = read_mark(&file);
-            dead.push((Journal { file, path }, mark));
-        }
-        if dead.iter().all(|(_, mark)| mark.is_none()) {
-            for (journal, _) in dead {
-                journal.remove();
+            let journal = Journal { file, path };
+            match (staging, read_mark(&journal.file)) {
+                // A creator still between creating and locking it fails to
+                // name it, and runs without a journal.
+                (true, _) | (false, None) => journal.remove(),
+                (false, Some(mark)) => dead.push((journal, mark)),
             }
+        }
+        if dead.is_empty() {
             return Ok(());
         }
         let statuses = statuses()?;
@@ -234,14 +267,13 @@ impl InFlight {
             .aborted
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for (journal, mark) in dead {
-            match mark {
-                Some(index) if statuses.get(index).is_some_and(Option::is_none) => {
-                    aborted.insert(index);
-                    // Kept until the row is published; the lock is released.
-                    drop(journal.file);
-                }
-                _ => journal.remove(),
+        for (journal, index) in dead {
+            if statuses.get(index).is_some_and(Option::is_none) {
+                aborted.insert(index);
+                // Kept until the row is published; the lock is released.
+                drop(journal.file);
+            } else {
+                journal.remove();
             }
         }
         Ok(())
@@ -416,6 +448,21 @@ mod tests {
         let second = InFlight::new(directory.clone());
         second.recover(|| Ok(vec![None; 4])).unwrap();
         assert!(!second.aborted(9));
+        assert!(journals(&directory).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A journal a process created but never marked, and a staging file it
+    /// left before naming its journal, are removed by the next recovery.
+    #[test]
+    fn empty_journals_and_orphan_staging_files_are_removed() {
+        let directory = scratch("orphans");
+        let empty = Journal::create(&directory).expect("a journal file");
+        drop(empty.file);
+        fs::write(directory.join(format!("{STAGING_PREFIX}1-2-3{SUFFIX}")), []).unwrap();
+        assert_eq!(journals(&directory).len(), 2);
+        let recovering = InFlight::new(directory.clone());
+        recovering.recover(|| Ok(Vec::new())).unwrap();
         assert!(journals(&directory).is_empty());
         fs::remove_dir_all(directory).unwrap();
     }

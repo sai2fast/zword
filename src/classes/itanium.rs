@@ -555,7 +555,9 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             model.reason(format!("more than {MAX_VTABLES} vtables"));
             break;
         }
-        let table = word + w;
+        let Some(table) = word.checked_add(w) else {
+            continue;
+        };
         let mut slots = Vec::new();
         let mut end = "non_code_word";
         let mut slot = 0u64;
@@ -564,7 +566,10 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                 end = "slot_bound";
                 break;
             }
-            let at = table + w * slot;
+            let Some(at) = table.checked_add(w * slot) else {
+                end = "unreadable";
+                break;
+            };
             if boundaries.contains(&at) {
                 end = "next_table";
                 break;
@@ -580,7 +585,9 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                 let mut run = 1u64;
                 let mut resumes = false;
                 while run <= 4 {
-                    let next = at + w * run;
+                    let Some(next) = at.checked_add(w * run) else {
+                        break;
+                    };
                     if boundaries.contains(&next) {
                         break;
                     }

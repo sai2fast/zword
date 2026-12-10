@@ -677,6 +677,45 @@ fn corrupted_pe32_rtti_tables_never_panic_or_loop() {
     assert!(classes_seen > 1000, "{classes_seen}");
 }
 
+/// A 64-bit block that ends near the top of the address space, as a hostile
+/// section header can place one, at `u64::MAX - 23`: both readers scan it
+/// without overflowing an address and return.
+#[test]
+fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
+    let image = Image::open_snapshot_bytes(
+        std::path::Path::new("pe32-rtti.bin"),
+        pe32::msvc_rtti().finish(true).into(),
+    )
+    .unwrap();
+    let start = u64::MAX - 23;
+    let mut bytes = vec![0_u8; 15];
+    // A locator signature word, so the scan reads past its first test.
+    bytes[..4].copy_from_slice(&1_u32.to_le_bytes());
+    let data = Data {
+        blocks: vec![(start, bytes)],
+        relative: HashMap::new(),
+        bound: HashMap::new(),
+        defined: HashMap::new(),
+        fixups: None,
+        word: 8,
+        rebased: None,
+        merged: Vec::new(),
+        code: vec![(start, start + 15)],
+        complete: true,
+    };
+    let symbols = Symbols {
+        data: HashMap::new(),
+        imports: HashMap::new(),
+        functions: Vec::new(),
+    };
+    let mut model = ClassModel::empty(&image);
+    msvc::read(&image, &data, 0xffff_ffff_ffff_0000, &mut model);
+    itanium::read(&image, &data, &symbols, &mut model);
+    model.finish();
+    assert!(model.classes.is_empty());
+    assert!(model.vtables.is_empty());
+}
+
 /// An exception table of a MinGW i686 image lists caught types as absolute
 /// typeinfo addresses, a zero word standing for a catch-all: the same two
 /// words as a vtable header with no slot. Such a pair is not a vtable.
