@@ -2270,11 +2270,21 @@ pub(crate) fn persist_generated<T>(
     let ArtifactWriter {
         file, digest, size, ..
     } = output;
+    let retire = |file: File| -> Result<()> {
+        // Windows scavengers must not open the staging name between lease release and unlink.
+        #[cfg(windows)]
+        let _admission = generated_admission_lock(&temporary_dir)?;
+        drop(file);
+        match fs::remove_file(&temporary) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    };
     let generated = match result {
         Ok(value) => value,
         Err(error) => {
-            drop(file);
-            let _ = fs::remove_file(&temporary);
+            let _ = retire(file);
             return Err(error);
         }
     };
@@ -2333,12 +2343,7 @@ pub(crate) fn persist_generated<T>(
             Err(error) => Err(error).context("publishing materialized artifact"),
         }
     })();
-    drop(file);
-    let cleanup = match fs::remove_file(&temporary) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    };
+    let cleanup = retire(file);
     publish?;
     cleanup?;
     Ok((final_path, size, sha256, generated))
@@ -3174,9 +3179,12 @@ mod tests {
         crate::windows_path_trust::windows_profile::verify_private_file(&File::open(&first.path)?)?;
         let observed = windows_file_id(&File::open(&first.path)?)?;
         let mut threads = Vec::new();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
         for _ in 0..4 {
             let directory = directory.clone();
+            let start = start.clone();
             threads.push(std::thread::spawn(move || {
+                start.wait();
                 materialize_entry(
                     Path::new("tests/fixtures/relocatable/libdemo.a"),
                     1,
@@ -3191,6 +3199,12 @@ mod tests {
             assert_eq!(windows_file_id(&File::open(&child.path)?)?, observed);
         }
         assert_eq!(fs::read(&first.path)?, expected);
+        let temporary_dir = directory.join(GENERATED_TEMP_DIRECTORY);
+        for entry in fs::read_dir(temporary_dir)? {
+            assert!(!managed_generated_name(
+                &entry?.file_name().to_string_lossy()
+            ));
+        }
         fs::remove_dir_all(directory)?;
         Ok(())
     }

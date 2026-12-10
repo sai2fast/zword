@@ -600,7 +600,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::discovery::{DiscoveryLimits, DiscoveryPolicy, discover_with_policy};
+    use crate::discovery::{
+        DiscoveryLimits, DiscoveryPolicy, PeRuntimeTable, discover_with_policy,
+    };
 
     #[test]
     fn orbis_direct_jump_import_needs_matching_code_and_relocation() {
@@ -641,7 +643,8 @@ mod tests {
                     pe_hybrid_code_map: false,
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
-                    pe_any_size_runtime_table: false,
+                    pe_runtime_table: PeRuntimeTable::Legacy,
+                    pe_bounded_guard_config: false,
                     arm32_elf_core: false,
                     macho_metadata_starts: false,
                 },
@@ -663,7 +666,8 @@ mod tests {
                     pe_hybrid_code_map: false,
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
-                    pe_any_size_runtime_table: false,
+                    pe_runtime_table: PeRuntimeTable::Legacy,
+                    pe_bounded_guard_config: false,
                     arm32_elf_core: false,
                     macho_metadata_starts: false,
                 },

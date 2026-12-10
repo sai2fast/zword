@@ -1,6 +1,6 @@
 //! Discovery of a PE32+ x64 exception directory larger than the readers of
 //! sweep v124 read in full (sweep v129,
-//! [`DiscoveryPolicy::pe_any_size_runtime_table`]).
+//! [`DiscoveryPolicy::pe_runtime_table`]).
 //!
 //! Before v129 discovery read the directory in one metadata read of at most
 //! 8 MiB, so a directory of more than 699,050 rows was skipped whole, and one
@@ -116,7 +116,7 @@ struct Found {
     discovery: Discovery,
 }
 
-fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
+fn discover_bytes(bytes: &[u8], policy: PeRuntimeTable) -> Found {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "zword-pe-any-size-discovery-{}-{}",
@@ -135,7 +135,7 @@ fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
             &image,
             DiscoveryLimits::default(),
             DiscoveryPolicy {
-                pe_any_size_runtime_table: any_size,
+                pe_runtime_table: policy,
                 ..DiscoveryPolicy::CURRENT
             },
         ),
@@ -182,7 +182,7 @@ fn a_row_whose_end_is_not_after_its_start_is_left_out_not_the_table() {
     });
     let left_out = [100, 200, 300, 301].map(entry);
 
-    let found = discover_bytes(&bytes, true);
+    let found = discover_bytes(&bytes, PeRuntimeTable::LargeOnly);
     assert!(found.large);
     let seeds = table_seeds(&found.discovery);
     assert_eq!(seeds.len(), ROWS as usize - left_out.len());
@@ -194,11 +194,29 @@ fn a_row_whose_end_is_not_after_its_start_is_left_out_not_the_table() {
     );
 
     // The discovery of sweep v124 and earlier refused the whole table.
-    let legacy = discover_bytes(&bytes, false);
+    let legacy = discover_bytes(&bytes, PeRuntimeTable::Legacy);
     assert!(table_seeds(&legacy.discovery).is_empty());
     assert_eq!(
         table_warnings(&legacy.discovery),
         ["runtime function table skipped: PE exception function range is reversed"]
+    );
+}
+
+#[test]
+fn small_reversed_table_retains_valid_rows_under_new_policy() {
+    let bytes = image(16, |ordinal, range| {
+        if ordinal == 4 {
+            range.1 = range.0 - 1;
+        }
+    });
+    let current = discover_bytes(&bytes, PeRuntimeTable::AnySize);
+    let legacy = discover_bytes(&bytes, PeRuntimeTable::LargeOnly);
+    assert_eq!(table_seeds(&current.discovery).len(), 15);
+    assert!(table_seeds(&current.discovery).contains(&entry(15)));
+    assert!(table_seeds(&legacy.discovery).is_empty());
+    assert_eq!(
+        table_warnings(&current.discovery),
+        ["runtime function table rows not seeded: 1 empty or reversed, 0 sharing a start with one"]
     );
 }
 
@@ -208,7 +226,7 @@ fn a_directory_larger_than_one_metadata_read_is_read_in_full() {
     const ROWS: u32 = 700_000;
     let bytes = image(ROWS, |_, _| {});
 
-    let found = discover_bytes(&bytes, true);
+    let found = discover_bytes(&bytes, PeRuntimeTable::AnySize);
     assert!(found.large);
     assert_eq!(table_seeds(&found.discovery).len(), ROWS as usize);
     assert!(table_warnings(&found.discovery).is_empty());
@@ -219,7 +237,7 @@ fn a_directory_larger_than_one_metadata_read_is_read_in_full() {
         crate::discovery::MAX_DISCOVERY_CANDIDATES
     );
 
-    let legacy = discover_bytes(&bytes, false);
+    let legacy = discover_bytes(&bytes, PeRuntimeTable::Legacy);
     assert!(table_seeds(&legacy.discovery).is_empty());
     assert_eq!(
         table_warnings(&legacy.discovery),
@@ -229,16 +247,15 @@ fn a_directory_larger_than_one_metadata_read_is_read_in_full() {
 
 #[test]
 fn a_directory_the_earlier_readers_read_in_full_is_discovered_as_before() {
-    // At most `PE_X64_LEGACY_EXCEPTION_ROWS` rows: the policy changes
-    // nothing, including the refusal of a table with a reversed row.
+    // Historical v129 selects the tolerant reader only for large tables.
     for edit in [None, Some(10)] {
         let bytes = image(1_000, |ordinal, range| {
             if Some(ordinal) == edit {
                 range.1 = range.0 - 1;
             }
         });
-        let new = discover_bytes(&bytes, true);
-        let legacy = discover_bytes(&bytes, false);
+        let new = discover_bytes(&bytes, PeRuntimeTable::LargeOnly);
+        let legacy = discover_bytes(&bytes, PeRuntimeTable::Legacy);
         assert!(!new.large);
         assert_eq!(new.index_limits, crate::function_index::DISCOVERY_LIMITS);
         assert_eq!(

@@ -406,6 +406,9 @@ const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str = concat!(identity_version!(), "
 /// graphs, so its plans, graph ids and exports do not change.
 const PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v129");
+/// New PE x64 plans use tolerant discovery for exception tables of every size.
+const PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v139");
 /// From v134: new sweeps of linked little-endian ARM32 ELF inputs
 /// (`ET_EXEC`, `ET_DYN`; v70 before), with IR schema 61 and the readable
 /// twin of the semantic row-85 dispatcher (ARM32 register transfers, table
@@ -467,6 +470,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+            | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
             | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -749,6 +753,7 @@ impl Manifest {
                     | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                     | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+                    | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
                     | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -994,6 +999,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+            | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
     ) {
         key.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
     }
@@ -1832,7 +1838,8 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
         | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
-        | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
+        | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+        | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE => {
             crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
         }
         PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
@@ -1977,7 +1984,8 @@ fn profile(name: &str) -> ProfileKey {
         }
         PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
-        | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
+        | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+        | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::pe_resource_calls())
         }
         MACHO_READABLE_SWEEP_PROFILE => {
@@ -2086,6 +2094,7 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
+                | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
                 | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -2528,6 +2537,7 @@ fn prepare_earlier_sweep_without_snapshot(
 ) -> Result<SweepProgress> {
     for existing_profile in [
         // Prefer the newest plan in stores that hold more than one version.
+        profile(PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE),
         profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE),
         profile(ARM32_ELF_CORE_SWEEP_PROFILE),
         profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE),
@@ -2802,15 +2812,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
     if header.starts_with(b"MZ") {
         return (
             match snapshot_pe32_plus_machine(&mut file) {
-                // An exception directory the readers of v124 do not read
-                // in full plans v129; every other x64 image keeps v124.
-                Some(0x8664)
-                    if crate::image::pe_x64_exception_directory_rows(&mut file)
-                        .is_some_and(|rows| rows > crate::image::PE_X64_LEGACY_EXCEPTION_ROWS) =>
-                {
-                    PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
-                }
-                Some(0x8664) => PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE,
+                Some(0x8664) => PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
                 Some(0xaa64) => PE_AARCH64_SWEEP_PROFILE,
                 _ if snapshot_is_pe32_i386(&mut file) => PE_I386_IMPORT_THUNKS_SWEEP_PROFILE,
                 _ => SWEEP_PROFILE,
@@ -2966,8 +2968,10 @@ impl SweepPlanImage<'_> {
 /// candidate limit. Every other plan, and a v129 plan asked for with other
 /// limits, keeps the limits it was asked for.
 fn plan_limits(limits: DiscoveryLimits, profile: &ProfileKey) -> DiscoveryLimits {
-    if profile.name == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
-        && limits == DiscoveryLimits::default()
+    if matches!(
+        profile.name.as_str(),
+        PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE
+    ) && limits == DiscoveryLimits::default()
     {
         DiscoveryLimits {
             max_candidates: MAX_CANDIDATES,
@@ -3033,8 +3037,15 @@ fn prepare_sweep_plan<'a, T>(
                     stub_sections_and_padding: profile.discovery.as_deref()
                         == Some(STUB_PADDING_DISCOVERY),
                     user_starts: definitions.starts.clone(),
-                    pe_any_size_runtime_table: profile.name
-                        == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE,
+                    pe_runtime_table: if profile.name == PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE {
+                        crate::discovery::PeRuntimeTable::AnySize
+                    } else if profile.name == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE {
+                        crate::discovery::PeRuntimeTable::LargeOnly
+                    } else {
+                        crate::discovery::PeRuntimeTable::Legacy
+                    },
+                    pe_bounded_guard_config: profile.name
+                        == PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
                     macho_metadata_starts: profile.discovery.as_deref()
                         == Some(MACHO_METADATA_STARTS_DISCOVERY),
@@ -4008,6 +4019,7 @@ impl SweepRunner {
         let summary = initial_progress(&manifest);
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
         let writable = manifest.profile.as_ref() == Some(&current_profile())
+            || manifest.profile.as_ref() == Some(&profile(PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_CORE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
@@ -4226,7 +4238,8 @@ impl SweepRunner {
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 // ELF x86-64 as one-function commands analyze it, the jump
                 // tables of unoptimized code included.
-                | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
+                | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
+                | PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // ELF x86-64 with the no-return closure and the PLT export
             // evidence (issue #25): `Current` without the jump tables of
@@ -8179,19 +8192,20 @@ mod tests {
             AnalysisProfile::PeAnySizeDirectory
         ));
         assert!(matches!(
+            analysis_profile(PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE)?,
+            AnalysisProfile::Current
+        ));
+        assert!(matches!(
             analysis_profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE)?,
             AnalysisProfile::PrePeFh4Rethrows
         ));
         Ok(())
     }
 
-    /// A PE32+ x64 input whose headers declare more exception rows than the
-    /// readers of v124 read in full plans v129, so a store that holds a
-    /// completed v124 plan of it (every function partial) is swept again and
-    /// not answered from that plan. Every other PE32+ x64 input still plans
-    /// v124, under the key it had.
+    /// New PE x64 plans use tolerant discovery regardless of directory size.
+    /// The v124 and v129 profile keys remain readable for historical plans.
     #[test]
-    fn v129_is_planned_only_for_a_pe_x64_image_with_a_large_exception_directory() -> Result<()> {
+    fn pe_x64_plans_tolerant_discovery_for_every_directory_size() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v129-{}-{}",
             std::process::id(),
@@ -8222,10 +8236,10 @@ mod tests {
         // own readers.
         let arm64 = picked(0xaa64, 1_000_000)?;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(none, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
-        assert_eq!(at_limit, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
-        assert_eq!(over_limit, PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE);
-        assert_eq!(browser, PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE);
+        assert_eq!(none, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
+        assert_eq!(at_limit, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
+        assert_eq!(over_limit, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
+        assert_eq!(browser, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
         assert_eq!(arm64, PE_AARCH64_SWEEP_PROFILE);
         // The earlier readers stop at 65,536 rows (the by-kind index) and at
         // 32,768 (two metadata reads per row against 65,536): the limit is
@@ -8831,7 +8845,7 @@ mod tests {
     }
 
     #[test]
-    fn v116_is_the_default_for_pe_x64_and_earlier_profiles_keep_their_keys() -> Result<()> {
+    fn pe_x64_defaults_to_tolerant_discovery_and_earlier_profiles_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v112-{}-{}",
             std::process::id(),
@@ -8852,7 +8866,7 @@ mod tests {
         fs::write(&path, &bytes)?;
         let pe32 = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
+        assert_eq!(picked, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
         assert_eq!(pe32, SWEEP_PROFILE);
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.ends_with("+image-sweep-v124"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
@@ -9040,7 +9054,7 @@ mod tests {
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
         assert_eq!(picked, PE_AARCH64_SWEEP_PROFILE);
-        assert_eq!(x64, PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE);
+        assert_eq!(x64, PE_X64_TOLERANT_DISCOVERY_SWEEP_PROFILE);
         assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_AARCH64_SWEEP_PROFILE.ends_with("+image-sweep-v121"));
         assert!(is_sealed_profile(PE_AARCH64_SWEEP_PROFILE));

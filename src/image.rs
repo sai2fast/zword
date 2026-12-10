@@ -3415,6 +3415,21 @@ impl Image {
     /// Only rows whose address maps executable file bytes are returned. An
     /// image without the table returns no rows.
     pub(crate) fn pe_guard_cf_functions(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+        self.read_pe_guard_cf_functions(limit, false)
+    }
+
+    pub(crate) fn pe_guard_cf_functions_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<(u64, u64)>, bool)> {
+        self.read_pe_guard_cf_functions(limit, true)
+    }
+
+    fn read_pe_guard_cf_functions(
+        &self,
+        limit: usize,
+        bounded_fields: bool,
+    ) -> Result<(Vec<(u64, u64)>, bool)> {
         const IMAGE_GUARD_CF_INSTRUMENTED: u32 = 0x100;
         const IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x400;
         if self.info.format != "pe" {
@@ -3439,9 +3454,29 @@ impl Image {
         else {
             return Ok((Vec::new(), false));
         };
-        let bytes = sections
-            .pe_data_at(&bounded, config.virtual_address.get(endian))
-            .context("PE load configuration outside section data")?;
+        let rva = config.virtual_address.get(endian);
+        let bytes = if bounded_fields {
+            // GuardFlags ends at 0x94. The rest of .rdata can exceed the
+            // single-read budget even when the load configuration is tiny.
+            let (offset, available) = sections
+                .pe_file_range_at(rva)
+                .context("PE load configuration outside section data")?;
+            let header = bounded
+                .read_bytes_at(u64::from(offset), u64::from(available.min(4)))
+                .map_err(|_| anyhow!("PE load configuration outside the file"))?;
+            let declared = header
+                .get(..4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                .unwrap_or(0);
+            let size = available.min(declared).min(0x94);
+            bounded
+                .read_bytes_at(u64::from(offset), u64::from(size))
+                .map_err(|_| anyhow!("PE load configuration outside the file"))?
+        } else {
+            sections
+                .pe_data_at(&bounded, rva)
+                .context("PE load configuration outside section data")?
+        };
         let field = |offset: usize, width: usize| -> Option<u64> {
             let declared = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
             if offset + width > declared.min(bytes.len()) {
@@ -3473,13 +3508,21 @@ impl Image {
                 .checked_sub(image_base)
                 .context("PE guard table precedes the image base")?,
         )?;
-        let (offset, _) = sections
+        let (offset, available) = sections
             .pe_file_range_at(rva)
             .context("PE guard table outside section data")?;
+        let rows = if bounded_fields {
+            rows.min(BoundedObjectRead::MAX_SINGLE_READ / stride)
+        } else {
+            rows
+        };
         let length = rows
             .checked_mul(stride)
             .filter(|length| *length <= 64 << 20)
             .context("PE guard table exceeds discovery limits")?;
+        if bounded_fields && length > u64::from(available) {
+            bail!("PE guard table crosses section data");
+        }
         let data = bounded
             .read_bytes_at(u64::from(offset), length)
             .map_err(|_| anyhow!("PE guard table outside the file"))?;
@@ -3687,18 +3730,10 @@ impl Image {
         self.runtime_function_rows(limit, RuntimeUnwindRead::Fragments)
     }
 
-    /// [`Self::runtime_function_starts`] under `PeUnwindRule::any_size`, for
-    /// discovery of a PE32+ x64 image whose exception directory is larger
-    /// than the readers of sweep v124 read in full
-    /// ([`Self::pe_x64_large_exception_directory`]). Every other image reads
-    /// its rows as `runtime_function_starts` does.
     pub(crate) fn runtime_function_starts_any_size(
         &self,
         limit: usize,
     ) -> Result<Option<RuntimeStarts>> {
-        if !self.pe_x64_large_exception_directory() {
-            return self.runtime_function_starts(limit);
-        }
         self.runtime_function_rows(limit, RuntimeUnwindRead::FragmentsAnySize)
     }
 
@@ -10303,6 +10338,39 @@ fn u64_at(data: &[u8], offset: usize, endian: u8) -> Result<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn pe_guard_table_in_a_large_section_reads_only_the_fields_it_needs() -> Result<()> {
+        let mut bytes = crate::strings::fixtures::pe64();
+        let size = 0x801000u32;
+        bytes.resize(0x400 + size as usize, 0);
+        for (offset, value) in [
+            (0x98 + 56, 0x2000 + size), // SizeOfImage
+            (0x188 + 40 + 8, size),     // .rdata VirtualSize
+            (0x188 + 40 + 16, size),    // .rdata SizeOfRawData
+            (0x98 + 112 + 10 * 8, 0x2000),
+            (0x98 + 112 + 10 * 8 + 4, 4), // short directory, full structure
+            (0x400, 0x94),                // load configuration Size
+            (0x400 + 0x90, 0x500),        // guard flags
+            (0x500, 0x1000),              // first CFG target: .text
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[0x480..0x488].copy_from_slice(&0x140002100u64.to_le_bytes());
+        bytes[0x488..0x490].copy_from_slice(&1u64.to_le_bytes());
+        let mut short_structure = bytes.clone();
+        short_structure[0x400..0x404].copy_from_slice(&0x90u32.to_le_bytes());
+        let short =
+            Image::open_snapshot_bytes(Path::new("short-guard.dll"), short_structure.into())?;
+        assert_eq!(short.pe_guard_cf_functions_bounded(1)?, (Vec::new(), false));
+        let image = Image::open_snapshot_bytes(Path::new("guard.dll"), bytes.into())?;
+        assert!(image.pe_guard_cf_functions(1).is_err());
+        assert_eq!(
+            image.pe_guard_cf_functions_bounded(1)?,
+            (vec![(0x140001000, 0x500)], false)
+        );
+        Ok(())
+    }
 
     const CORTEX_M: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf");
     const CORTEX_A: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf");

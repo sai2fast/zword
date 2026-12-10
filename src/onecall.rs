@@ -4366,7 +4366,14 @@ fn find_string_impl(
             })
             .collect()
     };
-    let string_status = page.status;
+    let string_status = page.index.metadata.status;
+    let string_coverage = (string_status == strings::StringStatus::Partial).then(|| {
+        json!({
+            "status": string_status,
+            "coverage": page.index.metadata.coverage,
+            "warnings": page.index.metadata.warnings,
+        })
+    });
     let mut known_strings = strings_known(&page.strings);
     let index = stage!(session.functions(1, 3));
     let known = |_: Option<&PartialRows>| {
@@ -4410,6 +4417,9 @@ fn find_string_impl(
             "reference_index": refs_summary(&refs),
             "note": note,
         });
+        if let Some(coverage) = &string_coverage {
+            answer["string_index"] = coverage.clone();
+        }
         if let Some(scope) = &scope {
             answer["string_scope"] = scope.clone();
         }
@@ -4760,6 +4770,9 @@ fn find_string_impl(
                  Pass the string address to xrefs for reference sites. Caller and callee links \
                  are inferred from decoded direct transfers and omit indirect calls.",
     });
+    if let Some(coverage) = string_coverage {
+        answer["string_index"] = coverage;
+    }
     if answer["strings"].as_array().is_some_and(|strings| {
         strings.iter().any(|string| {
             string["functions"]
@@ -6576,6 +6589,9 @@ mod brief {
         if full["reference_index"]["status"] == "partial" {
             sources.push("reference_index");
         }
+        if full["string_index"]["status"] == "partial" {
+            sources.push("string_index");
+        }
         if sources.is_empty() {
             sources.push(if tool == Tool::FindString {
                 "string_index"
@@ -7168,7 +7184,10 @@ mod brief {
             }
             Tool::FindString => {
                 paging(&mut out);
-                out.extend(pick(&full, &["string_scope", "use_excerpts"]));
+                out.extend(pick(
+                    &full,
+                    &["string_scope", "use_excerpts", "string_index"],
+                ));
                 out.insert("strings".into(), rows(&full, "strings", string_row));
                 let any_function = |test: &dyn Fn(&Value) -> bool| {
                     out.get("strings")
@@ -7552,6 +7571,24 @@ mod tests {
             brief["partial_reasons"]["function_index"]["reasons"][0]["bytes"],
             1700
         );
+    }
+
+    #[test]
+    fn brief_string_miss_keeps_partial_index_coverage() {
+        let full = json!({
+            "status": "partial",
+            "total": 0,
+            "strings": [],
+            "reference_index": {"status": "partial"},
+            "string_index": {
+                "status": "partial",
+                "coverage": {"budget_limited": true, "scanned_bytes": 100},
+                "warnings": ["executable row budget reached"],
+            },
+        });
+        let brief = shaped(Tool::FindString, Detail::Brief, full.clone(), false);
+        assert_eq!(brief["partial"], json!(["reference_index", "string_index"]));
+        assert_eq!(brief["string_index"], full["string_index"]);
     }
 
     /// A reference index partial only through its function index gets the

@@ -10086,7 +10086,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string or search_strings, which build this index when it is missing. Scan an imported ELF, PE, or thin Mach-O image (or a Mach-O slice view) for ASCII, UTF-8, and UTF-16LE strings of 4 or more characters and persist a verified, content-addressed string index. Returns index_id and coverage counts. Cost: one pass over the file. An 8 MB PE took under half a second. The scan stops at 1,000,000 rows or 2 GiB and then reports status partial. Building again returns the same index_id. Other artifact kinds return status unsupported. Next: search_strings."
+        description = "Prefer find_string or search_strings, which build this index when it is missing. Scan an imported ELF, PE, or thin Mach-O image (or a Mach-O slice view) for ASCII, UTF-8, and UTF-16LE strings of 4 or more characters and persist a verified, content-addressed string index. Returns index_id and coverage counts. Up to 2 GiB of file bytes are scanned twice, selecting non-code rows before code rows under the 1,000,000-row cap. A limited index reports status partial. Building again returns the same index_id. Other artifact kinds return status unsupported. Next: search_strings."
     )]
     async fn build_string_index(
         &self,
@@ -11128,7 +11128,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Build a binary's function index, quick reference index, and string index ahead of use, from a file path or a binary_id. Returns status ready with the index IDs and coverage, or status preparing with a progress fraction while the server continues in the background. Optional: every one-call tool (find_function, function_at, decompile, xrefs, callers, callees, find_string) prepares what it needs itself. Call this when you know many queries will follow. Pass budget_ms (at most 600000) to wait for ready in one call. Each index summary has completeness: state complete, bounded (bounded_by names the discovery bound), incomplete (reasons with byte counts), unsupported or failed. Cost: one pass of function discovery, one linear decode of the indexed functions, and one pass over the file for strings."
+        description = "Build a binary's function index, quick reference index, and string index ahead of use, from a file path or a binary_id. Returns status ready with the index IDs and coverage, or status preparing with a progress fraction while the server continues in the background. Optional: every one-call tool (find_function, function_at, decompile, xrefs, callers, callees, find_string) prepares what it needs itself. Call this when you know many queries will follow. Pass budget_ms (at most 600000) to wait for ready in one call. Each index summary has completeness: state complete, bounded (bounded_by names the discovery bound), incomplete (reasons with byte counts), unsupported or failed. Cost: one pass of function discovery, one linear decode of the indexed functions, and up to two passes over the file for strings."
     )]
     async fn prepare_binary(
         &self,
