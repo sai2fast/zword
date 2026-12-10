@@ -165,10 +165,6 @@ fn the_layer_is_bit_37_over_return_types() {
         profile::before_loads_read_once(),
         profile::with_mba_carry_add(profile::before_mba_carry_add())
     );
-    assert_eq!(
-        profile::current(),
-        profile::with_loads_read_once(profile::before_loads_read_once())
-    );
     assert_eq!(now.id, before.id | (1 << 37));
     assert!(now.has_use_types() && !before.has_use_types());
     assert!(now.has_return_types() && now.has_cast_types());

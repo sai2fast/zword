@@ -15,7 +15,7 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
-use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_schema};
+use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_profile};
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::{FunctionSsa, SsaStatus, build_ssa};
 
@@ -581,7 +581,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_schema(graph, profile.ir_schema);
+        let ir = lift_function_for_profile(graph, profile);
         let side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(graph);
@@ -633,7 +633,7 @@ pub fn run_owned_with(
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
@@ -750,7 +750,7 @@ pub(crate) fn run_owned_with_signature(
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
@@ -851,7 +851,7 @@ pub(crate) fn read_signature(
             only: true,
             answer: None,
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
         drop(run_lifted_forked(
@@ -962,7 +962,7 @@ fn with_exception_continuations(
                 continue;
             }
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
         let routine = run_lifted(ir, side, profile, callees);

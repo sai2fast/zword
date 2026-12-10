@@ -201,6 +201,45 @@ fn run_before(graph: &FunctionGraph) -> Run {
 use IssueKind::{FloatCallArgumentNotRendered as Argument, FloatReturnNotRendered as Return};
 
 #[test]
+fn leavew_profile_keeps_the_selected_schema_and_old_results() {
+    use crate::ir::{LiftStatus, lift_function_for_profile};
+    let before = profile::with_loads_read_once(profile::before_loads_read_once());
+    for format in ["elf", "pe", "macho"] {
+        let mut graph = graph(format, "x86_64", ENTRY, &[(&[&[0x66, 0xc9], RET], &[])]);
+        let old = profile::for_graph(before, &graph);
+        let selected = profile::for_graph(profile::current(), &graph);
+        assert_eq!(selected.ir_schema, old.ir_schema);
+        assert_eq!(selected.passes, old.passes);
+        assert_eq!(profile::profile(selected.id), Some(selected));
+        assert_eq!(
+            profile::for_graph_with_callees(profile::current(), &graph, &NoCallees),
+            selected
+        );
+        assert_ne!(selected.id, old.id);
+        assert_eq!(
+            lift_function_for_profile(&graph, selected).blocks[0].instructions[0].status,
+            LiftStatus::Exact
+        );
+        assert_ne!(
+            lift_function_for_profile(&graph, old).blocks[0].instructions[0].status,
+            LiftStatus::Exact
+        );
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::new(&[0x66, 0xc9, 0x90]);
+        graph.blocks[0].instructions[0].size = 3;
+        assert_eq!(
+            profile::for_graph(profile::current(), &graph),
+            profile::for_graph(before, &graph)
+        );
+        graph.architecture = "aarch64".to_owned();
+        assert_eq!(
+            profile::for_graph(profile::current(), &graph),
+            profile::for_graph(before, &graph)
+        );
+    }
+}
+
+#[test]
 fn row_83_is_selected_for_system_v_and_aapcs64_graphs_only() {
     // A System V AMD64 ELF function is row 83: the top-level row of a
     // graph of its format and architecture.

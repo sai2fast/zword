@@ -4166,7 +4166,9 @@ fn pinned_selection(
     } else {
         profile::for_graph(profile::current(), graph)
     };
-    if profile::base_profile_id(current.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE {
+    if profile::base_profile_id(current.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE
+        || crate::ir::graph_has_x86_leavew(graph)
+    {
         return Ok(current);
     }
     let precise_noreturn = profile::graph_has_terminal_call(&graph);
