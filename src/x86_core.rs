@@ -27,6 +27,43 @@ const ARITHMETIC_FLAGS: u32 = RflagsBits::OF
     | RflagsBits::CF
     | RflagsBits::PF;
 
+pub(super) fn lift_leavew() -> Vec<Effect> {
+    let frame = register_slice(Register::RBP).unwrap();
+    let saved = Location::Memory {
+        address: EffectiveAddress::from(EffectiveAddressParts {
+            segment: None,
+            linear_bits: None,
+            address_bits: 64,
+            base: Some(frame.clone()),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement: 0,
+            absolute: None,
+        }),
+        bits: 16,
+    };
+    vec![
+        write(
+            Location::Register {
+                slice: register_slice(Register::RSP).unwrap(),
+            },
+            binary_constant(
+                BinaryOp::Add,
+                read(Location::Register { slice: frame }),
+                2,
+                64,
+            ),
+        ),
+        write(
+            Location::Register {
+                slice: register_slice(Register::BP).unwrap(),
+            },
+            read(saved),
+        ),
+    ]
+}
+
 pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
     if let Some((op, element_bits)) = string_operation(instruction.code()) {
         return match lift_string(instruction, op, element_bits) {
@@ -1235,6 +1272,25 @@ mod tests {
         // The 16-bit form is not modeled.
         assert_eq!(lift(&[0x66, 0xc9]).status, LiftStatus::Opaque);
         assert_eq!(lift_at(&[0xc9], PRE_CORE).status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn leavew_uses_old_frame_and_preserves_flags() {
+        let mut initial_flags = flags("101010");
+        initial_flags.df = Some(true);
+        for (frame, expected_stack) in [
+            (0x1234_5678_0000_2000, 0x1234_5678_0000_2002),
+            (u64::MAX - 1, 0),
+        ] {
+            let mut machine =
+                Machine::new(&[("rbp", frame), ("rsp", 0x3000)]).with_flags(initial_flags);
+            machine.store(frame, 16, 0xabcd);
+            machine.store(0x3000, 16, 0x1234);
+            machine.run(&lift_leavew());
+            assert_eq!(machine.register("rsp"), expected_stack);
+            assert_eq!(machine.register("rbp"), (frame & !0xffff) | 0xabcd);
+            assert_eq!(machine.flags, initial_flags);
+        }
     }
 
     #[test]

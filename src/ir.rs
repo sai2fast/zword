@@ -3774,7 +3774,28 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
     arm32_ir::vfp_modeled(mode, word)
 }
 
+pub(crate) fn lift_function_for_profile(
+    graph: &FunctionGraph,
+    profile: &crate::decompile::profile::SemanticProfile,
+) -> FunctionIr {
+    lift_function_with_leavew(
+        graph,
+        profile.ir_schema,
+        crate::decompile::profile::has_x86_leavew(profile.id),
+        crate::decompile::profile::has_i386_leavew(profile.id),
+    )
+}
+
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
+    lift_function_with_leavew(graph, schema_version, false, false)
+}
+
+pub(crate) fn lift_function_with_leavew(
+    graph: &FunctionGraph,
+    schema_version: u32,
+    leavew: bool,
+    i386_leavew: bool,
+) -> FunctionIr {
     let convention = CallConvention::for_image(&graph.format, &graph.architecture)
         .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
     let mut exact_count = 0;
@@ -3963,6 +3984,20 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     } else {
                         opaque(record, "unsupported instruction architecture")
                     };
+                    if leavew && graph.architecture == "x86_64" && is_x86_leavew(record, 64) {
+                        lifted.status = LiftStatus::Exact;
+                        lifted.effects = x86_core::lift_leavew();
+                    }
+                    if i386_leavew
+                        && graph.architecture == "i386"
+                        && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
+                        && schema_version >= I386_IR_SCHEMA_VERSION
+                        && record.address <= u64::from(u32::MAX)
+                        && is_x86_leavew(record, 32)
+                    {
+                        lifted.status = LiftStatus::Exact;
+                        lifted.effects = x86_32_ir::lift_leavew();
+                    }
                     if lifted.status == LiftStatus::Partial {
                         let go = (schema_version >= GO_CALL_IR_SCHEMA_VERSION)
                             .then_some(record.go_call.as_deref())
@@ -4038,6 +4073,35 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
             )
             .collect(),
     }
+}
+
+fn is_x86_leavew(record: &InstructionRecord, bitness: u32) -> bool {
+    let bytes = record.bytes.as_slice();
+    if record.flow != "next" || bytes.last() != Some(&0xc9) || bytes.len() != record.size as usize {
+        return false;
+    }
+    let instruction =
+        Decoder::with_ip(bitness, bytes, record.address, DecoderOptions::NONE).decode();
+    instruction.len() == bytes.len() && instruction.code() == iced_x86::Code::Leavew
+}
+
+pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| is_x86_leavew(record, 64))
+}
+
+pub(crate) fn graph_has_i386_leavew(graph: &FunctionGraph) -> bool {
+    graph.architecture == "i386"
+        && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| record.address <= u64::from(u32::MAX) && is_x86_leavew(record, 32))
 }
 
 /// The decoder's mnemonic for a recorded x86-64 instruction.

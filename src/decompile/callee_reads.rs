@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::analysis::Limits;
 use crate::image::{Image, OwnedSnapshot};
-use crate::ir::{BinaryOp, CallConvention, Effect, lift_function_for_schema};
+use crate::ir::{BinaryOp, CallConvention, Effect, lift_function_for_profile};
 use crate::ssa::Variable;
 
 use super::calls::argument_registers;
@@ -576,7 +576,7 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     )
     .ok()?;
     let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
-    let ir = lift_function_for_schema(&graph, profile.ir_schema);
+    let ir = lift_function_for_profile(&graph, profile);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
     let lifted = ir
@@ -639,7 +639,7 @@ fn analyze_pair(
     // image's code (its traversal stops at its jump): the walk asks the
     // import's prototype (`resolve_closed`).
     let thunk = !complete && is_import_thunk(&graph);
-    let ir = lift_function_for_schema(&graph, profile.ir_schema);
+    let ir = lift_function_for_profile(&graph, profile);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     let x86 = super::x87::is_x86(&graph.architecture);
     drop(graph);

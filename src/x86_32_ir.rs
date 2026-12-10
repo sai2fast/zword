@@ -17,6 +17,30 @@ use crate::analysis::InstructionRecord;
 #[path = "x86_32_arithmetic.rs"]
 mod arithmetic;
 
+pub(super) fn lift_leavew() -> Vec<Effect> {
+    vec![
+        write(
+            Location::Register {
+                slice: full_register("esp"),
+            },
+            binary_constant(
+                BinaryOp::Add,
+                read(Location::Register {
+                    slice: full_register("ebp"),
+                }),
+                2,
+                32,
+            ),
+        ),
+        write(
+            Location::Register {
+                slice: register_slice(Register::BP).unwrap(),
+            },
+            read(stack_memory("ebp", 16, 0)),
+        ),
+    ]
+}
+
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -607,6 +631,47 @@ mod tests {
             },
             schema_version,
         )
+    }
+
+    #[test]
+    fn leavew_wraps_esp_and_preserves_flags_and_upper_ebp() {
+        use crate::analysis::{AnalysisStatus, BoundaryConfidence};
+        use crate::decompile::eval::{Machine, run_ir_with_image};
+        use crate::ir::{FunctionIr, IrBlock};
+        use crate::ssa::Variable;
+
+        let mut leave = lift_hex("66c9");
+        assert_eq!(leave.status, LiftStatus::Opaque);
+        leave.status = LiftStatus::Exact;
+        leave.effects = lift_leavew();
+        for (setup, frame, expected_esp, expected_ebp) in [
+            ("bd78563412", 0x1234_5678, 0x1234_567a, 0x1234_abcd),
+            ("bdfeffffff", 0xffff_fffe, 0, 0xffff_abcd),
+        ] {
+            let ir = FunctionIr {
+                schema_version: I386_INTEGER_IR_SCHEMA_VERSION,
+                source_schema_version: 1,
+                entry: 0x401000,
+                status: AnalysisStatus::Partial,
+                boundary_confidence: BoundaryConfidence::Unknown,
+                blocks: vec![IrBlock {
+                    start: 0x401000,
+                    successors: Vec::new(),
+                    instructions: vec![lift_hex(setup), leave.clone()],
+                }],
+                exact_count: 2,
+                partial_count: 0,
+                opaque_count: 0,
+                lift_coverage: Vec::new(),
+            };
+            let seed = 7;
+            let initial_flags = Machine::new(seed).variable(&Variable::Flags);
+            let trace =
+                run_ir_with_image(&ir, seed, 4, &[(frame, 0xcd), (frame + 1, 0xab)]).unwrap();
+            assert_eq!(trace.machine.register("esp"), Some(expected_esp));
+            assert_eq!(trace.machine.register("ebp"), Some(expected_ebp));
+            assert_eq!(trace.machine.variable(&Variable::Flags), initial_flags);
+        }
     }
 
     #[test]

@@ -912,6 +912,46 @@ fn newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(latest_semantic_key(key)))
 }
 
+fn x86_leavew_key(key: ProfileKey) -> ProfileKey {
+    let mut key = newest_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_x86_leavew(semantic).id;
+    key
+}
+
+fn i386_leavew_key(key: ProfileKey) -> ProfileKey {
+    let mut key = newest_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_i386_leavew(semantic).id;
+    key
+}
+
+fn newest_key_for_snapshot(key: ProfileKey, path: &Path) -> ProfileKey {
+    let mut header = [0u8; 20];
+    let Ok(mut file) = File::open(path) else {
+        return newest_key(key);
+    };
+    if file.read_exact(&mut header).is_err() {
+        return newest_key(key);
+    }
+    let x86 =
+        (header.starts_with(b"\x7fELF") && header[4..6] == [2, 1] && header[18..20] == [62, 0])
+            || (header[..4] == object::macho::MH_MAGIC_64.to_le_bytes()
+                && header[4..8] == object::macho::CPU_TYPE_X86_64.0.to_le_bytes())
+            || (header.starts_with(b"MZ") && snapshot_pe32_plus_machine(&mut file) == Some(0x8664));
+    let i386 =
+        (header.starts_with(b"\x7fELF") && header[4..6] == [1, 1] && header[18..20] == [3, 0])
+            || (header.starts_with(b"MZ") && snapshot_is_pe32_i386(&mut file))
+            || header.starts_with(crate::xbe::MAGIC);
+    if i386 {
+        i386_leavew_key(key)
+    } else if x86 {
+        x86_leavew_key(key)
+    } else {
+        newest_key(key)
+    }
+}
+
 /// The v136 discovery marker for the Mach-O arm64 profile new plans take
 /// (v117); every other key as it is.
 fn with_macho_metadata_starts_discovery(mut key: ProfileKey) -> ProfileKey {
@@ -2454,7 +2494,7 @@ pub fn prepare_sweep_with_verified_source(
         root,
         binary_id,
         limits,
-        newest_key(profile(profile_name)),
+        newest_key_for_snapshot(profile(profile_name), snapshot_path),
         Some(snapshot_path),
         || match verified_image {
             Some(image) => Ok(SweepPlanImage::Verified(image)),
@@ -2505,8 +2545,11 @@ fn prepare_sweep_without_snapshot(
         profile(MACHO_ACTION_PAD_SWEEP_PROFILE),
     ]
     .into_iter()
-    .flat_map(detached_semantic_keys)
-    {
+    .flat_map(|key| {
+        std::iter::once(i386_leavew_key(key.clone()))
+            .chain(std::iter::once(x86_leavew_key(key.clone())))
+            .chain(detached_semantic_keys(key))
+    }) {
         let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
@@ -2581,8 +2624,11 @@ fn prepare_earlier_sweep_without_snapshot(
         current_profile(),
     ]
     .into_iter()
-    .flat_map(detached_semantic_keys)
-    {
+    .flat_map(|key| {
+        std::iter::once(i386_leavew_key(key.clone()))
+            .chain(std::iter::once(x86_leavew_key(key.clone())))
+            .chain(detached_semantic_keys(key))
+    }) {
         let sweep_id = profile_id_for(plan_limits(limits, &existing_profile), &existing_profile)?;
         if sweep_dir(root, binary_id, &sweep_id)?
             .join("manifest.json")
@@ -2608,7 +2654,10 @@ fn prepare_earlier_sweep_without_snapshot(
         root,
         binary_id,
         limits,
-        newest_key(profile(profile_name)),
+        match &resolved {
+            Ok(ImageSource::Native(path)) => newest_key_for_snapshot(profile(profile_name), path),
+            _ => newest_key(profile(profile_name)),
+        },
         None,
         || resolved.map(SweepPlanImage::Stored),
     )
@@ -3943,7 +3992,7 @@ impl SweepRunner {
             root,
             binary_id,
             limits,
-            newest_key(profile(profile_name)),
+            newest_key_for_snapshot(profile(profile_name), snapshot_path),
             || match (capture, verified_image) {
                 (Some(capture), _) => Ok(SweepPlanImage::Compact(capture)),
                 (None, Some(image)) => Ok(SweepPlanImage::Verified(image)),
@@ -4181,7 +4230,9 @@ impl SweepRunner {
                         || *key == unoptimized_switches_semantic_key(profile(&key.name))
                         || *key == unoptimized_switches_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
-                        || *key == newest_key(profile(&key.name)))
+                        || *key == newest_key(profile(&key.name))
+                        || *key == x86_leavew_key(profile(&key.name))
+                        || *key == i386_leavew_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
         let analysis_profile = match manifest.profile_version.as_deref() {
@@ -8305,6 +8356,44 @@ mod tests {
         assert!(detached_semantic_keys(base).any(|key| key == previous));
     }
 
+    #[test]
+    fn leavew_key_preserves_schema_and_old_plan() {
+        let base = profile(ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE);
+        let old = newest_key(base.clone());
+        let new = x86_leavew_key(base.clone());
+        assert_ne!(new.semantic_profile, old.semantic_profile);
+        assert_eq!(new.ir_schema_version, old.ir_schema_version);
+        assert_eq!(new.callee_sources, old.callee_sources);
+        assert_eq!(
+            serde_json::from_slice::<ProfileKey>(&serde_json::to_vec(&new).unwrap()).unwrap(),
+            new
+        );
+        assert!(detached_semantic_keys(base).any(|key| key == old));
+        assert_ne!(
+            profile_id_for(DiscoveryLimits::default(), &new).unwrap(),
+            profile_id_for(DiscoveryLimits::default(), &old).unwrap()
+        );
+    }
+
+    #[test]
+    fn i386_leavew_key_preserves_schema_and_old_plan() {
+        let base = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        let old = newest_key(base.clone());
+        let new = i386_leavew_key(base.clone());
+        assert_ne!(new.semantic_profile, old.semantic_profile);
+        assert_eq!(new.ir_schema_version, old.ir_schema_version);
+        assert_eq!(new.callee_sources, old.callee_sources);
+        assert_eq!(
+            serde_json::from_slice::<ProfileKey>(&serde_json::to_vec(&new).unwrap()).unwrap(),
+            new
+        );
+        assert!(detached_semantic_keys(base).any(|key| key == old));
+        assert_ne!(
+            profile_id_for(DiscoveryLimits::default(), &new).unwrap(),
+            profile_id_for(DiscoveryLimits::default(), &old).unwrap()
+        );
+    }
+
     /// ELF x86-64 and AArch64 plans of v132 and v133 (the AArch64 default,
     /// and the ELF x86-64 one before v137): the keys of v130 and v131 under
     /// their own names, over `AnalysisProfile::Current` graphs, which carry
@@ -8437,7 +8526,7 @@ mod tests {
         let default = fixture.prepare();
         assert_eq!(
             default.sweep_id,
-            profile_id_for(limits, &newest_key(profile(v137)))?
+            profile_id_for(limits, &x86_leavew_key(profile(v137)))?
         );
         let v132_key = unoptimized_switches_newest_key(profile(v132));
         assert!(detached_semantic_keys(profile(v132)).any(|key| key == v132_key));

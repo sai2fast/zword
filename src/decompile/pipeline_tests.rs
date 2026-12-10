@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::decompile::eval::{self, HirError};
 use crate::decompile::hir::{self, Op};
-use crate::ir::IR_SCHEMA_VERSION;
+use crate::ir::{IR_SCHEMA_VERSION, lift_function_for_schema};
 use crate::ssa::{DefinitionOrigin, build_ssa};
 
 struct ZeroArgFailStub;
