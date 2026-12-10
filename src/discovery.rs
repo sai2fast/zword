@@ -907,6 +907,7 @@ fn discover_core(
         strict_padding: policy.stub_sections_and_padding,
         arm32_elf_core: policy.arm32_elf_core,
         arm32_branches: Vec::new(),
+        arm32_pool_targets: Vec::new(),
         arm32_after_call: BTreeSet::new(),
     };
     let entry = image
@@ -1399,6 +1400,17 @@ fn discover_core(
         }
     }
     state.traverse();
+    // A raw ARM32 image has no relocations, so functions reached only through
+    // a literal pool pointer stay undiscovered. Seed them and re-walk to a
+    // fixpoint; each new function can expose further pools.
+    if isa.arm_mode().is_some() {
+        for _ in 0..8 {
+            if !state.seed_arm32_literal_pointers() {
+                break;
+            }
+            state.traverse();
+        }
+    }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
         && isa == InstructionSet::X86
@@ -1736,6 +1748,9 @@ struct Traversal<'a> {
     /// [`Traversal::seed_arm32_crossing_branches`]. Bounded by the
     /// candidate limit.
     arm32_branches: Vec<(u64, u64, crate::arm32::ArmMode)>,
+    // Literal pool code pointers (target, mode, slot) found during the walk,
+    // seeded between passes by seed_arm32_literal_pointers.
+    arm32_pool_targets: Vec<(u64, crate::arm32::ArmMode, u64)>,
     /// v134 discovery of an ARM32 ELF: branch targets first queued by a run
     /// after it fell through a call (without a pop of LR since), whose own
     /// runs start the same way. A function seed is taken out.
@@ -1928,6 +1943,7 @@ impl Traversal<'_> {
             self.decoded.clear();
             self.decoded_end = 0;
             self.arm32_branches.clear();
+            self.arm32_pool_targets.clear();
             self.arm32_after_call.clear();
             self.pending.clear();
             self.queued.clear();
@@ -2138,6 +2154,30 @@ impl Traversal<'_> {
                     let target = x86.ip_rel_memory_address();
                     if self.is_code_address(target) {
                         self.code_references.entry(target).or_insert(cursor);
+                    }
+                }
+                // ARM and Thumb form a far address only by loading it from a
+                // literal pool. A pooled word that is itself a code address
+                // names a function reached only through that pointer (a
+                // callback, handler table entry or state machine target).
+                // Collect it; seed_arm32_literal_pointers adds it between
+                // passes, where the ARM32 replay cannot drop it.
+                if let Some(mode) = isa.arm_mode()
+                    && self.arm32_pool_targets.len() < self.limits.max_candidates
+                    && let Ok(bytes) = self.image.read_code(cursor, instruction.len())
+                    && let Some(pool) = crate::quick_refs::arm32_literal_pool(mode, &bytes, cursor)
+                    && let Ok(word) = self.image.read_code(pool, 4)
+                    && let Ok(four) = <[u8; 4]>::try_from(word.as_slice())
+                {
+                    let value = u64::from(u32::from_le_bytes(four));
+                    let target = value & !1;
+                    let target_mode = if value & 1 == 1 {
+                        ArmMode::Thumb
+                    } else {
+                        ArmMode::Arm
+                    };
+                    if value != 0 && self.is_code_address(target) {
+                        self.arm32_pool_targets.push((target, target_mode, pool));
                     }
                 }
                 if self.isa == InstructionSet::X86
@@ -2507,6 +2547,17 @@ impl Traversal<'_> {
     /// bytes after one that does not may be a literal pool or a function of
     /// the other mode (a mixed A32/T32 zlib link has a misdecoded `b` after
     /// its T32 entry's `blx abort`).
+    /// Seed functions from the literal pool code pointers the walk collected.
+    /// inferred_arm_candidate rejects data regions and mode conflicts, so only
+    /// real code pointers are added. Returns whether a new candidate appeared.
+    fn seed_arm32_literal_pointers(&mut self) -> bool {
+        let before = self.candidates.len();
+        for (target, mode, slot) in std::mem::take(&mut self.arm32_pool_targets) {
+            self.inferred_arm_candidate(target, mode, CandidateEvidence::DataPointer { slot });
+        }
+        self.candidates.len() != before
+    }
+
     fn seed_arm32_crossing_branches(&mut self) {
         let branches = std::mem::take(&mut self.arm32_branches);
         let starts: Vec<u64> = self.candidates.keys().copied().collect();
