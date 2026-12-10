@@ -29,9 +29,8 @@ arithmetic overflow is reported as a panic. Shipping builds
 saved overflow finding can be rerun with `--profile shipping` to see what a
 release build does.
 
-The fuzzed tree is this branch plus `findings/patches/*.patch` (suggested
-fixes for files other agents own), applied by `scripts/sync.sh`, so known
-findings do not mask what lies behind them.
+The results below describe the campaign checkout, including its local
+patches. They are not a list of defects known to affect today's tree.
 
 ## Targets
 
@@ -60,9 +59,8 @@ dictionary is `fuzz/dictionaries/formats.dict` (magic numbers, section and
 segment names, edge values, demangler and XML tokens, and values from the
 source-reading reviews).
 
-`zfuzz review DIR` runs the triggers built from the reviews
-(`security-review/parsers.md`, `parsers-2.md`, `LEDGER.md`) and prints how
-each ended.
+`zfuzz review DIR` runs the cases defined in [`src/crafted.rs`](src/crafted.rs)
+and reports the outcome of each.
 
 ## Building and running
 
@@ -161,31 +159,34 @@ the CPUs.
 
 ### Findings
 
-Unique failures, deduplicated by location (details, reproducers and
-suggested fixes: `security-review/fuzz-findings.md`; suggested patches for
-files other agents own: `findings/patches/`).
+Locations and IDs refer to the December 2 campaign, not the current source
+lines. The last column distinguishes campaign fixes from the later
+[recheck on `13399e63`](https://github.com/sai2fast/zword/issues/27).
+“Not reproduced” is an observation at that revision, not a proven fix.
+“Unverified” means there is no later result attributable to that row.
+The libFuzzer artifacts were not part of that recheck.
 
-| Class | Location | Ledger | State |
+| Class | Campaign location | Ledger | Last documented evidence |
 | --- | --- | --- | --- |
-| panic (overflow) | src/sep.rs:313 | FZ-8 | fixed, `ba640716`, with test |
-| panic (overflow) / unbounded scan | src/kernel_symbols.rs:680 (and `callers`) | FZ-9 | fixed, `ba640716`, with test |
-| memory (268-553 MB from 704 B) | src/types/debug.rs:205-227 | FZ-10, related P1-L3 | `findings/patches/types_debug.patch` (with test) |
-| panic (overflow) | src/macho_fixups.rs:1896 | P2-L8b | `findings/patches/macho_fixups.patch` |
-| panic (overflow) | src/unwind_fragments.rs:277 | P2-L8c | `findings/patches/unwind_fragments.patch` (with test) |
-| panic (overflow) | src/discovery.rs:2335 | FZ-4 | `findings/patches/discovery.patch` |
-| panic (overflow) | src/classes/itanium.rs:103, src/classes.rs:590 | FZ-5 | `findings/patches/classes*.patch` |
-| panic (overflow) | src/classes/itanium.rs:210, :231 | FZ-6 | open |
-| panic (overflow) | src/kernelcache.rs:485 | FZ-1 | open |
-| panic (overflow) | src/kernelcache.rs:805 | FZ-2 | open |
-| panic (overflow) | src/kernelcache.rs:975 | FZ-11 | open |
-| panic (overflow) / timeout | src/kernelcache.rs:1268-1269 | P1-H4 | open (reproduced) |
-| timeout | src/kernelcache.rs:966-981 with :819-832 | FZ-3 | open |
-| panic (str slice) | src/interop/xml.rs:391 | STO-M4a / P2-L9 | open (reproduced) |
-| timeout (quadratic) | src/interop/symbols.rs:88-125, :201-211 | FZ-7 | open |
-| OOM (3.5-3.7 GiB) | src/coff_obj.rs:748 | P1-H2 | open (reproduced) |
-| OOM (3.9 / 39.5 GB) | src/elf_rel.rs:786 | P1-H3 | open (reproduced, review trigger) |
-| stack overflow | src/swift.rs:273-349 / src/demangle_swift.rs:548 | P1-H1 | open (reproduced, review trigger) |
-| timeout | src/types/dwarf.rs:1998, :2631 | P1-H8 | open (reproduced, review trigger) |
+| panic (overflow) | src/sep.rs:313 | FZ-8 | Fixed with a test during the campaign (`ba640716`, campaign checkout) |
+| panic (overflow) / unbounded scan | src/kernel_symbols.rs:680 (and `callers`) | FZ-9 | Fixed with a test during the campaign (`ba640716`, campaign checkout) |
+| memory (268-553 MB from 704 B) | src/types/debug.rs:205-227 | FZ-10, related P1-L3 | [Campaign patch and test](findings/patches/types_debug.patch); later status unverified |
+| panic (overflow) | src/macho_fixups.rs:1896 | P2-L8b | [Campaign patch](findings/patches/macho_fixups.patch); later status unverified |
+| panic (overflow) | src/unwind_fragments.rs:277 | P2-L8c | [Campaign patch and test](findings/patches/unwind_fragments.patch); later status unverified |
+| panic (overflow) | src/discovery.rs:2335 | FZ-4 | [Campaign patch](findings/patches/discovery.patch); later status unverified |
+| panic (overflow) | src/classes/itanium.rs:103, src/classes.rs:590 | FZ-5 | [Campaign patches](findings/patches/README.md); later status unverified |
+| panic (overflow) | src/classes/itanium.rs:210, :231 | FZ-6 | Not reproduced on `13399e63` |
+| panic (overflow) | src/kernelcache.rs:485 | FZ-1 | Not reproduced on `13399e63` |
+| panic (overflow) | src/kernelcache.rs:805 | FZ-2 | Not reproduced on `13399e63` |
+| panic (overflow) | src/kernelcache.rs:975 | FZ-11 | Unverified: no matching saved input identified |
+| panic (overflow) / timeout | src/kernelcache.rs:1268-1269 | P1-H4 | Unverified: no matching saved input identified |
+| timeout | src/kernelcache.rs:966-981 with :819-832 | FZ-3 | Unverified: two candidate inputs did not time out in a dev build; neither was uniquely attributable |
+| panic (str slice) | src/interop/xml.rs:391 | STO-M4a / P2-L9 | Not reproduced on `13399e63` |
+| timeout (quadratic) | src/interop/symbols.rs:88-125, :201-211 | FZ-7 | Unverified: input exceeded the collection size limit and was not published |
+| OOM (3.5-3.7 GiB) | src/coff_obj.rs:748 | P1-H2 | Not reproduced on `13399e63` with three saved inputs |
+| OOM (3.9 / 39.5 GB) | src/elf_rel.rs:786 | P1-H3 | Unverified: no matching saved input identified |
+| stack overflow | src/swift.rs:273-349 / src/demangle_swift.rs:548 | P1-H1 | Unverified: no matching saved input identified |
+| timeout | src/types/dwarf.rs:1998, :2631 | P1-H8 | Unverified: no matching saved input identified |
 
 Not reproduced from their review triggers: P2-H2 (Itanium DAG, 54 variants
 of the derived string, all under 0.07 s), P1-L2 (Swift nesting), P2-L10
