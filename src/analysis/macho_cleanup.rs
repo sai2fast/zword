@@ -443,11 +443,10 @@ pub(super) fn append(
                     };
                     evidence.status = detached.status;
                     evidence.call_targets = detached.call_targets;
-                    if evidence.call_targets.len() > crate::store::MAX_CALL_TARGETS {
+                    let call_target_limit = crate::limits::CALL_TARGET_LIMIT;
+                    if evidence.call_targets.len() > call_target_limit {
                         evidence.status = AnalysisStatus::Partial;
-                        evidence
-                            .call_targets
-                            .truncate(crate::store::MAX_CALL_TARGETS);
+                        evidence.call_targets.truncate(call_target_limit);
                         push_warning(
                             &mut graph.warnings,
                             "Mach-O exception cleanup call targets exceed the metadata limit"

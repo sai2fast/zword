@@ -2968,6 +2968,9 @@ impl Builder {
                 return;
             }
         };
+        if let Some(warning) = &imports.warning {
+            self.warn(format!("PE imports were partly read: {warning}"));
+        }
         for (&slot, target) in imports {
             let name = match (&target.name, target.ordinal) {
                 (Some(name), _) if !name.text.is_empty() => name.text.clone(),

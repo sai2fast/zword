@@ -46,7 +46,6 @@ const MAX_GRAPH_LOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHILD_ORIGIN_BYTES: u64 = 64 * 1024;
 const MAX_WARNINGS: usize = 256;
 const MAX_WARNING_BYTES: usize = 512;
-pub(crate) const MAX_CALL_TARGETS: usize = 1024;
 const LOOKUP_SLOTS: u8 = 128;
 const MAX_LOOKUP_BYTES: u64 = 4096;
 const LOADER_PROFILE: &str = "default-loader-v1";
@@ -2973,7 +2972,7 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
                     crate::analysis::MAX_CLEANUP_ROWS
                 }
             || !valid_macho_lsda_evidence(manifest, cleanup)
-            || cleanup.call_targets.len() > MAX_CALL_TARGETS
+            || cleanup.call_targets.len() > crate::limits::CALL_TARGET_LIMIT
             || cleanup.descriptor_bytes.len()
                 != if cleanup.go_recovery.is_some() {
                     8
@@ -3042,7 +3041,7 @@ fn validate_manifest(manifest: &Manifest, payload_bytes: Option<u64>) -> Result<
         bail!("invalid exception cleanup metadata");
     }
     if manifest.warnings.len() > MAX_WARNINGS
-        || manifest.call_targets.len() > MAX_CALL_TARGETS
+        || manifest.call_targets.len() > crate::limits::CALL_TARGET_LIMIT
         || manifest
             .warnings
             .iter()
@@ -4021,8 +4020,9 @@ fn validate_graph_metadata(graph: &FunctionGraph) -> Result<()> {
     {
         bail!("exception cleanup has an inconsistent block partition");
     }
-    if graph.call_targets.len() > MAX_CALL_TARGETS {
-        bail!("call target count exceeds current store limit {MAX_CALL_TARGETS}");
+    let call_target_limit = crate::limits::CALL_TARGET_LIMIT;
+    if graph.call_targets.len() > call_target_limit {
+        bail!("call target count exceeds current store limit {call_target_limit}");
     }
     if graph.warnings.len() > MAX_WARNINGS
         || graph
