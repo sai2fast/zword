@@ -12,8 +12,6 @@ use crate::image::input::ImageInput;
 pub const MAX_PAGE: usize = 256;
 const MAX_NAME: usize = 1024;
 const MAX_IMPORT_ENTRIES: usize = 262_144;
-const MAX_IMPORT_INDEX_SLOTS: usize = 8192;
-const MAX_IMPORT_INDEX_WORK: usize = 32_768;
 const MAX_EXPORT_NAMES: usize = 262_144;
 const MAX_EXPORT_SCAN: usize = 16_384;
 
@@ -37,7 +35,43 @@ pub struct PeString {
     pub file_offset: u64,
 }
 
-pub(crate) type PeImportIndex = BTreeMap<u64, PeImportTarget>;
+/// The import slots an image's import table names, by preferred address. A
+/// table that was only read in part keeps the rows it has and records why it
+/// stopped, so the calls those rows name are still named.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PeImportIndex {
+    pub slots: BTreeMap<u64, PeImportTarget>,
+    pub warning: Option<String>,
+}
+
+impl PeImportIndex {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::ops::Deref for PeImportIndex {
+    type Target = BTreeMap<u64, PeImportTarget>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl std::ops::DerefMut for PeImportIndex {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
+    }
+}
+
+impl<'a> IntoIterator for &'a PeImportIndex {
+    type Item = (&'a u64, &'a PeImportTarget);
+    type IntoIter = std::collections::btree_map::Iter<'a, u64, PeImportTarget>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.iter()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -873,7 +907,7 @@ mod delay_tests {
     }
 
     #[test]
-    fn import_index_fails_closed_for_overlapping_slots_or_partial_tables() -> Result<()> {
+    fn import_index_refuses_overlapping_slots_and_reports_a_partial_table() -> Result<()> {
         for (iat, suffix) in [(0x10a0, "index-duplicate"), (0x10a4, "index-overlap")] {
             let mut bytes = mixed_import_fixture();
             put32(&mut bytes, 0x350, iat);
@@ -889,8 +923,65 @@ mod delay_tests {
         put32(&mut bytes, 0x340, 0);
         put32(&mut bytes, 0x344, 1); // Bound ordinary IAT, without an independent lookup table.
         pages(&bytes, "index-partial", |path| {
-            let error = read_import_index(File::open(path)?.into()).unwrap_err();
-            assert!(error.to_string().contains("bound IAT"));
+            let index =
+                read_import_index(File::open(path)?.into())?.context("missing import index")?;
+            // The ordinary row was skipped; the delay-load rows it did read
+            // are kept, and the warning says which table stopped early.
+            assert_eq!(index.len(), 2);
+            assert_eq!(index[&0x1_0000_10a8].table, PeImportTable::DelayLoad);
+            let warning = index.warning.as_deref().unwrap_or_default();
+            assert!(warning.contains("ordinary"), "{warning}");
+            assert!(warning.contains("bound IAT"), "{warning}");
+            assert!(!warning.contains("delay"), "{warning}");
+            Ok(())
+        })?;
+
+        // Both tables stop early: both reasons are kept. A limit of one slot
+        // is a scan budget of two, which the delay table spends on its
+        // descriptor and first row.
+        pages(&bytes, "index-partial-both", |path| {
+            let index = read_import_index_within(File::open(path)?.into(), 8, 1)?
+                .context("missing import index")?;
+            assert_eq!(index.len(), 1);
+            assert_eq!(index[&0x1_0000_10a0].table, PeImportTable::DelayLoad);
+            let warning = index.warning.as_deref().unwrap_or_default();
+            assert_eq!(
+                warning,
+                "incomplete PE ordinary import index: imports with a bound IAT and no \
+                 lookup table were skipped; incomplete PE delay import index: PE delay \
+                 import scan limit reached"
+            );
+            Ok(())
+        })?;
+
+        // Only the delay table stops early: the ordinary row takes one of the
+        // two slots.
+        pages(&mixed_import_fixture(), "index-partial-delay", |path| {
+            let index = read_import_index_within(File::open(path)?.into(), 8, 2)?
+                .context("missing import index")?;
+            assert_eq!(index.len(), 2);
+            assert_eq!(index[&0x1_0000_1188].table, PeImportTable::Ordinary);
+            assert_eq!(index[&0x1_0000_10a0].table, PeImportTable::DelayLoad);
+            let warning = index.warning.as_deref().unwrap_or_default();
+            assert_eq!(
+                warning,
+                "incomplete PE delay import index: import slot limit reached"
+            );
+            Ok(())
+        })?;
+
+        // A bound ordinary table and no delay table: no row, but the reason.
+        let mut bytes = mixed_import_fixture();
+        put32(&mut bytes, 0x340, 0);
+        put32(&mut bytes, 0x344, 1);
+        let delay_directory = 0x98 + 112 + 13 * 8;
+        bytes[delay_directory..delay_directory + 8].fill(0);
+        pages(&bytes, "index-partial-empty", |path| {
+            let index =
+                read_import_index(File::open(path)?.into())?.context("missing import index")?;
+            assert!(index.is_empty());
+            let warning = index.warning.as_deref().unwrap_or_default();
+            assert!(warning.contains("bound IAT"), "{warning}");
             Ok(())
         })
     }
@@ -901,7 +992,8 @@ pub fn read_imports(path: &Path, offset: usize, limit: usize) -> Result<PeImport
 }
 
 /// Identify on-disk import slots in preferred-address coordinates on PE32+.
-/// Neither table may be incomplete, since either could claim the same slot.
+/// A table that was only read in part keeps the rows it has and says why in
+/// the index's warning.
 pub(crate) fn read_import_index(file: ImageInput) -> Result<Option<PeImportIndex>> {
     read_import_index_of_width(file, 8)
 }
@@ -1022,6 +1114,14 @@ pub(crate) fn read_pe32_base_relocations(
 }
 
 fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Option<PeImportIndex>> {
+    read_import_index_within(file, thunk_size, crate::limits::IMPORT_SLOT_LIMIT)
+}
+
+fn read_import_index_within(
+    file: ImageInput,
+    thunk_size: u32,
+    slot_limit: usize,
+) -> Result<Option<PeImportIndex>> {
     let Some(mut pe) = Pe::parse(file)? else {
         return Ok(None);
     };
@@ -1030,10 +1130,16 @@ fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Optio
         return Ok(None);
     }
     let mut index = PeImportIndex::new();
-    let mut ordinary = PeImportPage::new(0, MAX_IMPORT_INDEX_SLOTS);
-    scan_ordinary_import_rows(&mut pe, &mut ordinary, MAX_IMPORT_INDEX_WORK, true)
+    // The scan budget of one table. A table of D descriptors and N slots
+    // costs up to 2D + N + 1: each descriptor and its lookup table's zero
+    // terminator, each slot, and the null descriptor that ends the table.
+    // Twice the slot limit covers a full table of fewer than half as many
+    // descriptors.
+    let work_limit = slot_limit.saturating_mul(2);
+    let mut ordinary = PeImportPage::new(0, slot_limit);
+    scan_ordinary_import_rows(&mut pe, &mut ordinary, work_limit, true)
         .context("reading PE ordinary import index")?;
-    require_complete_import_index(&ordinary, "ordinary")?;
+    index.warning = import_index_diagnostic(&ordinary, "ordinary");
     for row in ordinary.records {
         insert_import_target(
             &mut index,
@@ -1051,10 +1157,16 @@ fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Optio
         )?;
     }
 
-    let mut delay = PeDelayImportPage::new(0, MAX_IMPORT_INDEX_SLOTS - index.len());
-    scan_delay_import_rows(&mut pe, &mut delay, MAX_IMPORT_INDEX_WORK)
+    let mut delay = PeDelayImportPage::new(0, slot_limit.saturating_sub(index.len()));
+    scan_delay_import_rows(&mut pe, &mut delay, work_limit)
         .context("reading PE delay import index")?;
-    require_complete_import_index(&delay, "delay")?;
+    index.warning = match (
+        index.warning.take(),
+        import_index_diagnostic(&delay, "delay"),
+    ) {
+        (Some(ordinary), Some(delay)) => Some(format!("{ordinary}; {delay}")),
+        (ordinary, delay) => ordinary.or(delay),
+    };
     for row in delay.records {
         insert_import_target(
             &mut index,
@@ -1071,18 +1183,22 @@ fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Optio
             u64::from(thunk_size),
         )?;
     }
-    Ok((!index.is_empty()).then_some(index))
+    // A table that kept no row still reports why, rather than looking absent.
+    Ok((!index.is_empty() || index.warning.is_some()).then_some(index))
 }
 
-fn require_complete_import_index<T>(page: &PePage<T>, table: &str) -> Result<()> {
-    ensure!(
-        page.status == "complete" && page.next_offset.is_none(),
+/// Why a table was only read in part, if it was. The rows it did read are
+/// kept: the calls those rows name are still named.
+fn import_index_diagnostic<T>(page: &PePage<T>, table: &str) -> Option<String> {
+    if page.status == "complete" && page.next_offset.is_none() {
+        return None;
+    }
+    Some(format!(
         "incomplete PE {table} import index: {}",
         page.diagnostic
             .as_deref()
             .unwrap_or("import slot limit reached")
-    );
-    Ok(())
+    ))
 }
 
 fn import_slot_address(image_base: u64, rva: u32) -> Result<u64> {

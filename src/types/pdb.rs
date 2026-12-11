@@ -416,22 +416,37 @@ impl<'a> Msf<'a> {
             ));
         }
         let dir_blocks = (dir_bytes as usize).div_ceil(bs);
-        if dir_blocks > bs / 4 {
-            return Err(format!(
-                "PDB stream directory needs {dir_blocks} blocks, more than one block map holds"
-            ));
-        }
         let mut msf = Msf {
             file,
             block_size: bs,
             num_blocks,
             streams: Vec::new(),
         };
-        let map = msf
-            .block(map_addr)
-            .ok_or_else(|| format!("PDB block map block {map_addr} is outside the file"))?;
+        // The superblock field at 0x34 is the first entry of an array of
+        // block-map page numbers that runs to the end of the superblock. The
+        // pages it names need not be adjacent; together they list the blocks
+        // of the stream directory.
+        let map_len = dir_blocks * 4;
+        let map_pages = map_len.div_ceil(bs);
+        let map_capacity = (bs - 0x34) / 4;
+        if map_pages > map_capacity {
+            return Err(format!(
+                "PDB stream directory needs {map_pages} block map pages, more than the superblock lists ({map_capacity})"
+            ));
+        }
+        let mut map = Vec::with_capacity(map_len);
+        let mut page = map_addr;
+        for index in 0..map_pages {
+            if index > 0 {
+                page = c.u32().ok_or_else(short)?;
+            }
+            let blk = msf
+                .block(page)
+                .ok_or_else(|| format!("PDB block map block {page} is outside the file"))?;
+            map.extend_from_slice(&blk[..(map_len - map.len()).min(bs)]);
+        }
         let mut dir = Vec::with_capacity(dir_bytes as usize);
-        let mut mc = Cur::new(map);
+        let mut mc = Cur::new(&map);
         for _ in 0..dir_blocks {
             let b = mc.u32().ok_or("PDB block map is truncated")?;
             let blk = msf
@@ -3803,6 +3818,109 @@ mod tests {
         m[d + 12..d + 16].copy_from_slice(&le32(u32::MAX - 1));
         let info = survive(&m);
         assert!(info.is_partial());
+    }
+
+    const BIG_STREAM_BLOCKS: u32 = 16_384;
+
+    /// A PDB whose stream directory spans 129 blocks, so its block map takes
+    /// two pages: block 131 and `second_map_page`, both listed in the
+    /// superblock. Blocks 132..140 between them are 0xFF filler; block 140 is
+    /// the real second page.
+    fn two_map_page_msf(second_map_page: u32) -> Vec<u8> {
+        let info = info_stream();
+        let mut dir = Vec::new();
+        dir.extend(3u32.to_le_bytes());
+        dir.extend(u32::MAX.to_le_bytes());
+        dir.extend((info.len() as u32).to_le_bytes());
+        dir.extend((BIG_STREAM_BLOCKS * BS as u32).to_le_bytes());
+        dir.extend(130u32.to_le_bytes());
+        for _ in 0..BIG_STREAM_BLOCKS {
+            dir.extend(130u32.to_le_bytes());
+        }
+        let dir_blocks = dir.len().div_ceil(BS);
+        assert_eq!(dir_blocks, 129);
+
+        let mut blocks: Vec<Vec<u8>> = vec![vec![0; BS]];
+        for chunk in dir.chunks(BS) {
+            let mut block = chunk.to_vec();
+            block.resize(BS, 0);
+            blocks.push(block);
+        }
+        let mut info_block = info;
+        info_block.resize(BS, 0);
+        blocks.push(info_block);
+        let mut map = Vec::new();
+        for index in 0..dir_blocks {
+            map.extend(((index + 1) as u32).to_le_bytes());
+        }
+        let mut map_pages = map.chunks(BS).map(|chunk| {
+            let mut block = chunk.to_vec();
+            block.resize(BS, 0);
+            block
+        });
+        blocks.push(map_pages.next().unwrap());
+        assert_eq!(blocks.len(), 132);
+        blocks.resize(140, vec![0xFF; BS]);
+        blocks.push(map_pages.next().unwrap());
+        assert!(map_pages.next().is_none());
+
+        let mut sb = MSF7_MAGIC.to_vec();
+        for value in [
+            BS as u32,
+            1,
+            blocks.len() as u32,
+            dir.len() as u32,
+            0,
+            131,
+            second_map_page,
+        ] {
+            sb.extend(value.to_le_bytes());
+        }
+        sb.resize(BS, 0);
+        blocks[0] = sb;
+        blocks.concat()
+    }
+
+    #[test]
+    fn a_directory_whose_block_map_spans_two_listed_pages_is_read() {
+        let pdb = two_map_page_msf(140);
+        let msf = Msf::parse(&pdb).unwrap();
+        assert_eq!(msf.streams.len(), 3);
+        let (size, blocks) = msf.streams[2].as_ref().unwrap();
+        assert_eq!(*size, BIG_STREAM_BLOCKS * BS as u32);
+        assert_eq!(blocks.len(), BIG_STREAM_BLOCKS as usize);
+        assert!(blocks.iter().all(|&block| block == 130));
+        assert!(identity(&pdb).is_ok());
+    }
+
+    #[test]
+    fn a_block_map_page_outside_the_file_is_an_error() {
+        let pdb = two_map_page_msf(141);
+        let error = Msf::parse(&pdb).err().unwrap();
+        assert!(error.contains("block map block 141"), "{error}");
+    }
+
+    #[test]
+    fn a_block_map_longer_than_the_superblock_lists_is_an_error() {
+        // At 512-byte blocks the superblock lists (512 - 0x34) / 4 = 115 map
+        // pages, each naming 128 directory blocks.
+        let parse = |dir_blocks: usize| {
+            let mut pdb = vec![0; (dir_blocks + 1) * BS];
+            pdb[..MSF7_MAGIC.len()].copy_from_slice(MSF7_MAGIC);
+            for (index, value) in [BS as u32, 1, 1, (dir_blocks * BS) as u32, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                let at = MSF7_MAGIC.len() + index * 4;
+                pdb[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            Msf::parse(&pdb).err().unwrap()
+        };
+        let error = parse(116 * 128);
+        assert!(error.contains("needs 116 block map pages"), "{error}");
+        let error = parse(115 * 128);
+        assert!(!error.contains("block map pages"), "{error}");
+        assert!(error.contains("stream directory block"), "{error}");
     }
 
     #[test]

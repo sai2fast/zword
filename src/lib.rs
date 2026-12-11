@@ -163,6 +163,7 @@ pub mod kernel_symbols;
 pub mod kernelcache;
 mod leb128;
 mod libid;
+mod limits;
 mod line_codec;
 pub mod lookup;
 pub mod lzbitmap;

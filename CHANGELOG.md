@@ -4,6 +4,21 @@ The entries below are grouped by development batch for the `0.1.0` preview. The 
 
 Older stores retain their saved artifacts and IDs. Sweep profiles v46 and v47 and semantic profile 36 can still change output before the first release. Pinned printed text and stored documents remain readable. Regeneration of an affected, unstored IR, SSA or HIR document can return `stale` when it would differ from the saved artifact. A new sweep uses the current analysis profile. The signed-comparison update resumed a previous ARM64 sweep with all 11 result pins matching and reopened the saved graph and semantic pages after input removal.
 
+## After 0.2.1 (unreleased)
+
+Three limits that stopped Zword analysing large Windows images.
+
+### Upgrading
+- A store that holds a function with more than 1,024 call targets cannot be read by 0.2.0 or 0.2.1: those releases refuse the record as invalid. Keep a store you still open with an earlier release apart from one this release writes to.
+- A PE function index saved by an earlier release is built again where the import change below alters it: every index of a 32-bit PE (index profile v13, now v20), every index of a PE x64 image with a large exception directory (v14, now v21), and any other PE index whose import table was dropped as incomplete (its warning said `PE imports were not read: incomplete PE ...`). Other saved indexes are kept.
+
+- A sweep plan made by an earlier release for such an image resumes with the graphs it already saved, so those functions keep their unnamed imports (the analyzer identity is the package version, which is unchanged); regenerating an unstored document from them can report `stale`. Start a new sweep to have the import names applied everywhere.
+
+### Fixed
+- A function may record up to 65,536 call targets instead of 1,024. Past 1,024 the store refused the function's graph ("call target count exceeds current store limit 1024"), so a large dispatcher or initializer in a big binary could not be saved, and the call targets of PE and Mach-O exception cleanup were cut and the function was `partial`. Past 65,536 the same happens.
+- The PE import index keeps up to 65,536 slots instead of 8,192, and a table read only in part keeps the rows it read. Before, an image with more than 8,192 import slots, or with one import descriptor bound without a lookup table, lost its whole import index, so no call through an import slot was named. Now the rows read are named, and the function index and `callees` say the imports were partly read and why, naming the ordinary table, the delay-load table or both.
+- PDB files whose stream directory needs more than one block-map page are read. The superblock lists the block-map pages from offset 0x34 on, and they need not be adjacent; Zword read only the first and refused a directory that needed more, so a large Microsoft PDB such as the public `wwlib.pdb` (95 MiB, two block-map pages) was refused whole. A directory that would need more pages than the superblock can list is still refused.
+
 ## 0.2.1
 
 Fixes for reports made after 0.2.0 (issues #10, #11, #17, #18, #19, #20, #22, #24, #25, #29, #39, #46 and #48), Windows programs with large exception directories, stripped 32-bit ARM programs, pseudocode that compiles and reads more like the source, faster whole-binary sweeps that hold less memory, and the community pull requests #30 to #37, #42 to #45 and #49. New sweep plans carry the changes to the text below; existing plans keep their text.

@@ -71,13 +71,25 @@ const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf
 /// v13 names the import slots of a PE32 i386 image (its 4-byte import
 /// address table, ordinary and delay-load rows), which v6 left unnamed
 /// (tester report H6). A v6 file of such an image is not reused.
-const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// Superseded by v20.
+const SUPERSEDED_PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// v20 is v13 reading up to `limits::IMPORT_SLOT_LIMIT` import slots where
+/// v13 stopped at 8192, and keeping the rows of a table read only in part
+/// (a bound IAT without a lookup table, the slot limit, the scan budget),
+/// where v13 named no import at all. An index under v13 is not reused.
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v20-pe-i386-partial-imports";
 /// A PE32+ x64 image whose exception directory is larger than the readers of
 /// sweep v124 read in full (`Image::pe_x64_large_exception_directory`):
 /// discovery reads every row of it, as sweep v129 does, under the discovery
 /// ceiling of candidates. An index such an image was given under
 /// `FUNCTION_INDEX_PROFILE` left the table out, so it is built again.
-const LARGE_PE_X64_FUNCTION_INDEX_PROFILE: &str = "function-index-v14-pe-x64-any-size-directory";
+/// Superseded by v21.
+const SUPERSEDED_LARGE_PE_X64_FUNCTION_INDEX_PROFILE: &str =
+    "function-index-v14-pe-x64-any-size-directory";
+/// v21 is v14 with the partly read import table of v20. An index under v14
+/// is not reused.
+const LARGE_PE_X64_FUNCTION_INDEX_PROFILE: &str =
+    "function-index-v21-pe-x64-any-size-directory-partial-imports";
 /// v15 discovers a linked ARM32 ELF with the Thumb-only core the ELF
 /// declares in its own metadata as mode evidence
 /// (`Image::arm32_elf_core_mode`), so a stripped Cortex-M image indexes the
@@ -505,6 +517,19 @@ impl FunctionIndex {
         &self.loaded.id
     }
 
+    /// Whether this PE index was built when an import table read only in
+    /// part named no import at all. The ordinary PE32+ profile is shared
+    /// with every other format, so it is not bumped; the warning the build
+    /// left identifies such an index instead.
+    fn lost_partial_imports(&self) -> bool {
+        self.header.format == "pe"
+            && self
+                .header
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with(LOST_PARTIAL_IMPORTS_WARNING))
+    }
+
     /// Whether this index was built before profile v15 for an ELF image
     /// whose PLT stubs carry `<symbol>@plt` names, so that a stub does not
     /// answer to the bare `<symbol>`. It is then built again: the same test
@@ -856,6 +881,17 @@ fn superseded_arm32_profile(profile: &str) -> bool {
         || profile == ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
 }
 
+/// The PE profiles an index is built again from: v13 and v14, which predate
+/// partly read import tables keeping their rows.
+fn superseded_pe_profile(profile: &str) -> bool {
+    profile == SUPERSEDED_PE_I386_FUNCTION_INDEX_PROFILE
+        || profile == SUPERSEDED_LARGE_PE_X64_FUNCTION_INDEX_PROFILE
+}
+
+/// The warning an index carried when an incomplete import table cost it
+/// every import name. Builds that keep the partial rows say "partly read".
+const LOST_PARTIAL_IMPORTS_WARNING: &str = "PE imports were not read: incomplete PE ";
+
 fn plt_stub_symbol(name: &str, kind: NameKind, thunk: bool) -> Option<&str> {
     if kind != NameKind::Function || !thunk {
         return None;
@@ -888,6 +924,7 @@ fn open(
                 && !is_pe_i386(&header.format, &header.architecture))
                 || (is_pe_i386(&header.format, &header.architecture)
                     && header.profile == PE_I386_FUNCTION_INDEX_PROFILE)
+                || (header.format == "pe" && superseded_pe_profile(&header.profile))
                 || (header.format == "elf"
                     && header.architecture == "x86_64"
                     && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
@@ -1023,6 +1060,13 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             // An ARM32 index built before direct branches that leave their
             // function started one (v15, v17).
             Ok(index) if superseded_arm32_profile(&index.header.profile) => Stored::Absent,
+            // A PE index built before a partly read import table kept the
+            // rows it read (v13, v14, or any profile that dropped them).
+            Ok(index)
+                if superseded_pe_profile(&index.header.profile) || index.lost_partial_imports() =>
+            {
+                Stored::Absent
+            }
             // Built before ELF PLT stubs answered to their bare symbol (v15).
             Ok(index) if index.lacks_plt_stub_aliases() => Stored::Absent,
             // Built before the user's function definitions last changed.
@@ -1946,6 +1990,9 @@ fn build_index(
         };
         match imports {
             Ok(Some(imports)) => {
+                if let Some(warning) = &imports.warning {
+                    warnings.push(format!("PE imports were partly read: {warning}"));
+                }
                 for (slot, target) in imports {
                     let name = match (&target.name, target.ordinal) {
                         (Some(name), _) => bounded_name(&name.text),
@@ -3258,6 +3305,9 @@ mod tests {
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             LARGE_PE_X64_FUNCTION_INDEX_PROFILE,
+            SUPERSEDED_LARGE_PE_X64_FUNCTION_INDEX_PROFILE,
+            PE_I386_FUNCTION_INDEX_PROFILE,
+            SUPERSEDED_PE_I386_FUNCTION_INDEX_PROFILE,
         ];
         for (i, a) in profiles.iter().enumerate() {
             assert!(profiles[i + 1..].iter().all(|b| a != b), "{a}");
@@ -3271,5 +3321,57 @@ mod tests {
             panic!("an index without PLT stub names is reused");
         };
         assert_eq!(stored.index_id(), plain.index_id());
+    }
+
+    #[test]
+    fn pe_indexes_that_dropped_a_partly_read_import_table_are_rebuilt() {
+        let (scratch, binary_id, index) = built("fnidx-pe-partial-imports", &fixtures::pe64());
+        assert_eq!(index.header.profile, FUNCTION_INDEX_PROFILE);
+        assert!(!index.lost_partial_imports());
+        let stored_as = |profile: &str, warning: Option<&str>| {
+            let mut header = index.header.clone();
+            header.profile = profile.to_owned();
+            header.warnings.extend(warning.map(str::to_owned));
+            let header = serde_json::to_vec(&header).unwrap();
+            let loaded = nav_file::pack(
+                MAGIC,
+                &[
+                    &header,
+                    index.loaded.section(1),
+                    index.loaded.section(2),
+                    index.loaded.section(3),
+                ],
+                MAX_INDEX_BYTES,
+            )
+            .unwrap();
+            publish(
+                &scratch.0,
+                &binary_id,
+                open(loaded, &binary_id, || None).unwrap(),
+            )
+            .unwrap();
+            load(&scratch.0, &binary_id).unwrap()
+        };
+        let dropped = "PE imports were not read: incomplete PE ordinary import index: \
+                       imports with a bound IAT and no lookup table were skipped";
+        let kept = "PE imports were partly read: incomplete PE ordinary import index: \
+                    imports with a bound IAT and no lookup table were skipped";
+        for (profile, warning, rebuilt) in [
+            (FUNCTION_INDEX_PROFILE, Some(dropped), true),
+            (FUNCTION_INDEX_PROFILE, Some(kept), false),
+            (SUPERSEDED_LARGE_PE_X64_FUNCTION_INDEX_PROFILE, None, true),
+            (SUPERSEDED_PE_I386_FUNCTION_INDEX_PROFILE, None, true),
+            (FUNCTION_INDEX_PROFILE, None, false),
+        ] {
+            let stored = stored_as(profile, warning);
+            assert_eq!(
+                matches!(stored, Stored::Absent),
+                rebuilt,
+                "{profile} {warning:?}"
+            );
+            if !rebuilt {
+                assert!(matches!(stored, Stored::Ready(_)), "{profile} {warning:?}");
+            }
+        }
     }
 }
