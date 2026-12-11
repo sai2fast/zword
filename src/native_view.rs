@@ -701,7 +701,21 @@ fn with_provenance(mut image: Image, path: &Path) -> Image {
 
 pub(crate) fn publish(root: &Path, bytes: &[u8]) -> Result<store::Snapshot> {
     let binary_id = format!("{:x}", Sha256::digest(bytes));
-    let staged = store::Materialization::new(root)?;
+    let size = u64::try_from(bytes.len()).context("invalid view descriptor size")?;
+    store::trust::prepare_store_root(root)?;
+    let root = root.canonicalize()?;
+    crate::capsule::ensure_native_write_root(&root)?;
+    // A view ID already identifies its encoded bytes. Reuse a verified
+    // snapshot before creating a staging directory and syncing a new file.
+    if let Ok(path) = store::open_snapshot_with_max_bytes(&root, &binary_id, Some(size)) {
+        return Ok(store::Snapshot {
+            source: format!("materialized:{binary_id}"),
+            path,
+            binary_id,
+            size,
+        });
+    }
+    let staged = store::Materialization::new(&root)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -722,13 +736,13 @@ pub(crate) fn publish(root: &Path, bytes: &[u8]) -> Result<store::Snapshot> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    let byte_count = u64::try_from(bytes.len()).context("invalid view descriptor size")?;
-    store::adopt_materialized(staged, &binary_id, byte_count)
+    store::adopt_materialized(staged, &binary_id, size)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::publish;
+    use crate::strings::fixtures::Scratch;
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -748,6 +762,30 @@ mod tests {
         assert_eq!(mode & 0o077, 0);
         assert_ne!(mode & 0o400, 0);
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn published_view_is_reused_without_staging_and_repaired_if_damaged() -> anyhow::Result<()> {
+        let scratch = Scratch::new("native-view-reuse");
+        let root = scratch.0.join("store");
+        let bytes = b"derived native view bytes";
+        let snapshot = publish(&root, bytes)?;
+
+        let staging = root.join("staging");
+        fs::remove_dir(&staging)?;
+        fs::write(&staging, b"staging unavailable")?;
+        let reused = publish(&root, bytes)?;
+        assert_eq!(reused.path, snapshot.path);
+        assert_eq!(reused.binary_id, snapshot.binary_id);
+        fs::remove_file(staging)?;
+
+        fs::set_permissions(&snapshot.path, fs::Permissions::from_mode(0o600))?;
+        fs::write(&snapshot.path, vec![0; bytes.len()])?;
+        let repaired = publish(&root, bytes)?;
+        assert_eq!(repaired.binary_id, snapshot.binary_id);
+        assert_ne!(repaired.path, snapshot.path);
+        assert_eq!(fs::read(repaired.path)?, bytes);
         Ok(())
     }
 }
