@@ -611,6 +611,11 @@ impl OneCallTarget {
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, |result| {
             text = result["pseudocode"].as_str().map(str::to_owned);
+            if text.is_some()
+                && let Some(warning) = result["entry_warning"].as_str()
+            {
+                eprintln!("warning: {warning}");
+            }
             text.is_none()
         })?;
         if let Some(text) = text {

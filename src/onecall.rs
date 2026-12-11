@@ -1262,6 +1262,41 @@ impl<'a> Session<'a> {
         Ok(Ok(index))
     }
 
+    /// The function index when this process or the store has one. It is
+    /// never built here.
+    fn stored_functions(&self) -> Result<Option<Arc<FunctionIndex>>> {
+        if let Some(index) = self.loaded.get() {
+            return Ok(Some(index.clone()));
+        }
+        if let Some(cache) = self.cache
+            && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && function_index::definitions_current(self.root, self.binary_id, &index.header)?
+        {
+            return Ok(Some(index));
+        }
+        Ok(match function_index::load(self.root, self.binary_id)? {
+            function_index::Stored::Ready(index) => Some(Arc::new(index)),
+            function_index::Stored::Absent | function_index::Stored::Damaged(_) => None,
+        })
+    }
+
+    /// The reference index of `index` when this process or the store has
+    /// one. It is never built here.
+    fn stored_references(&self, index: &FunctionIndex) -> Result<Option<Arc<QuickRefs>>> {
+        if let Some(cache) = self.cache
+            && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
+            && refs.header.function_index_id == index.index_id()
+        {
+            return Ok(Some(refs));
+        }
+        Ok(
+            match quick_refs::load(self.root, self.binary_id, index.index_id())? {
+                quick_refs::Stored::Ready(refs) => Some(Arc::new(refs)),
+                quick_refs::Stored::Absent | quick_refs::Stored::Damaged(_) => None,
+            },
+        )
+    }
+
     /// Drop the function index this process keeps for the binary after the
     /// user's function definitions changed: the next use loads or rebuilds
     /// it. (A kept reference index names the function index it was built
@@ -2789,8 +2824,9 @@ fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Resul
 
 const UNRESOLVED_BODY: &str = "The address lies inside the proposed function's indexed range. \
     Its recovered instructions leave this address uncovered, so function ownership is unresolved.";
-const KNOWN_START: &str = "If you independently know that the requested address starts a function, \
-    use --assume-entry (CLI) or assume_entry: true (MCP) with decompile.";
+const KNOWN_START: &str = "The address may hold data, such as a table. Check what refers to it \
+    (xrefs) and its bytes (read-native-bytes on the CLI, read_native_bytes over MCP). If they show \
+    that it starts a function, use --assume-entry (CLI) or assume_entry: true (MCP) with decompile.";
 
 fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Result<bool> {
     let image = || {
@@ -5753,7 +5789,93 @@ pub fn decompile(
     subject: &Subject,
     options: DecompileOptions,
 ) -> Result<Value> {
-    decompile_function(session, subject, options, false)
+    let mut result = decompile_function(session, subject, options, false)?;
+    // Only the caller vouches for an assumed entry. The image entry and a PE
+    // export are known starts and do not come through here.
+    if result["address_match"] == "assumed_entry"
+        && let Some(Ok(entry)) = result["address"].as_str().map(debugger::parse_hex)
+        && let Some(graph) = result["graph"]["artifact_id"].as_str()
+        && let Ok(Some(warning)) = assumed_entry_warning(session, entry, graph)
+    {
+        result["entry_warning"] = json!(warning);
+    }
+    Ok(result)
+}
+
+/// Most call targets outside the program that an entry warning names.
+const MAX_OUTSIDE_CALLS_LISTED: usize = 4;
+
+/// Why an assumed entry may be data: no known code reaches it, or its code
+/// calls addresses that hold no code. Data often decodes as instructions
+/// without an error, so the status alone does not show it. `None` when the
+/// function index has a start there, when known code reaches it, or when no
+/// saved index exists and every call target holds code. This reads saved
+/// indexes and builds none, because an assumed entry is the fast path of a
+/// cold store.
+fn assumed_entry_warning(
+    session: &Session<'_>,
+    entry: u64,
+    graph_artifact_id: &str,
+) -> Result<Option<String>> {
+    let index = session.stored_functions()?;
+    if let Some(index) = &index {
+        if index.at_entry(entry).is_some() {
+            return Ok(None);
+        }
+        if let Some(refs) = session.stored_references(index)?
+            && refs
+                .range(entry, entry.saturating_add(1))
+                .any(|ordinal| refs.row(ordinal).kind.is_transfer())
+        {
+            return Ok(None);
+        }
+        if let Containing::Inside(function) = index.containing(entry)
+            && probe_body(session, &function, entry)?
+        {
+            return Ok(None);
+        }
+    }
+    // Best effort: without the graph or the image the other reason stands.
+    let mut outside = Vec::new();
+    if let Ok((graph, _)) = store::load_function_graph(
+        session.root,
+        session.binary_id,
+        entry,
+        Some(graph_artifact_id),
+        65_536,
+        4_096,
+    ) && !graph.call_targets.is_empty()
+        && let Ok(Ok((_, image))) = session.kept_image()
+    {
+        outside = graph.call_targets;
+        outside.retain(|&target| !image.is_executable_address(target));
+    }
+    let mut reasons = Vec::new();
+    if index.is_some() {
+        reasons.push(
+            "Zword found no function start at this address and no code that reaches it.".to_owned(),
+        );
+    }
+    if !outside.is_empty() {
+        let listed: Vec<_> = outside
+            .iter()
+            .take(MAX_OUTSIDE_CALLS_LISTED)
+            .map(|&target| hex(target))
+            .collect();
+        reasons.push(format!(
+            "Decoded calls go to addresses that hold no code of this program ({} in all): {}.",
+            outside.len(),
+            listed.join(", ")
+        ));
+    }
+    Ok((!reasons.is_empty()).then(|| {
+        format!(
+            "{} This may be data decoded as code. Check the references to the address (xrefs) and \
+             its bytes before you rely on the pseudocode. Code reached only through a pointer \
+             looks the same.",
+            reasons.join(" ")
+        )
+    }))
 }
 
 fn decompile_function(
@@ -5805,13 +5927,14 @@ fn decompile_function(
                         if let Some(message) = lookup::armv7_macho_entry_issue(image, address) {
                             return Ok(session.unsupported(&message));
                         }
-                        let mut result = decompile(
+                        let mut result = decompile_function(
                             session,
                             &Subject::Address(address),
                             DecompileOptions {
                                 assume_entry: true,
                                 ..options
                             },
+                            false,
                         )?;
                         if result["address_match"] == "assumed_entry" {
                             result["address_match"] = json!("entry");
@@ -6597,6 +6720,7 @@ mod brief {
                 "preparing",
                 "retry",
                 "main_inference",
+                "entry_warning",
                 "image_entry",
                 "pe_export",
                 "complete_text",
