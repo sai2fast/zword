@@ -7,3 +7,4 @@ __pycache__/
 *.py[cod]
 /benchmarks/**/bin/
 /benchmarks/**/obj/
+/result

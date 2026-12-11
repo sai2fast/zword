@@ -186,6 +186,19 @@ It also gives `zword.exe` and `zword-mcp.exe` the project icon (`assets/zword.ic
 
 `scripts/pgo-build.sh` runs under Git Bash. It keeps its training stores in a new folder under `%LOCALAPPDATA%` and removes the folder when it ends, because Zword refuses a store in a folder that other accounts can write to. Set `PGO_STORE_DIR` to use another owner-only folder.
 
+### Nix
+
+The flake builds `zword` and `zword-mcp` with the Rust compiler from nixpkgs, not the version pinned in `rust-toolchain.toml`.
+
+```sh
+nix run github:sai2fast/zword -- --version
+nix profile install github:sai2fast/zword
+```
+
+On NixOS or nix-darwin, add the flake as an input and install `inputs.zword.packages.${system}.default`, or apply `inputs.zword.overlays.default` and use `pkgs.zword`.
+
+`nix develop` opens a shell with cargo, rustc, clippy, rustfmt, rust-analyzer and Python for the scripts.
+
 ## Running the tests
 
 ```sh
