@@ -488,6 +488,7 @@ fn lay_out_union(
     let n = def.fields.len();
     let mut max_size: u64 = 0;
     let mut max_align: u32 = 1;
+    let mut after_bitfield = false;
     for i in 0..n {
         let attr = attrs.get(i).copied().unwrap_or_default();
         let (f_name, f_ty, f_bits) = {
@@ -508,20 +509,26 @@ fn lay_out_union(
             let eff = effective_align(a, attr_b, pack);
             def.fields[i].bits = Some((0, w));
             if msvc {
-                // MSVC ignores bitfield alignment in unions.
-                if w > 0 {
+                // MSVC ignores bitfield alignment in unions, and a zero-width
+                // bitfield unless it follows one with a width.
+                if w > 0 || after_bitfield {
                     max_size = max_size.max(s);
                 }
+                after_bitfield = w > 0;
             } else {
                 if w > 0 {
                     max_size = max_size.max((w as u64).div_ceil(8));
                 }
-                if (!f_name.is_empty() && w > 0) || aapcs {
+                if w == 0 && aapcs {
+                    // As in a struct: not capped by a pack value.
+                    max_align = max_align.max(a).max(attr.align.unwrap_or(1));
+                } else if !f_name.is_empty() || aapcs {
                     max_align = max_align.max(eff);
                 }
             }
             continue;
         }
+        after_bitfield = false;
         let (sz, a) = field_size(&f_name, &f_ty, abi, r, true, DefKind::Union)?;
         let eff = effective_align(a, attr, pack);
         def.fields[i].bits = None;
@@ -1054,6 +1061,28 @@ struct m5 { char a; char : 0 __attribute__((aligned(4))); char b; };
             "aapcs64",
             &[("m4", 8, 4, &[("b", 32)]), ("m5", 8, 4, &[("b", 32)])],
         );
+    }
+
+    #[test]
+    fn zero_width_bitfields_in_unions() {
+        // clang 21 for each target, gcc 15 agreeing on x86-64: AAPCS aligns
+        // the union to the type, uncapped by a pack value; MSVC counts the
+        // type's size only after a bitfield with a width.
+        let text = r#"
+#pragma pack(push, 1)
+union w1 { short : 0; char b; };
+#pragma pack(pop)
+union w2 { char a : 1; int : 0; char b; };
+union w3 { int : 0; char b; };
+"#;
+        let sysv: &[Expect<'_>] = &[("w1", 1, 1, &[]), ("w2", 1, 1, &[]), ("w3", 1, 1, &[])];
+        check(&lay(text, Abi::SYSV_X86_64), "sysv-x86_64", sysv);
+        let aapcs: &[Expect<'_>] = &[("w1", 2, 2, &[]), ("w2", 4, 4, &[]), ("w3", 4, 4, &[])];
+        check(&lay(text, Abi::AAPCS64), "aapcs64", aapcs);
+        check(&lay(text, Abi::AAPCS32), "aapcs32", aapcs);
+        let msvc: &[Expect<'_>] = &[("w2", 4, 1, &[]), ("w3", 1, 1, &[])];
+        check(&lay(text, Abi::WIN64), "win64", msvc);
+        check(&lay(text, Abi::WIN32_X86), "win32-x86", msvc);
     }
 
     #[test]
