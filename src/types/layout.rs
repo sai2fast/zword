@@ -401,6 +401,7 @@ fn lay_out_struct(
                 if w == 0 {
                     // GCC aligns to the type's natural alignment even under
                     // a pack value (and AAPCS counts it, uncapped).
+                    let a = a.max(attr.align.unwrap_or(1));
                     bit = align_up(bit, a as u64 * 8).ok_or_else(|| too_big(&name))?;
                     if aapcs {
                         max_align = max_align.max(a);
@@ -411,11 +412,13 @@ fn lay_out_struct(
                 }
                 // Under a pack value or `packed`, GCC lets a bitfield
                 // straddle its type's alignment boundary.
-                let packed = pack.is_some() || eff < a;
-                if attr.align.is_some() {
+                let packed = pack.is_some() || attr_b.packed;
+                if !packed && (bit % (a as u64 * 8)) + w64 > s * 8 {
                     bit = align_up(bit, eff as u64 * 8).ok_or_else(|| too_big(&name))?;
-                } else if !packed && (bit % (a as u64 * 8)) + w64 > s * 8 {
-                    bit = align_up(bit, a as u64 * 8).ok_or_else(|| too_big(&name))?;
+                } else if let Some(x) = attr.align {
+                    // `aligned(n)` moves the field to a multiple of n, also
+                    // when n is below the type's alignment.
+                    bit = align_up(bit, x as u64 * 8).ok_or_else(|| too_big(&name))?;
                 }
                 // The storage unit: aligned to the type size when the field
                 // fits in it, else the byte holding its first bit.
@@ -1013,6 +1016,43 @@ struct __attribute__((packed)) k5 { char a; int b __attribute__((aligned(4))); }
                 ("k3", 8, 8, &[("b", 8)]),
                 ("k4", 16, 8, &[("b", 64)]),
             ],
+        );
+    }
+
+    #[test]
+    fn attributes_on_bitfields_place_the_field() {
+        // gcc 15 and clang 21 x86-64, clang aarch64-linux-gnu: `aligned(n)`
+        // places a bitfield at a multiple of n even below its type's
+        // alignment, `packed` lets a char bitfield straddle its byte, and
+        // `: 0` honours `aligned` above its type's alignment, uncapped by a
+        // pack value.
+        let text = r#"
+struct m1 { char a; int b : 1 __attribute__((aligned(1))); };
+struct m2 { char a; long long b : 1 __attribute__((aligned(2))); };
+struct m3 { char a : 2; char b : 7 __attribute__((packed)); };
+struct m4 { char a; char : 0 __attribute__((aligned(4))); char b; };
+#pragma pack(push, 1)
+struct m5 { char a; char : 0 __attribute__((aligned(4))); char b; };
+#pragma pack(pop)
+"#;
+        let placed: &[Expect<'_>] = &[
+            ("m1", 4, 4, &[("b", 8)]),
+            ("m2", 8, 8, &[("b", 16)]),
+            ("m3", 2, 1, &[("b", 2)]),
+        ];
+        let defs = lay(text, Abi::SYSV_X86_64);
+        check(&defs, "sysv-x86_64", placed);
+        check(
+            &defs,
+            "sysv-x86_64",
+            &[("m4", 5, 1, &[("b", 32)]), ("m5", 5, 1, &[("b", 32)])],
+        );
+        let defs = lay(text, Abi::AAPCS64);
+        check(&defs, "aapcs64", placed);
+        check(
+            &defs,
+            "aapcs64",
+            &[("m4", 8, 4, &[("b", 32)]), ("m5", 8, 4, &[("b", 32)])],
         );
     }
 
