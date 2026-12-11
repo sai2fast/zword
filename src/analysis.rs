@@ -557,6 +557,14 @@ impl DecodedInstruction {
     }
 
     #[inline]
+    pub(crate) fn arm32_literal_pool(&self) -> Option<u64> {
+        match self {
+            Self::Arm32(instruction) => instruction.literal_pool(),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn unknown_flow(&self) -> bool {
         // A complete word rejected by the decoder may be an instruction from
         // an optional architecture extension, so its flow stays unknown.

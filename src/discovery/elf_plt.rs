@@ -644,6 +644,7 @@ mod tests {
                     pe_any_size_runtime_table: false,
                     arm32_elf_core: false,
                     macho_metadata_starts: false,
+                    arm32_literal_pool_starts: false,
                 },
             );
             assert!(
@@ -666,6 +667,7 @@ mod tests {
                     pe_any_size_runtime_table: false,
                     arm32_elf_core: false,
                     macho_metadata_starts: false,
+                    arm32_literal_pool_starts: false,
                 },
             );
             let resolver = result

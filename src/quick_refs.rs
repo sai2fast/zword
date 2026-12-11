@@ -2253,50 +2253,6 @@ fn scan_mips(
 /// Literal pool address a load off the PC reads, if `bytes` at `pc` is one:
 /// Thumb LDR (literal) T1 and T2, and ARM LDR (literal) A1. The caller
 /// resolves the loaded word.
-pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<u64> {
-    match mode {
-        ArmMode::Thumb => match bytes.len() {
-            2 => {
-                let hw = u16::from_le_bytes(bytes.try_into().ok()?);
-                // T1: LDR Rt, [PC, #imm8*4].
-                (hw & 0xf800 == 0x4800)
-                    .then(|| (pc.wrapping_add(4) & !3).wrapping_add(u64::from(hw & 0x00ff) << 2))
-            }
-            4 => {
-                let hw1 = u16::from_le_bytes([bytes[0], bytes[1]]);
-                let hw2 = u16::from_le_bytes([bytes[2], bytes[3]]);
-                // T2: LDR.W Rt, [PC, #imm12] (bit 7 selects add over subtract).
-                (hw1 & 0xff7f == 0xf85f).then(|| {
-                    let base = pc.wrapping_add(4) & !3;
-                    let imm = u64::from(hw2 & 0x0fff);
-                    if hw1 & 0x0080 != 0 {
-                        base.wrapping_add(imm)
-                    } else {
-                        base.wrapping_sub(imm)
-                    }
-                })
-            }
-            _ => None,
-        },
-        ArmMode::Arm => {
-            if bytes.len() != 4 {
-                return None;
-            }
-            let word = u32::from_le_bytes(bytes.try_into().ok()?);
-            // A1: LDR Rt, [PC, #imm12]. Condition 0xf is a different encoding.
-            (word >> 28 != 0xf && word & 0x0f7f_0000 == 0x051f_0000).then(|| {
-                let base = pc.wrapping_add(8) & !3;
-                let imm = u64::from(word & 0x0fff);
-                if word & 0x0080_0000 != 0 {
-                    base.wrapping_add(imm)
-                } else {
-                    base.wrapping_sub(imm)
-                }
-            })
-        }
-    }
-}
-
 fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
     let mut cursor = scan.start;
     while cursor < scan.end {
@@ -2841,35 +2797,6 @@ pub(crate) mod tests {
         store::open_snapshot,
         strings::{fixtures, import_fixture},
     };
-
-    #[test]
-    fn arm32_literal_pool_resolves_pc_relative_loads() {
-        // Thumb T1 ldr r0,[pc,#4] at 0x1000: base (pc+4)&!3 = 0x1004, +4.
-        assert_eq!(
-            arm32_literal_pool(ArmMode::Thumb, &[0x01, 0x48], 0x1000),
-            Some(0x1008)
-        );
-        // Thumb T2 ldr.w r0,[pc,#8] (add) and the subtract form at 0x1000.
-        assert_eq!(
-            arm32_literal_pool(ArmMode::Thumb, &[0xdf, 0xf8, 0x08, 0x00], 0x1000),
-            Some(0x100c)
-        );
-        assert_eq!(
-            arm32_literal_pool(ArmMode::Thumb, &[0x5f, 0xf8, 0x08, 0x00], 0x1000),
-            Some(0xffc)
-        );
-        // ARM A1 ldr r0,[pc,#0] at 0x1000: base (pc+8)&!3 = 0x1008.
-        assert_eq!(
-            arm32_literal_pool(ArmMode::Arm, &[0x00, 0x00, 0x9f, 0xe5], 0x1000),
-            Some(0x1008)
-        );
-        // Not a literal load: a register move and a plain data load.
-        assert_eq!(arm32_literal_pool(ArmMode::Thumb, &[0x70, 0x47], 0x1000), None);
-        assert_eq!(
-            arm32_literal_pool(ArmMode::Arm, &[0x00, 0x00, 0x90, 0xe5], 0x1000),
-            None
-        );
-    }
 
     struct Built {
         _scratch: fixtures::Scratch,
