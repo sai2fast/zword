@@ -81,6 +81,22 @@ pub fn select(
 ) -> Result<(store::Snapshot, MachoSliceSelection)> {
     store::validate_binary_id(parent_binary_id)?;
     let (image, slice) = Image::open_macho_slice(parent, index)?;
+    let (snapshot, view) = publish_slice(root, parent_binary_id, index)?;
+    Ok((
+        snapshot,
+        MachoSliceSelection {
+            view,
+            slice,
+            image: image.info,
+        },
+    ))
+}
+
+fn publish_slice(
+    root: &Path,
+    parent_binary_id: &str,
+    index: usize,
+) -> Result<(store::Snapshot, MachoSliceView)> {
     let view = MachoSliceView {
         parent_binary_id: parent_binary_id.to_ascii_lowercase(),
         index,
@@ -90,14 +106,7 @@ pub fn select(
     encoded[8..72].copy_from_slice(view.parent_binary_id.as_bytes());
     encoded[72..].copy_from_slice(&u64::try_from(index)?.to_le_bytes());
     let snapshot = native_view::publish(root, &encoded)?;
-    Ok((
-        snapshot,
-        MachoSliceSelection {
-            view,
-            slice,
-            image: image.info,
-        },
-    ))
+    Ok((snapshot, view))
 }
 
 /// Read an original slice-relative byte range from a verified parent snapshot.
@@ -285,6 +294,7 @@ pub fn select_for_analysis(
     parent_binary_id: &str,
     request: Option<&str>,
 ) -> Result<(store::Snapshot, UniversalSelection)> {
+    store::validate_binary_id(parent_binary_id)?;
     let slices = crate::artifact::read_macho_slices(&mut File::open(parent)?)?;
     ensure!(!slices.is_empty(), "the universal binary has no slices");
     let mut entries: Vec<Option<SliceEntry>> = vec![None; slices.len()];
@@ -381,7 +391,7 @@ pub fn select_for_analysis(
         // here is a property of the slice; publishing failures propagate.
         match Image::open_macho_slice(parent, slice.index) {
             Ok(_) => {
-                let (snapshot, _) = select(root, parent, parent_binary_id, slice.index)?;
+                let (snapshot, _) = publish_slice(root, parent_binary_id, slice.index)?;
                 entries[slice.index] = Some(entry(slice, "yes", None));
                 return Ok(record(entries, snapshot, slice));
             }
