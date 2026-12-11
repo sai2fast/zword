@@ -54,6 +54,7 @@ pub(crate) struct Decoded {
     len: usize,
     flow: Option<FlowControl>,
     direct: Option<Direct>,
+    literal: Option<u64>,
     extension: Option<Extension>,
 }
 
@@ -136,6 +137,10 @@ impl Decoded {
 
     pub(crate) fn target_mode(&self) -> Option<ArmMode> {
         self.direct.map(|branch| branch.mode)
+    }
+
+    pub(crate) fn literal_pool(&self) -> Option<u64> {
+        self.literal
     }
 
     pub(crate) fn text(&self) -> String {
@@ -267,6 +272,7 @@ pub(crate) fn decode_with_profile(
             len: 0,
             flow: None,
             direct: None,
+            literal: None,
             extension: None,
         };
     }
@@ -323,7 +329,56 @@ pub(crate) fn decode_with_profile(
         len: width,
         flow,
         direct,
+        literal: literal_pool_target(mode, bytes, address),
         extension,
+    }
+}
+
+/// The address of the pool word a PC-relative `LDR` (literal) loads, for the
+/// encodings that form a far constant that way: Thumb T1 and T2, and A32 A1.
+/// None for any other instruction. The base is PC aligned down, PC being the
+/// instruction address plus 4 in Thumb and 8 in ARM.
+pub(crate) fn literal_pool_target(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<u64> {
+    match mode {
+        ArmMode::Thumb => match bytes.len() {
+            2 => {
+                let hw = u16::from_le_bytes(bytes.try_into().ok()?);
+                // T1: LDR Rt, [PC, #imm8*4].
+                (hw & 0xf800 == 0x4800)
+                    .then(|| (pc.wrapping_add(4) & !3).wrapping_add(u64::from(hw & 0x00ff) << 2))
+            }
+            4 => {
+                let hw1 = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let hw2 = u16::from_le_bytes([bytes[2], bytes[3]]);
+                // T2: LDR.W Rt, [PC, #imm12] (bit 7 selects add over subtract).
+                (hw1 & 0xff7f == 0xf85f).then(|| {
+                    let base = pc.wrapping_add(4) & !3;
+                    let imm = u64::from(hw2 & 0x0fff);
+                    if hw1 & 0x0080 != 0 {
+                        base.wrapping_add(imm)
+                    } else {
+                        base.wrapping_sub(imm)
+                    }
+                })
+            }
+            _ => None,
+        },
+        ArmMode::Arm => {
+            if bytes.len() != 4 {
+                return None;
+            }
+            let word = u32::from_le_bytes(bytes.try_into().ok()?);
+            // A1: LDR Rt, [PC, #imm12]. Condition 0xf is a different encoding.
+            (word >> 28 != 0xf && word & 0x0f7f_0000 == 0x051f_0000).then(|| {
+                let base = pc.wrapping_add(8) & !3;
+                let imm = u64::from(word & 0x0fff);
+                if word & 0x0080_0000 != 0 {
+                    base.wrapping_add(imm)
+                } else {
+                    base.wrapping_sub(imm)
+                }
+            })
+        }
     }
 }
 
@@ -1339,6 +1394,35 @@ mod tests {
             ArmMode::Arm => arm(word, 0x1000),
             ArmMode::Thumb => thumb(&[(word >> 16) as u16, word as u16], 0x1000),
         }
+    }
+
+    #[test]
+    fn literal_pool_target_resolves_pc_relative_loads() {
+        // Thumb T1 ldr r0,[pc,#4] at 0x1000: base (pc+4)&!3 = 0x1004, +4.
+        assert_eq!(
+            literal_pool_target(ArmMode::Thumb, &[0x01, 0x48], 0x1000),
+            Some(0x1008)
+        );
+        // Thumb T2 ldr.w r0,[pc,#8] (add) and the subtract form at 0x1000.
+        assert_eq!(
+            literal_pool_target(ArmMode::Thumb, &[0xdf, 0xf8, 0x08, 0x00], 0x1000),
+            Some(0x100c)
+        );
+        assert_eq!(
+            literal_pool_target(ArmMode::Thumb, &[0x5f, 0xf8, 0x08, 0x00], 0x1000),
+            Some(0xffc)
+        );
+        // ARM A1 ldr r0,[pc,#0] at 0x1000: base (pc+8)&!3 = 0x1008.
+        assert_eq!(
+            literal_pool_target(ArmMode::Arm, &[0x00, 0x00, 0x9f, 0xe5], 0x1000),
+            Some(0x1008)
+        );
+        // Not a literal load: a register move and a plain data load.
+        assert_eq!(literal_pool_target(ArmMode::Thumb, &[0x70, 0x47], 0x1000), None);
+        assert_eq!(
+            literal_pool_target(ArmMode::Arm, &[0x00, 0x00, 0x90, 0xe5], 0x1000),
+            None
+        );
     }
 
     #[test]

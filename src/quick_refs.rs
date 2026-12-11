@@ -2250,6 +2250,9 @@ fn scan_mips(
     true
 }
 
+/// Literal pool address a load off the PC reads, if `bytes` at `pc` is one:
+/// Thumb LDR (literal) T1 and T2, and ARM LDR (literal) A1. The caller
+/// resolves the loaded word.
 fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
     let mut cursor = scan.start;
     while cursor < scan.end {

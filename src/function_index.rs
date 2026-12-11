@@ -1199,7 +1199,9 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             | CandidateEvidence::ElfPltResolver { .. } => {
                 bits |= evidence::PLT_PATTERN;
             }
-            CandidateEvidence::DataPointer { .. } | CandidateEvidence::PpuDescriptor { .. } => {
+            CandidateEvidence::DataPointer { .. }
+            | CandidateEvidence::Arm32LiteralPool { .. }
+            | CandidateEvidence::PpuDescriptor { .. } => {
                 bits |= evidence::DATA_POINTER;
             }
             CandidateEvidence::PeControlFlowGuard { .. } => bits |= evidence::GUARD_TABLE,

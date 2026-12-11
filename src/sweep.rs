@@ -3038,6 +3038,10 @@ fn prepare_sweep_plan<'a, T>(
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
                     macho_metadata_starts: profile.discovery.as_deref()
                         == Some(MACHO_METADATA_STARTS_DISCOVERY),
+                    // The traversal confines this to raw firmware, so other
+                    // sweep plans keep their candidates. A raw-image profile
+                    // with a v138 marker should carry it for plan identity.
+                    arm32_literal_pool_starts: true,
                     objc_tail_stubs: matches!(
                         profile.name.as_str(),
                         MACHO_SELECTOR_TAIL_SWEEP_PROFILE

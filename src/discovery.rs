@@ -232,6 +232,12 @@ pub enum CandidateEvidence {
         source: u64,
         slot: u64,
     },
+    /// A Thumb function pointer in the literal pool word at `slot`, loaded by
+    /// an `LDR` (literal) in raw ARM32 code with no relocation to name it.
+    /// Bit 0 of the word is set, so the target is Thumb. Inferred.
+    Arm32LiteralPool {
+        slot: u64,
+    },
     /// A RIP-relative `lea` at `source`, in code decoded from another
     /// entry, computes this address in a PE x86-64 image. The address
     /// starts a run of instructions after INT3 padding or after an
@@ -606,6 +612,11 @@ pub(crate) struct DiscoveryPolicy {
     /// indexes keep the candidates they have until a function-index profile
     /// takes this seed.
     pub macho_metadata_starts: bool,
+    /// On a raw ARM32 image (`"raw_firmware"`, no relocations), seed the
+    /// functions a literal pool pointer names and re-walk to a fixpoint
+    /// (sweep v138 on). A container format carries its own pointer metadata,
+    /// so this runs on raw images alone and leaves other plans unchanged.
+    pub arm32_literal_pool_starts: bool,
 }
 
 impl DiscoveryPolicy {
@@ -620,6 +631,7 @@ impl DiscoveryPolicy {
         pe_any_size_runtime_table: true,
         arm32_elf_core: true,
         macho_metadata_starts: false,
+        arm32_literal_pool_starts: true,
     };
 }
 
@@ -906,7 +918,10 @@ fn discover_core(
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
         arm32_elf_core: policy.arm32_elf_core,
+        arm32_literal_pool_starts: policy.arm32_literal_pool_starts
+            && image.info.format == "raw_firmware",
         arm32_branches: Vec::new(),
+        arm32_pool_targets: Vec::new(),
         arm32_after_call: BTreeSet::new(),
     };
     let entry = image
@@ -1399,6 +1414,17 @@ fn discover_core(
         }
     }
     state.traverse();
+    // A raw ARM32 image has no relocations, so functions reached only through
+    // a literal pool pointer stay undiscovered. Seed them and re-walk to a
+    // fixpoint; each new function can expose further pools.
+    if state.arm32_literal_pool_starts {
+        for _ in 0..8 {
+            if !state.seed_arm32_literal_pointers() {
+                break;
+            }
+            state.traverse();
+        }
+    }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
         && isa == InstructionSet::X86
@@ -1731,11 +1757,16 @@ struct Traversal<'a> {
     strict_padding: bool,
     /// [`DiscoveryPolicy::arm32_elf_core`].
     arm32_elf_core: bool,
+    /// [`DiscoveryPolicy::arm32_literal_pool_starts`], and the image is raw.
+    arm32_literal_pool_starts: bool,
     /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
     /// as (branch, target, mode of the code), in traversal order, for
     /// [`Traversal::seed_arm32_crossing_branches`]. Bounded by the
     /// candidate limit.
     arm32_branches: Vec<(u64, u64, crate::arm32::ArmMode)>,
+    // Literal pool Thumb pointers as (target, pool slot) found during the
+    // walk, seeded between passes by seed_arm32_literal_pointers.
+    arm32_pool_targets: Vec<(u64, u64)>,
     /// v134 discovery of an ARM32 ELF: branch targets first queued by a run
     /// after it fell through a call (without a pop of LR since), whose own
     /// runs start the same way. A function seed is taken out.
@@ -1928,6 +1959,7 @@ impl Traversal<'_> {
             self.decoded.clear();
             self.decoded_end = 0;
             self.arm32_branches.clear();
+            self.arm32_pool_targets.clear();
             self.arm32_after_call.clear();
             self.pending.clear();
             self.queued.clear();
@@ -2138,6 +2170,26 @@ impl Traversal<'_> {
                     let target = x86.ip_rel_memory_address();
                     if self.is_code_address(target) {
                         self.code_references.entry(target).or_insert(cursor);
+                    }
+                }
+                // ARM and Thumb form a far address only by loading it from a
+                // literal pool. A pooled word that is itself a code address
+                // names a function reached only through that pointer (a
+                // callback, handler table entry or state machine target).
+                // Collect it; seed_arm32_literal_pointers adds it between
+                // passes, where the ARM32 replay cannot drop it. Only a Thumb
+                // pointer (bit 0 set) is evidence enough: on a raw image code
+                // and strings share one executable range, so an even word may
+                // point into a string. Even pointers need more evidence.
+                if self.arm32_literal_pool_starts
+                    && self.arm32_pool_targets.len() < self.limits.max_candidates
+                    && let Some(pool) = instruction.arm32_literal_pool()
+                    && let Ok(word) = self.image.read_code(pool, 4)
+                    && let Ok(four) = <[u8; 4]>::try_from(word.as_slice())
+                {
+                    let value = u64::from(u32::from_le_bytes(four));
+                    if value & 1 == 1 && self.is_code_address(value & !1) {
+                        self.arm32_pool_targets.push((value & !1, pool));
                     }
                 }
                 if self.isa == InstructionSet::X86
@@ -2533,6 +2585,21 @@ impl Traversal<'_> {
             }
             self.inferred_arm_candidate(target, mode, CandidateEvidence::TailJump { source });
         }
+    }
+
+    /// Seed a Thumb function for each literal pool pointer the walk collected.
+    /// inferred_arm_candidate rejects data and mode conflicts. Returns whether
+    /// a new candidate appeared.
+    fn seed_arm32_literal_pointers(&mut self) -> bool {
+        let before = self.candidates.len();
+        for (target, slot) in std::mem::take(&mut self.arm32_pool_targets) {
+            self.inferred_arm_candidate(
+                target,
+                crate::arm32::ArmMode::Thumb,
+                CandidateEvidence::Arm32LiteralPool { slot },
+            );
+        }
+        self.candidates.len() != before
     }
 
     fn observe_objc_tail_stub(&mut self, source: u64, target: u64) {
@@ -3921,6 +3988,72 @@ mod tests {
         assert_eq!(
             (entry.address, entry.arm_mode),
             (0x0800_0010, Some(ArmMode::Thumb))
+        );
+    }
+
+    /// On a raw Cortex-M image a function reached only through a literal pool
+    /// pointer is discovered, while an even pool word that points at a string
+    /// in the same executable range is not mistaken for a function.
+    #[test]
+    fn arm32_literal_pool_seeds_a_thumb_handler_but_not_a_string() {
+        use crate::raw_firmware::{RawFirmwareView, ViewSegment};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // 0x00 ldr r0,[pc,#4]; 0x02 ldr r1,[pc,#8]; 0x04 bx lr. The pool word
+        // at 0x08 is 0x11 (the handler at 0x10, Thumb); the one at 0x0c is
+        // 0x14 (a string, even). 0x10 bx lr is the handler; 0x14 is "Hell".
+        let code: [u8; 0x18] = [
+            0x01, 0x48, 0x02, 0x49, 0x70, 0x47, 0x00, 0xbf, // 0x00
+            0x11, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, // 0x08 pools
+            0x70, 0x47, 0x00, 0xbf, 0x48, 0x65, 0x6c, 0x6c, // 0x10 handler, string
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "zword-raw-pool-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, code).unwrap();
+        let view = RawFirmwareView {
+            version: 1,
+            parent_binary_id: "0".repeat(64),
+            label: "pool".to_owned(),
+            architecture: "arm".to_owned(),
+            entry: Some(0),
+            entry_mode: Some(ArmMode::Thumb),
+            base: Some(0),
+            base_state: "declared".to_owned(),
+            base_confidence: "user".to_owned(),
+            layout_state: "declared".to_owned(),
+            segments: vec![ViewSegment {
+                name: "flash".to_owned(),
+                address: 0,
+                file_offset: 0,
+                file_size: code.len() as u64,
+                memory_size: code.len() as u64,
+                executable: true,
+                writable: false,
+            }],
+        };
+        let image = Image::open_raw_firmware(&path, &view).unwrap();
+        fs::remove_file(&path).unwrap();
+        let candidates = discover_with_user_starts(
+            &image,
+            DiscoveryLimits::default(),
+            vec![UserStart {
+                address: 0,
+                arm_mode: Some(ArmMode::Thumb),
+            }],
+        )
+        .candidates
+        .iter()
+        .map(|candidate| candidate.address)
+        .collect::<Vec<_>>();
+        assert!(
+            candidates.contains(&0x10),
+            "handler not seeded: {candidates:x?}"
+        );
+        assert!(
+            !candidates.contains(&0x14),
+            "string seeded as function: {candidates:x?}"
         );
     }
 
