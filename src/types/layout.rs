@@ -401,6 +401,7 @@ fn lay_out_struct(
                 if w == 0 {
                     // GCC aligns to the type's natural alignment even under
                     // a pack value (and AAPCS counts it, uncapped).
+                    let a = a.max(attr.align.unwrap_or(1));
                     bit = align_up(bit, a as u64 * 8).ok_or_else(|| too_big(&name))?;
                     if aapcs {
                         max_align = max_align.max(a);
@@ -411,11 +412,13 @@ fn lay_out_struct(
                 }
                 // Under a pack value or `packed`, GCC lets a bitfield
                 // straddle its type's alignment boundary.
-                let packed = pack.is_some() || eff < a;
-                if attr.align.is_some() {
+                let packed = pack.is_some() || attr_b.packed;
+                if !packed && (bit % (a as u64 * 8)) + w64 > s * 8 {
                     bit = align_up(bit, eff as u64 * 8).ok_or_else(|| too_big(&name))?;
-                } else if !packed && (bit % (a as u64 * 8)) + w64 > s * 8 {
-                    bit = align_up(bit, a as u64 * 8).ok_or_else(|| too_big(&name))?;
+                } else if let Some(x) = attr.align {
+                    // `aligned(n)` moves the field to a multiple of n, also
+                    // when n is below the type's alignment.
+                    bit = align_up(bit, x as u64 * 8).ok_or_else(|| too_big(&name))?;
                 }
                 // The storage unit: aligned to the type size when the field
                 // fits in it, else the byte holding its first bit.
@@ -485,6 +488,7 @@ fn lay_out_union(
     let n = def.fields.len();
     let mut max_size: u64 = 0;
     let mut max_align: u32 = 1;
+    let mut after_bitfield = false;
     for i in 0..n {
         let attr = attrs.get(i).copied().unwrap_or_default();
         let (f_name, f_ty, f_bits) = {
@@ -505,20 +509,26 @@ fn lay_out_union(
             let eff = effective_align(a, attr_b, pack);
             def.fields[i].bits = Some((0, w));
             if msvc {
-                // MSVC ignores bitfield alignment in unions.
-                if w > 0 {
+                // MSVC ignores bitfield alignment in unions, and a zero-width
+                // bitfield unless it follows one with a width.
+                if w > 0 || after_bitfield {
                     max_size = max_size.max(s);
                 }
+                after_bitfield = w > 0;
             } else {
                 if w > 0 {
                     max_size = max_size.max((w as u64).div_ceil(8));
                 }
-                if (!f_name.is_empty() && w > 0) || aapcs {
+                if w == 0 && aapcs {
+                    // As in a struct: not capped by a pack value.
+                    max_align = max_align.max(a).max(attr.align.unwrap_or(1));
+                } else if !f_name.is_empty() || aapcs {
                     max_align = max_align.max(eff);
                 }
             }
             continue;
         }
+        after_bitfield = false;
         let (sz, a) = field_size(&f_name, &f_ty, abi, r, true, DefKind::Union)?;
         let eff = effective_align(a, attr, pack);
         def.fields[i].bits = None;
@@ -975,6 +985,104 @@ struct s104 { unsigned short : 0; int last; };
                 ("s104", 4, 2, &[]),
             ],
         );
+    }
+
+    #[test]
+    fn pragma_pack_caps_aligned_members() {
+        // gcc 15 and clang 21 x86-64: a pack value caps `aligned` on a
+        // member, but not on the whole struct; `packed` alone does not cap.
+        // clang x86_64-pc-windows-msvc: the member's alignment wins.
+        let text = r#"
+#pragma pack(push, 1)
+struct k1 { char a; int b __attribute__((aligned(4))); };
+union k2 { char a; int b __attribute__((aligned(4))); };
+struct k3 { char a; int b; } __attribute__((aligned(8)));
+#pragma pack(pop)
+#pragma pack(push, 2)
+struct k4 { char a; int b __attribute__((aligned(8))); };
+#pragma pack(pop)
+struct __attribute__((packed)) k5 { char a; int b __attribute__((aligned(4))); };
+"#;
+        check(
+            &lay(text, Abi::SYSV_X86_64),
+            "sysv-x86_64",
+            &[
+                ("k1", 5, 1, &[("b", 8)]),
+                ("k2", 4, 1, &[]),
+                ("k3", 8, 8, &[("b", 8)]),
+                ("k4", 6, 2, &[("b", 16)]),
+                ("k5", 8, 4, &[("b", 32)]),
+            ],
+        );
+        check(
+            &lay(text, Abi::WIN64),
+            "win64",
+            &[
+                ("k1", 8, 4, &[("b", 32)]),
+                ("k2", 4, 4, &[]),
+                ("k3", 8, 8, &[("b", 8)]),
+                ("k4", 16, 8, &[("b", 64)]),
+            ],
+        );
+    }
+
+    #[test]
+    fn attributes_on_bitfields_place_the_field() {
+        // gcc 15 and clang 21 x86-64, clang aarch64-linux-gnu: `aligned(n)`
+        // places a bitfield at a multiple of n even below its type's
+        // alignment, `packed` lets a char bitfield straddle its byte, and
+        // `: 0` honours `aligned` above its type's alignment, uncapped by a
+        // pack value.
+        let text = r#"
+struct m1 { char a; int b : 1 __attribute__((aligned(1))); };
+struct m2 { char a; long long b : 1 __attribute__((aligned(2))); };
+struct m3 { char a : 2; char b : 7 __attribute__((packed)); };
+struct m4 { char a; char : 0 __attribute__((aligned(4))); char b; };
+#pragma pack(push, 1)
+struct m5 { char a; char : 0 __attribute__((aligned(4))); char b; };
+#pragma pack(pop)
+"#;
+        let placed: &[Expect<'_>] = &[
+            ("m1", 4, 4, &[("b", 8)]),
+            ("m2", 8, 8, &[("b", 16)]),
+            ("m3", 2, 1, &[("b", 2)]),
+        ];
+        let defs = lay(text, Abi::SYSV_X86_64);
+        check(&defs, "sysv-x86_64", placed);
+        check(
+            &defs,
+            "sysv-x86_64",
+            &[("m4", 5, 1, &[("b", 32)]), ("m5", 5, 1, &[("b", 32)])],
+        );
+        let defs = lay(text, Abi::AAPCS64);
+        check(&defs, "aapcs64", placed);
+        check(
+            &defs,
+            "aapcs64",
+            &[("m4", 8, 4, &[("b", 32)]), ("m5", 8, 4, &[("b", 32)])],
+        );
+    }
+
+    #[test]
+    fn zero_width_bitfields_in_unions() {
+        // clang 21 for each target, gcc 15 agreeing on x86-64: AAPCS aligns
+        // the union to the type, uncapped by a pack value; MSVC counts the
+        // type's size only after a bitfield with a width.
+        let text = r#"
+#pragma pack(push, 1)
+union w1 { short : 0; char b; };
+#pragma pack(pop)
+union w2 { char a : 1; int : 0; char b; };
+union w3 { int : 0; char b; };
+"#;
+        let sysv: &[Expect<'_>] = &[("w1", 1, 1, &[]), ("w2", 1, 1, &[]), ("w3", 1, 1, &[])];
+        check(&lay(text, Abi::SYSV_X86_64), "sysv-x86_64", sysv);
+        let aapcs: &[Expect<'_>] = &[("w1", 2, 2, &[]), ("w2", 4, 4, &[]), ("w3", 4, 4, &[])];
+        check(&lay(text, Abi::AAPCS64), "aapcs64", aapcs);
+        check(&lay(text, Abi::AAPCS32), "aapcs32", aapcs);
+        let msvc: &[Expect<'_>] = &[("w2", 4, 1, &[]), ("w3", 1, 1, &[])];
+        check(&lay(text, Abi::WIN64), "win64", msvc);
+        check(&lay(text, Abi::WIN32_X86), "win32-x86", msvc);
     }
 
     #[test]
