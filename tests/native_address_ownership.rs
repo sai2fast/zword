@@ -197,3 +197,40 @@ fn cli_offers_explicit_entry_analysis_without_returning_the_wrong_pseudocode() {
     assert_eq!(instructions[1].address, HIDDEN + 5);
     assert_eq!(instructions[1].bytes, "c3");
 }
+
+#[test]
+fn assumed_entries_warn_unless_known_code_reaches_them() {
+    // The hidden routine calls below the image, as decoded data often does.
+    let mut code = vec![0x90; 0x21];
+    code[..6].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]); // call 0x1020; ret
+    code[0x10..0x16].copy_from_slice(&[0xe8, 0, 0, 0, 0xf0, 0xc3]);
+    code[0x20] = 0xc3;
+    let scratch = fixtures::Scratch::new("native-assumed-entry");
+    let root = &scratch.0;
+    let path = fixtures::write(root, &fixtures::elf64_code(&code));
+    let imported = cli(root, &["import", path.to_str().unwrap()]);
+    let binary = imported["binary_id"].as_str().unwrap();
+    let assumed = |address: &str| cli(root, &["decompile", binary, address, "--assume-entry"]);
+
+    // Without a saved function index only the decoded code can tell.
+    let cold = assumed("0x1010");
+    let warning = cold["entry_warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("hold no code"), "{cold}");
+    assert!(!warning.contains("found no function start"), "{cold}");
+    assert!(assumed("0x1020")["entry_warning"].is_null());
+
+    cli(root, &["function-at", binary, "0x1010"]);
+    let hidden = assumed("0x1010");
+    let warning = hidden["entry_warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("found no function start"), "{hidden}");
+    assert!(warning.contains("hold no code"), "{hidden}");
+    assert_eq!(hidden["status"], cold["status"]);
+    assert_eq!(hidden["pseudocode"], cold["pseudocode"]);
+    // A known start, and an address the entry's own code covers.
+    for address in ["0x1020", "0x1005"] {
+        let known = assumed(address);
+        assert!(known["entry_warning"].is_null(), "{known}");
+    }
+    let entry = cli(root, &["decompile", binary, "--entry"]);
+    assert!(entry["entry_warning"].is_null(), "{entry}");
+}
