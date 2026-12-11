@@ -978,6 +978,45 @@ struct s104 { unsigned short : 0; int last; };
     }
 
     #[test]
+    fn pragma_pack_caps_aligned_members() {
+        // gcc 15 and clang 21 x86-64: a pack value caps `aligned` on a
+        // member, but not on the whole struct; `packed` alone does not cap.
+        // clang x86_64-pc-windows-msvc: the member's alignment wins.
+        let text = r#"
+#pragma pack(push, 1)
+struct k1 { char a; int b __attribute__((aligned(4))); };
+union k2 { char a; int b __attribute__((aligned(4))); };
+struct k3 { char a; int b; } __attribute__((aligned(8)));
+#pragma pack(pop)
+#pragma pack(push, 2)
+struct k4 { char a; int b __attribute__((aligned(8))); };
+#pragma pack(pop)
+struct __attribute__((packed)) k5 { char a; int b __attribute__((aligned(4))); };
+"#;
+        check(
+            &lay(text, Abi::SYSV_X86_64),
+            "sysv-x86_64",
+            &[
+                ("k1", 5, 1, &[("b", 8)]),
+                ("k2", 4, 1, &[]),
+                ("k3", 8, 8, &[("b", 8)]),
+                ("k4", 6, 2, &[("b", 16)]),
+                ("k5", 8, 4, &[("b", 32)]),
+            ],
+        );
+        check(
+            &lay(text, Abi::WIN64),
+            "win64",
+            &[
+                ("k1", 8, 4, &[("b", 32)]),
+                ("k2", 4, 4, &[]),
+                ("k3", 8, 8, &[("b", 8)]),
+                ("k4", 16, 8, &[("b", 64)]),
+            ],
+        );
+    }
+
+    #[test]
     fn aapcs_unnamed_bitfields_align_the_struct() {
         // clang aarch64-linux-gnu and arm-linux-gnueabihf.
         let over: &[Expect<'_>] = &[
