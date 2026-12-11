@@ -5385,6 +5385,18 @@ impl Image {
         })
     }
 
+    /// Buffer positional reads while analyzing a stored Mach-O.
+    /// Fixups and names scan many adjacent slots in the same backing file.
+    pub(crate) fn buffer_stored_macho_reads(&mut self) {
+        if self.info.format == "macho"
+            && self.dyld.is_none()
+            && self.fileset_header.is_none()
+            && let Ok(file) = self.file.get_mut()
+        {
+            file.buffer_positional_reads(self.macho_slice.as_ref());
+        }
+    }
+
     fn read_source(&self, source_index: u32, offset: u64, bytes: &mut [u8]) -> Result<()> {
         if let Some(slice) = &self.macho_slice
             && (offset < slice.start

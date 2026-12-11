@@ -655,7 +655,10 @@ pub fn open_image(
         Ok(image) if image.resource_only() => Ok(OpenedImage::Unsupported(
             crate::pe_resources::RESOURCE_ONLY_MESSAGE.to_owned(),
         )),
-        Ok(image) => Ok(OpenedImage::Image(Box::new(image))),
+        Ok(mut image) => {
+            image.buffer_stored_macho_reads();
+            Ok(OpenedImage::Image(Box::new(image)))
+        }
         Err(error) if crate::image::unsupported_native_layout(&error) => {
             Ok(OpenedImage::Unsupported(format!("{error:#}")))
         }

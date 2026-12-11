@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,7 +24,7 @@ pub(crate) fn pages_per_worker(len: u64) -> usize {
 
 /// One image reader used by both native metadata parsers and mapped byte reads.
 pub(crate) enum ImageInput {
-    File(File),
+    File(File, Option<Box<ReadAhead>>),
     Owned(Cursor<Arc<[u8]>>),
     /// A verified snapshot paged from its file, and this reader's position.
     Paged(Arc<PagedSnapshot>, u64),
@@ -33,7 +34,7 @@ pub(crate) enum ImageInput {
 
 impl From<File> for ImageInput {
     fn from(file: File) -> Self {
-        Self::File(file)
+        Self::File(file, None)
     }
 }
 
@@ -42,6 +43,21 @@ fn unexpected_eof() -> io::Error {
 }
 
 impl ImageInput {
+    pub(super) fn buffer_positional_reads(&mut self, range: Option<&Range<u64>>) {
+        if let Self::File(file, buffer @ None) = self
+            && let Ok(metadata) = file.metadata()
+        {
+            let range = range.map_or(0..metadata.len(), |range| {
+                range.start..range.end.min(metadata.len())
+            });
+            *buffer = Some(Box::new(ReadAhead {
+                range,
+                offset: 0,
+                bytes: Vec::new(),
+            }));
+        }
+    }
+
     pub(crate) fn from_bytes(bytes: Arc<[u8]>) -> Self {
         Self::Owned(Cursor::new(bytes))
     }
@@ -56,7 +72,7 @@ impl ImageInput {
 
     pub(super) fn owned_bytes(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Self::File(_) | Self::Paged(..) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Paged(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(cursor.get_ref()),
         }
     }
@@ -72,7 +88,7 @@ impl ImageInput {
     /// `None` for a plain file.
     pub(crate) fn verified_capture(&self) -> Option<Self> {
         match self {
-            Self::File(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(Self::from_bytes(Arc::clone(cursor.get_ref()))),
             Self::Paged(snapshot, _) => Some(Self::from_paged(Arc::clone(snapshot))),
         }
@@ -83,7 +99,7 @@ impl ImageInput {
     /// page that no longer matches its digest fails the read.
     pub(crate) fn capture_id(&self) -> Option<u64> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(snapshot.id),
         }
     }
@@ -91,7 +107,7 @@ impl ImageInput {
     /// The image tables shared by every handle on a paged verified capture.
     pub(super) fn capture_tables(&self) -> Option<Arc<super::ImageTables>> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(Arc::clone(&snapshot.tables)),
         }
     }
@@ -99,14 +115,14 @@ impl ImageInput {
     /// A reader of the same paged verified capture that any thread may use.
     pub(crate) fn capture_reader(&self) -> Option<CaptureReader> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(CaptureReader(Arc::clone(snapshot))),
         }
     }
 
     pub(crate) fn len(&self) -> io::Result<u64> {
         match self {
-            Self::File(file) => Ok(file.metadata()?.len()),
+            Self::File(file, _) => Ok(file.metadata()?.len()),
             Self::Owned(cursor) => Ok(cursor.get_ref().len() as u64),
             Self::Paged(snapshot, _) => Ok(snapshot.len),
             Self::Sparse(source, _) => Ok(source.manifest().source_size),
@@ -115,7 +131,7 @@ impl ImageInput {
 
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         match self {
-            Self::File(file) => Ok(Self::File(file.try_clone()?)),
+            Self::File(file, _) => Ok(Self::from(file.try_clone()?)),
             Self::Owned(cursor) => Ok(Self::Owned(cursor.clone())),
             Self::Paged(snapshot, position) => Ok(Self::Paged(Arc::clone(snapshot), *position)),
             Self::Sparse(source, position) => Ok(Self::Sparse(Arc::clone(source), *position)),
@@ -124,7 +140,8 @@ impl ImageInput {
 
     pub(crate) fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         match self {
-            Self::File(file) => {
+            Self::File(file, Some(buffer)) => buffer.read(file, offset, bytes),
+            Self::File(file, None) => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::FileExt;
@@ -159,7 +176,7 @@ impl ImageInput {
 impl Read for ImageInput {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::File(file) => file.read(bytes),
+            Self::File(file, _) => file.read(bytes),
             Self::Owned(cursor) => cursor.read(bytes),
             Self::Paged(snapshot, position) => {
                 let left = snapshot.len.saturating_sub(*position);
@@ -185,7 +202,7 @@ impl Read for ImageInput {
 
     fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         match self {
-            Self::File(file) => file.read_exact(bytes),
+            Self::File(file, _) => file.read_exact(bytes),
             Self::Owned(cursor) => cursor.read_exact(bytes),
             Self::Paged(snapshot, position) => {
                 // As a cursor does, a short read leaves the position at the end.
@@ -213,7 +230,7 @@ impl Read for ImageInput {
 impl Seek for ImageInput {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         match self {
-            Self::File(file) => file.seek(position),
+            Self::File(file, _) => file.seek(position),
             Self::Owned(cursor) => cursor.seek(position),
             Self::Paged(snapshot, current) => {
                 let target = match position {
@@ -244,6 +261,42 @@ impl Seek for ImageInput {
                 Ok(*current)
             }
         }
+    }
+}
+
+/// A bounded window for adjacent positional reads of an immutable store input.
+pub(crate) struct ReadAhead {
+    range: Range<u64>,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl ReadAhead {
+    const WINDOW: u64 = 16 * 1024;
+
+    fn read(&mut self, file: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let Some(relative) = offset.checked_sub(self.range.start) else {
+            return read_file_exact_at(file, offset, out);
+        };
+        let aligned = offset - relative % Self::WINDOW;
+        let length = self.range.end.saturating_sub(aligned).min(Self::WINDOW) as usize;
+        let start = (offset - aligned) as usize;
+        let Some(end) = start.checked_add(out.len()).filter(|&end| end <= length) else {
+            return read_file_exact_at(file, offset, out);
+        };
+        if self.offset != aligned || self.bytes.is_empty() {
+            self.bytes.resize(length, 0);
+            if read_file_exact_at(file, aligned, &mut self.bytes).is_err() {
+                self.bytes.clear();
+                return read_file_exact_at(file, offset, out);
+            }
+            self.offset = aligned;
+        }
+        out.copy_from_slice(&self.bytes[start..end]);
+        Ok(())
     }
 }
 
@@ -711,6 +764,35 @@ mod tests {
         (0..len)
             .map(|index| (index as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] ^ index as u8)
             .collect()
+    }
+
+    #[test]
+    fn buffered_positional_reads_match_the_file_across_windows() -> io::Result<()> {
+        let window = ReadAhead::WINDOW as usize;
+        let bytes = pattern(2 * window + 123);
+        let scratch = Scratch::new("read-ahead", &bytes);
+        let mut reader = ImageInput::from(File::open(&scratch.0)?);
+        reader.buffer_positional_reads(Some(&(5..bytes.len() as u64)));
+        for (start, length) in [
+            (5, 8),
+            (13, 16),
+            (window + 2, 8),
+            (window + 5, 8),
+            (2 * window + 115, 8),
+            (5, 2 * window),
+        ] {
+            let mut out = vec![0; length];
+            reader.read_exact_at(start as u64, &mut out)?;
+            assert_eq!(out, bytes[start..start + length]);
+        }
+        assert_eq!(
+            reader
+                .read_exact_at(bytes.len() as u64 - 1, &mut [0; 2])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+        Ok(())
     }
 
     #[test]
