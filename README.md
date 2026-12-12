@@ -118,6 +118,13 @@ These numbers come from the release-candidate build, measured on Linux with 32 C
 zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor and Pi
 ```
 
+**Or install with Scoop on Windows.** Both `zword` and `zword-mcp` are in Scoop's official `main` bucket:
+
+```powershell
+scoop install zword
+zword-mcp setup
+```
+
 **Or build from source.** This needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Every platform is covered in [docs/install.md](docs/install.md).
 
 ```sh
@@ -127,7 +134,7 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive; for a source build, run `git pull` and the same `cargo install` command. Your store carries over: imports are kept, and a sweep started with an earlier release is prepared again ([Upgrading from an earlier release](docs/install.md#upgrading-from-an-earlier-release)).
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive; with Scoop, run `scoop update zword`; for a source build, run `git pull` and the same `cargo install` command. Your store carries over: imports are kept, and a sweep started with an earlier release is prepared again ([Upgrading from an earlier release](docs/install.md#upgrading-from-an-earlier-release)).
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
