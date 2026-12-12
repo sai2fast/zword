@@ -109,8 +109,8 @@ fn run_with(
 fn texts(helpers: &'static [Option<MsvcX64Helper>], instructions: &[&[u8]]) -> (String, String) {
     let graph = block(instructions);
     let source = Helpers(helpers);
-    let before = run_with(&graph, profile::before_use_types(), &source);
-    let after = run_with(&graph, profile::current(), &source);
+    let before = run_with(&graph, profile::before_use_types_alone(), &source);
+    let after = run_with(&graph, profile::current_alone(), &source);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     (before.decompilation.text(), after.decompilation.text())

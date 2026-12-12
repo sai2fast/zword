@@ -24,9 +24,6 @@ pub(crate) const RV64_ARCHITECTURE: &str = "riscv64";
 pub(crate) const RV32_ARCHITECTURE: &str = "riscv32";
 /// ELF `e_machine` value of RISC-V.
 pub(crate) const EM_RISCV: u16 = 243;
-/// `EF_RISCV_RVC`: the image may contain compressed instructions.
-#[allow(dead_code)]
-pub(crate) const EF_RISCV_RVC: u32 = 0x1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Xlen {
@@ -40,14 +37,6 @@ impl Xlen {
             RV64_ARCHITECTURE => Some(Self::Rv64),
             RV32_ARCHITECTURE => Some(Self::Rv32),
             _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) const fn bits(self) -> u16 {
-        match self {
-            Self::Rv32 => 32,
-            Self::Rv64 => 64,
         }
     }
 

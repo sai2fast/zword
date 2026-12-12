@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::image::input::{PagedSnapshot, pages_per_worker};
+use crate::image::input::{PagedSnapshot, shared_page_budget};
 use crate::{
     dyld_sparse::{SourceRole, SparseSource},
     dyld_view, fileset_view,
@@ -478,7 +478,7 @@ fn capture_paged_sweep_input(
     if length > MAX_PAGED_SWEEP_BYTES {
         return Ok(None);
     }
-    let page_budget = workers.saturating_mul(pages_per_worker(length));
+    let page_budget = shared_page_budget(length, workers);
     match PagedSnapshot::capture(file, length, binary_id, page_budget) {
         Ok(pages) => Ok(Some(pages)),
         Err(error) if error.kind() == ErrorKind::InvalidData => {

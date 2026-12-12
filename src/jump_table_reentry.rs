@@ -304,6 +304,7 @@ mod tests {
                 selector: "ecx".to_owned(),
                 guard_address: PRIMARY + 3,
                 alternate_guard_address: None,
+                extra_guard_addresses: Vec::new(),
                 index_remap: None,
                 selector_proof: None,
                 default_address: Some(DEFAULT),

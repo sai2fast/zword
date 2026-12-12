@@ -1393,7 +1393,7 @@ struct State {
     read_requests: Arc<Semaphore>,
     read_waiters: Arc<Semaphore>,
     coalesced_waiters: Arc<Semaphore>,
-    flights: Mutex<HashMap<FlightKey, FlightResult>>,
+    flights: Mutex<HashMap<(FlightKey, (usize, usize)), FlightResult>>,
     // Weak entries retain a gate only while requests share it.
     gates: Mutex<HashMap<WorkKey, Weak<Semaphore>>>,
     verified_paths: Mutex<HashMap<String, Verification>>,
@@ -3352,11 +3352,29 @@ const MAX_MCP_DECOMPILATION_TEXT_BYTES: usize = 256 * 1024;
 /// lines, the artifact ends, or its text reaches `max_text_bytes`.
 /// `next_page(offset, limit)` reads one store page of at most
 /// `decomp_store::MAX_DECOMPILATION_PAGE_LINES` lines.
+#[cfg(test)]
 fn join_decompilation_pages(
-    mut first: decomp_store::DecompilationPage,
+    first: decomp_store::DecompilationPage,
     limit: usize,
     max_text_bytes: usize,
     mut next_page: impl FnMut(usize, usize) -> Result<decomp_store::DecompilationPage>,
+) -> Result<decomp_store::DecompilationPage> {
+    join_decompilation_pages_bounded(first, limit, max_text_bytes, usize::MAX, |at, lim, _| {
+        Ok(Some(next_page(at, lim)?))
+    })
+}
+
+/// Extend `first` with following store pages while staying inside the caller's
+/// `limit`, `max_text_bytes`, and remaining `max_reply_bytes` budget.
+/// `next_page(offset, limit, remaining_reply_bytes)` may return `Ok(None)` when
+/// the next chunk's stored size already exceeds the remaining reply budget,
+/// avoiding loading multi-megabyte single-line chunks only to discard them.
+fn join_decompilation_pages_bounded(
+    mut first: decomp_store::DecompilationPage,
+    limit: usize,
+    max_text_bytes: usize,
+    max_reply_bytes: usize,
+    mut next_page: impl FnMut(usize, usize, usize) -> Result<Option<decomp_store::DecompilationPage>>,
 ) -> Result<decomp_store::DecompilationPage> {
     let store_page = decomp_store::MAX_DECOMPILATION_PAGE_LINES;
     let mut text_bytes: usize = first.lines.iter().map(|line| line.text.len()).sum();
@@ -3364,7 +3382,18 @@ fn join_decompilation_pages(
         && text_bytes < max_text_bytes
         && let Some(next) = first.next_offset
     {
-        let more = next_page(next, (limit - first.lines.len()).min(store_page))?;
+        let remaining_reply = max_reply_bytes.saturating_sub(text_bytes);
+        if remaining_reply == 0 {
+            break;
+        }
+        let Some(more) = next_page(
+            next,
+            (limit - first.lines.len()).min(store_page),
+            remaining_reply,
+        )?
+        else {
+            break;
+        };
         ensure!(
             !more.lines.is_empty(),
             "pseudocode page at {next} is empty before the end of the artifact"
@@ -3374,7 +3403,11 @@ fn join_decompilation_pages(
             "pseudocode page starts at {} instead of {next}",
             more.offset
         );
-        text_bytes += more.lines.iter().map(|line| line.text.len()).sum::<usize>();
+        let more_bytes: usize = more.lines.iter().map(|line| line.text.len()).sum();
+        if !first.lines.is_empty() && more_bytes > remaining_reply {
+            break;
+        }
+        text_bytes += more_bytes;
         first.lines.extend(more.lines);
         first.next_offset = more.next_offset;
     }
@@ -3848,7 +3881,12 @@ impl RefAliases {
                     }
                     None => None,
                 };
-                let mut response = inner(call).await?;
+                let resolved_overhead = resolved.as_ref().map_or((0, 0), |v| {
+                    label_field_bytes_and_escapes("resolved_input", v)
+                });
+                let mut response = RESOLVED_INPUT_OVERHEAD
+                    .scope(resolved_overhead, inner(call))
+                    .await?;
                 if let (Some(resolved), CallToolResponse::Complete(result)) =
                     (resolved, &mut response)
                 {
@@ -3858,6 +3896,51 @@ impl RefAliases {
             })
         })
     }
+}
+
+tokio::task_local! {
+    /// Exact serialized `(bytes, escapes)` of `"resolved_input":...,` for the
+    /// active MCP tool call (set in `RefAliases::wrap`, propagated into
+    /// `run_coalesced`'s blocking worker via `REPLY_OVERHEAD_TLS`).
+    static RESOLVED_INPUT_OVERHEAD: (usize, usize);
+}
+
+std::thread_local! {
+    /// Active `(bytes, escapes)` reserved for post-dispatch labels
+    /// (`store_provenance` + `resolved_input`) inside a blocking tool worker.
+    static REPLY_OVERHEAD_TLS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct ReplyOverheadGuard(Option<(usize, usize)>);
+
+impl ReplyOverheadGuard {
+    fn enter(overhead: (usize, usize)) -> Self {
+        let previous = REPLY_OVERHEAD_TLS.with(|cell| cell.replace(Some(overhead)));
+        Self(previous)
+    }
+}
+
+impl Drop for ReplyOverheadGuard {
+    fn drop(&mut self) {
+        REPLY_OVERHEAD_TLS.with(|cell| cell.set(self.0));
+    }
+}
+
+fn current_reply_extra_overhead() -> Option<(usize, usize)> {
+    if let Some(tls) = REPLY_OVERHEAD_TLS.with(|cell| cell.get()) {
+        return Some(tls);
+    }
+    RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).ok()
+}
+
+fn label_field_bytes_and_escapes(field_name: &str, value: &Value) -> (usize, usize) {
+    let (val_bytes, val_escapes) = json_byte_and_escape_len(value);
+    // `"<field_name>":<val>,` adds 2 quotes around `field_name` plus `:` and `,`.
+    (
+        val_bytes.saturating_add(field_name.len() + 4),
+        val_escapes.saturating_add(2),
+    )
 }
 
 /// Put what a `path` or `image` alias resolved to beside a reply's own
@@ -4090,6 +4173,8 @@ struct DecompileOneCallRequest {
     pdb: Option<bool>,
     /// Load the ELF's own DWARF first (default true); false also skips pdb.
     debug_info: Option<bool>,
+    /// Optional per-function wall-clock timeout in milliseconds.
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -5272,10 +5357,17 @@ impl Zword {
                         if value["next_call"]["arguments"]["assume_entry"] == true {
                             continuation["arguments"]["assume_entry"] = json!(true);
                         }
-                        return decompile_budget::fit_decompile_reply(
+                        let extra_label = untrusted_label_bytes().saturating_add(
+                            current_reply_extra_overhead().map_or_else(
+                                || reply_extra_label_bytes(state.store_provenance.as_ref()),
+                                |(bytes, _)| bytes,
+                            ),
+                        );
+                        return decompile_budget::fit_decompile_reply_with_overhead(
                             value,
                             reply_offset,
                             budget,
+                            extra_label,
                             continuation,
                         );
                     }
@@ -9448,23 +9540,33 @@ impl Zword {
                 None,
                 move |state, _| {
                     let store_page = decomp_store::MAX_DECOMPILATION_PAGE_LINES;
-                    let read = |offset: usize, limit: usize| {
-                        decomp_store::read_decompilation_page_with_tokens(
-                            &state.store,
-                            &page.binary_id,
-                            page.address,
-                            &page.artifact_id,
-                            offset,
-                            limit,
-                            page.tokens || control_evidence,
-                        )
-                    };
-
-                    let mut first = join_decompilation_pages(
-                        read(page.offset, page.limit.min(store_page))?,
+                    let include_tokens = page.tokens || control_evidence;
+                    let first_page = decomp_store::read_decompilation_page_with_tokens(
+                        &state.store,
+                        &page.binary_id,
+                        page.address,
+                        &page.artifact_id,
+                        page.offset,
+                        page.limit.min(store_page),
+                        include_tokens,
+                    )?;
+                    let mut first = join_decompilation_pages_bounded(
+                        first_page,
                         page.limit,
                         MAX_MCP_DECOMPILATION_TEXT_BYTES.min(budget),
-                        read,
+                        budget,
+                        |offset, limit, remaining_reply| {
+                            decomp_store::read_decompilation_page_if_within_chunk_budget(
+                                &state.store,
+                                &page.binary_id,
+                                page.address,
+                                &page.artifact_id,
+                                offset,
+                                limit,
+                                include_tokens,
+                                remaining_reply,
+                            )
+                        },
                     )?;
                     let branches = if control_evidence {
                         onecall::saved_control_sources(&state.store, &first)?
@@ -9505,7 +9607,13 @@ impl Zword {
                     if page.tokens {
                         describe_line_tokens(&mut value);
                     }
-                    fit_reply_page(value, "lines", page.offset, budget)
+                    let extra_overhead = reply_extra_label_bytes(state.store_provenance.as_ref());
+                    fit_decompilation_reply_page_with_overhead(
+                        value,
+                        page.offset,
+                        budget,
+                        extra_overhead,
+                    )
                 },
             )
             .await;
@@ -10749,6 +10857,7 @@ impl Zword {
             compact_evidence: request.compact_evidence,
             assume_entry: request.assume_entry || special_entry,
             tables_first: detail == onecall::Detail::Brief,
+            timeout_ms: request.timeout_ms,
         };
         let mut arguments = if request.entry {
             json!({ "entry": true })
@@ -12215,12 +12324,18 @@ impl Zword {
         snapshot: Option<String>,
         operation: impl FnOnce(&Arc<State>, Option<PathBuf>) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
+        // Capture caller `resolved_input` overhead before spawning so the
+        // spawned task inherits it into `run_admitted` and two callers with
+        // different `resolved_input` label sizes never coalesce onto a page
+        // sized too large for the longer caller.
+        let resolved_overhead = RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).unwrap_or((0, 0));
+        let flight_key = (key.clone(), resolved_overhead);
         let (mut response, _waiter) = {
             let Ok(mut flights) = self.state.flights.lock() else {
                 return failure(anyhow::anyhow!("in-flight request map lock poisoned"));
             };
             let lane = key.lane();
-            if let Some(response) = flights.get(&key) {
+            if let Some(response) = flights.get(&flight_key) {
                 let waiters = match lane {
                     Lane::Read => &self.state.read_waiters,
                     Lane::Heavy | Lane::Sweep => &self.state.coalesced_waiters,
@@ -12234,26 +12349,34 @@ impl Zword {
                     return busy();
                 };
                 let (sender, response) = watch::channel(None);
-                flights.insert(key.clone(), response.clone());
+                flights.insert(flight_key.clone(), response.clone());
                 let service = self.clone();
-                tokio::spawn(async move {
-                    let result = match service.state.probe_cache(&key).await {
-                        Ok(Some(cached)) => cached,
-                        Ok(None) => {
-                            service
-                                .run_admitted(lane, request, key.function(), snapshot, operation)
-                                .await
-                        }
-                        Err(error) => failure(error),
-                    };
-                    let mut flights = service
-                        .state
-                        .flights
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    sender.send_replace(Some(Arc::new(result)));
-                    flights.remove(&key);
-                });
+                tokio::spawn(
+                    RESOLVED_INPUT_OVERHEAD.scope(resolved_overhead, async move {
+                        let result = match service.state.probe_cache(&key).await {
+                            Ok(Some(cached)) => cached,
+                            Ok(None) => {
+                                service
+                                    .run_admitted(
+                                        lane,
+                                        request,
+                                        key.function(),
+                                        snapshot,
+                                        operation,
+                                    )
+                                    .await
+                            }
+                            Err(error) => failure(error),
+                        };
+                        let mut flights = service
+                            .state
+                            .flights
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        sender.send_replace(Some(Arc::new(result)));
+                        flights.remove(&flight_key);
+                    }),
+                );
                 (response, None)
             }
         };
@@ -12323,10 +12446,19 @@ impl Zword {
             } else {
                 state.acquire_yielding(&workers).await?
             };
+            let resolved_overhead = RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).unwrap_or((0, 0));
+            let provenance_overhead = state.store_provenance.as_ref().map_or((0, 0), |v| {
+                label_field_bytes_and_escapes("store_provenance", v)
+            });
+            let worker_label_overhead = (
+                resolved_overhead.0.saturating_add(provenance_overhead.0),
+                resolved_overhead.1.saturating_add(provenance_overhead.1),
+            );
             tokio::task::spawn_blocking(move || {
                 // Cancellation of a client request cannot release capacity while work is running.
                 let (_request, _analysis, _sweep, _worker) =
                     (request, analysis_permits, sweep_permit, worker);
+                let _overhead = ReplyOverheadGuard::enter(worker_label_overhead);
                 bounded_result(operation(&state, snapshot)?)
             })
             .await?
@@ -13776,24 +13908,386 @@ fn reply_budget_retry(page: &Value, offset: usize, budget: usize, required: usiz
     reply
 }
 
-fn fit_reply_page(page: Value, rows: &str, offset: usize, budget: usize) -> Result<Value> {
-    let identity = reply_budget_identity(&page);
-    // `label_untrusted_text` adds one field after the page is sized, so the
-    // page leaves room for it and the whole reply stays within the budget
-    // the client asked for. The retry still reports that budget.
-    let label = untrusted_label_bytes();
-    let result = page_budget::fit_offset_page(page, rows, offset, budget.saturating_sub(label));
-    if let Err(error) = &result
-        && let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>()
-    {
-        return Ok(reply_budget_retry(
-            &identity,
-            reason.offset,
-            budget,
-            reason.required_bytes + label,
-        ));
+/// Conservative byte margin for `"resolved_input":...` attached after tool
+/// dispatch when a request used `path` or `image` aliases.
+const RESOLVED_INPUT_LABEL_MARGIN: usize = 512;
+
+fn json_byte_and_escape_len(value: &Value) -> (usize, usize) {
+    struct Counter {
+        bytes: usize,
+        escapes: usize,
     }
-    result
+    impl std::io::Write for Counter {
+        #[inline]
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes += buf.len();
+            self.escapes += buf
+                .iter()
+                .filter(|&&byte| matches!(byte, b'"' | b'\\'))
+                .count();
+            Ok(buf.len())
+        }
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.bytes += buf.len();
+            self.escapes += buf
+                .iter()
+                .filter(|&&byte| matches!(byte, b'"' | b'\\'))
+                .count();
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        bytes: 0,
+        escapes: 0,
+    };
+    let _ = serde_json::to_writer(&mut counter, value);
+    (counter.bytes, counter.escapes)
+}
+
+fn untrusted_label_bytes_and_escapes() -> (usize, usize) {
+    let text = serde_json::to_string(security::UNTRUSTED_TEXT).unwrap_or_default();
+    let val_escapes = text
+        .bytes()
+        .filter(|&byte| matches!(byte, b'"' | b'\\'))
+        .count();
+    let key = "\"untrusted_text\"".len();
+    (key + text.len() + 2, val_escapes + 2)
+}
+
+fn reply_extra_label_bytes(store_provenance: Option<&Value>) -> usize {
+    reply_extra_label_bytes_and_escapes(store_provenance).0
+}
+
+fn reply_extra_label_bytes_and_escapes(store_provenance: Option<&Value>) -> (usize, usize) {
+    if let Some(active) = current_reply_extra_overhead() {
+        return active;
+    }
+    let provenance = store_provenance.map_or((0, 0), |value| {
+        label_field_bytes_and_escapes("store_provenance", value)
+    });
+    // Fallback when invoked directly outside `RefAliases::wrap` (unit tests).
+    (
+        provenance.0.saturating_add(RESOLVED_INPUT_LABEL_MARGIN),
+        provenance.1.saturating_add(RESOLVED_INPUT_LABEL_MARGIN / 4),
+    )
+}
+
+/// Whether `value`, once post-dispatch labels `(reserved_bytes, reserved_escapes)`
+/// are attached, fits BOTH `effective_budget` (raw JSON) AND the MCP structured
+/// result wire limit `MAX_RESPONSE_BYTES` (accounting for JSON string escaping
+/// of `"` and `\` inside `content[0].text` when `structured_content = true`).
+fn fits_decompilation_budget(
+    value: &Value,
+    effective_budget: usize,
+    reserved_bytes: usize,
+    reserved_escapes: usize,
+) -> bool {
+    let (bytes, escapes) = json_byte_and_escape_len(value);
+    if bytes > effective_budget {
+        return false;
+    }
+    let total_bytes = bytes.saturating_add(reserved_bytes);
+    let total_escapes = escapes.saturating_add(reserved_escapes);
+    2usize
+        .saturating_mul(total_bytes)
+        .saturating_add(total_escapes)
+        .saturating_add(*STRUCTURED_RESULT_OVERHEAD)
+        <= MAX_RESPONSE_BYTES
+}
+
+#[cfg(test)]
+fn fit_decompilation_reply_page(value: Value, offset: usize, budget: usize) -> Result<Value> {
+    fit_decompilation_reply_page_with_overhead(value, offset, budget, 0)
+}
+
+fn fit_decompilation_reply_page_with_overhead(
+    mut value: Value,
+    offset: usize,
+    budget: usize,
+    extra_overhead: usize,
+) -> Result<Value> {
+    let (extra_bytes, extra_escapes) = match current_reply_extra_overhead() {
+        Some((b, e)) => (b.max(extra_overhead), e.max(extra_overhead / 4)),
+        None => (extra_overhead, extra_overhead / 4),
+    };
+    let (untrusted_bytes, untrusted_escapes) = untrusted_label_bytes_and_escapes();
+    let reserved_bytes = untrusted_bytes.saturating_add(extra_bytes);
+    let reserved_escapes = untrusted_escapes.saturating_add(extra_escapes);
+    let effective_max = page_budget::MAX_REPLY_BYTES.saturating_sub(reserved_bytes);
+    let effective_budget = budget.saturating_sub(reserved_bytes);
+    if !fits_decompilation_budget(&value, effective_budget, reserved_bytes, reserved_escapes)
+        && first_line_exceeds_max_reply(
+            &mut value,
+            offset,
+            effective_max,
+            reserved_bytes,
+            reserved_escapes,
+        )
+    {
+        truncate_oversized_decompilation_line(
+            &mut value,
+            offset,
+            effective_budget,
+            reserved_bytes,
+            reserved_escapes,
+        )?;
+    }
+    fit_reply_page_with_overhead(value, "lines", offset, budget, extra_bytes)
+}
+
+/// Measure whether keeping only the first line of `value` still exceeds
+/// `effective_max` bytes or the structured-result escape budget, without
+/// cloning the full JSON payload.
+fn first_line_exceeds_max_reply(
+    value: &mut Value,
+    offset: usize,
+    effective_max: usize,
+    reserved_bytes: usize,
+    reserved_escapes: usize,
+) -> bool {
+    let has_lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| !lines.is_empty());
+    if !has_lines {
+        return false;
+    }
+    let tail = value
+        .get_mut("lines")
+        .and_then(Value::as_array_mut)
+        .map(|lines| {
+            if lines.len() > 1 {
+                lines.split_off(1)
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+    let had_tail = !tail.is_empty();
+    let prev_next = if had_tail {
+        value
+            .as_object_mut()
+            .and_then(|obj| obj.insert("next_offset".to_owned(), Value::from(offset + 1)))
+    } else {
+        None
+    };
+    let exceeds =
+        !fits_decompilation_budget(value, effective_max, reserved_bytes, reserved_escapes);
+    if had_tail {
+        if let Some(obj) = value.as_object_mut() {
+            match prev_next {
+                Some(prev) => {
+                    obj.insert("next_offset".to_owned(), prev);
+                }
+                None => {
+                    obj.remove("next_offset");
+                }
+            }
+        }
+        if let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) {
+            lines.extend(tail);
+        }
+    }
+    exceeds
+}
+
+fn truncate_oversized_decompilation_line(
+    value: &mut Value,
+    offset: usize,
+    effective_budget: usize,
+    reserved_bytes: usize,
+    reserved_escapes: usize,
+) -> Result<()> {
+    let fits = |val: &Value| {
+        fits_decompilation_budget(val, effective_budget, reserved_bytes, reserved_escapes)
+    };
+    let had_more_lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| lines.len() > 1);
+    let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if lines.is_empty() {
+        return Ok(());
+    }
+    lines.truncate(1);
+    if had_more_lines {
+        value["next_offset"] = Value::from(offset + 1);
+    }
+    // Drop heavy per-line metadata progressively before cutting text, so an
+    // intact text line whose tokens/call_sites/stack_accesses/evidence caused
+    // the overflow is returned whole without `truncated: true`.
+    if let Some(line) = value["lines"][0].as_object_mut()
+        && line
+            .get("tokens")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+    {
+        line.insert("tokens".to_owned(), Value::Array(Vec::new()));
+        line.insert("tokens_omitted".to_owned(), Value::from(true));
+    }
+    if fits(value) {
+        return Ok(());
+    }
+    if let Some(line) = value["lines"][0].as_object_mut() {
+        if line
+            .get("call_sites")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty())
+        {
+            line.insert("call_sites".to_owned(), Value::Array(Vec::new()));
+            line.insert("call_sites_omitted".to_owned(), Value::from(true));
+        }
+        if line
+            .get("stack_accesses")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty())
+        {
+            line.insert("stack_accesses".to_owned(), Value::Array(Vec::new()));
+            line.insert("stack_accesses_omitted".to_owned(), Value::from(true));
+        }
+    }
+    if fits(value) {
+        return Ok(());
+    }
+    if let Some(line) = value["lines"][0].as_object_mut()
+        && line.remove("control_source").is_some()
+    {
+        line.insert("control_source_omitted".to_owned(), Value::from(true));
+    }
+    if let Some(obj) = value.as_object_mut()
+        && obj.get("instruction_evidence").is_some_and(|e| match e {
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => false,
+        })
+    {
+        obj.remove("instruction_evidence");
+        obj.insert("instruction_evidence_omitted".to_owned(), Value::from(true));
+    }
+    if fits(value) {
+        return Ok(());
+    }
+    let original_text = value["lines"][0]
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let original_bytes = original_text.len();
+    if let Some(line) = value["lines"][0].as_object_mut() {
+        line.insert("truncated".to_owned(), Value::from(true));
+        line.insert(
+            "original_text_bytes".to_owned(),
+            Value::from(original_bytes),
+        );
+    }
+    let suffix = format!(
+        " /* ... truncated for MCP reply budget (original: {original_bytes} bytes; use CLI for full line) */"
+    );
+    let mut lo = 0usize;
+    let mut hi = original_bytes.min(effective_budget);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let cut = original_text.floor_char_boundary(mid);
+        value["lines"][0]["text"] = Value::from(format!("{}{suffix}", &original_text[..cut]));
+        if fits(value) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut = original_text.floor_char_boundary(lo);
+    value["lines"][0]["text"] = Value::from(format!("{}{suffix}", &original_text[..cut]));
+    Ok(())
+}
+
+fn fit_reply_page(page: Value, rows: &str, offset: usize, budget: usize) -> Result<Value> {
+    let extra = current_reply_extra_overhead().map_or(0, |(bytes, _)| bytes);
+    fit_reply_page_with_overhead(page, rows, offset, budget, extra)
+}
+
+fn fit_reply_page_with_overhead(
+    page: Value,
+    rows: &str,
+    offset: usize,
+    budget: usize,
+    extra_overhead: usize,
+) -> Result<Value> {
+    let identity = reply_budget_identity(&page);
+    // `label_untrusted_text`, `label_store_provenance`, and `label_resolved_input`
+    // add fields after the page is sized, so leave room for them and keep the
+    // whole reply within both the client budget and `MAX_RESPONSE_BYTES`
+    // (including JSON string escaping for `structured_content = true`, I10).
+    let (extra_bytes, extra_escapes) = match current_reply_extra_overhead() {
+        Some((b, e)) => (b.max(extra_overhead), e.max(extra_overhead / 4)),
+        None => (extra_overhead, extra_overhead / 4),
+    };
+    let (untrusted_bytes, untrusted_escapes) = untrusted_label_bytes_and_escapes();
+    let label = untrusted_bytes.saturating_add(extra_bytes);
+    let reserved_escapes = untrusted_escapes.saturating_add(extra_escapes);
+    let mut effective_budget = budget.saturating_sub(label);
+    let may_hit_wire_limit = budget
+        .saturating_mul(3)
+        .saturating_add(*STRUCTURED_RESULT_OVERHEAD)
+        > MAX_RESPONSE_BYTES;
+    if !may_hit_wire_limit {
+        let result = page_budget::fit_offset_page(page, rows, offset, effective_budget);
+        if let Err(error) = &result
+            && let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>()
+        {
+            return Ok(reply_budget_retry(
+                &identity,
+                reason.offset,
+                budget,
+                reason.required_bytes.saturating_add(label),
+            ));
+        }
+        return result;
+    }
+    loop {
+        let result = page_budget::fit_offset_page(page.clone(), rows, offset, effective_budget);
+        match result {
+            Ok(fitted) => {
+                if fits_decompilation_budget(&fitted, effective_budget, label, reserved_escapes) {
+                    return Ok(fitted);
+                }
+                let (bytes, escapes) = json_byte_and_escape_len(&fitted);
+                let total_bytes = bytes.saturating_add(label);
+                let total_escapes = escapes.saturating_add(reserved_escapes);
+                let wire = 2usize
+                    .saturating_mul(total_bytes)
+                    .saturating_add(total_escapes)
+                    .saturating_add(*STRUCTURED_RESULT_OVERHEAD);
+                let overflow = wire.saturating_sub(MAX_RESPONSE_BYTES);
+                let shrink = overflow.div_ceil(2).max(1);
+                if effective_budget <= shrink {
+                    return Ok(reply_budget_retry(
+                        &identity,
+                        offset,
+                        budget,
+                        bytes.saturating_add(label).saturating_add(shrink),
+                    ));
+                }
+                effective_budget = effective_budget.saturating_sub(shrink);
+            }
+            Err(error) => {
+                if let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>() {
+                    return Ok(reply_budget_retry(
+                        &identity,
+                        reason.offset,
+                        budget,
+                        reason.required_bytes.saturating_add(label),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 fn bounded_result(value: Value) -> Result<CallToolResult> {
@@ -14449,7 +14943,6 @@ fn select_in_place_dyld_image(
 /// bundle id; dyld shared caches an image by install name (the cache must
 /// be given by path, so its subcaches are found beside it); universal
 /// Mach-O files a slice.
-
 fn select_image(
     state: &Arc<State>,
     file: &Path,
@@ -14821,29 +15314,41 @@ const RESOURCE_ONLY_MCP: &str = "the read_pe_resources tool (path or binary_id)"
 /// a message that names the command line's resources command; over MCP it
 /// names the read_pe_resources tool.
 fn name_the_resource_tool(result: &mut CallToolResult) {
-    let mentions = |text: &str| text.contains(RESOURCE_ONLY_CLI);
-    let structured = result
-        .structured_content
-        .as_ref()
-        .and_then(|value| serde_json::to_string(value).ok())
-        .filter(|text| mentions(text));
-    if let Some(text) = structured
-        && let Ok(value) =
-            serde_json::from_str::<Value>(&text.replace(RESOURCE_ONLY_CLI, RESOURCE_ONLY_MCP))
-    {
-        let is_error = result.is_error;
-        let mut renamed = CallToolResult::structured(value);
-        renamed.is_error = is_error;
-        *result = renamed;
+    // Only rewrite error / failed / unsupported replies, and only their root
+    // `message` field, so untrusted decompiled binary text is never altered or
+    // expanded past the reply budget.
+    let is_error_or_failed = result.is_error == Some(true)
+        || result
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|status| matches!(status, "failed" | "unsupported"));
+    if !is_error_or_failed {
         return;
     }
-    for content in &mut result.content {
-        if let Some(text) = content.as_text()
-            && mentions(&text.text)
+    if let Some(Value::Object(reply)) = &mut result.structured_content {
+        if let Some(message) = reply.get("message").and_then(Value::as_str)
+            && message.contains(RESOURCE_ONLY_CLI)
         {
-            *content = rmcp::model::ContentBlock::text(
-                text.text.replace(RESOURCE_ONLY_CLI, RESOURCE_ONLY_MCP),
-            );
+            let replaced = message.replace(RESOURCE_ONLY_CLI, RESOURCE_ONLY_MCP);
+            reply.insert("message".to_owned(), Value::String(replaced));
+            let is_error = result.is_error;
+            let mut renamed = CallToolResult::structured(Value::Object(std::mem::take(reply)));
+            renamed.is_error = is_error;
+            *result = renamed;
+        }
+        return;
+    }
+    if result.is_error == Some(true) {
+        for content in &mut result.content {
+            if let Some(text) = content.as_text()
+                && text.text.contains(RESOURCE_ONLY_CLI)
+            {
+                *content = rmcp::model::ContentBlock::text(
+                    text.text.replace(RESOURCE_ONLY_CLI, RESOURCE_ONLY_MCP),
+                );
+            }
         }
     }
 }
@@ -15933,11 +16438,8 @@ mod tests {
             );
             ensure!(reply["image_selection"]["container"] == "archive");
             ensure!(reply["image_selection"]["container_read_in_place"] == true);
-            // The fixture's member is `nop; ret`: whether it returns the
-            // floating-point value it received or nothing is not in its own
-            // code, so the SysV row reports that value and the answer is
-            // partial rather than claiming a `void` function. The archive
-            // selection itself is what this test checks.
+            // The member is nop followed by ret. It may return its incoming
+            // floating-point argument unchanged under the System V ABI.
             ensure!(
                 reply["status"] == "partial"
                     && reply["partial"]
@@ -18579,6 +19081,342 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_pagination_handles_stored_2mib_single_line_before_on_and_after() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-2mib-line");
+        let bytes = native_fixtures::elf64_code(&[0xc3]);
+        let service = cold_service(&scratch.0, &bytes, 1 << 20);
+        let whole = structured(
+            service
+                .decompile(decompile_request(by_path(), at("0x1000")))
+                .await,
+        );
+        let binary_id = whole["binary_id"].as_str().context("binary ID")?.to_owned();
+        let pin = whole["decompilation"]["artifact_id"]
+            .as_str()
+            .context("pin")?
+            .to_owned();
+        let make_line = |text: String| zword::decompile::SourceLine {
+            text,
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        };
+        let huge_len = 2 * 1024 * 1024;
+        let all_lines = vec![
+            make_line("int64_t f(int64_t a) {".to_owned()),
+            make_line("  int64_t x = a + 1;".to_owned()),
+            make_line("  int64_t y = x + 2;".to_owned()),
+            make_line(format!("  return {};", "a".repeat(huge_len))),
+            make_line("  // line after oversized".to_owned()),
+            make_line("}".to_owned()),
+        ];
+        let base = decomp_store::read_decompilation_page(
+            &service.state.store,
+            &binary_id,
+            0x1000,
+            &pin,
+            0,
+            1,
+        )?;
+        let mut artifact = base.artifact;
+        artifact.line_count = all_lines.len();
+        let chunk_page = |at: usize| -> decomp_store::DecompilationPage {
+            if at < 3 {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: at,
+                    lines: all_lines[at..3].to_vec(),
+                    next_offset: Some(3),
+                }
+            } else if at == 3 {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: 3,
+                    lines: vec![all_lines[3].clone()],
+                    next_offset: Some(4),
+                }
+            } else {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: at,
+                    lines: all_lines[at..].to_vec(),
+                    next_offset: None,
+                }
+            }
+        };
+
+        // 1. Page BEFORE the 2 MiB line stops before loading/pasting the oversized chunk.
+        let mut loaded_offsets = Vec::new();
+        let before = join_decompilation_pages_bounded(
+            chunk_page(0),
+            64,
+            MAX_MCP_DECOMPILATION_TEXT_BYTES,
+            page_budget::MAX_REPLY_BYTES,
+            |at, _limit, remaining_reply| {
+                loaded_offsets.push(at);
+                if at == 3 && all_lines[3].text.len() > remaining_reply {
+                    return Ok(None);
+                }
+                Ok(Some(chunk_page(at)))
+            },
+        )?;
+        assert_eq!(before.lines.len(), 3);
+        assert_eq!(before.next_offset, Some(3));
+        assert_eq!(loaded_offsets, vec![3]);
+        let before_reply = fit_decompilation_reply_page(
+            serde_json::to_value(&before)?,
+            0,
+            page_budget::MAX_REPLY_BYTES,
+        )?;
+        assert_eq!(before_reply["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(before_reply["next_offset"], 3);
+
+        // 2. Page ON the 2 MiB line returns an annotated truncated line instead of
+        //    deadlocking in ReplyBudgetExceeded, both at MAX_REPLY_BYTES and default 16 KiB.
+        for budget in [
+            page_budget::MAX_REPLY_BYTES,
+            page_budget::DEFAULT_REPLY_BYTES,
+        ] {
+            let on_page = chunk_page(3);
+            let on_reply =
+                fit_decompilation_reply_page(serde_json::to_value(&on_page)?, 3, budget)?;
+            assert!(
+                serde_json::to_vec(&on_reply)?.len() <= budget,
+                "reply exceeded budget {budget}"
+            );
+            let lines = on_reply["lines"].as_array().expect("lines array");
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["truncated"], true);
+            assert_eq!(lines[0]["original_text_bytes"], all_lines[3].text.len());
+            let text = lines[0]["text"].as_str().expect("truncated text");
+            assert!(text.contains("truncated for MCP reply budget"), "{text}");
+            assert_eq!(on_reply["next_offset"], 4);
+        }
+
+        // 3. Page AFTER the 2 MiB line continues cleanly to completion.
+        let after = chunk_page(4);
+        let after_reply = fit_decompilation_reply_page(
+            serde_json::to_value(&after)?,
+            4,
+            page_budget::MAX_REPLY_BYTES,
+        )?;
+        let after_lines = after_reply["lines"].as_array().expect("after lines");
+        assert_eq!(after_lines.len(), 2);
+        assert_eq!(after_lines[0]["text"], "  // line after oversized");
+        assert_eq!(after_lines[1]["text"], "}");
+        assert!(after_reply["next_offset"].is_null());
+
+        // 4. Lines within MAX_REPLY_BYTES (e.g. 32 KiB) requested under a smaller
+        //    budget still return the standard reply-budget retry guidance.
+        let medium = decomp_store::DecompilationPage {
+            artifact: artifact.clone(),
+            offset: 0,
+            lines: vec![make_line("x".repeat(32 * 1024))],
+            next_offset: None,
+        };
+        let retry = fit_decompilation_reply_page(
+            serde_json::to_value(&medium)?,
+            0,
+            page_budget::DEFAULT_REPLY_BYTES,
+        )?;
+        assert!(retry.get("lines").is_none());
+        assert_eq!(retry["error"], "reply_budget_too_small");
+        assert_eq!(retry["retry_offset"], 0);
+        assert!(
+            retry["required_bytes"].as_u64().unwrap() > page_budget::DEFAULT_REPLY_BYTES as u64
+        );
+
+        // 5. With store_provenance + resolved_input attached (capsules, received
+        //    stores, path aliases), a 2 MiB line still fits strictly within MAX_REPLY_BYTES
+        //    after post-framing labels are added.
+        let provenance = json!({
+            "origin": "received_capsule",
+            "verified": false,
+            "note": "integrity-checked only; not verified by this installation",
+            "capsule_sha256": "a".repeat(64)
+        });
+        let resolved = json!({
+            "binary_id": "b".repeat(64),
+            "path": "/tmp/example/binary.exe",
+            "source": "import_root"
+        });
+        let extra = reply_extra_label_bytes(Some(&provenance));
+        let mut with_labels = fit_decompilation_reply_page_with_overhead(
+            serde_json::to_value(&chunk_page(3))?,
+            3,
+            page_budget::MAX_REPLY_BYTES,
+            extra,
+        )?;
+        with_labels["untrusted_text"] = json!(security::UNTRUSTED_TEXT);
+        with_labels["store_provenance"] = provenance;
+        with_labels["resolved_input"] = resolved;
+        assert!(
+            serde_json::to_vec(&with_labels)?.len() <= page_budget::MAX_REPLY_BYTES,
+            "2 MiB line with store_provenance + resolved_input exceeded MAX_REPLY_BYTES"
+        );
+        assert_eq!(with_labels["lines"][0]["truncated"], true);
+
+        // 6. A short text line whose call_sites exceed MAX_REPLY_BYTES omits
+        //    call_sites without falsely marking the intact text truncated.
+        let mut heavy_calls = serde_json::to_value(&chunk_page(0))?;
+        heavy_calls["lines"].as_array_mut().unwrap().truncate(1);
+        heavy_calls["lines"][0]["text"] = json!("  helper();");
+        heavy_calls["lines"][0]["call_sites"] = Value::Array(
+            (0..25_000)
+                .map(|i| {
+                    json!({
+                        "callee": format!("sub_{i:08x}"),
+                        "source": { "address": format!("0x{:x}", 0x1000 + i * 4), "size": 5, "bytes": "e800000000" }
+                    })
+                })
+                .collect(),
+        );
+        let calls_reply = fit_decompilation_reply_page_with_overhead(
+            heavy_calls,
+            0,
+            page_budget::MAX_REPLY_BYTES,
+            extra,
+        )?;
+        assert!(serde_json::to_vec(&calls_reply)?.len() <= page_budget::MAX_REPLY_BYTES);
+        assert_eq!(calls_reply["lines"][0]["text"], "  helper();");
+        assert_eq!(calls_reply["lines"][0]["call_sites_omitted"], true);
+        assert!(
+            calls_reply["lines"][0].get("truncated").is_none(),
+            "intact text should not be marked truncated when only call_sites were omitted"
+        );
+
+        // 7. Quote-heavy 2 MiB line with large resolved_input (> 1 KiB) +
+        //    store_provenance + structured_content = true must pass both
+        //    `bounded_result` and `cap_final_tool_result` without deadlock.
+        let big_resolved = json!({
+            "binary_id": "c".repeat(64),
+            "path": format!("C:\\\\Users\\\\example\\\\{}\\\\target.exe", "nested_dir\\".repeat(30)),
+            "image": "a/".repeat(400),
+            "source": "import_root"
+        });
+        let big_provenance = json!({
+            "origin": "received_capsule",
+            "verified": false,
+            "note": "integrity-checked only; not verified by this installation",
+            "capsule_sha256": "d".repeat(64)
+        });
+        let quote_overhead = (
+            label_field_bytes_and_escapes("resolved_input", &big_resolved).0
+                + label_field_bytes_and_escapes("store_provenance", &big_provenance).0,
+            label_field_bytes_and_escapes("resolved_input", &big_resolved).1
+                + label_field_bytes_and_escapes("store_provenance", &big_provenance).1,
+        );
+        let mut quote_page = serde_json::to_value(&chunk_page(0))?;
+        quote_page["lines"].as_array_mut().unwrap().truncate(1);
+        quote_page["lines"][0]["text"] = json!("\"\\\\".repeat(400_000));
+        let fitted = {
+            let _guard = ReplyOverheadGuard::enter(quote_overhead);
+            fit_decompilation_reply_page_with_overhead(
+                quote_page,
+                0,
+                page_budget::MAX_REPLY_BYTES,
+                quote_overhead.0,
+            )?
+        };
+        let mut tool_result = bounded_result(fitted)?;
+        label_resolved_input(big_resolved, &mut tool_result);
+        label_untrusted_text("read_decompilation", &mut tool_result);
+        label_store_provenance(&big_provenance, &mut tool_result);
+        cap_final_tool_result(
+            &mut tool_result,
+            "read_decompilation",
+            Some(&big_provenance),
+            true,
+            Some(page_budget::MAX_REPLY_BYTES),
+            Some(0),
+            None,
+        );
+        let structured_out = tool_result.structured_content.as_ref().unwrap();
+        assert!(
+            structured_out.get("error").is_none(),
+            "quote-heavy line with structured_content=true must not deadlock: {structured_out}"
+        );
+        assert!(serde_json::to_vec(&tool_result)?.len() <= MAX_RESPONSE_BYTES);
+        assert_eq!(structured_out["lines"][0]["truncated"], true);
+
+        // 8. `name_the_resource_tool` must NOT alter untrusted decompiled text
+        //    in normal (non-error) replies.
+        let mut ok_reply = CallToolResult::structured(json!({
+            "status": "complete",
+            "lines": [{ "text": format!("puts(\"{RESOURCE_ONLY_CLI}\");") }]
+        }));
+        name_the_resource_tool(&mut ok_reply);
+        let line_text = ok_reply.structured_content.unwrap()["lines"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            line_text.contains(RESOURCE_ONLY_CLI),
+            "normal decompilation line must not be rewritten by name_the_resource_tool: {line_text}"
+        );
+
+        // 9. Object-shaped `instruction_evidence` (as attached by
+        //    `read_decompilation`) is omitted before truncating line text (I10).
+        let mut obj_ev_page = serde_json::to_value(&chunk_page(0))?;
+        obj_ev_page["lines"].as_array_mut().unwrap().truncate(1);
+        obj_ev_page["lines"][0]["text"] = json!("int x = 1;");
+        obj_ev_page["instruction_evidence"] = json!({
+            "source": "saved_graph",
+            "instructions": vec!["mov eax, 1".to_owned(); 200_000]
+        });
+        let fitted_ev = fit_decompilation_reply_page(obj_ev_page, 0, page_budget::MAX_REPLY_BYTES)?;
+        assert_eq!(fitted_ev["instruction_evidence_omitted"], true);
+        assert!(fitted_ev.get("instruction_evidence").is_none());
+        assert!(
+            fitted_ev["lines"][0].get("truncated").is_none(),
+            "dropping oversized object instruction_evidence must keep line text intact"
+        );
+
+        // 10. `fit_reply_page_with_overhead` respects structured wire escape
+        //     budget on quote-dense rows near MAX_RESPONSE_BYTES / 2 (I10).
+        let quote_rows = json!({
+            "binary_id": "a".repeat(64),
+            "functions": vec!["\"\\".repeat(50_000); 14],
+        });
+        let fitted_rows = fit_reply_page_with_overhead(
+            quote_rows,
+            "functions",
+            0,
+            page_budget::MAX_REPLY_BYTES,
+            0,
+        )?;
+        let fitted_rows_result = bounded_result(fitted_rows)?;
+        assert!(serde_json::to_vec(&fitted_rows_result)?.len() <= MAX_RESPONSE_BYTES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_coalesced_propagates_and_isolates_resolved_input_overhead() -> Result<()> {
+        let service = test_service();
+        let key = FlightKey::Analyze {
+            binary_id: "b".repeat(64),
+            address: 0x2000,
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let observed = RESOLVED_INPUT_OVERHEAD
+            .scope((4096, 128), async {
+                service
+                    .run_coalesced(key.clone(), None, |_, _| {
+                        let (bytes, escapes) = current_reply_extra_overhead().unwrap_or((0, 0));
+                        Ok(json!({ "bytes": bytes, "escapes": escapes }))
+                    })
+                    .await
+            })
+            .await;
+        let payload = structured(observed);
+        assert_eq!(payload["bytes"], 4096);
+        assert_eq!(payload["escapes"], 128);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pinned_graph_and_semantic_pages_are_served_again_from_memory() -> Result<()> {
         let (root, binary_id) = tiny_snapshot("pinned-cache")?;
         let service = test_service_with_store(root.clone());
@@ -19251,6 +20089,7 @@ mod tests {
             types: None,
             pdb: None,
             debug_info: None,
+            timeout_ms: None,
         })
     }
 
@@ -22056,40 +22895,6 @@ mod tests {
         Ok(())
     }
 
-    /// A refusal of the Windows access-control check reaches a client as
-    /// fixed text that says what happened and who can fix it: not the
-    /// generic I/O failure, and without the folder or the SID.
-    #[test]
-    fn store_trust_refusal_tells_the_client_what_failed_without_the_path() -> Result<()> {
-        use zword::windows_path_trust::principal::{Account, Refusal, Verdict};
-
-        let message = Refusal {
-            path: r"C:\Users\example\private-name".to_owned(),
-            sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".to_owned(),
-            account: Account::NoneMapped,
-            mask: Some(0x001f_01ff),
-            inherit_only: false,
-            confidential: true,
-            verdict: Verdict::Directory,
-            user_sid: "S-1-5-21-7-8-9-1001".to_owned(),
-        }
-        .message();
-        // As the store reports it: an I/O error below other context.
-        let error = anyhow::Error::new(io::Error::new(io::ErrorKind::PermissionDenied, message))
-            .context("opening the store");
-        let reply = failure(error)
-            .structured_content
-            .context("expected a structured failure")?;
-        assert_eq!(reply["status"], "failed");
-        assert_eq!(reply["message"], STORE_TRUST_REFUSED);
-        let text = reply.to_string();
-        assert!(text.contains("Windows access-control check"), "{text}");
-        assert!(!text.contains("local data I/O failed"), "{text}");
-        assert!(!text.contains("private-name"), "{text}");
-        assert!(!text.contains("S-1-5-21-1000000001"), "{text}");
-        Ok(())
-    }
-
     /// A store root the macOS path trust check refused (here one that is
     /// not private) reaches the client as fixed text that says what failed
     /// and who can fix it: not the generic I/O failure, and without the path.
@@ -22116,74 +22921,6 @@ mod tests {
         assert!(text.contains("macOS path trust check"), "{text}");
         assert!(!text.contains("local data I/O failed"), "{text}");
         assert!(!text.contains("private-name"), "{text}");
-        Ok(())
-    }
-
-    /// The trusted-SID override is the operator's: a start-up flag, passed
-    /// on to workers, and nothing in any tool's schema or description.
-    #[test]
-    fn trusted_windows_sids_are_a_start_up_flag_and_no_tool_argument() -> Result<()> {
-        let sid = "S-1-5-21-1000000001-1000000002-1000000003-1001";
-        let cli = Cli::try_parse_from([
-            "zword-mcp",
-            "--trust-windows-sid",
-            sid,
-            "--trust-windows-sid",
-            "S-1-5-80-1-2-3-4-5",
-        ])?;
-        assert_eq!(cli.trust_windows_sid, [sid, "S-1-5-80-1-2-3-4-5"]);
-        assert!(
-            Cli::try_parse_from(["zword-mcp"])?
-                .trust_windows_sid
-                .is_empty()
-        );
-        let setup = Cli::try_parse_from(["zword-mcp", "setup", "--trust-windows-sid", sid])?;
-        match setup.command {
-            Some(CliCommand::Setup(args)) => assert_eq!(args.trust_windows_sid, [sid]),
-            None => bail!("setup was not parsed"),
-        }
-        let state = Arc::new(State::new(
-            PathBuf::new(),
-            PathBuf::new(),
-            1024,
-            WorkerLimits::new(4, None, None)?,
-        ));
-        let catalog = serde_json::to_string(&Zword::with_tools(state, "all")?.advertised_tools())?
-            .to_ascii_lowercase();
-        // Strict path trust is a start-up switch of the same kind.
-        assert!(!Cli::try_parse_from(["zword-mcp"])?.strict_path_trust);
-        assert!(Cli::try_parse_from(["zword-mcp", "--strict-path-trust"])?.strict_path_trust);
-        match Cli::try_parse_from(["zword-mcp", "setup", "--strict-path-trust"])?.command {
-            Some(CliCommand::Setup(args)) => assert!(args.strict_path_trust),
-            None => bail!("setup was not parsed"),
-        }
-        for word in [
-            "trust-windows-sid",
-            "trust_windows_sid",
-            "zword_trust_windows_sids",
-            "strict-path-trust",
-            "strict_path_trust",
-        ] {
-            assert!(!catalog.contains(word), "a tool mentions {word}");
-        }
-        Ok(())
-    }
-
-    /// `setup --print` reports the catalog the server sends, not the
-    /// canonical descriptions exact-name discovery returns.
-    #[test]
-    fn setup_prints_the_advertised_catalog_bytes() -> Result<()> {
-        let state = Arc::new(State::new(
-            PathBuf::new(),
-            PathBuf::new(),
-            1024,
-            WorkerLimits::new(4, None, None)?,
-        ));
-        let service = Zword::with_tools(state, "compact")?;
-        let sent = serde_json::to_vec(&service.advertised_tools())?.len();
-        let printed = advertised_tool_list("compact")?;
-        assert_eq!(printed.bytes, sent);
-        assert_eq!(printed.names.len(), 22);
         Ok(())
     }
 
@@ -22216,13 +22953,14 @@ mod tests {
         // summaries in place of the full descriptions of the direct tools
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
-        // instructions_at and read_decompilation: 36,645. The debug_info
-        // opt-out of decompile (embedded DWARF loads by default) added 126
-        // (32,007 to 32,133).
-        assert!(bytes <= 32_133, "compact catalog grew to {bytes} bytes");
+        // instructions_at and read_decompilation: 36,645.
+        // `timeout_ms` on `decompile` added 102 bytes (32,152).
+        // The decompile `debug_info` opt-out and the `apply_type` reply
+        // statuses (issue #2) added 78 bytes (32,200 to 32,278).
+        assert!(bytes <= 32_300, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
-            // 2,324 plus the statement that file text is data (M5), 2,355;
+            // 2,324 plus the statement that file text is data, 2,355;
             // rewritten around the start-here decision tree, 1,908; the
             // import-on-first-use and evidence workflow restored, 1,906.
             instructions <= 1_908,
@@ -24461,7 +25199,7 @@ mod tests {
         Ok(())
     }
 
-    /// M1: a server started without --import-root exposes no directory, not
+    /// a server started without --import-root exposes no directory, not
     /// the working directory: every path is refused with the reason.
     #[tokio::test]
     async fn a_server_without_an_import_root_refuses_every_path() -> Result<()> {
@@ -25090,7 +25828,7 @@ mod tests {
         Ok(())
     }
 
-    /// M5: every instruction text says that text of the analysed file is
+    /// every instruction text says that text of the analysed file is
     /// data, and replies that may carry such text say it once, in a field
     /// of its own beside zword's hints.
     #[test]
@@ -25271,6 +26009,108 @@ mod tests {
         assert_eq!(post(vec![host, bearer]).await?, 200);
         stop();
         server.abort();
+        Ok(())
+    }
+
+    /// A refusal of the Windows access-control check reaches a client as
+    /// fixed text that says what happened and who can fix it: not the
+    /// generic I/O failure, and without the folder or the SID.
+    #[test]
+    fn store_trust_refusal_tells_the_client_what_failed_without_the_path() -> Result<()> {
+        use zword::windows_path_trust::principal::{Account, Refusal, Verdict};
+
+        let message = Refusal {
+            path: r"C:\Users\example\private-name".to_owned(),
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".to_owned(),
+            account: Account::NoneMapped,
+            mask: Some(0x001f_01ff),
+            inherit_only: false,
+            confidential: true,
+            verdict: Verdict::Directory,
+            user_sid: "S-1-5-21-7-8-9-1001".to_owned(),
+        }
+        .message();
+        // As the store reports it: an I/O error below other context.
+        let error = anyhow::Error::new(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            .context("opening the store");
+        let reply = failure(error)
+            .structured_content
+            .context("expected a structured failure")?;
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["message"], STORE_TRUST_REFUSED);
+        let text = reply.to_string();
+        assert!(text.contains("Windows access-control check"), "{text}");
+        assert!(!text.contains("local data I/O failed"), "{text}");
+        assert!(!text.contains("private-name"), "{text}");
+        assert!(!text.contains("S-1-5-21-1000000001"), "{text}");
+        Ok(())
+    }
+
+    /// The trusted-SID override is the operator's: a start-up flag, passed
+    /// on to workers, and nothing in any tool's schema or description.
+    #[test]
+    fn trusted_windows_sids_are_a_start_up_flag_and_no_tool_argument() -> Result<()> {
+        let sid = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+        let cli = Cli::try_parse_from([
+            "zword-mcp",
+            "--trust-windows-sid",
+            sid,
+            "--trust-windows-sid",
+            "S-1-5-80-1-2-3-4-5",
+        ])?;
+        assert_eq!(cli.trust_windows_sid, [sid, "S-1-5-80-1-2-3-4-5"]);
+        assert!(
+            Cli::try_parse_from(["zword-mcp"])?
+                .trust_windows_sid
+                .is_empty()
+        );
+        let setup = Cli::try_parse_from(["zword-mcp", "setup", "--trust-windows-sid", sid])?;
+        match setup.command {
+            Some(CliCommand::Setup(args)) => assert_eq!(args.trust_windows_sid, [sid]),
+            None => bail!("setup was not parsed"),
+        }
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let catalog = serde_json::to_string(&Zword::with_tools(state, "all")?.advertised_tools())?
+            .to_ascii_lowercase();
+        // Strict path trust is a start-up switch of the same kind.
+        assert!(!Cli::try_parse_from(["zword-mcp"])?.strict_path_trust);
+        assert!(Cli::try_parse_from(["zword-mcp", "--strict-path-trust"])?.strict_path_trust);
+        match Cli::try_parse_from(["zword-mcp", "setup", "--strict-path-trust"])?.command {
+            Some(CliCommand::Setup(args)) => assert!(args.strict_path_trust),
+            None => bail!("setup was not parsed"),
+        }
+        for word in [
+            "trust-windows-sid",
+            "trust_windows_sid",
+            "zword_trust_windows_sids",
+            "strict-path-trust",
+            "strict_path_trust",
+        ] {
+            assert!(!catalog.contains(word), "a tool mentions {word}");
+        }
+        Ok(())
+    }
+
+    /// `setup --print` reports the catalog the server sends, not the
+    /// canonical descriptions exact-name discovery returns.
+    #[test]
+    fn setup_prints_the_advertised_catalog_bytes() -> Result<()> {
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let service = Zword::with_tools(state, "compact")?;
+        let sent = serde_json::to_vec(&service.advertised_tools())?.len();
+        let printed = advertised_tool_list("compact")?;
+        assert_eq!(printed.bytes, sent);
+        assert_eq!(printed.names.len(), 22);
         Ok(())
     }
 }

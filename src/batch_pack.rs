@@ -12,14 +12,15 @@
 //! the compact pseudocode encoding (text, line structure, origins, values,
 //! source spans, instruction bytes, extras). The bytes of one column, over
 //! every entry of the container, are one stream. Each stream is cut into
-//! segments of at most 64 KiB (16 KiB for manifests). A writer can deflate
+//! segments of at most 256 KiB. A writer can deflate
 //! each segment independently, so similar bytes of different functions
 //! compress together, and a reader inflates only the segments a request touches. An
 //! entry's payload is the concatenation of its parts, each a run of bytes in
 //! one column, in the order they were written.
 //!
 //! A derived entry does not store the pack's own bytes. Its manifest column
-//! holds the artifact ID of the pack, as 64 lowercase hex digits, and a
+//! holds the artifact ID of the pack (32 raw digest bytes in `ZWDBAT04`, or
+//! 64 lowercase hex digits in `ZWDBAT02`/`ZWDBAT03`) and a
 //! header; its payload parts hold a compact encoding (for a graph, that of
 //! `graph_codec`). The reader rebuilds the pack's manifest and payload from
 //! the header and the parts alone and checks the result against the ID.
@@ -51,13 +52,14 @@
 //! whatever it holds. Whether a store's cached records may be relied on is
 //! the question `store::trust` answers, from outside the store.
 //!
-//! Format versions, told apart by the footer magic. `ZWDBAT03` is the one
-//! described above and the only one written. `ZWDBAT02` containers, written
-//! by earlier releases, are still read: their index rows carry a CRC-32 in
-//! place of the SHA-256 (column, stored size, CRC-32, raw size), which
-//! reports damage but can be recomputed by whoever swaps a segment, so for
-//! them only the artifact ID and manifest digests bind the content. Entries,
-//! artifact IDs and the bytes a reader returns are the same in both.
+//! Format versions, told apart by the footer magic. `ZWDBAT04` is the one
+//! written: its index payload is raw-deflated when smaller (prefixed with
+//! its 4-byte raw length and 1-byte compression flag) and derived entries
+//! record 32 raw digest bytes in `COLUMN_MANIFEST`. `ZWDBAT03` containers
+//! (uncompressed index, SHA-256 per segment, 64-byte hex derived IDs) and
+//! `ZWDBAT02` containers (uncompressed index, CRC-32 per segment, 64-byte
+//! hex derived IDs) written by earlier releases are still read. Entries,
+//! artifact IDs and the bytes a reader returns are the same in all three.
 //!
 //! Publication: segments are written to a private `.stage-*.tmp` file as
 //! columns fill, the index follows at commit, the file is synced, linked to
@@ -76,20 +78,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{copy_into_sha256, sha256_hex};
 
 use crate::io_stats::{self, Op};
 
 /// The most raw bytes in one independently deflated segment of a payload
 /// column. Each container records the bound it was written with.
-const SEGMENT_BYTES: usize = 64 * 1024;
-/// Manifests are read on every lookup, so their segments are smaller.
-const MANIFEST_SEGMENT_BYTES: usize = 16 * 1024;
+const SEGMENT_BYTES: usize = 256 * 1024;
+/// Manifest segments use 256 KiB blocks like payload columns so similar
+/// manifests compress together across more functions.
+const MANIFEST_SEGMENT_BYTES: usize = 256 * 1024;
 const MAX_SEGMENT_BYTES: u32 = 1024 * 1024;
-/// The format this build writes: index rows carry a SHA-256 per segment.
-const MAGIC: [u8; 8] = *b"ZWDBAT03";
-/// The format of earlier releases, read only: a CRC-32 per segment.
+/// The format this build writes: compressed index, SHA-256 per segment,
+/// 32-byte raw derived IDs.
+const MAGIC: [u8; 8] = *b"ZWDBAT04";
+/// Earlier SHA-256 format, read only: uncompressed index, 64-byte hex derived IDs.
+const MAGIC_V3: [u8; 8] = *b"ZWDBAT03";
+/// Earlier CRC-32 format, read only: uncompressed index, 64-byte hex derived IDs.
 const MAGIC_CRC: [u8; 8] = *b"ZWDBAT02";
+/// Compression flag bytes inside a `ZWDBAT04` index header.
+const INDEX_RAW: u8 = 0;
+const INDEX_DEFLATED: u8 = 1;
+const COMPRESSED_INDEX_HEADER_BYTES: usize = 5;
 /// Encoded size of one segment row of the index in each format.
 const ROW_BYTES: usize = 1 + 4 + 4 + 32;
 const ROW_BYTES_CRC: usize = 1 + 4 + 4 + 4;
@@ -116,8 +128,8 @@ const MAX_CACHED_INDEXES: usize = 64;
 /// an index of up to [`MAX_INDEX_BYTES`], so the cache is bounded by size as
 /// well as by count. An index larger than this is not cached.
 const MAX_CACHED_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-/// Inflated segments kept for repeated paged reads: about 2 MiB.
-const MAX_CACHED_SEGMENTS: usize = 32;
+/// Inflated segments kept for repeated paged reads: at most about 4 MiB.
+const MAX_CACHED_SEGMENTS: usize = 16;
 /// A read inflates a segment up to the end of the bytes it needs, rounded
 /// up to a multiple of this.
 const PARTIAL_STEP: usize = 8 * 1024;
@@ -147,10 +159,10 @@ const COLUMNS: usize = 11;
 /// The entry stores no payload and is derived again when read.
 const FLAG_DERIVED: u8 = 1;
 const PREFIX_BYTES: usize = 4;
-/// A derived entry records its artifact ID as 64 lowercase hex digits, the
-/// spelling its pins use, so the copy in the manifest that follows it
-/// compresses away.
-const DERIVED_ID_BYTES: usize = 64;
+/// A derived entry records its 32-byte artifact ID in raw binary in `ZWDBAT04`,
+/// and as 64 lowercase hex digits in earlier `ZWDBAT02`/`ZWDBAT03` containers.
+const DERIVED_ID_BYTES_BIN: usize = 32;
+const DERIVED_ID_BYTES_HEX: usize = 64;
 /// The largest manifest an ID lookup reads. Every manifest a writer of this
 /// store produces is far smaller.
 const MAX_MANIFEST_READ: u64 = 32 * 1024 * 1024;
@@ -508,7 +520,8 @@ impl EntryEncoder {
         artifact_id: [u8; 32],
         header: &[u8],
     ) -> Staged {
-        let mut manifest = hex(&artifact_id).into_bytes();
+        let mut manifest = Vec::with_capacity(DERIVED_ID_BYTES_BIN + header.len());
+        manifest.extend_from_slice(&artifact_id);
         manifest.extend_from_slice(header);
         Staged {
             address,
@@ -530,7 +543,8 @@ impl EntryEncoder {
         artifact_id: [u8; 32],
         recipe: &[u8],
     ) -> Staged {
-        let mut manifest = hex(&artifact_id).into_bytes();
+        let mut manifest = Vec::with_capacity(DERIVED_ID_BYTES_BIN + recipe.len());
+        manifest.extend_from_slice(&artifact_id);
         manifest.extend_from_slice(recipe);
         Staged {
             address,
@@ -959,7 +973,7 @@ impl BatchWriter {
                 }
             }
             self.temporary = Some(path);
-            self.file = Some(BufWriter::with_capacity(64 * 1024, file));
+            self.file = Some(BufWriter::with_capacity(128 * 1024, file));
         }
         ensure!(
             self.segments.len() < MAX_SEGMENTS,
@@ -1034,7 +1048,11 @@ impl BatchWriter {
             .iter()
             .map(|(_, section, _)| section.stored_len() as u64)
             .sum();
-        let index = encode_index(&self.segments, &self.entries, index_offset)?;
+        let compressor = match &mut self.encoding {
+            Some(SegmentEncoding::Deflate(compressor)) => Some(compressor),
+            _ => None,
+        };
+        let index = encode_index(compressor, &self.segments, &self.entries, index_offset)?;
         let first = self.entries.iter().map(|entry| entry.address).min();
         let last = self.entries.iter().map(|entry| entry.address).max();
         let name = container_name(
@@ -1243,7 +1261,7 @@ impl BatchWriter {
         #[cfg(target_os = "macos")]
         let mut mac_link_checked = false;
         #[cfg(windows)]
-        let mut windows_link_checked = false;
+        let mut win_link_checked = false;
         if self.state == WriterState::Synced {
             #[cfg(target_os = "macos")]
             {
@@ -1313,12 +1331,9 @@ impl BatchWriter {
             }
             #[cfg(windows)]
             {
-                crate::windows_path_trust::windows_profile::verify_confidential_directory(
-                    &self.directory,
-                )?;
                 let published = File::open(&destination)?;
                 crate::windows_path_trust::windows_profile::verify_private_file(&published)?;
-                windows_link_checked = true;
+                win_link_checked = true;
             }
             self.file = None;
             let _ = io_stats::timed(Op::Remove, || fs::remove_file(temporary));
@@ -1336,7 +1351,7 @@ impl BatchWriter {
             // check of the published name; one resumed after the link makes
             // it here.
             #[cfg(windows)]
-            if !windows_link_checked {
+            if !win_link_checked {
                 crate::windows_path_trust::windows_profile::verify_confidential_directory(
                     &self.directory,
                 )?;
@@ -1409,7 +1424,7 @@ impl ExportPackDigest {
             "committed export pack has wrong size"
         );
         let mut hash = Sha256::new();
-        let copied = std::io::copy(&mut file.take(self.bytes.saturating_add(1)), &mut hash)?;
+        let copied = copy_into_sha256(&mut file.take(self.bytes.saturating_add(1)), &mut hash)?;
         let actual: [u8; 32] = hash.finalize().into();
         ensure!(
             copied == self.bytes && actual == self.sha256,
@@ -1432,55 +1447,89 @@ fn container_name(first: u64, last: u64, digest: &[u8; 32]) -> String {
     format!("{first:016x}-{last:016x}-{}{EXTENSION}", hex(digest))
 }
 
-/// Serialize the index and the footer that follows it.
+/// Serialize the index, raw-deflate it when smaller, and append the footer.
 fn encode_index(
+    compressor: Option<&mut Compress>,
     segments: &[(u8, Section, u32)],
     entries: &[WrittenEntry],
     index_offset: u64,
 ) -> Result<Vec<u8>> {
-    let mut index = Vec::new();
-    index.extend_from_slice(&u32::try_from(entries.len())?.to_le_bytes());
-    index.extend_from_slice(&u32::try_from(segments.len())?.to_le_bytes());
-    for (column, section, raw) in segments {
+    let mut raw = Vec::with_capacity(8 + segments.len() * ROW_BYTES + entries.len() * 24);
+    raw.extend_from_slice(&u32::try_from(entries.len())?.to_le_bytes());
+    raw.extend_from_slice(&u32::try_from(segments.len())?.to_le_bytes());
+    for (column, section, raw_len) in segments {
         let Check::Sha256(digest) = section.check else {
             bail!("batch containers are written with SHA-256 section digests only");
         };
-        index.push(*column);
-        index.extend_from_slice(&section.code.to_le_bytes());
-        index.extend_from_slice(&raw.to_le_bytes());
-        index.extend_from_slice(&digest);
+        raw.push(*column);
+        raw.extend_from_slice(&section.code.to_le_bytes());
+        raw.extend_from_slice(&raw_len.to_le_bytes());
+        raw.extend_from_slice(&digest);
     }
     let mut previous = 0_u64;
     let mut parts = 0_usize;
     for entry in entries {
         push_varint(
-            &mut index,
+            &mut raw,
             zigzag(entry.address.wrapping_sub(previous) as i64),
         );
         previous = entry.address;
-        index.push(entry.kind as u8);
-        index.push(entry.flags);
-        index.extend_from_slice(&entry.artifact_id[..PREFIX_BYTES]);
-        push_varint(&mut index, entry.manifest_raw);
-        push_varint(&mut index, entry.parts.len() as u64);
+        raw.push(entry.kind as u8);
+        raw.push(entry.flags);
+        raw.extend_from_slice(&entry.artifact_id[..PREFIX_BYTES]);
+        push_varint(&mut raw, entry.manifest_raw);
+        push_varint(&mut raw, entry.parts.len() as u64);
         for &(column, length) in &entry.parts {
-            index.push(column);
-            push_varint(&mut index, length);
+            raw.push(column);
+            push_varint(&mut raw, length);
         }
         parts += entry.parts.len();
     }
     ensure!(parts <= MAX_PARTS, "batch container holds too many parts");
-    let index_len = index.len() as u64;
+    let raw_len = u32::try_from(raw.len()).context("batch container index exceeds u32")?;
+    ensure!(
+        u64::from(raw_len) <= MAX_INDEX_BYTES,
+        "batch container index exceeds its size limit"
+    );
+    let mut stored = Vec::with_capacity(COMPRESSED_INDEX_HEADER_BYTES + raw.len() + FOOTER_BYTES);
+    stored.extend_from_slice(&raw_len.to_le_bytes());
+    if let Some(compressor) = compressor {
+        stored.push(INDEX_DEFLATED);
+        let payload_start = stored.len();
+        compressor.reset();
+        let mut consumed = 0;
+        let mut finished = false;
+        while stored.len() - payload_start < raw.len() {
+            stored.reserve(raw.len() / 4 + 256);
+            let before = compressor.total_in();
+            let status =
+                compressor.compress_vec(&raw[consumed..], &mut stored, FlushCompress::Finish)?;
+            consumed += (compressor.total_in() - before) as usize;
+            if status == Status::StreamEnd {
+                finished = true;
+                break;
+            }
+        }
+        if !finished || stored.len() - payload_start >= raw.len() {
+            stored.truncate(payload_start);
+            stored[payload_start - 1] = INDEX_RAW;
+            stored.extend_from_slice(&raw);
+        }
+    } else {
+        stored.push(INDEX_RAW);
+        stored.extend_from_slice(&raw);
+    }
+    let index_len = stored.len() as u64;
     ensure!(
         index_len <= MAX_INDEX_BYTES,
         "batch container index exceeds its size limit"
     );
-    index.extend_from_slice(&MAGIC);
-    index.extend_from_slice(&index_offset.to_le_bytes());
-    index.extend_from_slice(&index_len.to_le_bytes());
-    index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    index.extend_from_slice(&(SEGMENT_BYTES as u32).to_le_bytes());
-    Ok(index)
+    stored.extend_from_slice(&MAGIC);
+    stored.extend_from_slice(&index_offset.to_le_bytes());
+    stored.extend_from_slice(&index_len.to_le_bytes());
+    stored.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    stored.extend_from_slice(&(SEGMENT_BYTES as u32).to_le_bytes());
+    Ok(stored)
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -1564,8 +1613,11 @@ pub(crate) struct ContainerIndex {
     parts: Vec<Part>,
     /// Entry positions sorted by address, kind, and ID prefix.
     order: Vec<usize>,
-    /// The encoded size of the index, which bounds its decoded size.
+    /// The uncompressed encoded size of the index, which bounds its decoded size.
     index_bytes: u64,
+    /// True in `ZWDBAT04` (32 raw digest bytes in `COLUMN_MANIFEST` for derived
+    /// entries); false in `ZWDBAT02`/`ZWDBAT03` (64 ASCII hex bytes).
+    binary_derived_ids: bool,
 }
 
 impl ContainerIndex {
@@ -1603,11 +1655,17 @@ impl ContainerIndex {
         let mut footer = [0; FOOTER_BYTES];
         file.read_exact(&mut footer)?;
         // The magic is part of the hash in the name, so a container cannot
-        // be relabelled as the older format to weaken its section checks.
-        let sha256_sections = match &footer[..8] {
-            magic if magic == MAGIC => true,
-            magic if magic == MAGIC_CRC => false,
+        // be relabelled as an older format to weaken its section checks.
+        let (sha256_sections, compressed_index, binary_derived_ids) = match &footer[..8] {
+            magic if magic == MAGIC => (true, true, true),
+            magic if magic == MAGIC_V3 => (true, false, false),
+            magic if magic == MAGIC_CRC => (false, false, false),
             _ => bail!("invalid batch container footer magic"),
+        };
+        let derived_id_bytes = if binary_derived_ids {
+            DERIVED_ID_BYTES_BIN
+        } else {
+            DERIVED_ID_BYTES_HEX
         };
         let row_bytes = if sha256_sections {
             ROW_BYTES
@@ -1638,7 +1696,63 @@ impl ContainerIndex {
             "batch container index failed SHA-256 verification"
         );
 
-        let mut cursor = Cursor(&index[..index_len as usize]);
+        let inflated_storage: Vec<u8>;
+        let index_slice: &[u8] = if compressed_index {
+            let stored = &index[..index_len as usize];
+            ensure!(
+                stored.len() >= COMPRESSED_INDEX_HEADER_BYTES,
+                "compressed batch container index is truncated"
+            );
+            let raw_len = u32::from_le_bytes(stored[..4].try_into()?) as usize;
+            let flag = stored[4];
+            let payload = &stored[COMPRESSED_INDEX_HEADER_BYTES..];
+            ensure!(
+                raw_len > 0 && raw_len as u64 <= MAX_INDEX_BYTES,
+                "batch container index exceeds its size limit"
+            );
+            match flag {
+                INDEX_RAW => {
+                    ensure!(
+                        payload.len() == raw_len,
+                        "raw batch container index size mismatch"
+                    );
+                    payload
+                }
+                INDEX_DEFLATED => {
+                    ensure!(
+                        payload.len() < raw_len,
+                        "compressed batch container index is not smaller than raw"
+                    );
+                    let mut inflated = Vec::new();
+                    inflated
+                        .try_reserve_exact(raw_len)
+                        .context("allocating inflated batch container index")?;
+                    inflated.resize(raw_len, 0);
+                    let mut inflater = take_inflater();
+                    inflater.reset(false);
+                    let result = inflater
+                        .decompress(payload, &mut inflated, FlushDecompress::Finish)
+                        .context("inflating batch container index");
+                    let total_in = inflater.total_in();
+                    let total_out = inflater.total_out();
+                    return_inflater(inflater);
+                    let status = result?;
+                    ensure!(
+                        status == Status::StreamEnd
+                            && total_in == payload.len() as u64
+                            && total_out == raw_len as u64,
+                        "batch container index does not match its declared size"
+                    );
+                    inflated_storage = inflated;
+                    &inflated_storage
+                }
+                _ => bail!("batch container index has an unknown compression flag"),
+            }
+        } else {
+            &index[..index_len as usize]
+        };
+        let decoded_index_bytes = index_slice.len() as u64;
+        let mut cursor = Cursor(index_slice);
         ensure!(
             cursor.u32()? as usize == entry_count,
             "batch container entry count is inconsistent"
@@ -1670,7 +1784,6 @@ impl ContainerIndex {
             ensure!(
                 (column as usize) < COLUMNS
                     && (1..=segment_bytes).contains(&raw)
-                    && raw as usize <= segment_bound(column)
                     && (1..=raw as usize).contains(&section.stored_len()),
                 "batch container segment is inconsistent"
             );
@@ -1708,7 +1821,7 @@ impl ContainerIndex {
             ensure!(
                 flags & !FLAG_DERIVED == 0
                     && manifest_raw > 0
-                    && (flags & FLAG_DERIVED == 0 || manifest_raw >= DERIVED_ID_BYTES as u64),
+                    && (flags & FLAG_DERIVED == 0 || manifest_raw >= derived_id_bytes as u64),
                 "batch container entry is inconsistent"
             );
             ensure!(
@@ -1786,7 +1899,8 @@ impl ContainerIndex {
             entries,
             parts,
             order,
-            index_bytes: index_len,
+            index_bytes: decoded_index_bytes,
+            binary_derived_ids,
         })
     }
 
@@ -2329,20 +2443,49 @@ impl Located {
             .context("batch container manifest was not read")
     }
 
+    fn derived_id_bytes(&self) -> usize {
+        if self.index.binary_derived_ids {
+            DERIVED_ID_BYTES_BIN
+        } else {
+            DERIVED_ID_BYTES_HEX
+        }
+    }
+
+    fn decode_derived_id(&self, manifest: &[u8]) -> Result<[u8; 32]> {
+        if self.index.binary_derived_ids {
+            manifest[..DERIVED_ID_BYTES_BIN]
+                .try_into()
+                .context("derived batch container entry has a truncated binary artifact ID")
+        } else {
+            std::str::from_utf8(&manifest[..DERIVED_ID_BYTES_HEX])
+                .ok()
+                .and_then(parse_digest)
+                .context("derived batch container entry has an invalid artifact ID")
+        }
+    }
+
+    fn format_derived_id(&self, manifest: &[u8]) -> Result<String> {
+        if self.index.binary_derived_ids {
+            Ok(hex(&manifest[..DERIVED_ID_BYTES_BIN]))
+        } else {
+            Ok(std::str::from_utf8(&manifest[..DERIVED_ID_BYTES_HEX])?.to_owned())
+        }
+    }
+
     fn read_manifest(&self, reader: &mut SegmentReader, max_manifest_bytes: u64) -> Result<&[u8]> {
+        let limit = if self.is_derived() {
+            max_manifest_bytes.saturating_add(self.derived_id_bytes() as u64)
+        } else {
+            max_manifest_bytes
+        };
         if let Some(bytes) = self.manifest.get() {
             ensure!(
-                bytes.len() as u64 <= max_manifest_bytes.saturating_add(DERIVED_ID_BYTES as u64),
+                bytes.len() as u64 <= limit,
                 "batch container manifest exceeds {max_manifest_bytes} bytes"
             );
             return Ok(bytes);
         }
         let entry = self.entry();
-        let limit = if self.is_derived() {
-            max_manifest_bytes.saturating_add(DERIVED_ID_BYTES as u64)
-        } else {
-            max_manifest_bytes
-        };
         ensure!(
             entry.manifest_raw <= limit,
             "batch container manifest exceeds {max_manifest_bytes} bytes"
@@ -2354,10 +2497,7 @@ impl Located {
         manifest.resize(entry.manifest_raw as usize, 0);
         reader.read_exact_at(COLUMN_MANIFEST, entry.manifest_offset, &mut manifest)?;
         let id: [u8; 32] = if self.is_derived() {
-            std::str::from_utf8(&manifest[..DERIVED_ID_BYTES])
-                .ok()
-                .and_then(parse_digest)
-                .context("derived batch container entry has an invalid artifact ID")?
+            self.decode_derived_id(&manifest)?
         } else {
             Sha256::digest(&manifest).into()
         };
@@ -2372,11 +2512,37 @@ impl Located {
     /// entry records.
     pub(crate) fn artifact_id(&self) -> Result<String> {
         let manifest = self.stored_manifest(MAX_MANIFEST_READ, false)?;
-        Ok(if self.is_derived() {
-            std::str::from_utf8(&manifest[..DERIVED_ID_BYTES])?.to_owned()
+        if self.is_derived() {
+            self.format_derived_id(manifest)
         } else {
-            format!("{:x}", Sha256::digest(manifest))
-        })
+            Ok(sha256_hex(manifest))
+        }
+    }
+
+    /// Read a derived entry's pinned artifact ID and recipe together, honoring
+    /// `max_manifest_bytes` and the `paged` segment cache on the first read.
+    pub(crate) fn open_derived(
+        &self,
+        max_manifest_bytes: u64,
+        paged: bool,
+    ) -> Result<(String, Vec<u8>, PayloadReader)> {
+        ensure!(
+            self.is_derived(),
+            "open_derived requires a derived batch container entry"
+        );
+        let mut reader = self.take_reader(paged)?;
+        let manifest = self.read_manifest(&mut reader, max_manifest_bytes)?;
+        let artifact_id = self.format_derived_id(manifest)?;
+        let recipe = manifest[self.derived_id_bytes()..].to_vec();
+        Ok((
+            artifact_id,
+            recipe,
+            PayloadReader {
+                reader,
+                entry: self.entry,
+                position: 0,
+            },
+        ))
     }
 
     /// Read the manifest and open the payload. The manifest is verified
@@ -2396,7 +2562,7 @@ impl Located {
         let mut reader = self.take_reader(paged)?;
         let manifest = self.read_manifest(&mut reader, max_manifest_bytes)?;
         let manifest = if self.is_derived() {
-            manifest[DERIVED_ID_BYTES..].to_vec()
+            manifest[self.derived_id_bytes()..].to_vec()
         } else {
             manifest.to_vec()
         };
@@ -3167,7 +3333,7 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        crate::fast_hash::sha256_hex(bytes)
     }
 
     /// Read every pack back through the pinned lookup: its manifest, its
@@ -3247,14 +3413,14 @@ mod tests {
         // and last address and the SHA-256 of the index and footer.
         let bytes = fs::read(&path).unwrap();
         let footer = &bytes[bytes.len() - 32..];
-        assert_eq!(&footer[..8], b"ZWDBAT03");
+        assert_eq!(&footer[..8], b"ZWDBAT04");
         let index_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
         let index_len = u64::from_le_bytes(footer[16..24].try_into().unwrap()) as usize;
         assert_eq!(index_offset + index_len + 32, bytes.len());
         assert_eq!(u32::from_le_bytes(footer[24..28].try_into().unwrap()), 6);
         assert_eq!(
             u32::from_le_bytes(footer[28..32].try_into().unwrap()),
-            65536
+            SEGMENT_BYTES as u32
         );
         assert_eq!(
             path.file_name().unwrap().to_str().unwrap(),
@@ -3264,9 +3430,10 @@ mod tests {
             )
         );
         // Noise is kept as it is and text deflates: the file cannot be
-        // smaller than its 131072 + 65537 + 3000 noise bytes, and the
-        // 328697 text bytes must take far less than their own size.
-        assert!(bytes.len() > 199_609 && bytes.len() < 199_609 + 40_000);
+        // smaller than its incompressible noise payloads, and the compressible
+        // text bytes must take far less than their own size.
+        let noise_bytes = 3000 + 2 * SEGMENT_BYTES + SEGMENT_BYTES + 1;
+        assert!(bytes.len() > noise_bytes && bytes.len() < noise_bytes + 40_000);
         // No staging file remains after publication.
         let names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -3342,30 +3509,40 @@ mod tests {
     fn each_column_is_one_stream_cut_into_fixed_segments_across_entries() {
         // Derived from the rule in the module documentation: each column is
         // one stream over every entry, in the order the entries were
-        // appended, and is cut into segments of 64 KiB (16 KiB for
-        // manifests). A segment is written as soon as it is full; the rest
-        // of every column is written at commit, in column order.
+        // appended, and is cut into segments of SEGMENT_BYTES
+        // (MANIFEST_SEGMENT_BYTES for manifests). A segment is written as soon
+        // as it is full; the rest of every column is written at commit, in
+        // column order.
         let scratch = Scratch::new("columns");
         let mut writer = BatchWriter::new(&scratch.0, BINARY).unwrap();
-        // Entry 0: 100 and 5000 general bytes, 70 KiB of text, 10 general.
+        let manifest_chunk = MANIFEST_SEGMENT_BYTES + 3_616;
+        let text_chunk = SEGMENT_BYTES + 6_144;
+        let general_second = SEGMENT_BYTES - 4_536;
+        // Entry 0: 100 and 5000 general bytes, text_chunk of text, 10 general.
         let mut encoder = EntryEncoder::new();
         encoder.write_all(&text(100)).unwrap();
         encoder.write_all(&text(5000)).unwrap();
-        encoder.write_column(COLUMN_TEXT, &text(70 * 1024)).unwrap();
+        encoder
+            .write_column(COLUMN_TEXT, &text(text_chunk))
+            .unwrap();
         encoder.write_all(&text(10)).unwrap();
         writer
             .append(
                 encoder
-                    .finish(0x20, Kind::Semantic, noise(1, 20_000))
+                    .finish(0x20, Kind::Semantic, noise(1, manifest_chunk))
                     .unwrap(),
             )
             .unwrap();
-        // Entry 1: 61 000 general bytes and 3000 bytes of text.
+        // Entry 1: general_second general bytes and 3000 bytes of text.
         let mut encoder = EntryEncoder::new();
-        encoder.write_all(&text(61_000)).unwrap();
+        encoder.write_all(&text(general_second)).unwrap();
         encoder.write_column(COLUMN_TEXT, &text(3000)).unwrap();
         writer
-            .append(encoder.finish(0x10, Kind::Graph, noise(2, 20_000)).unwrap())
+            .append(
+                encoder
+                    .finish(0x10, Kind::Graph, noise(2, manifest_chunk))
+                    .unwrap(),
+            )
             .unwrap();
         // Entry 2: derived, nothing but its 64-digit ID and a 4-byte recipe.
         writer
@@ -3373,21 +3550,15 @@ mod tests {
             .unwrap();
         let path = writer.commit().unwrap().unwrap().to_owned();
         let (segments, parts) = layout(&path);
-        // Entry 0 brings manifests to 20 000 and text to 71 680 bytes: one
-        // full manifest and one full text segment are written at once, in
-        // column order. Entry 1 brings manifests to 3 616 + 20 000 and
-        // general bytes to 66 110: a full manifest and a full general
-        // segment follow. At commit: 7 232 + 68 manifest bytes, 66 110 -
-        // 65 536 general bytes, and 71 680 + 3000 - 65 536 text bytes.
         let raw: Vec<(u8, u32)> = segments.iter().map(|&(c, r, _)| (c, r)).collect();
         assert_eq!(
             raw,
             [
-                (COLUMN_MANIFEST, 16_384),
-                (COLUMN_TEXT, 65_536),
-                (COLUMN_MANIFEST, 16_384),
-                (COLUMN_GENERAL, 65_536),
-                (COLUMN_MANIFEST, 7_300),
+                (COLUMN_MANIFEST, MANIFEST_SEGMENT_BYTES as u32),
+                (COLUMN_TEXT, SEGMENT_BYTES as u32),
+                (COLUMN_MANIFEST, MANIFEST_SEGMENT_BYTES as u32),
+                (COLUMN_GENERAL, SEGMENT_BYTES as u32),
+                (COLUMN_MANIFEST, 7_268),
                 (COLUMN_GENERAL, 574),
                 (COLUMN_TEXT, 9_144),
             ]
@@ -3401,10 +3572,13 @@ mod tests {
             [
                 vec![
                     (COLUMN_GENERAL, 0, 5100),
-                    (COLUMN_TEXT, 0, 71_680),
+                    (COLUMN_TEXT, 0, text_chunk as u64),
                     (COLUMN_GENERAL, 5100, 10)
                 ],
-                vec![(COLUMN_GENERAL, 5110, 61_000), (COLUMN_TEXT, 71_680, 3000)],
+                vec![
+                    (COLUMN_GENERAL, 5110, general_second as u64),
+                    (COLUMN_TEXT, text_chunk as u64, 3000)
+                ],
                 vec![],
             ]
         );
@@ -3420,15 +3594,15 @@ mod tests {
         assert_eq!(recipe, b"four");
         assert_eq!(payload.read(&mut [0; 4]).unwrap(), 0);
         // A payload read across both columns of entry 0.
-        let id = sha256_hex(&noise(1, 20_000));
+        let id = sha256_hex(&noise(1, manifest_chunk));
         let found = find(&directory, 0x20, Kind::Semantic, Some(&id)).unwrap();
         let (manifest, mut reader) = found[0].open(1 << 20, false).unwrap();
-        assert_eq!(manifest, noise(1, 20_000));
+        assert_eq!(manifest, noise(1, manifest_chunk));
         let mut whole = Vec::new();
         reader.read_to_end(&mut whole).unwrap();
         let mut expected = text(100);
         expected.extend(text(5000));
-        expected.extend(text(70 * 1024));
+        expected.extend(text(text_chunk));
         expected.extend(text(10));
         assert_eq!(whole, expected);
     }
@@ -3503,9 +3677,10 @@ mod tests {
         assert!(patch(0, b"ZWDSEM01").is_err());
         // The first container format is not read as this one.
         assert!(patch(0, b"ZWDBAT01").is_err());
-        // Nor relabelled as the earlier format: the magic is under the name.
+        // Nor relabelled as earlier formats: the magic is under the name.
         assert!(patch(0, b"ZWDBAT02").is_err());
-        assert!(patch(0, b"ZWDBAT03").is_ok());
+        assert!(patch(0, b"ZWDBAT03").is_err());
+        assert!(patch(0, b"ZWDBAT04").is_ok());
         // Only the canonical spelling names a container.
         for name in [
             "1000-2000-00.zwb".to_owned(),
@@ -3703,6 +3878,7 @@ mod tests {
                 parts: Vec::new(),
                 order: Vec::new(),
                 index_bytes,
+                binary_derived_ids: true,
             })
         };
         let names = |cache: &VecDeque<Arc<ContainerIndex>>| -> Vec<String> {
@@ -4131,6 +4307,25 @@ mod tests {
         unreachable!("33 vectors of 32 bits are linearly dependent")
     }
 
+    fn unpack_v4_index(stored: &[u8]) -> Vec<u8> {
+        let raw_len = u32::from_le_bytes(stored[..4].try_into().unwrap()) as usize;
+        let flag = stored[4];
+        let payload = &stored[COMPRESSED_INDEX_HEADER_BYTES..];
+        if flag == INDEX_RAW {
+            assert_eq!(payload.len(), raw_len);
+            return payload.to_vec();
+        }
+        assert_eq!(flag, INDEX_DEFLATED);
+        let mut raw = vec![0; raw_len];
+        let mut inflater = Decompress::new(false);
+        let status = inflater
+            .decompress(payload, &mut raw, FlushDecompress::Finish)
+            .unwrap();
+        assert_eq!(status, Status::StreamEnd);
+        assert_eq!(inflater.total_out() as usize, raw_len);
+        raw
+    }
+
     /// Write the container at `path` into `directory` in the `ZWDBAT02`
     /// layout earlier releases wrote: the same segments and entries, index
     /// rows of column, stored size, CRC-32 and raw size, and the older magic.
@@ -4140,7 +4335,7 @@ mod tests {
         let footer = &bytes[footer_at..];
         assert_eq!(footer[..8], MAGIC);
         let index_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
-        let index = &bytes[index_offset..footer_at];
+        let index = unpack_v4_index(&bytes[index_offset..footer_at]);
         let segment_count = u32::from_le_bytes(index[4..8].try_into().unwrap()) as usize;
         let rows_end = 8 + segment_count * ROW_BYTES;
         let mut rebuilt = index[..8].to_vec();
@@ -4552,5 +4747,95 @@ mod tests {
             legacy > 0,
             "the store holds no container of the earlier format"
         );
+    }
+
+    #[test]
+    fn zwdbat03_derived_containers_still_read_and_zwdbat04_rejects_hostile_indexes() {
+        // Synthesize a valid ZWDBAT03 container with a 64-byte hex derived ID.
+        let scratch = Scratch::new("v3-and-v4-hostile");
+        let dir = directory(&scratch.0, BINARY).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let derived_id = [0xab_u8; 32];
+        let derived_id_hex = hex(&derived_id);
+        let recipe = b"legacy-v3-recipe";
+        let mut manifest_raw = derived_id_hex.as_bytes().to_vec();
+        manifest_raw.extend_from_slice(recipe);
+        let section = Section::raw(&manifest_raw);
+        let Check::Sha256(section_digest) = section.check else {
+            unreachable!();
+        };
+        let mut raw_index = Vec::new();
+        raw_index.extend_from_slice(&1_u32.to_le_bytes());
+        raw_index.extend_from_slice(&1_u32.to_le_bytes());
+        raw_index.push(COLUMN_MANIFEST);
+        raw_index.extend_from_slice(&section.code.to_le_bytes());
+        raw_index.extend_from_slice(&(manifest_raw.len() as u32).to_le_bytes());
+        raw_index.extend_from_slice(&section_digest);
+        push_varint(&mut raw_index, zigzag(0x1000));
+        raw_index.push(Kind::Graph as u8);
+        raw_index.push(FLAG_DERIVED);
+        raw_index.extend_from_slice(&derived_id[..PREFIX_BYTES]);
+        push_varint(&mut raw_index, manifest_raw.len() as u64);
+        push_varint(&mut raw_index, 0);
+
+        let index_offset = manifest_raw.len() as u64;
+        let mut v3_tail = raw_index.clone();
+        v3_tail.extend_from_slice(&MAGIC_V3);
+        v3_tail.extend_from_slice(&index_offset.to_le_bytes());
+        v3_tail.extend_from_slice(&(raw_index.len() as u64).to_le_bytes());
+        v3_tail.extend_from_slice(&1_u32.to_le_bytes());
+        v3_tail.extend_from_slice(&(SEGMENT_BYTES as u32).to_le_bytes());
+        let v3_name = container_name(0x1000, 0x1000, &Sha256::digest(&v3_tail).into());
+        let v3_path = dir.join(&v3_name);
+        let mut v3_bytes = manifest_raw.clone();
+        v3_bytes.extend_from_slice(&v3_tail);
+        fs::write(&v3_path, &v3_bytes).unwrap();
+
+        let found = find(&dir, 0x1000, Kind::Graph, Some(&derived_id_hex)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].artifact_id().unwrap(), derived_id_hex);
+        let (opened_id, opened_recipe, _) = found[0].open_derived(1024, false).unwrap();
+        assert_eq!(opened_id, derived_id_hex);
+        assert_eq!(opened_recipe, recipe);
+
+        // Verify ZWDBAT04 rejects hostile compressed index headers even with matching container name digest.
+        let write_hostile_v4 = |stored_index: Vec<u8>| -> Result<()> {
+            let mut tail = stored_index;
+            let len = tail.len() as u64;
+            tail.extend_from_slice(&MAGIC);
+            tail.extend_from_slice(&index_offset.to_le_bytes());
+            tail.extend_from_slice(&len.to_le_bytes());
+            tail.extend_from_slice(&1_u32.to_le_bytes());
+            tail.extend_from_slice(&(SEGMENT_BYTES as u32).to_le_bytes());
+            let name = container_name(0x1000, 0x1000, &Sha256::digest(&tail).into());
+            let path = dir.join(&name);
+            let mut bytes = manifest_raw.clone();
+            bytes.extend_from_slice(&tail);
+            fs::write(&path, &bytes).unwrap();
+            let result = ContainerIndex::load(&path).map(|_| ());
+            let _ = fs::remove_file(&path);
+            result
+        };
+        // 1. Truncated header (< 5 bytes).
+        assert!(write_hostile_v4(vec![1, 2, 3, 4]).is_err());
+        // 2. Declared raw_len exceeds MAX_INDEX_BYTES (DoS allocation bound).
+        let mut oversized = ((MAX_INDEX_BYTES as u32) + 1).to_le_bytes().to_vec();
+        oversized.push(INDEX_DEFLATED);
+        oversized.push(0);
+        assert!(write_hostile_v4(oversized).is_err());
+        // 3. Unknown compression flag.
+        let mut bad_flag = (raw_index.len() as u32).to_le_bytes().to_vec();
+        bad_flag.push(9);
+        bad_flag.extend_from_slice(&raw_index);
+        assert!(write_hostile_v4(bad_flag).is_err());
+        // 4. Zip bomb / truncated deflate mismatching declared raw_len.
+        let mut compressor = Compress::new(Compression::new(6), false);
+        let mut deflated_zeros = Vec::new();
+        let big = vec![0_u8; 4096];
+        let _ = store_bytes(&mut compressor, &big, &mut deflated_zeros).unwrap();
+        let mut zip_bomb = 1024_u32.to_le_bytes().to_vec();
+        zip_bomb.push(INDEX_DEFLATED);
+        zip_bomb.extend_from_slice(&deflated_zeros);
+        assert!(write_hostile_v4(zip_bomb).is_err());
     }
 }

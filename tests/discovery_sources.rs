@@ -328,3 +328,123 @@ fn one_call_delay_load_marks_the_observed_slot_even_with_duplicate_import_names(
     );
     Ok(())
 }
+
+#[test]
+fn mingw_nop_padded_iat_stubs_and_rdata_switch_tables_are_discovered() -> Result<()> {
+    let scratch = Scratch::new("mingw-iat-and-switch");
+    // Build a PE x64 image with NOP padding (MinGW style, zero 0xcc padding):
+    // - 0x1000: guarded signed 32-bit .rdata switch table (3 cases at 0x1040, 0x1050, 0x1060)
+    // - 0x1080: guarded 64-bit absolute .rdata switch table (3 cases at 0x10b0, 0x10c0, 0x10d0)
+    // - 0x1100 & 0x1108: two callerless MinGW 8-byte NOP-padded IAT stubs (`ff 25 <disp32> 90 90`)
+    let mut code = vec![0x90_u8; 0x200];
+    let at = |offset: u64| BASE + 0x1000 + offset;
+    let rel_table = BASE + 0x2300;
+    let abs_table = BASE + 0x2320;
+
+    // 0x1000: cmp al, 2 (3c 02); ja 0x1070 (77 6c -> 0x1070);
+    //         lea rdx, [rip + rel_table] (48 8d 15 disp32);
+    //         movzx eax, al (0f b6 c0);
+    //         movsxd rax, dword ptr [rdx + rax*4] (48 63 04 82);
+    //         add rax, rdx (48 01 d0);
+    //         jmp rax (ff e0)
+    put(&mut code, 0x00, &[0x3c, 0x02, 0x77, 0x6c]);
+    put(&mut code, 0x04, &[0x48, 0x8d, 0x15]);
+    put(&mut code, 0x07, &rel32(at(0x0b), rel_table));
+    put(
+        &mut code,
+        0x0b,
+        &[
+            0x0f, 0xb6, 0xc0, 0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0,
+        ],
+    );
+    // Cases 0, 1, 2 and default for switch 1 (calling 0x1080 in case 0 so both switches run):
+    put(&mut code, 0x40, &[0xe8]);
+    put(&mut code, 0x41, &rel32(at(0x45), at(0x80)));
+    code[0x45] = 0xc3;
+    put(&mut code, 0x50, &[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+    put(&mut code, 0x60, &[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3]);
+    put(&mut code, 0x70, &[0x31, 0xc0, 0xc3]);
+
+    // 0x1080: cmp al, 2 (3c 02); ja 0x10e0 (77 5c);
+    //         lea rdx, [rip + abs_table] (48 8d 15 disp32);
+    //         movzx eax, al (0f b6 c0);
+    //         jmp qword ptr [rdx + rax*8] (ff 24 c2)
+    put(&mut code, 0x80, &[0x3c, 0x02, 0x77, 0x5c]);
+    put(&mut code, 0x84, &[0x48, 0x8d, 0x15]);
+    put(&mut code, 0x87, &rel32(at(0x8b), abs_table));
+    put(&mut code, 0x8b, &[0x0f, 0xb6, 0xc0, 0xff, 0x24, 0xc2]);
+    put(&mut code, 0xb0, &[0xb8, 0x11, 0x00, 0x00, 0x00, 0xc3]);
+    put(&mut code, 0xc0, &[0xb8, 0x22, 0x00, 0x00, 0x00, 0xc3]);
+    put(&mut code, 0xd0, &[0xb8, 0x33, 0x00, 0x00, 0x00, 0xc3]);
+    put(&mut code, 0xe0, &[0x31, 0xc0, 0xc3]);
+
+    // Two callerless 8-byte MinGW NOP-padded IAT stubs at 0x1100 and 0x1108:
+    put(&mut code, 0x100, &[0xff, 0x25]);
+    put(&mut code, 0x102, &rel32(at(0x106), IAT_SLOT));
+    put(&mut code, 0x108, &[0xff, 0x25]);
+    put(&mut code, 0x10a, &rel32(at(0x10e), IAT_SLOT));
+
+    let mut layout = corpus::pe(true, 0x8664, &code);
+    // Write signed 32-bit relative offsets at .rdata+0x300 (VA rel_table).
+    for (i, case_va) in [at(0x40), at(0x50), at(0x60)].into_iter().enumerate() {
+        let delta = (case_va as i64 - rel_table as i64) as i32;
+        corpus::le32(&mut layout.bytes, RDATA_FILE + 0x300 + i * 4, delta as u32);
+    }
+    // Write 64-bit absolute pointers at .rdata+0x320 (VA abs_table).
+    for (i, case_va) in [at(0xb0), at(0xc0), at(0xd0)].into_iter().enumerate() {
+        corpus::le64(&mut layout.bytes, RDATA_FILE + 0x320 + i * 8, case_va);
+    }
+
+    let path = scratch.file("mingw_pe.dll", &layout.bytes);
+    let img = Image::open(&path)?;
+
+    // 1. Discovery finds BOTH callerless NOP-padded 8-byte MinGW IAT stubs.
+    let found = discovery::discover(&img, DiscoveryLimits::default());
+    let has_iat_thunk = |addr: u64| {
+        found.candidates.iter().any(|c| {
+            c.address == addr
+                && c.evidence
+                    .contains(&CandidateEvidence::PeImportThunk { slot: IAT_SLOT })
+        })
+    };
+    assert!(
+        has_iat_thunk(at(0x100)),
+        "first MinGW NOP-padded IAT stub missing"
+    );
+    assert!(
+        has_iat_thunk(at(0x108)),
+        "second MinGW NOP-padded IAT stub missing"
+    );
+
+    // 2. Discovery explores all switch cases of BOTH .rdata jump tables (not left unexplored).
+    let in_unexplored = |addr: u64| {
+        found
+            .unexplored_ranges
+            .iter()
+            .any(|r| r.start <= addr && addr < r.end)
+    };
+    for case_va in [at(0x40), at(0x50), at(0x60), at(0xb0), at(0xc0), at(0xd0)] {
+        assert!(
+            !in_unexplored(case_va),
+            "switch case 0x{case_va:x} should be explored by PE .rdata switch discovery"
+        );
+    }
+
+    // 3. Full function analysis recovers the 64-bit absolute .rdata jump table cleanly.
+    let abs_graph = analyze_function(
+        &img,
+        at(0x80),
+        Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        },
+    )?;
+    let block_starts: Vec<u64> = abs_graph.blocks.iter().map(|b| b.start).collect();
+    for case_va in [at(0xb0), at(0xc0), at(0xd0)] {
+        assert!(
+            block_starts.contains(&case_va),
+            "64-bit absolute PE jump table missing case 0x{case_va:x}: {block_starts:?}"
+        );
+    }
+    Ok(())
+}

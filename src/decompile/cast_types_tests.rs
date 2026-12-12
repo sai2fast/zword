@@ -74,7 +74,9 @@ fn texts(instructions: &[&[u8]]) -> (String, String) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        text.lines().any(|candidate| {
+            candidate.split(" // ").next().unwrap_or(candidate).trim() == line
+        }),
         "missing `{line}` in:\n{text}"
     );
 }
@@ -113,7 +115,14 @@ fn a_64_bit_variable_also_added_stays_unsigned() {
         RET,
     ]);
     println!("{before}\n----\n{after}");
-    assert_eq!(before, after);
+    let strip_storage = |listing: &str| -> String {
+        listing
+            .lines()
+            .map(|line| line.split(" // ").next().unwrap_or(line).trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(before, strip_storage(&after));
 }
 
 #[test]
@@ -172,7 +181,14 @@ fn a_32_bit_addition_widened_keeps_its_cast() {
     // into bit 32.
     let (before, after) = texts(&[&[0x8b, 0x01], &[0x8b, 0x12], &[0x48, 0x01, 0xd0], RET]);
     println!("{before}\n----\n{after}");
-    assert_eq!(before, after);
+    let strip_storage = |listing: &str| -> String {
+        listing
+            .lines()
+            .map(|line| line.split(" // ").next().unwrap_or(line).trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(before, strip_storage(&after));
 }
 
 #[test]
@@ -186,7 +202,14 @@ fn a_byte_compared_as_a_signed_byte_keeps_its_cast() {
         RET,
     ]);
     println!("{before}\n----\n{after}");
-    assert_eq!(before, after);
+    let strip_storage = |listing: &str| -> String {
+        listing
+            .lines()
+            .map(|line| line.split(" // ").next().unwrap_or(line).trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(before, strip_storage(&after));
     assert!(after.contains("(int8_t)"), "{after}");
 }
 

@@ -1072,11 +1072,15 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Attach relocation slots to the dynamic import rows kept on this page.
+    /// Attach relocation slots to the dynamic import and exported-function rows
+    /// kept on this page (supporting `-rdynamic` and shared-library local PLT
+    /// stubs without reclassifying exports as external imports).
     fn elf_slots(&mut self, layout: &Layout, elf: &Elf, dynsym: usize, first_kept: usize) {
         let mut wanted: HashMap<u32, usize> = HashMap::new();
         for (position, row) in self.rows.iter().enumerate().skip(first_kept) {
-            if row.role == SymbolRole::Import {
+            if row.role == SymbolRole::Import
+                || (row.role == SymbolRole::Export && matches!(row.kind, "function" | "gnu_ifunc"))
+            {
                 wanted.insert(row.index, position);
             }
         }

@@ -44,7 +44,7 @@ use super::emit::{Kind, Node, Stmt, Tree, VarIx, printed_operands, terminator_op
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, VarId,
 };
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
@@ -100,7 +100,7 @@ pub struct Plan {
     notes: Vec<(NoteHost, ValueId)>,
     /// `notes` by host, each list in the order of `notes`: what `notes_on`
     /// answers from, so a host costs its own notes and not all of them.
-    hosted: HashMap<NoteHost, Vec<ValueId>>,
+    hosted: FastHashMap<NoteHost, Vec<ValueId>>,
 }
 
 /// The line an opaque effect's reason is printed on.

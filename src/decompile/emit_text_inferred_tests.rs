@@ -78,7 +78,9 @@ fn texts(instructions: &[&[u8]]) -> (String, String, Output) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        text.lines().any(|candidate| {
+            candidate.split(" // ").next().unwrap_or(candidate).trim() == line
+        }),
         "missing `{line}` in:\n{text}"
     );
 }
@@ -557,7 +559,9 @@ fn a_named_global_is_one_entity_at_its_address() {
     // mov eax, [0x3000]; ret: the declaration and the use name the
     // address, so a saved global name reaches both.
     let graph = block(&[&[0x8b, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00], RET]);
-    for dispatcher in [profile::before_struct_types(), profile::current()] {
+    // Earlier profiles keep their tokens: the entity is the use-types
+    // layer's (and the field-types layer's at a use).
+    for dispatcher in [profile::without_var_storage(profile::current())] {
         let output = run_with(&graph, dispatcher);
         let text = output.decompilation.text();
         has(&text, "extern uint32_t g_3000;");

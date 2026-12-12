@@ -180,6 +180,9 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
         raw: raw.into(),
         library: library.map(Into::into),
         source,
+        go_proof: None,
+        go_area_words: None,
+        go_input_groups: None,
     };
     names.functions.insert(
         0x1000,
@@ -317,6 +320,9 @@ fn darwin_runtime_declarations_require_exact_libsystem_imports() {
         raw: raw.into(),
         library: Some("/usr/lib/libSystem.B.dylib".into()),
         source,
+        go_proof: None,
+        go_area_words: None,
+        go_input_groups: None,
     };
     names
         .functions
@@ -437,19 +443,25 @@ fn rip_relative_lea_targets_follow_the_intel_encoding() {
     // 8D /r, ModRM mod=00 reg=000 r/m=101 is RIP+disp32). The next
     // instruction is at 0x1007, so the target is 0x1107.
     assert_eq!(
-        rip_lea_targets(0x1000, &[0x48, 0x8d, 0x05, 0x00, 0x01, 0x00, 0x00]),
+        rip_lea_targets(0x1000, &[0x48, 0x8d, 0x05, 0x00, 0x01, 0x00, 0x00]).collect::<Vec<_>>(),
         [0x1107]
     );
     // lea r9, [rip-0x10] at 0x2000: 4C 8D 0D F0 FF FF FF (REX.WR, reg=001):
     // 0x2007 - 0x10 = 0x1ff7.
     assert_eq!(
-        rip_lea_targets(0x2000, &[0x4c, 0x8d, 0x0d, 0xf0, 0xff, 0xff, 0xff]),
+        rip_lea_targets(0x2000, &[0x4c, 0x8d, 0x0d, 0xf0, 0xff, 0xff, 0xff]).collect::<Vec<_>>(),
         [0x1ff7]
     );
     // lea rax, [rcx+8] (48 8D 41 08, mod=01) is not RIP-relative.
-    assert!(rip_lea_targets(0, &[0x48, 0x8d, 0x41, 0x08, 0, 0, 0]).is_empty());
+    assert_eq!(
+        rip_lea_targets(0, &[0x48, 0x8d, 0x41, 0x08, 0, 0, 0]).next(),
+        None
+    );
     // Too short for a displacement.
-    assert!(rip_lea_targets(0, &[0x48, 0x8d, 0x05, 0, 0, 0]).is_empty());
+    assert_eq!(
+        rip_lea_targets(0, &[0x48, 0x8d, 0x05, 0, 0, 0]).next(),
+        None
+    );
 }
 
 /// Read-only data laid out by hand: pointers are little-endian u64.
@@ -679,7 +691,7 @@ fn vtable_search_takes_unsorted_ranges_and_the_top_of_the_address_space() {
     let found = find_vtables(&data, &code, &std::collections::BTreeSet::from([top]), None);
     assert_eq!(found.len(), 2);
     assert_eq!(
-        rip_lea_targets(u64::MAX - 3, &[0x48, 0x8d, 0x05, 0, 0, 0, 0]),
+        rip_lea_targets(u64::MAX - 3, &[0x48, 0x8d, 0x05, 0, 0, 0, 0]).collect::<Vec<_>>(),
         [3]
     );
 }
@@ -694,6 +706,9 @@ fn vtable_names_label_calls_only() {
             raw: "vtable_5000::vfunc_0".into(),
             library: None,
             source: NameSource::VtableSlot,
+            go_proof: None,
+            go_area_words: None,
+            go_input_groups: None,
         },
     );
     // Not a table name: no start for tail calls, no symbol name.

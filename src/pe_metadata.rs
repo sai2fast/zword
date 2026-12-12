@@ -15,7 +15,7 @@ const MAX_IMPORT_ENTRIES: usize = 262_144;
 const MAX_IMPORT_INDEX_SLOTS: usize = 8192;
 const MAX_IMPORT_INDEX_WORK: usize = 32_768;
 const MAX_EXPORT_NAMES: usize = 262_144;
-const MAX_EXPORT_SCAN: usize = 16_384;
+const MAX_EXPORT_SCAN: usize = 131_072;
 
 #[derive(Serialize)]
 pub struct PePage<T> {

@@ -8,13 +8,14 @@ use crate::aarch64::INSTRUCTION_BYTES;
 use super::{
     AARCH64_AES_IR_SCHEMA_VERSION, AARCH64_ARITHMETIC_IR_SCHEMA_VERSION,
     AARCH64_MULTI_VECTOR_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
-    AARCH64_ROUNDING_IR_SCHEMA_VERSION, AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, AARCH64_VECTOR_IR_SCHEMA_VERSION,
-    Aarch64BtiTarget, Aarch64Condition, Aarch64PacKey, Aarch64PacOp, Aarch64TrapKind,
-    Aarch64VectorFloatOp, BITFIELD_IR_SCHEMA_VERSION, BinaryOp, ControlTarget, Effect,
-    EffectiveAddress, EffectiveAddressParts, FlagRule, InstructionIr, InstructionRecord,
-    LiftStatus, Location, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PACKED_INTEGER_IR_SCHEMA_VERSION,
-    RegisterSlice, SelectCondition, Value, decode_hex_into, opaque, unsupported,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION, AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION,
+    AARCH64_VECTOR_IR_SCHEMA_VERSION, Aarch64BtiTarget, Aarch64Condition, Aarch64PacKey,
+    Aarch64PacOp, Aarch64TrapKind, Aarch64VectorFloatOp, BITFIELD_IR_SCHEMA_VERSION, BinaryOp,
+    ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule, InstructionIr,
+    InstructionRecord, LiftStatus, Location, NATIVE_COVERAGE_IR_SCHEMA_VERSION,
+    PACKED_INTEGER_IR_SCHEMA_VERSION, RegisterSlice, SelectCondition, Value, decode_hex_into,
+    opaque, unsupported,
 };
 
 #[path = "aarch64_fp_ir.rs"]
@@ -46,9 +47,178 @@ pub(super) fn lift_gaps(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)>
     gaps::lift(word, pc).or_else(|| simd::lift(word))
 }
 
-/// IR schema 60: what schema 47 leaves opaque in Windows ARM64 code.
+/// IR schema 60: what schema 47 leaves opaque in Windows ARM64 code, plus
+/// schema 60 scalar 64-bit AdvSIMD shift-by-immediate encodings.
 pub(super) fn lift_pe_gaps(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
-    pe_gaps::lift(word)
+    pe_gaps::lift(word).or_else(|| simd::lift_scalar_shift_immediate(word))
+}
+
+/// Fast bit-class prefilter for schema 61 (`lift_fp_status_or_nzcv` or
+/// `lift_bounded_opaque`): matches pure A64 Data Processing (Immediate /
+/// Register), Scalar FP / AdvSIMD, and `MRS`/`MSR` system register words.
+pub(super) fn is_bounded_opaque_candidate(word: u32) -> bool {
+    let op0 = (word >> 25) & 0xf;
+    (op0 & 0b1110) == 0b1000
+        || (op0 & 0b0111) == 0b0101
+        || (op0 & 0b0111) == 0b0111
+        || (word & 0xffc0_0000) == 0xd500_0000
+}
+
+/// IR schema 61: strictly conservative `Effect::BoundedOpaque` fallback for
+/// decoded A64 pure register/FP/AdvSIMD compute instructions whose exact
+/// semantics are not yet modeled.
+///
+/// Only instructions proven by both the top-level A64 encoding table (DDI 0487
+/// C4.1) and `yaxpeax-arm` decoding to be non-control-flow, non-memory,
+/// non-system, non-SVE, and not writing `sp`/`x31` are bounded. Every other
+/// unmodeled instruction stays `Effect::Opaque`.
+pub(super) fn lift_bounded_opaque(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    use iced_x86::FlowControl;
+    use yaxpeax_arm::armv8::a64::{Opcode, Operand};
+
+    let op0 = (word >> 25) & 0xf;
+    let pure_dp_imm = (op0 & 0b1110) == 0b1000;
+    let pure_dp_reg = (op0 & 0b0111) == 0b0101;
+    let pure_fp_simd = (op0 & 0b0111) == 0b0111;
+    if !(pure_dp_imm || pure_dp_reg || pure_fp_simd) {
+        return None;
+    }
+
+    let insn = crate::aarch64::decode(&word.to_le_bytes()).ok()?;
+    if insn.opcode == Opcode::Invalid || crate::aarch64::flow(&insn) != Some(FlowControl::Next) {
+        return None;
+    }
+
+    // Belt-and-suspenders: reject any system/barrier/hint opcode even if it
+    // somehow appeared outside 101x, and reject implicit-destination PAuth
+    // instructions (`AUTIASPPCR`, `PACIASPPC`, etc.) whose operand 0 is a
+    // source modifier rather than the written register (`x30` / `x17`).
+    if matches!(
+        insn.opcode,
+        Opcode::MRS
+            | Opcode::MSR
+            | Opcode::SYS(_)
+            | Opcode::SYSL(_)
+            | Opcode::HINT
+            | Opcode::ISB
+            | Opcode::DSB(_)
+            | Opcode::DMB(_)
+            | Opcode::CLREX
+            | Opcode::SB
+            | Opcode::SSBB
+            | Opcode::PSSBB
+            | Opcode::AUTIASPPCR
+            | Opcode::AUTIBSPPCR
+            | Opcode::AUTIASPPC
+            | Opcode::AUTIBSPPC
+            | Opcode::AUTIA171615
+            | Opcode::AUTIB171615
+            | Opcode::PACIASPPC
+            | Opcode::PACIBSPPC
+            | Opcode::PACNBIASPPC
+            | Opcode::PACNBIBSPPC
+            | Opcode::PACIA171615
+            | Opcode::PACIB171615
+    ) {
+        return None;
+    }
+
+    // Every source operand must be strictly non-memory, non-PC-relative,
+    // non-system, and non-writeback.
+    for operand in &insn.operands[1..] {
+        match operand {
+            Operand::Nothing
+            | Operand::Register(_, _)
+            | Operand::RegisterOrSP(_, _)
+            | Operand::SIMDRegister(_, _)
+            | Operand::SIMDRegisterElements(_, _, _)
+            | Operand::SIMDRegisterElementsLane(_, _, _, _)
+            | Operand::SIMDRegisterElementsMultipleLane(_, _, _, _, _)
+            | Operand::SIMDRegisterGroup(_, _, _, _)
+            | Operand::ConditionCode(_)
+            | Operand::Immediate(_)
+            | Operand::Imm64(_)
+            | Operand::Imm16(_)
+            | Operand::ImmediateDouble(_)
+            | Operand::ImmShift(_, _)
+            | Operand::ImmShiftMSL(_, _)
+            | Operand::RegShift(_, _, _, _) => {}
+            _ => return None,
+        }
+    }
+
+    let flag_only_compare = matches!(
+        insn.opcode,
+        Opcode::CCMP
+            | Opcode::CCMN
+            | Opcode::FCMP
+            | Opcode::FCMPE
+            | Opcode::FCCMP
+            | Opcode::FCCMPE
+            | Opcode::RMIF
+            | Opcode::SETF8
+            | Opcode::SETF16
+    );
+    let mut registers = Vec::new();
+    let flags;
+    if flag_only_compare {
+        match insn.operands[0] {
+            Operand::Register(_, _) | Operand::RegisterOrSP(_, _) | Operand::SIMDRegister(_, _) => {
+            }
+            _ => return None,
+        }
+        if pure_fp_simd {
+            registers.push("fpsr".to_owned());
+        }
+        flags = true;
+    } else {
+        match insn.operands[0] {
+            // Writing XZR/WZR discards the register result.
+            Operand::Register(_, 31) => {}
+            Operand::Register(_, reg) if reg < 31 => registers.push(format!("x{reg}")),
+            // Never bound an instruction whose destination is SP (`RegisterOrSP(_, 31)`).
+            Operand::RegisterOrSP(_, reg) if reg < 31 => registers.push(format!("x{reg}")),
+            Operand::SIMDRegister(_, reg)
+            | Operand::SIMDRegisterElements(_, reg, _)
+            | Operand::SIMDRegisterElementsLane(_, reg, _, _)
+                if reg < 32 =>
+            {
+                registers.push(format!("v{reg}"));
+            }
+            _ => return None,
+        }
+        if pure_fp_simd {
+            registers.push("fpsr".to_owned());
+            flags = matches!(insn.opcode, Opcode::FJCVTZS);
+        } else {
+            // In 100x / x101, bit 29 is the S (flag-setting) bit for arithmetic/logic.
+            flags = (word & (1 << 29)) != 0
+                || matches!(
+                    insn.opcode,
+                    Opcode::ADDS
+                        | Opcode::SUBS
+                        | Opcode::ADCS
+                        | Opcode::SBCS
+                        | Opcode::ANDS
+                        | Opcode::BICS
+                );
+        }
+        if registers.is_empty() && !flags {
+            return None;
+        }
+    }
+
+    Some((
+        LiftStatus::Partial,
+        vec![Effect::BoundedOpaque {
+            reason: "AArch64 instruction semantics are not modeled".to_owned(),
+            registers,
+            segment_bases: Vec::new(),
+            flags,
+            direction_flag: false,
+            memory: false,
+        }],
+    ))
 }
 
 pub(super) use pe_gaps::candidate as is_pe_gaps_candidate;
@@ -144,8 +314,9 @@ pub(super) fn lift_record(
     } else {
         None
     };
+    let pe_gaps = ir_schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION;
     let scalar_fp_or_bti = if ir_schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION {
-        aarch64_fp_ir::lift(word)
+        aarch64_fp_ir::lift(word, pe_gaps)
             .or_else(|| {
                 if packed_fp {
                     aarch64_fp_ir::lift_extrema(word)
@@ -158,7 +329,7 @@ pub(super) fn lift_record(
         None
     };
     let scalar_rounding = if ir_schema_version >= AARCH64_ROUNDING_IR_SCHEMA_VERSION {
-        aarch64_fp_ir::lift_rounding_and_conversion(word)
+        aarch64_fp_ir::lift_rounding_and_conversion(word, pe_gaps)
     } else {
         None
     };
@@ -1916,5 +2087,27 @@ mod tests {
                 memory_writeback(3, -8)
             ]
         );
+    }
+
+    #[test]
+    fn autiasppcr_and_autibsppcr_stay_opaque_under_bounded_opaque() {
+        // 0xDAC1_9000 = autiasppcr x0; 0xDAC1_9400 = autibsppcr x0
+        // Operand 0 is the source modifier Rn, while the written register is
+        // implicitly x30 (LR). BoundedOpaque must reject both.
+        for word in [0xdac1_9000_u32, 0xdac1_9400_u32] {
+            let record = instruction_record(word, 0x1000);
+            let lifted = lift_record(
+                &record,
+                true,
+                true,
+                crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
+            );
+            assert_eq!(lifted.status, LiftStatus::Opaque, "{word:08x}");
+            assert!(
+                matches!(lifted.effects.as_slice(), [Effect::Opaque { .. }]),
+                "{word:08x} must stay Effect::Opaque, got {:?}",
+                lifted.effects
+            );
+        }
     }
 }

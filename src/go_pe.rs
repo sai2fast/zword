@@ -24,7 +24,7 @@ const MODULE_SEARCH_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// Ceiling on the streamed module search, so a declared section cannot force
 /// an unbounded scan. Exceeding it is an explicit error, never a silent skip.
 const MAX_MODULE_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TABLE_BYTES_READ: u64 = 32 * 1024 * 1024;
+const MAX_TABLE_BYTES_READ: u64 = 128 * 1024 * 1024;
 const MAX_MODULE_CANDIDATES: usize = 16;
 const MODULE_PREFIX_WORDS: usize = 24;
 const PC_HEADER_PREFIX_BYTES: usize = 8;
@@ -494,11 +494,6 @@ mod tests {
         segments: Vec<Segment>,
     }
 
-    /// A PE32+ image whose `.text`, `.rdata` and `.data` sections carry one
-    /// verified Go 1.20 pclntab of `functions` rows (16-byte functions from
-    /// the start of `.text`) and one runtime moduledata record at
-    /// `module_offset` inside `.data`. The build info marker sits at the
-    /// start of `.data`.
     fn go_pe_fixture(functions: usize, module_offset: u64, data_size: u64) -> GoPeFixture {
         const HEADER: u64 = 0x200;
         const OPTIONAL: usize = 0x98;
@@ -632,8 +627,6 @@ mod tests {
         parse(input, &fixture.segments, limit)
     }
 
-    /// H5: a fixed 20,000-function cap hid every later Go function from
-    /// discovery and naming. The pclntab's own row checks bound the count.
     #[test]
     fn h5_go_tables_keep_functions_past_the_old_cap() -> Result<()> {
         let functions = 20_001;
@@ -653,9 +646,6 @@ mod tests {
         Ok(())
     }
 
-    /// H5: a `.data` section over 4 MiB refused the whole Go image before the
-    /// module search began, although the runtime moduledata record can sit
-    /// anywhere in the section.
     #[test]
     fn h5_go_module_search_reaches_beyond_the_old_section_limit() -> Result<()> {
         let functions = 2;
@@ -670,21 +660,15 @@ mod tests {
         Ok(())
     }
 
-    /// H5: the streamed module search must cover a record whose 24-word
-    /// window crosses a chunk boundary and one at the very end of the
-    /// section. Dropping the per-chunk overlap would miss the first.
     #[test]
     fn h5_go_module_search_covers_chunk_boundaries() -> Result<()> {
         let functions = 2;
         let window = (MODULE_PREFIX_WORDS * 8) as u64;
         for (module_offset, data_size) in [
-            // The first window past the one chunk 0 can hold: only the full
-            // per-chunk overlap recovers it.
             (
                 MODULE_SEARCH_CHUNK_BYTES - window + 8,
                 MODULE_SEARCH_CHUNK_BYTES + 0x100,
             ),
-            // The last window of the section, in a partial final chunk.
             (
                 2 * MODULE_SEARCH_CHUNK_BYTES + 0x2000 - window,
                 2 * MODULE_SEARCH_CHUNK_BYTES + 0x2000,

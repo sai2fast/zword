@@ -6,7 +6,7 @@
 //! while the coordinator refills the queue. Both publication paths use the
 //! same claim and batch protocol as a sweep slice.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -19,9 +19,9 @@ use serde::Serialize;
 
 use super::export::{FreshText, StagedPseudocodeExport};
 use super::{
-    CLAIM_CHUNK, CandidateContext, CandidateOutcome, Claim, ClaimReservation,
-    MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, StagedPacks,
-    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner,
+    CandidateContext, CandidateOutcome, Claim, ClaimReservation, MAX_PACK_GROUP_BATCHES,
+    MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, SMALL_PACK_GROUP_BATCHES, StagedPacks,
+    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner, WorkerScratch,
     finalize_progress, inline_draft_barriers, sweep_results, sync_directory,
     sync_private_file_with, sync_staged_batches, sync_sweep_plan,
 };
@@ -55,7 +55,7 @@ const MAX_QUEUED_PUBLICATIONS: usize = 2;
 /// most two full groups, which that producer needs in memory at once).
 /// [`MAX_PENDING_STAGED_BYTES`] bounds what is finished and not yet handed
 /// to publication in every other case.
-const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
+const MAX_GROUP_STAGED_BYTES: usize = 16 << 20;
 /// Bytes of staged packs that finished rows may hold, in the coordinator's
 /// inbox and waiting for their group together, before the run stops claiming
 /// candidates. Workers then finish what is claimed and wait for publication
@@ -63,7 +63,7 @@ const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
 /// packs of the candidates already claimed (at most `max(4 * workers, 128)`
 /// of them, each of unbounded size). A private bulk export is exempt: it
 /// publishes nothing until every row is ready.
-const MAX_PENDING_STAGED_BYTES: usize = 16 << 20;
+const MAX_PENDING_STAGED_BYTES: usize = 32 << 20;
 /// Abandoned analyses that may still be running while replacement workers
 /// are started, when the pool itself is smaller than this.
 const MIN_ABANDONED_ANALYSES: usize = 4;
@@ -293,32 +293,55 @@ struct Pool {
     containers: bool,
     fresh_export: AtomicBool,
     open_image: Box<dyn Fn() -> Result<Image> + Send + Sync>,
+    liveness: Arc<Liveness>,
+    /// Bytes of the staged packs in results the coordinator has not received.
+    inbox_staged: AtomicUsize,
+}
+
+/// The worker counts, apart from the pool: a worker lets go of the pool
+/// before it leaves the live count, so once the coordinator sees no live
+/// worker, no worker holds the pool. The pool holds the candidate context,
+/// whose in-flight journals stay locked until its last handle drops; a
+/// worker still holding the pool after the run returned kept them locked
+/// for a moment after the run said none was held.
+struct Liveness {
     /// Worker threads that are not abandoned.
     live: Mutex<usize>,
     exited: Condvar,
     /// Abandoned analyses that have not returned yet.
     abandoned_running: AtomicUsize,
-    /// Bytes of the staged packs in results the coordinator has not received.
-    inbox_staged: AtomicUsize,
+}
+
+impl Liveness {
+    fn new(live: usize, abandoned: usize) -> Arc<Self> {
+        Arc::new(Self {
+            live: Mutex::new(live),
+            exited: Condvar::new(),
+            abandoned_running: AtomicUsize::new(abandoned),
+        })
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Settles a worker's accounting however its thread ends.
+/// Settles a worker's accounting however its thread ends, after the
+/// worker let go of the pool ([`Liveness`]).
 struct WorkerExit {
-    pool: Arc<Pool>,
+    liveness: Arc<Liveness>,
     abandoned: bool,
 }
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         if self.abandoned {
-            self.pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+            self.liveness
+                .abandoned_running
+                .fetch_sub(1, Ordering::SeqCst);
         } else {
-            *lock(&self.pool.live) -= 1;
-            self.pool.exited.notify_all();
+            *lock(&self.liveness.live) -= 1;
+            self.liveness.exited.notify_all();
         }
     }
 }
@@ -408,7 +431,7 @@ fn callee_first_window(count: usize) -> Option<usize> {
             .map_or(256, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
         Some(
             (descriptors.saturating_sub(256) / 2)
-                .saturating_mul(CLAIM_CHUNK)
+                .saturating_mul(super::claim_chunk_size_for(count))
                 .min(count),
         )
     }
@@ -430,16 +453,24 @@ fn take_callee_first(
 
 fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
     let mut exit = WorkerExit {
-        pool: Arc::clone(&pool),
+        liveness: Arc::clone(&pool.liveness),
         abandoned: false,
     };
+    // `work` drops the pool, the image and the scratch buffers when it
+    // returns or unwinds, before `exit` settles the count.
+    exit.abandoned = work(pool, events);
+}
+
+/// The loop of [`worker`]: whether the coordinator abandoned this worker.
+fn work(pool: Arc<Pool>, events: mpsc::Sender<Event>) -> bool {
     let mut image: Option<Image> = None;
+    let mut scratch = WorkerScratch::default();
     loop {
         let job = {
             let mut queue = lock(&pool.queue);
             loop {
                 if pool.shutdown.load(Ordering::SeqCst) {
-                    return;
+                    return false;
                 }
                 if let Some(job) =
                     take_callee_first(&mut queue, pool.callee_names.known_call_order())
@@ -466,12 +497,12 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
                 Err(error) => {
                     // The deadline clock runs while the image opens, so the
                     // coordinator may already have abandoned this worker.
-                    exit.abandoned = state
+                    let abandoned = state
                         .phase
                         .compare_exchange(RUNNING, FINISHED, Ordering::SeqCst, Ordering::SeqCst)
                         .is_err();
                     let _ = events.send(Event::ImageUnavailable(format!("{error:#}")));
-                    return;
+                    return abandoned;
                 }
             },
         };
@@ -491,6 +522,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
                     .load(Ordering::Relaxed)
                     .then_some(&mut fresh),
                 Some(&pool.callee_names),
+                Some(&mut scratch),
             )
         });
         drop(token);
@@ -505,8 +537,12 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             )
         });
         if matches!(outcome, CandidateOutcome::Panicked(_)) {
-            // The panic may have poisoned a lock owned by the image.
+            // The panic may have poisoned a lock owned by the image or left
+            // scratch buffers partially populated.
             image = None;
+            scratch = WorkerScratch::default();
+        } else {
+            scratch.reset_capped();
         }
         if state
             .phase
@@ -514,8 +550,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             .is_err()
         {
             // The coordinator recorded the deadline and replaced this worker.
-            exit.abandoned = true;
-            return;
+            return true;
         }
         pool.inbox_staged
             .fetch_add(staged_bytes(&packs), Ordering::Relaxed);
@@ -523,7 +558,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             .send(Event::Done(job.index, outcome, packs, fresh))
             .is_err()
         {
-            return;
+            return false;
         }
     }
 }
@@ -541,11 +576,11 @@ impl Drop for PoolShutdown {
         drop(lock(&self.pool.queue));
         self.pool.ready.notify_all();
         let deadline = self.wait.map(|wait| Instant::now() + wait);
-        let mut live = lock(&self.pool.live);
+        let liveness = &self.pool.liveness;
+        let mut live = lock(&liveness.live);
         while *live > 0 {
             live = match deadline {
-                None => self
-                    .pool
+                None => liveness
                     .exited
                     .wait(live)
                     .unwrap_or_else(|error| error.into_inner()),
@@ -553,7 +588,7 @@ impl Drop for PoolShutdown {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
-                    self.pool
+                    liveness
                         .exited
                         .wait_timeout(live, left)
                         .unwrap_or_else(|error| error.into_inner())
@@ -591,6 +626,7 @@ struct PreparedPublication<'a> {
     owned: PublicationRows<'a>,
     staged_results: VecDeque<sweep_results::StagedBatch>,
     linked: usize,
+    had_pack: bool,
     digest: Option<ExportPackDigest>,
 }
 
@@ -767,6 +803,14 @@ impl SweepRunner {
         self.run_to_completion_inner(options, open_image, on_progress, &mut None)
     }
 
+    fn pack_group_batches(&self) -> usize {
+        if self.addresses.len() >= 1024 {
+            MAX_PACK_GROUP_BATCHES
+        } else {
+            SMALL_PACK_GROUP_BATCHES
+        }
+    }
+
     fn run_to_completion_inner(
         &self,
         options: &SweepRunOptions,
@@ -776,13 +820,14 @@ impl SweepRunner {
     ) -> Result<SweepRunReport> {
         let workers = options.pool_workers();
         // Reserve the extra thread for fresh plans with at least two full
-        // publication groups and another group to overlap their work.
-        let pipeline = export.is_some()
-            && self.batched
+        // publication groups and another group to overlap their work. Both
+        // `sweep-export` and `sweep-run --all` benefit from overlapping
+        // worker analysis with pack and batch publication.
+        let pipeline = self.batched
             && self.context.analysis_profile.recovers_function_bounds()
             && options.max_candidates.is_none()
             && workers > 1
-            && self.addresses.len() > 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+            && self.addresses.len() > 2 * SMALL_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
         if pipeline {
             thread::scope(|scope| {
                 self.run_to_completion_scoped(
@@ -834,7 +879,7 @@ impl SweepRunner {
         // them are left, two claim chunks at a time or more, so a claim
         // (one results scan, one lock per chunk) is shared by many
         // candidates.
-        let claimed_target = (4 * workers).max(4 * CLAIM_CHUNK);
+        let claimed_target = (4 * workers).max(4 * self.claim_chunk_size());
         // Once the image's call order is known, a sweep large enough keeps
         // every candidate claimed, as far as its descriptors allow, so that
         // its workers take each callee before its callers
@@ -856,7 +901,8 @@ impl SweepRunner {
 
         // Claims are declared before the pool so that workers stop first.
         let mut completed = Vec::new();
-        let mut in_flight: HashMap<usize, InFlight<'_>> = HashMap::new();
+        let mut in_flight: crate::fast_hash::FastHashMap<usize, InFlight<'_>> =
+            crate::fast_hash::FastHashMap::default();
         let mut waiting: Vec<(Instant, usize, Held<'_>)> = Vec::new();
         let mut ready: BTreeMap<usize, ReadyRow<'_>> = BTreeMap::new();
         // Bytes of the packs staged in `ready`.
@@ -864,7 +910,7 @@ impl SweepRunner {
         let use_pipeline = scope.is_some();
         // Retained publication requires a complete roster. Keep ordinary
         // publication for every prefix.
-        let bulk_group_rows = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let bulk_group_rows = self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES;
         let multiple_bulk_groups = count > bulk_group_rows;
         let bulk_writer = if !use_pipeline
             && count <= 2 * bulk_group_rows
@@ -900,9 +946,7 @@ impl SweepRunner {
             containers: self.containers,
             fresh_export: AtomicBool::new(export.is_some()),
             open_image: Box::new(open_image),
-            live: Mutex::new(0),
-            exited: Condvar::new(),
-            abandoned_running: AtomicUsize::new(0),
+            liveness: Liveness::new(0, 0),
             inbox_staged: AtomicUsize::new(0),
         });
         let (events, inbox) = mpsc::channel();
@@ -915,12 +959,13 @@ impl SweepRunner {
         };
         let spawn = |pool: &Arc<Pool>| -> Result<()> {
             let (shared, sender) = (Arc::clone(pool), events.clone());
-            *lock(&pool.live) += 1;
+            *lock(&pool.liveness.live) += 1;
             let spawned = thread::Builder::new()
                 .name("zword-sweep".to_owned())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || worker(shared, sender));
             if spawned.is_err() {
-                *lock(&pool.live) -= 1;
+                *lock(&pool.liveness.live) -= 1;
             }
             spawned.map(drop).context("starting a sweep worker")
         };
@@ -1006,7 +1051,7 @@ impl SweepRunner {
                     && in_flight.len() <= target(&pool) / 2
                     && now >= next_claim
                     && (!use_pipeline
-                        || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                        || ready.len() < self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes())
@@ -1072,7 +1117,9 @@ impl SweepRunner {
                 for index in expired {
                     let job = &in_flight[&index];
                     // Count the abandonment before the worker can observe it.
-                    pool.abandoned_running.fetch_add(1, Ordering::SeqCst);
+                    pool.liveness
+                        .abandoned_running
+                        .fetch_add(1, Ordering::SeqCst);
                     if job
                         .state
                         .phase
@@ -1080,16 +1127,19 @@ impl SweepRunner {
                         .is_err()
                     {
                         // The worker finished first; its result is in the inbox.
-                        pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+                        pool.liveness
+                            .abandoned_running
+                            .fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     // Stop the pipeline at its next stage boundary.
                     job.state.cancel.store(true, Ordering::SeqCst);
-                    *lock(&pool.live) -= 1;
+                    *lock(&pool.liveness.live) -= 1;
                     if let Some(job) = in_flight.remove(&index) {
+                        let address = self.addresses[index].0;
                         let row = SweepResult::failed(
-                            self.addresses[index].0,
-                            sweep_results::deadline_diagnostic(limit),
+                            address,
+                            sweep_results::deadline_diagnostic_for(address, limit),
                         );
                         ready.insert(index, (row, job.held, StagedPacks::new(), None));
                         report.deadline_expired += 1;
@@ -1097,13 +1147,13 @@ impl SweepRunner {
                 }
             }
             if pool_size != 0 && stop.is_none() {
-                while *lock(&pool.live) < pool_size
-                    && pool.abandoned_running.load(Ordering::SeqCst)
+                while *lock(&pool.liveness.live) < pool_size
+                    && pool.liveness.abandoned_running.load(Ordering::SeqCst)
                         < workers.max(MIN_ABANDONED_ANALYSES)
                 {
                     spawn(&pool)?;
                 }
-                if *lock(&pool.live) == 0 {
+                if *lock(&pool.liveness.live) == 0 {
                     stop = Some(SweepStopReason::Stalled);
                     continue;
                 }
@@ -1113,7 +1163,7 @@ impl SweepRunner {
             // several batches. Bounded runs group at most two batches.
             // Claim and result files keep the existing concurrent protocol.
             let group_batches = if options.max_candidates.is_none() {
-                MAX_PACK_GROUP_BATCHES
+                self.pack_group_batches()
             } else {
                 2
             };
@@ -1203,11 +1253,19 @@ impl SweepRunner {
             while !collecting_private_bulk
                 && pipeline.as_ref().is_none_or(PublicationPipeline::ready)
             {
-                let capacity = if ready.len() >= container_rows
-                    || !ready.is_empty()
-                        && (idle
-                            || stop.is_some()
-                            || last_flush.elapsed() >= options.progress_interval)
+                let force_flush = idle
+                    || stop.is_some()
+                    || last_flush.elapsed() >= options.progress_interval
+                    || ready_bytes >= group_staged_bytes()
+                    || ready.len() >= 2 * container_rows;
+                let capacity = if ready.len() >= container_rows {
+                    if force_flush {
+                        container_rows.min(ready.len())
+                    } else {
+                        contiguous_drain_capacity(ready.keys().copied(), container_rows)
+                    }
+                } else if !ready.is_empty()
+                    && (idle || stop.is_some() || last_flush.elapsed() >= options.progress_interval)
                 {
                     container_rows.min(ready.len())
                 } else if ready_bytes >= group_staged_bytes()
@@ -1424,7 +1482,7 @@ impl SweepRunner {
         }
         report.progress = finalize_progress(self.summary.clone(), &latest);
         report.progress.processed_this_call = Some(report.published);
-        report.abandoned_workers = pool.abandoned_running.load(Ordering::SeqCst);
+        report.abandoned_workers = pool.liveness.abandoned_running.load(Ordering::SeqCst);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         on_progress(&SweepRunUpdate {
             progress: report.progress.clone(),
@@ -1470,6 +1528,7 @@ impl SweepRunner {
             };
             thread::Builder::new()
                 .name(name)
+                .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     while let Ok(group) = groups.recv() {
                         if prep_pool.shutdown.load(Ordering::SeqCst) {
@@ -1494,6 +1553,7 @@ impl SweepRunner {
         let (results, pool, events) = (results.to_owned(), Arc::clone(pool), events.clone());
         let writer = thread::Builder::new()
             .name("zword-sweep-publish".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, move || {
                 let notify = |receipt| {
                     done.send(receipt).is_ok() && events.send(Event::PublicationReady).is_ok()
@@ -1565,6 +1625,7 @@ impl SweepRunner {
         mut record: bool,
     ) -> Result<PreparedPublication<'a>> {
         let (mut container, owned) = self.assemble_publication(group.into_iter(), record, None)?;
+        let had_pack = container.has_pending_commit();
         let inline = inline_draft_barriers(&self.root);
         let mut attempt = 1;
         let staged_results = loop {
@@ -1591,7 +1652,7 @@ impl SweepRunner {
                 Err(error) => return Err(error.context("preparing sweep publication")),
             }
         };
-        let digest = if record {
+        let digest = if record && had_pack {
             container.export_pack_digest().ok()
         } else {
             None
@@ -1600,6 +1661,7 @@ impl SweepRunner {
             owned,
             staged_results: staged_results.into(),
             linked: 0,
+            had_pack,
             digest,
         })
     }
@@ -1610,9 +1672,10 @@ impl SweepRunner {
         rows: &[(usize, SweepResult)],
         linked: usize,
     ) -> Result<Vec<sweep_results::StagedBatch>> {
-        sweep_results::stage_compressed_batches(
+        let chunks = sweep_results::plan_publication_chunks(rows);
+        sweep_results::stage_publication_chunks(
             results,
-            rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).skip(linked),
+            chunks.into_iter().skip(linked).map(|range| &rows[range]),
         )
     }
 
@@ -1626,7 +1689,7 @@ impl SweepRunner {
         loop {
             let published = (|| -> Result<()> {
                 for group in groups.iter_mut() {
-                    let total = group.owned.rows.len().div_ceil(MAX_SWEEP_SLICE_CANDIDATES);
+                    let total = sweep_results::plan_publication_chunks(&group.owned.rows).len();
                     if group.staged_results.len() != total - group.linked {
                         // Drop the consume-on-link failure's other stages and
                         // retry only the suffix that has no published name.
@@ -1668,7 +1731,12 @@ impl SweepRunner {
         export: &mut Option<StagedPseudocodeExport>,
         fresh_export: &AtomicBool,
     ) -> PublishedRows {
-        let PreparedPublication { owned, digest, .. } = group;
+        let PreparedPublication {
+            owned,
+            had_pack,
+            digest,
+            ..
+        } = group;
         let PublicationRows {
             rows,
             claims,
@@ -1679,16 +1747,13 @@ impl SweepRunner {
             let committed = (!crate::capsule::owns_draft_store(&self.root))
                 .then_some((self.root.as_path(), self.summary.binary_id.as_str()));
             let appended = (|| -> Result<()> {
-                let digest = digest.context("prepared pack needs checked reread")?;
                 for ((index, row), text) in rows.iter().zip(fresh) {
-                    archive.push(
-                        *index,
-                        row,
-                        text.context("export row is not newly staged")?,
-                        committed,
-                    )?;
+                    archive.push(*index, row, text, committed)?;
                 }
-                archive.record_pack(digest)?;
+                if had_pack {
+                    let digest = digest.context("prepared pack needs checked reread")?;
+                    archive.record_pack(digest)?;
+                }
                 Ok(())
             })();
             if appended.is_err() {
@@ -1783,7 +1848,7 @@ impl SweepRunner {
         mut on_published: impl FnMut(usize, SweepResultStatus),
     ) -> Result<()> {
         let total = group.len();
-        let group_rows = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let group_rows = self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES;
         let groups = total.div_ceil(group_rows);
         let mut packs = Vec::with_capacity(groups);
         let mut batches = Vec::with_capacity(total.div_ceil(MAX_SWEEP_SLICE_CANDIDATES));
@@ -1823,7 +1888,7 @@ impl SweepRunner {
                     .push(
                         *index,
                         row,
-                        text.context("private bulk row lost its text")?,
+                        Some(text.context("private bulk row lost its text")?),
                         None,
                     )
                     .context(crate::capsule::ColdCapsulePreinstallDecline(
@@ -1868,6 +1933,7 @@ impl SweepRunner {
                 mut fresh,
             },
         ) = self.assemble_publication(group, export.is_some(), None)?;
+        let had_pack = container.has_pending_commit();
         let mut claims = claims.into_iter();
         let publication_rows = if self.containers
             && self.batched
@@ -1919,7 +1985,6 @@ impl SweepRunner {
                     for (index, row) in batch {
                         let text = fresh_rows
                             .next()
-                            .flatten()
                             .context("export row is not newly staged")?;
                         archive.push(*index, row, text, committed)?;
                     }
@@ -1945,7 +2010,8 @@ impl SweepRunner {
                 on_published(*index, row.status);
             }
         }
-        if let Some(archive) = export
+        if had_pack
+            && let Some(archive) = export
             && container
                 .export_pack_digest()
                 .and_then(|pack| archive.record_pack(pack))
@@ -1960,7 +2026,7 @@ impl SweepRunner {
     fn dispatch<'a>(
         &self,
         pool: &Pool,
-        in_flight: &mut HashMap<usize, InFlight<'a>>,
+        in_flight: &mut crate::fast_hash::FastHashMap<usize, InFlight<'a>>,
         index: usize,
         held: Held<'a>,
     ) {
@@ -2547,10 +2613,11 @@ mod tests {
     -> Result<()> {
         use crate::store::SYNCED_DIRECTORIES;
 
-        let store = Store::new(270);
+        let row_count = 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let store = Store::new(row_count + 16);
         let runner = store.runner(None);
         let results = runner.directory.join("results");
-        let row_count = 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let expected_chunks = (row_count / 2).div_ceil(sweep_results::MAX_RUN_ROWS);
         let mut seen = Vec::new();
         let mut claims = runner
             .claim_pending(row_count, &mut seen, true)?
@@ -2606,10 +2673,7 @@ mod tests {
         let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
         published?;
         assert_eq!(synced, [results.clone()]);
-        assert!(
-            wave.iter()
-                .all(|group| group.linked == MAX_PACK_GROUP_BATCHES)
-        );
+        assert!(wave.iter().all(|group| group.linked == expected_chunks));
         assert!(
             lock(&runner.local_claims)
                 .iter()
@@ -2778,7 +2842,7 @@ mod tests {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = Arc::clone(&gate);
         let runner = store.runner(Some(Arc::new(move |index| {
-            if index >= MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES {
+            if index >= SMALL_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES {
                 let (released, ready) = &*worker_gate;
                 let (released, _) = ready
                     .wait_timeout_while(lock(released), Duration::from_secs(10), |flag| !*flag)
@@ -2910,14 +2974,6 @@ mod tests {
     }
 
     /// Analyzes a small store of its own to completion, with no deadline.
-    ///
-    /// The first analysis in a process builds the tables every later one
-    /// shares, which takes about half a second in a debug build, and its
-    /// time is the time of the candidate that happens to be first. A test
-    /// that sets a per-candidate deadline calls this before its run and
-    /// sets the deadline far above what a candidate of the fixture then
-    /// takes (tens of milliseconds), so that the only candidate that
-    /// reaches it is the one the test holds behind a gate.
     fn warm_up() {
         let store = Store::new(1);
         let runner = store.runner(None);
@@ -2934,9 +2990,6 @@ mod tests {
     fn pipelined_export_records_an_expired_deadline() -> Result<()> {
         warm_up();
         let store = Store::new(270);
-        // Candidate 5 stays in its analysis until the run has returned: its
-        // deadline expires whatever the machine is doing, and no other
-        // candidate waits for anything.
         let gate = Gate::new();
         let wait = gate.waiter();
         let runner = store.runner(Some(Arc::new(move |index| {
@@ -2949,7 +3002,9 @@ mod tests {
         let result = runner.run_to_completion_with_export(
             &SweepRunOptions {
                 workers: Some(4),
-                candidate_deadline: Some(Duration::from_secs(3)),
+                // Far above what a stub candidate takes, and short enough
+                // for a quick test.
+                candidate_deadline: Some(Duration::from_millis(500)),
                 ..SweepRunOptions::default()
             },
             &mut |_| {},
@@ -2961,7 +3016,19 @@ mod tests {
         assert_eq!(report.deadline_expired, 1);
         assert_eq!(report.progress.failed, 1);
         assert_eq!(report.published, store.candidates);
-        assert!(staged.is_none() && !output.exists());
+        let staged = staged.context("streaming export tee should survive a deadline row")?;
+        assert_eq!(staged.publish()?, Some(store.candidates));
+        let replay = store.root.join("replay-deadline.tsv");
+        assert_eq!(
+            super::super::export_pseudocode(
+                &store.root,
+                &store.binary_id,
+                &store.sweep_id,
+                &replay,
+            )?,
+            store.candidates
+        );
+        assert_eq!(fs::read(&output)?, fs::read(&replay)?);
         assert_only_failed(&store, 5, SweepFailureKind::Deadline);
         store.assert_claims_released(&runner);
         Ok(())
@@ -3403,7 +3470,10 @@ mod tests {
                 let claim = open_lock(&claims.join(format!("{index}.lock"))).unwrap();
                 assert!(claim.try_lock().is_ok(), "claim {index} is still held");
             }
-            for chunk in 0..self.candidates.div_ceil(CLAIM_CHUNK) {
+            for chunk in 0..self
+                .candidates
+                .div_ceil(super::super::claim_chunk_size_for(self.candidates))
+            {
                 let claim = open_lock(&claims.join(format!("chunk-{chunk}.lock"))).unwrap();
                 assert!(
                     claim.try_lock().is_ok(),
@@ -3608,10 +3678,7 @@ mod tests {
     }
 
     /// Issue #4: an analysis that ends the process (a stack overflow) left
-    /// its candidate pending, and every resumed sweep died on it again. The
-    /// candidate a dead process was analyzing is recorded as failed and not
-    /// analyzed: candidate 2 would panic if it were analyzed, and the rest
-    /// are published as a clean run publishes them.
+    /// its candidate pending, and every resumed sweep died on it again.
     #[test]
     fn slice_records_the_candidate_a_dead_process_was_analyzing() {
         let store = Store::new(5);
@@ -3631,8 +3698,6 @@ mod tests {
         );
         store.assert_claims_released(&runner);
         drop(runner);
-        // The journal stays until the row is published; the next runner
-        // finds the row and removes it. A finished run leaves none of its own.
         assert_eq!(super::super::in_flight::journal_files(&claims).len(), 1);
         let again = store.runner(None);
         let progress = again
@@ -3663,7 +3728,6 @@ mod tests {
         assert_only_failed(&store, 17, SweepFailureKind::Aborted);
         store.assert_claims_released(&runner);
         drop(runner);
-        // Only the dead process's journal is left, until the next runner.
         assert_eq!(super::super::in_flight::journal_files(&claims).len(), 1);
         let again = store.runner(None);
         store.complete(&again, &options);
@@ -3671,8 +3735,6 @@ mod tests {
         assert!(super::super::in_flight::journal_files(&claims).is_empty());
     }
 
-    /// A clean run leaves no journal behind, and journals from a process
-    /// that died between candidates (nothing marked) are removed.
     #[test]
     fn a_clean_run_leaves_no_journal_and_removes_idle_ones() {
         let store = Store::new(8);
@@ -4094,18 +4156,15 @@ mod tests {
 
     #[test]
     fn run_records_an_expired_deadline_and_replaces_the_worker() {
-        const DEADLINE: Duration = Duration::from_secs(3);
+        // Far above what a stub candidate takes, and short enough for a
+        // quick test.
+        const DEADLINE: Duration = Duration::from_millis(500);
         warm_up();
         let store = Store::new(12);
-        // Candidate 5 stays in its analysis until the test opens the gate,
-        // after the run has returned. So its deadline expires whatever the
-        // machine is doing, the run cannot have waited for it, and with one
-        // worker no later candidate starts before it has expired.
         let gate = Gate::new();
         let wait = gate.waiter();
         let returned = Arc::new(AtomicBool::new(false));
         let stalled = Arc::clone(&returned);
-        // The thread that analyzed each candidate.
         let threads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&threads);
         let runner = store.runner(Some(Arc::new(move |index| {
@@ -4122,8 +4181,6 @@ mod tests {
             ..SweepRunOptions::default()
         };
         let report = store.complete(&runner, &options);
-        // The run did not wait for the stalled analysis to return: it is
-        // still behind the gate.
         assert!(!returned.load(Ordering::SeqCst));
         assert!(report.elapsed_ms >= DEADLINE.as_millis() as u64);
         assert_eq!(report.stop_reason, SweepStopReason::Finished);
@@ -4132,11 +4189,9 @@ mod tests {
         let row = assert_only_failed(&store, 5, SweepFailureKind::Deadline);
         let diagnostic = row.error.unwrap();
         assert!(
-            diagnostic.starts_with("deadline: analysis exceeded the 3000 ms"),
+            diagnostic.starts_with("deadline: analysis exceeded the 500 ms"),
             "{diagnostic}"
         );
-        // The only worker took candidates 0 to 5 and was abandoned in the
-        // last one; one replacement took every candidate after it.
         let threads = lock(&threads).clone();
         assert_eq!(
             threads.iter().map(|&(index, _)| index).collect::<Vec<_>>(),
@@ -4151,7 +4206,6 @@ mod tests {
                 .all(|&(_, thread)| thread == replacement)
         );
         store.assert_claims_released(&runner);
-        // Let the abandoned analysis leave before the store is removed.
         gate.open();
         while !returned.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(20));
@@ -4297,9 +4351,7 @@ mod tests {
                 containers: runner.containers,
                 fresh_export: AtomicBool::new(false),
                 open_image: open,
-                live: Mutex::new(live),
-                exited: Condvar::new(),
-                abandoned_running: AtomicUsize::new(abandoned),
+                liveness: Liveness::new(live, abandoned),
                 inbox_staged: AtomicUsize::new(0),
             })
         };
@@ -4323,21 +4375,66 @@ mod tests {
         // An ordinary worker leaves the live count.
         let ordinary = pool(Box::new(|| bail!("snapshot unavailable")), 1, 0);
         assert_eq!(run(&ordinary, RUNNING), "snapshot unavailable");
-        assert_eq!(*lock(&ordinary.live), 0);
-        assert_eq!(ordinary.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&ordinary.liveness.live), 0);
+        assert_eq!(
+            ordinary.liveness.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // The coordinator abandoned this job while the image was opening:
         // it already took the worker out of the live count and counted an
         // abandoned analysis, which is the count this worker must settle.
         let abandoned = pool(Box::new(|| bail!("snapshot unavailable")), 0, 1);
         assert_eq!(run(&abandoned, ABANDONED), "snapshot unavailable");
-        assert_eq!(*lock(&abandoned.live), 0);
-        assert_eq!(abandoned.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&abandoned.liveness.live), 0);
+        assert_eq!(
+            abandoned.liveness.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // A panic while opening is reported the same way instead of
         // unwinding the worker with its job still claimed.
         let panicking = pool(Box::new(|| panic!("malformed header")), 1, 0);
         let error = run(&panicking, RUNNING);
         assert!(error.starts_with("panic: malformed header at "), "{error}");
-        assert_eq!(*lock(&panicking.live), 0);
+        assert_eq!(*lock(&panicking.liveness.live), 0);
+    }
+
+    /// A worker leaves the live count only after it let go of the pool, so
+    /// a coordinator that sees no live worker holds the pool's last handle,
+    /// and the candidate context's in-flight journals go with it when the
+    /// run returns.
+    #[test]
+    fn a_worker_lets_go_of_the_pool_before_it_leaves_the_live_count() {
+        let store = Store::new(1);
+        let runner = store.runner(None);
+        for _ in 0..32 {
+            let pool = Arc::new(Pool {
+                queue: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+                shutdown: AtomicBool::new(true),
+                entries: runner.addresses.iter().map(|&(entry, _)| entry).collect(),
+                context: Arc::clone(&runner.context),
+                callee_names: SweepCalleeNames::default(),
+                containers: runner.containers,
+                fresh_export: AtomicBool::new(false),
+                open_image: Box::new(|| bail!("not opened")),
+                liveness: Liveness::new(1, 0),
+                inbox_staged: AtomicUsize::new(0),
+            });
+            let (events, _inbox) = mpsc::channel();
+            let shared = Arc::clone(&pool);
+            let thread = std::thread::spawn(move || worker(shared, events));
+            let mut live = lock(&pool.liveness.live);
+            while *live > 0 {
+                live = pool
+                    .liveness
+                    .exited
+                    .wait(live)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+            drop(live);
+            assert_eq!(Arc::strong_count(&pool), 1);
+            thread.join().unwrap();
+        }
     }
 
     /// Older writable profiles keep their own result layout, rows, and
@@ -4867,5 +4964,163 @@ mod tests {
         assert!(format!("{error:#}").contains("snapshot temporarily unavailable"));
         assert!(store.rows().iter().all(|row| row == "null"));
         store.assert_claims_released(&runner);
+    }
+
+    #[test]
+    fn fresh_export_keeps_streaming_tee_when_a_candidate_fails() -> Result<()> {
+        let store = Store::new(40);
+        let runner = store.runner(fault_at(5, Fault::Panic));
+        let fresh_path = store.root.join("fresh-failed.tsv");
+        let replay_path = store.root.join("replay-failed.tsv");
+        let options = SweepRunOptions {
+            workers: Some(2),
+            ..SweepRunOptions::default()
+        };
+        let (report, staged) =
+            runner.run_to_completion_with_export(&options, &mut |_| {}, &fresh_path)?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.progress.failed, 1);
+        let staged = staged.context("streaming tee should survive a failed candidate")?;
+        assert_eq!(staged.publish()?, Some(store.candidates));
+
+        let exported = super::super::export_pseudocode(
+            &store.root,
+            &store.binary_id,
+            &store.sweep_id,
+            &replay_path,
+        )?;
+        assert_eq!(exported, store.candidates);
+        assert_eq!(fs::read(&fresh_path)?, fs::read(&replay_path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_run_batches_preserve_integrity_and_resume() -> Result<()> {
+        let store = Store::new(300);
+        let runner = store.runner(None);
+        let partial = runner.run_to_completion(
+            &SweepRunOptions {
+                workers: Some(2),
+                max_candidates: Some(64),
+                ..SweepRunOptions::default()
+            },
+            store.image(),
+            &mut |_| {},
+        )?;
+        assert_eq!(partial.stop_reason, SweepStopReason::CandidateBudget);
+        assert_eq!(partial.published, 64);
+
+        let output = store.root.join("resumed.tsv");
+        let report = runner.run_to_completion(
+            &SweepRunOptions {
+                workers: Some(2),
+                ..SweepRunOptions::default()
+            },
+            store.image(),
+            &mut |_| {},
+        )?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.progress.pending, 0);
+        assert_eq!(report.progress.failed, 0);
+
+        let results = runner.directory.join("results");
+        let run_files = fs::read_dir(&results)?
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("run-") && (name.ends_with(".crun") || name.ends_with(".zrun"))
+            })
+            .count();
+        assert!(
+            run_files >= 1,
+            "expected contiguous .crun/.zrun result files"
+        );
+
+        let mut offset = 0;
+        let mut verified = 0;
+        while offset < store.candidates {
+            let page = super::super::read_sweep_integrity(
+                &store.root,
+                &store.binary_id,
+                &store.sweep_id,
+                super::super::SweepKind::Native,
+                offset,
+                super::super::MAX_SWEEP_PAGE_ENTRIES,
+            )?;
+            for entry in &page.entries {
+                assert_eq!(entry.integrity, super::super::ResultIntegrity::Verified);
+                verified += 1;
+            }
+            offset = match page.next_offset {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        assert_eq!(verified, store.candidates);
+
+        let exported = super::super::export_pseudocode(
+            &store.root,
+            &store.binary_id,
+            &store.sweep_id,
+            &output,
+        )?;
+        assert_eq!(exported, store.candidates);
+        assert_eq!(store.rows(), store.reference_rows());
+        store.assert_claims_released(&runner);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_drain_capacity_stops_before_gapped_tail_runs() {
+        // 768 contiguous rows followed by two gapped fragments (< 256 each):
+        // drain 768 so in-flight stragglers can fill the tail gaps.
+        let mut keys: Vec<usize> = (0..768).collect();
+        keys.extend(769..900);
+        keys.extend(901..1026);
+        assert_eq!(contiguous_drain_capacity(keys.iter().copied(), 1024), 768);
+
+        // Full 1024 contiguous rows drain all 1024.
+        let full: Vec<usize> = (0..1024).collect();
+        assert_eq!(contiguous_drain_capacity(full.iter().copied(), 1024), 1024);
+
+        // Scattered keys with no run >= 256 fall back to draining max_rows so
+        // publication never stalls.
+        let scattered: Vec<usize> = (0..1024).map(|i| i * 2).collect();
+        assert_eq!(
+            contiguous_drain_capacity(scattered.iter().copied(), 1024),
+            1024
+        );
+    }
+}
+
+/// Choose how many leading ready rows (up to `max_rows`) to drain when not
+/// forced: stop at the end of the last contiguous run of at least
+/// `MAX_RUN_ROWS` rows so in-flight stragglers can fill tail gaps instead of
+/// fragmenting `.crun` files. Falls back to `max_rows` when no such run exists.
+fn contiguous_drain_capacity(keys: impl Iterator<Item = usize>, max_rows: usize) -> usize {
+    let mut last_boundary = 0usize;
+    let mut run_start = 0usize;
+    let mut prev: Option<usize> = None;
+    let mut count = 0usize;
+    for key in keys.take(max_rows) {
+        if let Some(previous) = prev
+            && key != previous + 1
+        {
+            if count - run_start >= sweep_results::MAX_RUN_ROWS {
+                last_boundary = count;
+            }
+            run_start = count;
+        }
+        prev = Some(key);
+        count += 1;
+    }
+    if count - run_start >= sweep_results::MAX_RUN_ROWS {
+        last_boundary = count;
+    }
+    if last_boundary > 0 {
+        last_boundary
+    } else {
+        count
     }
 }

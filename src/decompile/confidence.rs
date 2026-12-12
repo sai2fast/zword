@@ -16,6 +16,9 @@ pub enum Confidence {
 pub struct ConfidenceSummary {
     /// Calls whose effect assumes the convention inferred from the image.
     pub abi_assumed_calls: u32,
+    /// Dispatches whose table base relies on an import preserving a register.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub import_abi_table_bases: u32,
     pub prototype_calls: u32,
     /// Prototype calls whose fixed arity follows an exact libobjc binding
     /// and the documented ARC runtime signature. Their ABI effects still

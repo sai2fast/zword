@@ -303,7 +303,7 @@ pub mod windows_profile {
         )
     }
 
-    fn trusted_sids() -> Result<Vec<Vec<u8>>> {
+    fn trusted_sids() -> Result<std::borrow::Cow<'static, [Vec<u8>]>> {
         // None of these can change while the process runs: its token's user
         // is fixed, the well-known and service SIDs are constants of the
         // system, and the operator's SIDs are fixed at their first use. A
@@ -311,7 +311,7 @@ pub mod windows_profile {
         // failed is asked again by the next check, as before.
         static COMPLETE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
         if let Some(sids) = COMPLETE.get() {
-            return Ok(sids.clone());
+            return Ok(std::borrow::Cow::Borrowed(sids.as_slice()));
         }
         let mut sids = vec![
             current_user_sid()?,
@@ -332,9 +332,37 @@ pub mod windows_profile {
             }
         }
         if complete {
-            let _ = COMPLETE.set(sids.clone());
+            return Ok(std::borrow::Cow::Borrowed(
+                COMPLETE.get_or_init(|| sids).as_slice(),
+            ));
         }
-        Ok(sids)
+        Ok(std::borrow::Cow::Owned(sids))
+    }
+
+    fn cached_owner_rights_sid() -> Result<&'static [u8]> {
+        static OWNER_RIGHTS: OnceLock<Vec<u8>> = OnceLock::new();
+        if let Some(sid) = OWNER_RIGHTS.get() {
+            return Ok(sid.as_slice());
+        }
+        let sid = well_known_sid(WinCreatorOwnerRightsSid)?;
+        let _ = OWNER_RIGHTS.set(sid);
+        OWNER_RIGHTS
+            .get()
+            .map(Vec::as_slice)
+            .context("owner rights SID cache failed")
+    }
+
+    fn cached_creator_owner_sid() -> Result<&'static [u8]> {
+        static CREATOR_OWNER: OnceLock<Vec<u8>> = OnceLock::new();
+        if let Some(sid) = CREATOR_OWNER.get() {
+            return Ok(sid.as_slice());
+        }
+        let sid = well_known_sid(WinCreatorOwnerSid)?;
+        let _ = CREATOR_OWNER.set(sid);
+        CREATOR_OWNER
+            .get()
+            .map(Vec::as_slice)
+            .context("creator owner SID cache failed")
     }
 
     fn aligned_sid(sid: &[u8]) -> Vec<usize> {
@@ -658,12 +686,12 @@ pub mod windows_profile {
             let owner = copy_sid(owner).context("Windows path has an unreadable owner")?;
             return Err(refusal(file, &owner, judge(&owner), None, false, rule));
         }
-        let owner_rights = well_known_sid(WinCreatorOwnerRightsSid)?;
+        let owner_rights = cached_owner_rights_sid()?;
         let creator_owner = if matches!(
             rule,
             Rule::ConfidentialDirectory | Rule::FutureChildMutation
         ) {
-            Some(well_known_sid(WinCreatorOwnerSid)?)
+            Some(cached_creator_owner_sid()?)
         } else {
             None
         };
@@ -772,8 +800,8 @@ pub mod windows_profile {
                     let candidate = copy_sid(sid_bytes.cast())?;
                     let inherit_only = header.AceFlags as u32 & INHERIT_ONLY_ACE != 0;
                     if trusted.contains(&candidate)
-                        || candidate == owner_rights
-                        || (inherit_only && creator_owner.as_ref() == Some(&candidate))
+                        || candidate.as_slice() == owner_rights
+                        || (inherit_only && creator_owner == Some(candidate.as_slice()))
                     {
                         continue;
                     }
@@ -864,7 +892,7 @@ pub mod windows_profile {
 
     pub struct Pin {
         held: Vec<Held>,
-        trusted: Vec<Vec<u8>>,
+        trusted: std::borrow::Cow<'static, [Vec<u8>]>,
         /// The mode this pin was admitted under, kept for `verify`.
         strict: bool,
     }
@@ -1601,6 +1629,9 @@ pub mod windows_profile {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let created = options.open(path)?;
         let original = identity(&created)?;
+        // Every file gets its own protected list, in a store folder too: an
+        // inherited list would follow a later change of the folder's own
+        // list, and the release verifier requires the explicit one.
         if let Err(error) = protect_empty_file(&created) {
             drop(created);
             let _ = std::fs::remove_file(path);
@@ -1944,7 +1975,7 @@ pub mod windows_profile {
                 root.child_with_entry("other", "S-1-15-3-1024-1-1-1-1-1-1-1-1", "FullControl")?;
             let trusted = trusted_sids()?;
             assert!(trusted_acl(&handle(&folder)?, Rule::OutputDirectory, &trusted).is_err());
-            let mut with_override = trusted.clone();
+            let mut with_override = trusted.to_vec();
             with_override.extend(principal::parse_trusted_sids(named)?);
             trusted_acl(&handle(&folder)?, Rule::OutputDirectory, &with_override)?;
             trusted_acl(
@@ -2386,6 +2417,22 @@ pub mod windows_profile {
             file.write_all(b"MZ")?;
             drop(file);
             Pin::new(&private)?.verify()
+        }
+
+        /// A generated file outside a store keeps its own protected list:
+        /// an entry granted later, with inheritance, on a folder above it
+        /// does not reach it.
+        #[test]
+        fn a_generated_file_outside_a_store_ignores_later_grants_above_it() -> Result<()> {
+            let root = OwnerOnly::new("generated")?;
+            let output = root.0.join("output");
+            fs::create_dir(&output)?;
+            let path = output.join("patched.bin");
+            let mut file = create_private_generated_file(&path)?;
+            file.write_all(b"MZ")?;
+            drop(file);
+            root.icacls(&["/grant", "*S-1-1-0:(OI)(CI)R"])?;
+            verify_private_file(&File::open(&path)?)
         }
     }
 }

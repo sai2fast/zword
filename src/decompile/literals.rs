@@ -25,13 +25,13 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
+use crate::fast_hash::{FastHashMap, FastHashSet};
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 
 use super::by_value::ByValue;
+
 use super::calls::CalleeSource;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
-use super::id_hash::{IdMap, IdSet};
 use crate::ir::BinaryOp;
 
 /// Distinct constants looked up per function.
@@ -147,20 +147,27 @@ pub struct Stats {
 /// The rendered constants of one function, by value.
 #[derive(Debug, Clone, Default)]
 pub struct Constants {
-    shown: IdMap<ValueId, Shown>,
+    shown: FastHashMap<ValueId, Shown>,
     pub stats: Stats,
     /// The constants a later layer's rule printed (`Hook`).
-    hooked: IdSet<ValueId>,
+    hooked: FastHashSet<ValueId>,
     /// Addresses a later layer names only where the text reads or writes
     /// through them (`*(T *)&g_X`): no other rule sees them as printed.
-    places: IdMap<ValueId, Shown>,
+    places: FastHashMap<ValueId, Shown>,
+    /// Constants the names layer found to be addresses the instructions
+    /// compute in a mapped section that is not executable, however they
+    /// are used (the field-types layer: such a constant is no offset).
+    data: FastHashSet<ValueId>,
+    /// Data symbols resolved by `LiteralSource::data_symbol`: each value's
+    /// symbol start address and identifier name (the field-types layer).
+    symbols: FastHashMap<ValueId, (u64, String)>,
     /// The use-types layer: the pointer slots among the function's constant
     /// addresses that the loader binds to Darwin's stack guard, by slot
     /// address (`LiteralSource::import_pointer`).
     import_slots: ImportSlots,
     /// The use-types layer: the loads of such a slot that the text reads as
     /// a pointer, printed as the import's address (`&name`).
-    slot_values: IdMap<ValueId, Shown>,
+    slot_values: FastHashMap<ValueId, Shown>,
 }
 
 /// The name the Mach-O import table gives Darwin's stack guard variable.
@@ -169,7 +176,7 @@ pub(crate) const DARWIN_STACK_GUARD: &str = "___stack_chk_guard";
 /// Import pointer slots a function reads, kept for the printer, which has
 /// no source of its own (`Constants::import_source`).
 #[derive(Debug, Clone, Default)]
-pub struct ImportSlots(HashMap<u64, ImportPointer>);
+pub struct ImportSlots(FastHashMap<u64, ImportPointer>);
 
 impl LiteralSource for ImportSlots {
     fn string_window(&self, _address: u64, _max: usize) -> Option<StringWindow> {
@@ -205,8 +212,26 @@ impl Constants {
         self.places.get(&value)
     }
 
-    pub(crate) fn set_places(&mut self, places: IdMap<ValueId, Shown>) {
+    pub(crate) fn set_places(&mut self, places: FastHashMap<ValueId, Shown>) {
         self.places = places;
+    }
+
+    pub(crate) fn set_data(&mut self, data: FastHashSet<ValueId>) {
+        self.data = data;
+    }
+
+    /// Whether the constant is an address the image names: one printed as
+    /// what it points at, or one the instructions compute in a mapped
+    /// section that is not executable (the names layer).
+    pub fn image_address(&self, value: ValueId) -> bool {
+        self.data.contains(&value) || self.shown.contains_key(&value)
+    }
+
+    /// The data symbol (`start`, `name`) that `value` resolved to, if any.
+    pub fn symbol(&self, value: ValueId) -> Option<(u64, &str)> {
+        self.symbols
+            .get(&value)
+            .map(|(start, name)| (*start, name.as_str()))
     }
 
     /// The import pointer slots bound to Darwin's stack guard that the
@@ -366,7 +391,7 @@ pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>) ->
 /// functions print no name that needs the check.
 pub(crate) struct Reserved<'f> {
     function: &'f Function,
-    names: OnceCell<HashSet<String>>,
+    names: OnceCell<ReservedNames>,
 }
 
 impl<'f> Reserved<'f> {
@@ -384,6 +409,10 @@ impl<'f> Reserved<'f> {
             .contains(name)
     }
 }
+
+/// A later layer's rule for length-sliced strings (`PassSet::SLICED_STRINGS`),
+/// tried when NUL-terminated string detection fails or truncates a packed pool.
+pub(crate) type SlicedHook<'a> = &'a dyn Fn(ValueId, u64, Uses) -> Option<Shown>;
 
 /// A reader of a value: a value of a block or a block's terminator.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -418,16 +447,20 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, false)
+    resolve_layered(function, callees, function_starts, hook, None, false)
 }
 
-/// As `resolve_hooked`; with `import_slots` (the use-types layer) the loads
-/// of import pointer slots are named too (`Constants::slot_value`).
+/// As `resolve_hooked`; when `sliced` is supplied (`PassSet::SLICED_STRINGS`),
+/// a pointer constant whose NUL-terminated lookup failed or truncated a packed
+/// string pool is offered to `sliced` before falling back to a truncated
+/// literal or `&g_<address>`. With `import_slots` (the use-types layer) the
+/// loads of import pointer slots are named too (`Constants::slot_value`).
 pub(crate) fn resolve_layered(
     function: &Function,
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
+    sliced: Option<SlicedHook<'_>>,
     import_slots: bool,
 ) -> Constants {
     let mut out = Constants::default();
@@ -435,7 +468,7 @@ pub(crate) fn resolve_layered(
         return out;
     };
     // Candidates in the order the blocks read them, once each.
-    let mut seen: IdSet<ValueId> = IdSet::default();
+    let mut seen = FastHashSet::default();
     let mut candidates = Vec::new();
     for block in &function.blocks {
         let mut visit = |value: ValueId| {
@@ -496,6 +529,18 @@ pub(crate) fn resolve_layered(
                 string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
             })
             .flatten();
+        if !uses.address
+            && !uses.offset
+            && !uses.compare
+            && string.as_ref().is_none_or(|lit| lit.truncated.is_some())
+            && let Some(sliced_hook) = sliced
+            && let Some(shown) = sliced_hook(id, address, uses)
+        {
+            out.stats.strings += 1;
+            out.hooked.insert(id);
+            out.shown.insert(id, shown);
+            continue;
+        }
         if let Some(literal) = string {
             let text = if uses.value {
                 format!("(uint{bits}_t){}", literal.text)
@@ -551,6 +596,7 @@ pub(crate) fn resolve_layered(
             format!("(uint{bits}_t)&{name}")
         };
         out.stats.names += 1;
+        out.symbols.insert(id, (start, name));
         out.shown.insert(
             id,
             Shown {
@@ -648,7 +694,7 @@ fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
     let narrow = function.value(id).bits == 32;
     // (value, widened to 64 bits, read straight from the constant)
     let mut stack = vec![(id, !narrow, true)];
-    let mut visited: IdSet<(ValueId, bool)> = IdSet::default();
+    let mut visited = FastHashSet::default();
     let mut steps = 0;
     while let Some((current, wide, direct)) = stack.pop() {
         if !visited.insert((current, wide)) {
@@ -808,9 +854,18 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
     })
 }
 
+/// Format a validated byte slice of known length as a C string literal.
+pub(crate) fn format_string_slice(bytes: &[u8]) -> Literal {
+    let (body, truncated) = escape_bytes(bytes);
+    Literal {
+        text: format!("\"{body}\""),
+        truncated: truncated.then_some(bytes.len()),
+    }
+}
+
 /// A character text holds: not a control character other than tab, line
 /// feed and carriage return.
-fn textual(c: char) -> bool {
+pub(crate) fn textual(c: char) -> bool {
     !c.is_control() || matches!(c, '\t' | '\n' | '\r')
 }
 
@@ -968,12 +1023,18 @@ pub(crate) fn identifier(name: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Names the text already gives a meaning: C keywords and type names, the
-/// function's register names, and the forms of its variables, parameters,
-/// labels and unknown values.
-fn reserved_names(function: &Function) -> HashSet<String> {
-    const WORDS: &[&str] = &[
+/// Names the text already gives a meaning: sorted static C keywords and type
+/// names (searched without allocating) plus the function's own variable names.
+pub(crate) struct ReservedNames {
+    vars: FastHashSet<String>,
+}
+
+impl ReservedNames {
+    // Strictly sorted in ASCII order for binary search.
+    const WORDS: &'static [&'static str] = &[
+        "NULL",
         "auto",
+        "bool",
         "break",
         "case",
         "char",
@@ -985,52 +1046,60 @@ fn reserved_names(function: &Function) -> HashSet<String> {
         "else",
         "enum",
         "extern",
+        "false",
+        "flags_t",
         "float",
         "for",
         "goto",
         "if",
         "inline",
         "int",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "int8_t",
+        "intptr_t",
         "long",
+        "memory",
         "register",
         "restrict",
         "return",
         "short",
         "signed",
+        "size_t",
         "sizeof",
         "static",
         "struct",
         "switch",
+        "true",
         "typedef",
+        "uint128_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "uint8_t",
+        "uintptr_t",
         "union",
         "unsigned",
         "void",
         "volatile",
         "while",
-        "bool",
-        "true",
-        "false",
-        "flags_t",
-        "uint8_t",
-        "uint16_t",
-        "uint32_t",
-        "uint64_t",
-        "uint128_t",
-        "int8_t",
-        "int16_t",
-        "int32_t",
-        "int64_t",
-        "uintptr_t",
-        "intptr_t",
-        "size_t",
-        "NULL",
-        "memory",
     ];
-    let mut names: HashSet<String> = WORDS.iter().map(|&word| word.to_owned()).collect();
-    for var in 0..function.vars.len() {
-        names.insert(function.var_name(var as u16));
+
+    #[inline]
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        Self::WORDS.binary_search(&name).is_ok() || self.vars.contains(name)
     }
-    names
+}
+
+fn reserved_names(function: &Function) -> ReservedNames {
+    debug_assert!(ReservedNames::WORDS.windows(2).all(|w| w[0] < w[1]));
+    let mut vars = FastHashSet::default();
+    vars.reserve(function.vars.len());
+    for var in 0..function.vars.len() {
+        vars.insert(function.var_name(var as u16));
+    }
+    ReservedNames { vars }
 }
 
 /// Whether a name is one of the generated forms (`v12`, `sub_401000`,

@@ -242,8 +242,8 @@ fn hostile_resource_text_cannot_leave_the_comment() {
 fn quoted_breaks_every_comment_delimiter() {
     assert_eq!(quoted("a*/b"), "\"a*\\/b\"");
     assert_eq!(quoted("a/*b"), "\"a/\\*b\"");
-    assert_eq!(quoted("*/*/"), "\"*\\/*\\/\"");
-    assert_eq!(quoted("/*/"), "\"/\\*/\"");
+    assert_eq!(quoted("*/*/"), "\"*\\/\\*\\/\"");
+    assert_eq!(quoted("/*/"), "\"/\\*\\/\"");
     assert_eq!(quoted("\u{0}\u{7f}\u{feff}"), "\"\\u0000\\u007f\\ufeff\"");
     assert_eq!(quoted("Grüße 日本"), "\"Grüße 日本\"");
 }
@@ -556,6 +556,24 @@ fn recorded_answers_replay_the_same_text() {
     let (_, replayed) = text(&graph, &replay);
     assert_eq!(replayed, recorded);
     assert!(replayed.contains(NOTE));
+}
+
+#[test]
+fn quoted_breaks_overlapping_comment_delimiters_and_escapes_unicode_tags() {
+    for hostile in ["/*/", "*/*", "/**/", "a/*/b*/*c"] {
+        let out = quoted(hostile);
+        assert!(
+            !out.contains("*/") && !out.contains("/*"),
+            "quoted({hostile:?}) leaked raw comment delimiter: {out}"
+        );
+    }
+    assert_eq!(quoted("/*/"), "\"/\\*\\/\"");
+    assert_eq!(quoted("*/*"), "\"*\\/\\*\"");
+    assert!(is_hidden_or_control('\u{e0001}'));
+    assert!(is_hidden_or_control('\u{e0041}'));
+    assert!(is_hidden_or_control('\u{e007f}'));
+    let tagged = quoted("ok\u{e0041}end");
+    assert_eq!(tagged, "\"ok\\ue0041end\"");
 }
 
 /// Not a fixture: decompile one stored function and print what the pass

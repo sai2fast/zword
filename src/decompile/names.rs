@@ -36,7 +36,7 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
-use std::collections::HashMap;
+use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
@@ -51,6 +51,8 @@ const MAX_CF_STRINGS: usize = 1 << 18;
 const MAX_CF_CHARACTERS: u64 = 4096;
 /// Bytes read for a short string a prototype takes.
 const SHORT_STRING_BYTES: usize = 2;
+/// Longest length-sliced string literal read from `(ptr, const_len)` call pairs.
+const MAX_SLICED_STRING_BYTES: usize = 256;
 
 /// What the image holds at an address (`CalleeSource::address_name`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +76,7 @@ pub struct AddressBook {
     /// Addresses of landing instructions in executable sections, ascending.
     landings: Vec<u64>,
     /// Constant `CFString`s by address.
-    cf_strings: HashMap<u64, Vec<u8>>,
+    cf_strings: FastHashMap<u64, Vec<u8>>,
     /// Whether every executable byte was scanned for landings.
     pub landings_complete: bool,
 }
@@ -260,9 +262,23 @@ pub(crate) fn resolve(
         .then(|| super::profile::without_callee_types(profile));
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
-    let places = std::cell::RefCell::new(super::id_hash::IdMap::default());
+    let places = std::cell::RefCell::new(FastHashMap::default());
+    // Addresses of data however they are used, for the field-types layer
+    // (`Constants::image_address`): an offset added to one is an index.
+    let data = std::cell::RefCell::new(FastHashSet::default());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &Reserved<'_>| {
-        if uses.other || uses.offset || !computed(function, ir, id, address) {
+        if uses.other {
+            return None;
+        }
+        if uses.offset {
+            if callees.address_name(address) == Some(AddressName::Data)
+                && computed(function, ir, id, address)
+            {
+                data.borrow_mut().insert(id);
+            }
+            return None;
+        }
+        if !computed(function, ir, id, address) {
             return None;
         }
         if uses.address {
@@ -295,6 +311,12 @@ pub(crate) fn resolve(
             reserved,
         )
     };
+    let sliced = |id: ValueId, address: u64, uses: Uses| {
+        if uses.other || !computed(function, ir, id, address) {
+            return None;
+        }
+        sliced_string(function, callees, table, id, address, uses)
+    };
     // The use-types layer: loads of pointer slots the loader binds to an
     // import are the import's address.
     let mut constants = super::literals::resolve_layered(
@@ -302,9 +324,11 @@ pub(crate) fn resolve(
         callees,
         function_starts,
         Some(&hook),
+        profile.has_sliced_strings().then_some(&sliced),
         profile.has_use_types(),
     );
     constants.set_places(places.take());
+    constants.set_data(data.take());
     constants
 }
 
@@ -495,6 +519,164 @@ fn short_string(
         address,
     )
     .map(|literal| literal.text)
+}
+
+/// A length-sliced string literal (`PassSet::SLICED_STRINGS`): when a computed
+/// read-only data address is passed directly to calls alongside a consistent
+/// constant length in the adjacent ABI argument slot (as Rust `&str` or Go
+/// `string` slices are), decode those exact `len` bytes as a C string literal.
+fn sliced_string(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    table: &CallTable,
+    id: ValueId,
+    address: u64,
+    uses: Uses,
+) -> Option<Shown> {
+    if !uses.argument || uses.value || uses.compare || uses.address || uses.offset || uses.other {
+        return None;
+    }
+    let mut agreed_len: Option<usize> = None;
+    for call in &table.calls {
+        for (index, arg) in call.args.iter().enumerate() {
+            if arg.value != id {
+                continue;
+            }
+            if is_byte_fill_or_search_call(function, callees, call) {
+                return None;
+            }
+            let next = call.args.get(index + 1)?;
+            let convention = call.convention?;
+            if !adjacent_arg_places(function, convention, arg, next) {
+                return None;
+            }
+            let len = const_slice_len(function, next.value)?;
+            if let Some(prev) = agreed_len {
+                if prev != len {
+                    return None;
+                }
+            } else {
+                agreed_len = Some(len);
+            }
+        }
+    }
+    let len = agreed_len?;
+    let source = callees.constant_literals()?;
+    let window = source.string_window(address, len.saturating_add(1))?;
+    if window.bytes.len() < len {
+        return None;
+    }
+    let slice = &window.bytes[..len];
+    if slice.contains(&0) {
+        return None;
+    }
+    let valid = match len {
+        1 => {
+            (0x20..0x7f).contains(&slice[0])
+                && window.previous.is_none_or(text_byte)
+                && window.bytes.get(1).copied().is_none_or(text_byte)
+        }
+        2 => {
+            slice.iter().all(|b| (0x20..0x7f).contains(b)) && window.previous.is_none_or(text_byte)
+        }
+        3 | 4 => slice
+            .iter()
+            .all(|b| (0x20..0x7f).contains(b) || matches!(b, 9 | 10 | 13)),
+        _ => std::str::from_utf8(slice)
+            .ok()
+            .is_some_and(|text| text.chars().all(super::literals::textual)),
+    };
+    if !valid {
+        return None;
+    }
+    let literal = super::literals::format_string_slice(slice);
+    let comment = match literal.truncated {
+        Some(length) => format!(" /* {address:#x}, truncated, {length} bytes */"),
+        None => format!(" /* {address:#x} */"),
+    };
+    Some(Shown {
+        text: literal.text,
+        shape: Shape::String,
+        address,
+        comment,
+    })
+}
+
+fn adjacent_arg_places(
+    function: &Function,
+    convention: crate::ir::CallConvention,
+    a: &super::calls::RecoveredArg,
+    b: &super::calls::RecoveredArg,
+) -> bool {
+    if a.float.is_some() || b.float.is_some() {
+        return false;
+    }
+    match (a.place, b.place) {
+        (ArgPlace::Register(va), ArgPlace::Register(vb)) => {
+            let regs = super::calls::argument_registers(convention);
+            let na = function.var_name(va);
+            let nb = function.var_name(vb);
+            let Some(pa) = regs.iter().position(|r| *r == na) else {
+                return false;
+            };
+            regs.get(pa + 1).is_some_and(|r| *r == nb)
+        }
+        (ArgPlace::Register(va), ArgPlace::Stack { offset }) => {
+            let regs = super::calls::argument_registers(convention);
+            let na = function.var_name(va);
+            regs.last().is_some_and(|r| *r == na) && offset <= 0x20
+        }
+        (ArgPlace::Stack { offset: oa }, ArgPlace::Stack { offset: ob }) => ob > oa && ob - oa <= 8,
+        _ => false,
+    }
+}
+
+fn const_slice_len(function: &Function, mut id: ValueId) -> Option<usize> {
+    for _ in 0..4 {
+        let value = function.values.get(id as usize)?;
+        if value.class != super::hir::Class::Int {
+            return None;
+        }
+        match value.op {
+            super::hir::Op::Const(constant) => {
+                let raw = if value.bits >= 64 {
+                    u64::try_from(constant.get() & u128::from(u64::MAX)).ok()?
+                } else {
+                    let mask = (1u128 << value.bits) - 1;
+                    u64::try_from(constant.get() & mask).ok()?
+                };
+                let len = usize::try_from(raw).ok()?;
+                return (1..=MAX_SLICED_STRING_BYTES).contains(&len).then_some(len);
+            }
+            super::hir::Op::Ext { signed: false, v } => id = v,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_byte_fill_or_search_call(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    call: &super::calls::RecoveredCall,
+) -> bool {
+    if let Some(import) = call.import {
+        return function
+            .imports
+            .get(import as usize)
+            .and_then(|t| t.target.name.as_ref())
+            .is_some_and(|n| is_byte_fill_or_search_name(&n.text));
+    }
+    call.target
+        .and_then(|target| callees.name(target))
+        .is_some_and(|name| is_byte_fill_or_search_name(&name))
+}
+
+fn is_byte_fill_or_search_name(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('_'),
+        "memset" | "memchr" | "wmemset" | "wmemchr"
+    )
 }
 
 /// A NUL, or a byte of text: printable ASCII, tab, line feed or return.

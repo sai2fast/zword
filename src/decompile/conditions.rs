@@ -26,6 +26,10 @@ pub enum Form {
     Compare(Pred),
     /// `pred(result, 0)`.
     ResultZero(Pred),
+    /// `pred(a, 0)` (left operand against zero, e.g. PTEST ZF).
+    LeftZero(Pred),
+    /// `pred(b, 0)` (right operand against zero, e.g. PTEST CF).
+    RightZero(Pred),
     /// The unsigned carry out of a sum: `result <u a` when `set`, otherwise
     /// its negation `result >=u a`.
     SumCarry {
@@ -44,7 +48,12 @@ impl Form {
     pub fn is_relational(self) -> bool {
         matches!(
             self,
-            Self::Compare(_) | Self::ResultZero(_) | Self::SumCarry { .. } | Self::Constant(_)
+            Self::Compare(_)
+                | Self::ResultZero(_)
+                | Self::LeftZero(_)
+                | Self::RightZero(_)
+                | Self::SumCarry { .. }
+                | Self::Constant(_)
         )
     }
 }
@@ -184,6 +193,17 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
             Ae | No => Constant(true),
             E | Ne | Be | A => return None,
             S | Ns | P | Np | L | Ge | Le | G => Undefined,
+        },
+        // PTEST/VPTEST/VTESTPS/VTESTPD: ZF = (left == 0), CF = (right == 0),
+        // and SF, OF, PF, AF are all cleared.
+        FlagRule::X86VectorTest => match cc {
+            E | Le => Form::LeftZero(Pred::Eq),
+            Ne | G => Form::LeftZero(Pred::Ne),
+            B => Form::RightZero(Pred::Eq),
+            Ae => Form::RightZero(Pred::Ne),
+            O | S | P | L => Constant(false),
+            No | Ns | Np | Ge => Constant(true),
+            Be | A => return None,
         },
         _ => return None,
     })
@@ -428,6 +448,11 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
         ) => Constant(false),
         (FlagRule::X86Andn | FlagRule::X86Bextr, Flag::Carry) => Constant(false),
         (FlagRule::X86Blsmsk, Flag::Zero) => Constant(false),
+        (FlagRule::X86VectorTest, Flag::Zero) => Form::LeftZero(Pred::Eq),
+        (FlagRule::X86VectorTest, Flag::Carry) => Form::RightZero(Pred::Eq),
+        (FlagRule::X86VectorTest, Flag::Sign | Flag::Overflow | Flag::Parity | Flag::Adjust) => {
+            Constant(false)
+        }
         _ => return None,
     })
 }

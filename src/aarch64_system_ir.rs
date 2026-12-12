@@ -63,6 +63,39 @@ pub(super) fn lift(word: u32, format: &str) -> Option<(LiftStatus, Vec<Effect>)>
     Some((LiftStatus::Exact, vec![effect]))
 }
 
+/// IR schema 61: `MRS` and `MSR` on `FPCR`, `FPSR` and `NZCV`.
+///
+/// Reading copies the named system state into `Xt` (or discards into `XZR`)
+/// without disturbing `sp` or any other register; writing reads `Xt` (or zero
+/// for `XZR`) and updates only the named system state.
+pub(super) fn lift_fp_status_or_nzcv(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    let fields = SystemWord::decode(word)?;
+    let name = match (fields.op0, fields.op1, fields.crn, fields.crm, fields.op2) {
+        (3, 3, 4, 2, 0) => "nzcv",
+        (3, 3, 4, 4, 0) => "fpcr",
+        (3, 3, 4, 4, 1) => "fpsr",
+        _ => return None,
+    };
+    let eff = if fields.read {
+        effect(
+            Aarch64SystemOp::ReadRegister,
+            name.to_owned(),
+            None,
+            None,
+            x_slice(fields.rt),
+        )
+    } else {
+        effect(
+            Aarch64SystemOp::WriteRegister,
+            name.to_owned(),
+            None,
+            Some(x_value(fields.rt)),
+            None,
+        )
+    };
+    Some((LiftStatus::Exact, vec![eff]))
+}
+
 fn x_slice(number: u32) -> Option<RegisterSlice> {
     (number < 31).then(|| RegisterSlice {
         root: format!("x{number}").into(),
@@ -623,6 +656,75 @@ mod tests {
         // brk, hlt and udf are traps lifted elsewhere.
         for word in [0xd420_0000_u32, 0xd440_0000, 0x0000_0000] {
             assert!(lift(word, "macho").is_none());
+        }
+    }
+
+    #[test]
+    fn schema_61_lifts_fpcr_fpsr_and_nzcv_mrs_msr() {
+        // mrs x0, nzcv / msr nzcv, x1 / mrs x2, fpcr / msr fpcr, x3 / mrs x4, fpsr / msr fpsr, x5
+        let cases = [
+            (
+                0xd53b_4200_u32,
+                Aarch64SystemOp::ReadRegister,
+                "nzcv",
+                false,
+                Some("x0"),
+            ),
+            (
+                0xd51b_4201,
+                Aarch64SystemOp::WriteRegister,
+                "nzcv",
+                true,
+                None,
+            ),
+            (
+                0xd53b_4402,
+                Aarch64SystemOp::ReadRegister,
+                "fpcr",
+                false,
+                Some("x2"),
+            ),
+            (
+                0xd51b_4403,
+                Aarch64SystemOp::WriteRegister,
+                "fpcr",
+                true,
+                None,
+            ),
+            (
+                0xd53b_4424,
+                Aarch64SystemOp::ReadRegister,
+                "fpsr",
+                false,
+                Some("x4"),
+            ),
+            (
+                0xd51b_4425,
+                Aarch64SystemOp::WriteRegister,
+                "fpsr",
+                true,
+                None,
+            ),
+            // mrs xzr, fpsr discards register destination.
+            (
+                0xd53b_443f,
+                Aarch64SystemOp::ReadRegister,
+                "fpsr",
+                false,
+                None,
+            ),
+        ];
+        for (word, op, name, has_src, dst) in cases {
+            // Schema 47 lifter must keep leaving these untouched.
+            assert!(lift(word, "elf").is_none(), "{word:#x}");
+            let (status, effects) = lift_fp_status_or_nzcv(word).expect("schema 61 lifted");
+            assert_eq!(status, LiftStatus::Exact, "{word:#x}");
+            assert_eq!(effects.len(), 1);
+            assert_eq!(parts(&effects[0]), (op, name, None, has_src, dst));
+        }
+        // Unrelated system registers (DIT, SVCR, SPSel, tpidr_el0) stay out.
+        for word in [0xd53b_42a0_u32, 0xd51b_4240, 0xd518_4200, 0xd53b_d040] {
+            assert!(lift_fp_status_or_nzcv(word).is_none(), "{word:#x}");
         }
     }
 }

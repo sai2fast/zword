@@ -19,6 +19,10 @@ pub struct JumpTableEvidence {
     /// A second conditional guard whose in-range edge enters the same dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_guard_address: Option<u64>,
+    /// Further conditional guards (third and beyond) whose in-range edges enter
+    /// the same dispatch block with a proved bound <= the table's row count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_guard_addresses: Vec<u64>,
     /// Other bounds checks and the exact edges that enter the same setup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reentry_guards: Vec<ReentryGuardEvidence>,
@@ -96,6 +100,43 @@ mod rounded_mask {
         }
     }
 }
+
+/// How the rows of an unguarded table (`jump_table_unguarded`) are counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnguardedRows {
+    /// While each destination stays inside the function's declared extent,
+    /// up to another table the function addresses (every profile before
+    /// ELF x86-64 sweep v150).
+    Extent,
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v150), as
+    /// `Extent` does, with two more rules: a selector the setup masks with
+    /// `and` to a 32- or 64-bit register admits at most the mask plus one
+    /// rows, which bounds the table without assumption when all of them are
+    /// read; and reading stops at the first row whose destination lies
+    /// inside an instruction the function's graph decodes.
+    Proved,
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v151), as
+    /// `Proved` does, with bounds for the rows of a table no mask bounds:
+    /// they stop at the next table the image's code addresses (any
+    /// RIP-relative `lea` target, [`crate::image::Image::code_lea_targets`]);
+    /// a destination outside the function's extent is a case when it lies
+    /// in a part of the function (an instruction its graph decodes, or a
+    /// range the unwind table describes as entered in another function's
+    /// frame, a GCC `.cold` part), and ends the rows when it is not code;
+    /// and a table whose rows end any other way (a destination in other
+    /// code, inside an instruction, or after the most rows read) keeps
+    /// an assumption starting with [`UNBOUNDED_ROWS`], under which its
+    /// switch is not exhaustive.
+    Bounded,
+    /// ELF v155. Only a fully read selector range proves completeness.
+    /// A code reference can stop a speculative scan, never a masked one.
+    Strict,
+}
+
+/// How the assumption of an unguarded table whose rows no bound ends
+/// starts (`UnguardedRows::Bounded`): its rows may be too many or too few,
+/// so its switch is never taken as exhaustive.
+pub(crate) const UNBOUNDED_ROWS: &str = "no guard bounds the selector and nothing bounds its rows";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PeSwitchProfile {
@@ -183,6 +224,7 @@ pub(crate) fn infer_all(
     graph: &FunctionGraph,
     allow_prospero: bool,
     pe_profile: PeSwitchProfile,
+    unguarded_rows: UnguardedRows,
     pe_unwind: crate::image::PeUnwindRule,
     unoptimized: bool,
 ) -> Vec<Dispatch> {
@@ -190,16 +232,17 @@ pub(crate) fn infer_all(
         return Vec::new();
     }
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
-    let pe_profile = if image.info.format == "pe" {
-        pe_profile
-    } else {
+    let allow_unguarded = pe_profile == PeSwitchProfile::Bounds;
+    let pe_profile = if prospero {
         PeSwitchProfile::Original
+    } else {
+        pe_profile
     };
     let mut facts = None;
     // The whole-function maps of the bounds proof, built once for every
     // guard candidate of this graph (P2-M7).
     let mut bounds_maps = None;
-    graph
+    let mut dispatches: Vec<Dispatch> = graph
         .blocks
         .iter()
         .filter_map(|block| {
@@ -239,7 +282,38 @@ pub(crate) fn infer_all(
                 }
             })
         })
-        .collect()
+        .collect();
+    if allow_unguarded {
+        // Run unguarded recovery only for indirect jumps that no guarded
+        // switch already claimed, so a guarded table always keeps its proved
+        // row count and default destination.
+        let mut lea_targets = None;
+        for block in &graph.blocks {
+            let Some(last) = block.instructions.last() else {
+                continue;
+            };
+            if last.flow != "indirect_branch"
+                || dispatches
+                    .iter()
+                    .any(|known| known.jump_address == last.address)
+            {
+                continue;
+            }
+            let facts_ref = facts
+                .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
+            if let Some(dispatch) = unguarded::infer(
+                image,
+                graph,
+                block,
+                Some(facts_ref),
+                &mut lea_targets,
+                unguarded_rows,
+            ) {
+                dispatches.push(dispatch);
+            }
+        }
+    }
+    dispatches
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -252,7 +326,55 @@ mod general;
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]
 mod remap;
+#[path = "jump_table_unguarded.rs"]
+mod unguarded;
 pub use reentry::ReentryGuardEvidence;
+
+/// The registers (bit `n` for the `n`th general-purpose register, `rax`
+/// first) whose value across a call the evidence of an x86-64 table takes
+/// for granted from the image's calling convention, when that is all it
+/// takes for granted.
+pub(crate) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Option<u16> {
+    general::kept_registers(format, evidence)
+}
+
+/// The direct calls, as (call address, raw target), from whose blocks
+/// control can reach one of the x86-64 dispatches that end at `jumps`,
+/// sorted, each once.
+pub(crate) fn calls_reaching(
+    graph: &FunctionGraph,
+    jumps: impl Iterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    general::calls_reaching(graph, jumps)
+}
+
+/// For each table, by the address of its jump with the registers it takes
+/// as kept across calls (from [`kept_registers`]), whether it holds without
+/// that assumption when each direct call in `kept` (by address) is proved
+/// to keep the registers it names. With `guarded_entries`, a dispatch with
+/// an entry that is not a guard is not proved.
+pub(crate) fn proves_kept(
+    format: &str,
+    graph: &FunctionGraph,
+    tables: &[(u64, u16, u64)],
+    kept: crate::fast_hash::FastHashMap<u64, CallPreservation>,
+    guarded_entries: bool,
+) -> Vec<TableBasis> {
+    general::proves_kept(format, graph, tables, kept, guarded_entries)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CallPreservation {
+    Proven(u16),
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableBasis {
+    Proven,
+    ImportAbi,
+    Unknown,
+}
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {
     general::replay_from_guard(graph, table).is_some()
@@ -451,6 +573,7 @@ fn infer_guarded(
             selector: format!("{selector:?}").to_ascii_lowercase(),
             guard_address: branch.ip(),
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),

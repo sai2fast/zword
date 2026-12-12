@@ -340,6 +340,13 @@ fn analyse(session: &Session<'_>, entry: u64) -> Result<Prepared> {
         Ok((QuickOutcome::Unsupported { message, .. }, _)) => {
             return Ok(Err(session.unsupported(&message)));
         }
+        Ok((QuickOutcome::TimedOut { address }, _)) => {
+            return Ok(Err(failed(
+                session,
+                entry,
+                &format!("decompilation of function 0x{address:x} timed out"),
+            )));
+        }
         Err(error) => return Ok(Err(failed(session, entry, &format!("{error:#}")))),
     };
     let address = quick.address;

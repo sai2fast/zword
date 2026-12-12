@@ -461,6 +461,7 @@ fn measure(path: &Path, trace_check: bool) -> serde_json::Value {
                 &mut built,
                 output.side.as_ref(),
                 false,
+                None,
                 output.ir.schema_version,
             );
             trace_functions += 1;

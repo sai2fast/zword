@@ -2665,7 +2665,30 @@ pub struct FunctionListing {
 pub fn list_functions(session: &Session<'_>, listing: &FunctionListing) -> Result<Value> {
     validate_listing(listing)?;
     let index = stage!(session.functions(0, 1));
-    list_function_rows(&index, listing)
+    let cached_refs = match session
+        .cache
+        .and_then(|cache| IndexCache::get(&cache.references, session.binary_id))
+        .filter(|refs| refs.header.function_index_id == index.index_id())
+    {
+        Some(refs) => Some(refs),
+        None => match quick_refs::load(session.root, session.binary_id, index.index_id())? {
+            quick_refs::Stored::Ready(refs) => Some(Arc::new(refs)),
+            _ => None,
+        },
+    };
+    let mut result = list_function_rows(&index, listing, cached_refs.as_deref())?;
+    let image_info = session
+        .opened
+        .get()
+        .and_then(|opened| opened.as_ref().ok())
+        .map(|(_, image)| &image.info);
+    if let Ok(snapshot) = store::open_snapshot(session.root, session.binary_id) {
+        let packaging = crate::packaging::detect(&snapshot, image_info);
+        if !packaging.is_empty() {
+            result["packaging"] = json!(packaging);
+        }
+    }
+    Ok(result)
 }
 
 fn validate_listing(listing: &FunctionListing) -> Result<()> {
@@ -2698,7 +2721,11 @@ pub fn preview_function_inventory(
         OpenedImage::Image(image) => {
             let index =
                 function_index::build_transient(root, &input.binary_id, &input.path, &image)?;
-            let mut result = list_function_rows(&index, listing)?;
+            let mut result = list_function_rows(&index, listing, None)?;
+            let packaging = crate::packaging::detect(&input.path, Some(&image.info));
+            if !packaging.is_empty() {
+                result["packaging"] = json!(packaging);
+            }
             if index.header.status == function_index::IndexStatus::Unsupported {
                 result["status"] = json!("unsupported");
                 result.as_object_mut().unwrap().remove("partial_note");
@@ -2721,7 +2748,117 @@ pub fn preview_function_inventory(
     Ok(result)
 }
 
-fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Result<Value> {
+fn function_summary(index: &FunctionIndex, refs: Option<&QuickRefs>) -> Value {
+    let total = index.len();
+    let named = index.header.named_function_count;
+    let unnamed = total.saturating_sub(named);
+    let mut declared_extent = 0_usize;
+    let mut entry_ordinals = Vec::new();
+    let mut entry_addresses = Vec::new();
+    let mut export_ordinals = Vec::new();
+    let mut import_thunks = 0_usize;
+    let mut fragments = 0_usize;
+    for ordinal in 0..total {
+        let f = index.function(ordinal);
+        if f.extent_kind() == ExtentKind::Declared {
+            declared_extent += 1;
+        }
+        if f.has_evidence(function_index::evidence::IMAGE_ENTRY) {
+            entry_ordinals.push(ordinal);
+            if entry_addresses.len() < 16 {
+                entry_addresses.push(hex(f.address));
+            }
+        }
+        if f.has_evidence(function_index::evidence::EXPORT) {
+            export_ordinals.push(ordinal);
+        }
+        if f.has_evidence(function_index::evidence::IMPORT_THUNK) {
+            import_thunks += 1;
+        }
+        if f.has_evidence(function_index::evidence::FRAGMENT) {
+            fragments += 1;
+        }
+    }
+    let mut summary = json!({
+        "total": total,
+        "named": named,
+        "unnamed": unnamed,
+        "declared_extent": declared_extent,
+        "inferred_extent": total.saturating_sub(declared_extent),
+        "entry_points": entry_ordinals.len(),
+        "entry_addresses": entry_addresses,
+        "exports": export_ordinals.len(),
+        "import_thunks": import_thunks,
+        "fragments": fragments,
+    });
+    if let Some(refs) = refs
+        && (!entry_ordinals.is_empty() || !export_ordinals.is_empty())
+    {
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); total];
+        for row_ordinal in 0..refs.len() {
+            let row = refs.row(row_ordinal);
+            if !row.kind.is_transfer() {
+                continue;
+            }
+            let Some(from_ord) = row.function.map(|ord| ord as usize) else {
+                continue;
+            };
+            if from_ord >= total {
+                continue;
+            }
+            let (mut low, mut high) = (0_usize, total);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let addr = index.function(mid).address;
+                if addr < row.target {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            if low < total && index.function(low).address == row.target {
+                adjacency[from_ord].push(low);
+            }
+        }
+        let bfs = |seeds: &[usize]| -> usize {
+            let mut visited = vec![false; total];
+            let mut queue = std::collections::VecDeque::new();
+            let mut count = 0_usize;
+            for &seed in seeds {
+                if seed < total && !visited[seed] {
+                    visited[seed] = true;
+                    queue.push_back(seed);
+                    count += 1;
+                }
+            }
+            while let Some(node) = queue.pop_front() {
+                for &next in &adjacency[node] {
+                    if !visited[next] {
+                        visited[next] = true;
+                        queue.push_back(next);
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        if !entry_ordinals.is_empty() {
+            summary["reachable_from_entry"] = json!(bfs(&entry_ordinals));
+        }
+        if !export_ordinals.is_empty() {
+            let mut combined = entry_ordinals;
+            combined.extend_from_slice(&export_ordinals);
+            summary["reachable_from_entry_or_exports"] = json!(bfs(&combined));
+        }
+    }
+    summary
+}
+
+fn list_function_rows(
+    index: &FunctionIndex,
+    listing: &FunctionListing,
+    refs: Option<&QuickRefs>,
+) -> Result<Value> {
     // Functions are stored in address order.
     let first = match listing.from {
         Some(address) => {
@@ -2768,6 +2905,7 @@ fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Resul
         "total": total,
         "next_offset": (end < total).then_some(end),
         "functions": rows,
+        "summary": function_summary(index, refs),
         "index": index_summary(index),
         "note": "Rows come from function discovery and the name tables (the one-call function \
                  index), not from a sweep: starts and extents are inferred unless extent is \
@@ -5368,6 +5506,10 @@ pub struct DecompileOptions {
     /// one. The answer then has no `function` row and no `index` summary,
     /// which only a full answer shows.
     pub tables_first: bool,
+    /// Optional per-function wall-clock timeout in milliseconds. When the
+    /// deadline expires, the call discards partial work and returns an
+    /// explicit `status: "timeout"` result naming the function address.
+    pub timeout_ms: Option<u64>,
 }
 
 impl Default for DecompileOptions {
@@ -5379,6 +5521,7 @@ impl Default for DecompileOptions {
             compact_evidence: false,
             assume_entry: false,
             tables_first: false,
+            timeout_ms: None,
         }
     }
 }
@@ -5512,6 +5655,7 @@ pub fn attach_decompilations(
             compact_evidence: false,
             assume_entry,
             tables_first: false,
+            timeout_ms: None,
         };
         match decompile(session, subject, options) {
             Ok(value) => {
@@ -5585,6 +5729,7 @@ fn main_from_entry(session: &Session<'_>) -> Option<(u64, u64)> {
         compact_evidence: false,
         assume_entry: true,
         tables_first: false,
+        timeout_ms: None,
     };
     let decompiled = decompile(session, &Subject::Address(entry), options).ok()?;
     let text = decompiled["pseudocode"].as_str()?;
@@ -5903,27 +6048,58 @@ fn decompile_function(
     } else {
         lookup::decompile_at_keeping_in_mode
     };
+    let timeout_token = options.timeout_ms.map(|ms| {
+        crate::decompile::cancel::CancelToken::with_deadline(
+            Instant::now() + Duration::from_millis(ms),
+        )
+    });
+    let ambient_id = timeout_token
+        .as_ref()
+        .map(crate::decompile::cancel::CancelToken::id)
+        .or_else(crate::decompile::cancel::ambient);
     let mut entry = entry;
     let quick = loop {
         let mut declared = declared.take();
-        let (outcome, _) = decompile_at(
-            session.root,
-            session.binary_id,
-            entry,
-            decomp_store::MAX_DECOMPILATION_PAGE_LINES,
-            index_arm_mode,
-            move || {
-                if let Some(image) = declared.take() {
-                    return Ok(Ok(Arc::from(image)));
-                }
-                Ok(match session.image()? {
-                    Ok((_, image)) => Ok(Arc::clone(image)),
-                    Err(message) => Err(message.clone()),
-                })
-            },
-        )?;
+        let (outcome, _) = crate::decompile::cancel::with_ambient(ambient_id, || {
+            decompile_at(
+                session.root,
+                session.binary_id,
+                entry,
+                decomp_store::MAX_DECOMPILATION_PAGE_LINES,
+                index_arm_mode,
+                move || {
+                    if let Some(image) = declared.take() {
+                        return Ok(Ok(Arc::from(image)));
+                    }
+                    Ok(match session.image()? {
+                        Ok((_, image)) => Ok(Arc::clone(image)),
+                        Err(message) => Err(message.clone()),
+                    })
+                },
+            )
+        })?;
         let quick = match outcome {
             QuickOutcome::Decompiled(quick) => *quick,
+            QuickOutcome::TimedOut { address } => {
+                let timeout_ms = options.timeout_ms.unwrap_or(0);
+                let mut answer = json!({
+                    "status": "timeout",
+                    "binary_id": session.binary_id,
+                    "address": hex(address),
+                    "function": function_row,
+                    "timeout_ms": timeout_ms,
+                    "message": format!(
+                        "decompilation of function {} exceeded the {} ms timeout",
+                        hex(address),
+                        timeout_ms
+                    ),
+                    "next": "Retry with a larger timeout_ms or inspect the function instructions directly with instructions_at.",
+                });
+                if !index_row.is_null() {
+                    answer["index"] = index_row;
+                }
+                return Ok(answer);
+            }
             QuickOutcome::Unsupported { message, .. } => {
                 return Ok(session.unsupported(&message));
             }
@@ -6594,6 +6770,7 @@ mod brief {
                 "analysis_status",
                 "address",
                 "message",
+                "timeout_ms",
                 "preparing",
                 "retry",
                 "main_inference",
@@ -8287,7 +8464,10 @@ mod tests {
             decomp_store::read_decompilation_page(root, &binary_id, 0x400100, pin, 0, 1).unwrap();
         let confidence = saved.artifact.confidence.unwrap();
         assert_eq!(confidence.abi_assumed_calls, 1);
-        assert_eq!(confidence.heuristic_arity_calls, 1);
+        // Under `PassSet::CALLEE_ARITY`, the closed helper at 0x400110 proves
+        // its own arity from its body (`summary_calls`) instead of a heuristic.
+        assert_eq!(confidence.summary_calls, 1);
+        assert_eq!(confidence.heuristic_arity_calls, 0);
         assert_eq!(metadata["confidence"], json!(confidence));
         assert!(
             metadata["note"]
@@ -10066,6 +10246,33 @@ mod tests {
         );
     }
 
+    /// One unmodeled instruction: the count is present even though the list
+    /// shows every instruction (the old reply omitted it in that case).
+    #[test]
+    fn a_single_unmodeled_instruction_is_counted() {
+        // `xsetbv; ret`: one instruction the lifter does not model.
+        let scratch = fixtures::Scratch::new("onecall-unmodeled-one");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0x0f, 0x01, 0xd1, 0xc3]));
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let answer = decompile(
+            &session,
+            &Subject::Address(0x1000),
+            DecompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            answer["decompilation"]["unmodeled_instructions"],
+            json!([{"address": "0x1000", "text": "xsetbv"}]),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["decompilation"]["unmodeled_instruction_count"], 1,
+            "{answer}"
+        );
+    }
+
     /// `callers` lists every function with a direct transfer to the entry
     /// and says how it transfers; a block split out of a function names
     /// that function on the subject. `callees` is the mirror.
@@ -10513,33 +10720,6 @@ mod tests {
         );
     }
 
-    /// One unmodeled instruction: the count is present even though the list
-    /// shows every instruction (the old reply omitted it in that case).
-    #[test]
-    fn a_single_unmodeled_instruction_is_counted() {
-        // `xsetbv; ret`: one instruction the lifter does not model.
-        let scratch = fixtures::Scratch::new("onecall-unmodeled-one");
-        let root = &scratch.0;
-        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0x0f, 0x01, 0xd1, 0xc3]));
-        let open = opener(root, &binary_id);
-        let session = Session::new(root, &binary_id, &open);
-        let answer = decompile(
-            &session,
-            &Subject::Address(0x1000),
-            DecompileOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            answer["decompilation"]["unmodeled_instructions"],
-            json!([{"address": "0x1000", "text": "xsetbv"}]),
-            "{answer}"
-        );
-        assert_eq!(
-            answer["decompilation"]["unmodeled_instruction_count"], 1,
-            "{answer}"
-        );
-    }
-
     /// Synthetic and compiler-built images of three formats.
     fn ownership_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         let built = |name: &str| {
@@ -10736,6 +10916,74 @@ mod tests {
             }
             assert!(rows > 0, "{name}: {answer}");
         }
+    }
+
+    #[test]
+    fn list_functions_reports_summary_and_entry_reachability() {
+        // 0x1000: call 0x1010; ret; (padding)
+        // 0x1010: mov eax, 1; ret; (padding)
+        // 0x1020: push rbp; mov rbp, rsp; mov eax, 2; pop rbp; ret (unreachable)
+        let mut code = vec![0x90_u8; 0x40];
+        code[0x00..0x06].copy_from_slice(&[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]);
+        code[0x10..0x16].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        code[0x20..0x2b].copy_from_slice(&[
+            0x55, 0x48, 0x89, 0xe5, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+        ]);
+        let scratch = fixtures::Scratch::new("fn-summary");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let listing = FunctionListing {
+            from: None,
+            offset: 0,
+            limit: 64,
+            named_only: false,
+        };
+        let cold = list_functions(&session, &listing).unwrap();
+        let summary = &cold["summary"];
+        assert!(summary["total"].as_u64().unwrap() >= 3, "{cold}");
+        assert_eq!(summary["entry_points"], 1, "{cold}");
+        assert!(summary.get("reachable_from_entry").is_none(), "{cold}");
+
+        // Once the quick reference index is built, list_functions reports entry reachability.
+        let index = session.functions(0, 1).unwrap().unwrap();
+        let _ = session
+            .references(&index, 0, 1, &|_| Value::Null)
+            .unwrap()
+            .unwrap();
+        let warm = list_functions(&session, &listing).unwrap();
+        let reachable = warm["summary"]["reachable_from_entry"].as_u64().unwrap();
+        let total = warm["summary"]["total"].as_u64().unwrap();
+        assert_eq!(reachable, 2, "entry + called helper reachable: {warm}");
+        assert!(reachable < total, "dead helper excluded: {warm}");
+    }
+
+    #[test]
+    fn decompile_timeout_ms_returns_explicit_per_function_timeout_error() {
+        let code = [0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3];
+        let scratch = fixtures::Scratch::new("decompile-timeout");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let answer = decompile(
+            &session,
+            &Subject::Address(0x1000),
+            DecompileOptions {
+                assume_entry: true,
+                timeout_ms: Some(0),
+                ..DecompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(answer["status"], "timeout", "{answer}");
+        assert_eq!(answer["address"], "0x1000", "{answer}");
+        assert_eq!(answer["timeout_ms"], 0, "{answer}");
+        assert!(
+            answer["message"].as_str().unwrap().contains("0x1000"),
+            "{answer}"
+        );
     }
 }
 

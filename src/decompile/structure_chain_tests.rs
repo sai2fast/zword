@@ -46,7 +46,7 @@ fn two_tests_one_region() -> FunctionIr {
 #[test]
 fn a_region_two_tests_lead_to_prints_once() {
     let ir = two_tests_one_region();
-    let current = profile::current();
+    let current = profile::current_alone();
     for selected in [current, profile::without_use_types(current)] {
         let output = run_profile(&ir, Some(side("pe", "x86_64")), selected);
         let printed = text(&output);

@@ -36,6 +36,9 @@ const MAX_LAYOUT_GOTOS: u32 = 16;
 /// Lines each `goto` of a merge must save: a jump the reader follows is
 /// worth several lines read twice.
 const MIN_SAVING_PER_GOTO: i64 = 6;
+/// Lines each `goto` of a merge must save under `PassSet::MERGED_EXITS`
+/// (before `fold_forward_jumps` eliminates forward exit jumps).
+const MERGED_EXITS_SAVING_PER_GOTO: i64 = 3;
 /// Merges made per function.
 const MAX_MERGES: u32 = 256;
 /// Sites compared per function and round.
@@ -68,11 +71,26 @@ struct Site {
 /// number of jumps made. `copied` marks the blocks the layout copied:
 /// their unnamed labels are removed afterwards, as the layout before the
 /// layer had none.
+#[cfg(test)]
 pub(crate) fn merge_tails(
     nodes: &mut Vec<Node>,
     label_used: &mut [bool],
     tail: &[bool],
     copied: &[bool],
+) -> u32 {
+    merge_tails_with_options(nodes, label_used, tail, copied, false)
+}
+
+/// As `merge_tails`; with `merged_exits` (`PassSet::MERGED_EXITS`), repeated
+/// 4-to-7 line exit epilogues (such as repeated drop/free blocks before a
+/// shared exit) are also merged so `fold_forward_jumps` can collapse the
+/// preceding checks into a single structured condition.
+pub(crate) fn merge_tails_with_options(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    tail: &[bool],
+    copied: &[bool],
+    merged_exits: bool,
 ) -> u32 {
     // A copy's label: dropped where a jump of the layout names the block
     // (that label stands where the block is laid out), kept unnamed
@@ -101,7 +119,7 @@ pub(crate) fn merge_tails(
             &mut sites,
             &mut order,
         );
-        let Some((keep, replaced)) = best_group(nodes, &sites) else {
+        let Some((keep, replaced)) = best_group(nodes, &sites, merged_exits) else {
             break;
         };
         let block = sites[keep].block;
@@ -144,21 +162,44 @@ pub(crate) fn merge_tails(
 /// backwards, so that a chain of them becomes `if ... else if ...`. A label
 /// no jump names any more, and that no indirect jump of the function can
 /// reach (`kept`), is no longer named. Returns the jumps dropped.
+#[cfg(test)]
 pub(crate) fn fold_forward_jumps(
     nodes: &mut Vec<Node>,
     label_used: &mut [bool],
     kept: &[bool],
 ) -> u32 {
+    fold_forward_jumps_with_options(nodes, label_used, kept, false)
+}
+
+/// As `fold_forward_jumps`; with `guard_named_labels` (`PassSet::MERGED_EXITS`),
+/// folding never pulls an intervening named label inside a newly formed `if`
+/// arm, and unused labels are cleared between rounds so outer chains can fold
+/// once an inner label disappears.
+pub(crate) fn fold_forward_jumps_with_options(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    kept: &[bool],
+    guard_named_labels: bool,
+) -> u32 {
     let mut folded = 0;
     for _ in 0..MAX_FOLD_ROUNDS {
         let before = folded;
-        fold_list(nodes, label_used, 0, &mut folded);
+        fold_list(nodes, label_used, 0, &mut folded, guard_named_labels);
         drop_jumps_to_next(nodes, None, label_used, 0, &mut folded);
         let mut shared = 0;
         fold_shared_jumps(nodes, 0, &mut shared);
         folded += shared;
         while folded < u32::MAX && inline_single_jump(nodes, label_used, kept) {
             folded += 1;
+        }
+        if guard_named_labels && folded > before {
+            let mut named = vec![false; label_used.len()];
+            goto_targets(nodes, &mut named);
+            for (block, used) in label_used.iter_mut().enumerate() {
+                if *used && !named[block] && !kept.get(block).copied().unwrap_or(true) {
+                    *used = false;
+                }
+            }
         }
         if folded == before && shared == 0 {
             break;
@@ -176,13 +217,19 @@ pub(crate) fn fold_forward_jumps(
     folded
 }
 
-fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &mut u32) {
+fn fold_list(
+    list: &mut Vec<Node>,
+    label_used: &[bool],
+    depth: usize,
+    folded: &mut u32,
+    guard_named_labels: bool,
+) {
     if depth > MAX_FOLD_DEPTH {
         return;
     }
     for node in list.iter_mut() {
         for_each_list(node, |_, inner| {
-            fold_list(inner, label_used, depth + 1, folded)
+            fold_list(inner, label_used, depth + 1, folded, guard_named_labels)
         });
     }
     let mut label_at = list.len();
@@ -200,6 +247,12 @@ fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &m
         let mut at = label_at;
         while at > 0 {
             at -= 1;
+            if guard_named_labels
+                && let Node::Label(other) = list[at]
+                && label_used.get(other as usize).copied().unwrap_or(false)
+            {
+                break;
+            }
             let Node::If { then_, else_, .. } = &list[at] else {
                 continue;
             };
@@ -1038,7 +1091,7 @@ fn same_arm(a: &[Node], b: &[Node]) -> bool {
 }
 
 /// The site whose copies save the most lines, and the copies to replace.
-fn best_group(nodes: &[Node], sites: &[Site]) -> Option<(usize, Vec<usize>)> {
+fn best_group(nodes: &[Node], sites: &[Site], merged_exits: bool) -> Option<(usize, Vec<usize>)> {
     let mut best: Option<(i64, usize, Vec<usize>)> = None;
     let mut grouped = vec![false; sites.len()];
     for first in 0..sites.len() {
@@ -1093,13 +1146,23 @@ fn best_group(nodes: &[Node], sites: &[Site]) -> Option<(usize, Vec<usize>)> {
         // Each replaced copy becomes one line; a new label is one more.
         let label = i64::from(!sites[keep].named);
         let saving = disjoint.len() as i64 * (cost - 1) - label;
-        // A new label is printed for two jumps at least: one copy is
-        // read more easily twice than jumped to once.
-        if saving <= 0
-            || (label > 0 && disjoint.len() < 2)
-            || cost < i64::from(MIN_MERGED_COST)
-            || saving < MIN_SAVING_PER_GOTO * disjoint.len() as i64
-        {
+        let single_preceding_nested = merged_exits
+            && cost >= 5
+            && disjoint.len() == 1
+            && sites[disjoint[0]].depth > sites[keep].depth
+            && sites[disjoint[0]].order < sites[keep].order;
+        let too_small = if merged_exits {
+            saving <= 0
+                || (label > 0 && disjoint.len() < 2 && !single_preceding_nested)
+                || cost < i64::from(MIN_MERGED_COST)
+                || saving + label < MERGED_EXITS_SAVING_PER_GOTO * disjoint.len() as i64
+        } else {
+            saving <= 0
+                || (label > 0 && disjoint.len() < 2)
+                || cost < i64::from(MIN_MERGED_COST)
+                || saving < MIN_SAVING_PER_GOTO * disjoint.len() as i64
+        };
+        if too_small {
             continue;
         }
         if best

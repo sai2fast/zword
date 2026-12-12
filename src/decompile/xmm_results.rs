@@ -551,6 +551,10 @@ impl Sites {
             IssueKind::FloatReturnNotRendered => {
                 self.returns.insert(hidden.site);
             }
+            // Row 83 also tracks untouched entry values and call results.
+            // Keep them for diagnostics, but only a local definition is
+            // evidence for placing an inferred argument in the call.
+            _ if hidden.origins != WRITTEN => {}
             _ if hidden.read => *self.spare.entry(hidden.site).or_default() |= 1 << hidden.register,
             _ => *self.arguments.entry(hidden.site).or_default() |= 1 << hidden.register,
         }
@@ -583,9 +587,12 @@ pub(crate) fn sites_from(entries: &[Hidden]) -> Sites {
 /// convention's floating-point value reaches unshown. Semantic row 83
 /// renders those values where the positional argument rule does not hold.
 pub(crate) fn return_sites_from(entries: &[Hidden]) -> Sites {
-    let mut sites = sites_from(entries);
-    sites.arguments.clear();
-    sites.spare.clear();
+    let mut sites = Sites::default();
+    for entry in entries {
+        if entry.kind == IssueKind::FloatReturnNotRendered {
+            sites.returns.insert(entry.site);
+        }
+    }
     sites
 }
 
@@ -807,8 +814,9 @@ pub(crate) fn excuse(
     kept: &[Hidden],
     float_parameter: bool,
     callees: &dyn CalleeSource,
-    explicit_call_arguments: bool,
+    profile: &super::profile::SemanticProfile,
 ) {
+    let explicit_call_arguments = profile.has_explicit_call_arguments();
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
     if !matches!(
         convention,
@@ -852,7 +860,23 @@ pub(crate) fn excuse(
     let mut unread = None;
     let mut excused = |entry: &Hidden| {
         if entry.kind == IssueKind::FloatCallArgumentNotRendered
-            && call_at(entry.site).is_some_and(|call| integer_prototype(function, call, callees))
+            && call_at(entry.site).is_some_and(|call| {
+                // A preserved register can still be an argument. Require a closed
+                // proof that no floating-point live-in is read by this callee.
+                integer_prototype(function, call, callees)
+                    || (profile.has_strict_callee_proofs()
+                        && profile.has_valid_c()
+                        && convention == FloatConvention::SysVAmd64
+                        && call.import.is_none()
+                        && call.slot.is_none()
+                        && call.convention == Some(CallConvention::SysvAmd64)
+                        && call
+                            .target
+                            .and_then(|address| {
+                                callees.callee_arity(address, CallConvention::SysvAmd64)
+                            })
+                            .is_some_and(|arity| arity.exact_extended))
+            })
         {
             return true;
         }
@@ -2209,7 +2233,6 @@ mod tests {
             .is_empty()
         );
     }
-
     #[test]
     fn an_unmodeled_instruction_that_writes_xmm0_is_reported_too() {
         // vaddsd xmm0, xmm0, xmm1; ret: opaque under schema 48, and its

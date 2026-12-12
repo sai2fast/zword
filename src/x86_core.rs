@@ -67,7 +67,9 @@ fn lift_locked(instruction: &Instruction, schema_version: u32) -> (LiftStatus, V
             | Xor
             | Xadd
             | Xchg
-    ) && instruction.op0_kind() == OpKind::Memory;
+    ) || (instruction.mnemonic() == Cmpxchg16b
+        && super::has_x86_simd(schema_version));
+    let lockable = lockable && instruction.op0_kind() == OpKind::Memory;
     if !lockable {
         return bounded_opaque(instruction, "atomic instruction form is not modeled");
     }
@@ -94,10 +96,27 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
         Hlt => return system(X86SystemOp::Halt),
         Cpuid => return system(X86SystemOp::Cpuid),
         Rdtsc => return system(X86SystemOp::Rdtsc),
+        Xgetbv if super::has_x86_simd(schema_version) => {
+            return system(X86SystemOp::Xgetbv);
+        }
         _ => {}
     }
     if instruction.flow_control() != FlowControl::Next {
         return lift_control_flow(instruction, schema_version);
+    }
+    // SSE, SSSE3, SSE4, AVX, AVX2 and FMA3 vector operations, from IR schema
+    // 50 only. Runs ahead of the earlier legacy shuffles and packed arithmetic
+    // so vector instructions lift as named Intel intrinsics rather than
+    // expanded bit-vector expressions.
+    if super::has_x86_simd(schema_version)
+        && let Some(effects) = super::x86_simd_vector::lift_for_schema(instruction, schema_version)
+    {
+        return exact(effects);
+    }
+    if schema_version == super::X86_AVX512_X87_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_x87::lift(instruction)
+    {
+        return exact(effects);
     }
     // SSE lane rearrangements, from IR schema 33 only (native profiles).
     if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -117,7 +136,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
-    if let Some(effects) = lift_core(instruction) {
+    if let Some(effects) = lift_core(instruction, schema_version) {
         return exact(effects);
     }
     match lift_sequential(instruction, schema_version) {
@@ -132,7 +151,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     }
 }
 
-fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
+fn lift_core(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effect>> {
     use Mnemonic::*;
     let flag = |flag, update| Some(vec![Effect::X86FlagUpdate { flag, update }]);
     match instruction.mnemonic() {
@@ -141,6 +160,7 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Xchg => lift_exchange(instruction),
         Xadd => lift_exchange_add(instruction),
         Cmpxchg => lift_compare_exchange(instruction),
+        Cmpxchg16b if super::has_x86_simd(schema_version) => lift_compare_exchange_16b(instruction),
         Leave if instruction.code() == Code::Leaveq => Some(leave(
             register_slice(Register::RBP)?,
             register_slice(Register::RSP)?,
@@ -187,7 +207,8 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Pause | Lfence | Sfence | Mfence | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1
         | Prefetcht2 | Prefetchw => Some(vec![Effect::Nop]),
         Bts | Btr | Btc if instruction.has_lock_prefix() => {
-            x86_integer_bits::lift_with_any_prefix(instruction).map(|(_, effects)| effects)
+            x86_integer_bits::lift_with_any_prefix(instruction, super::has_x86_simd(schema_version))
+                .map(|(_, effects)| effects)
         }
         _ => None,
     }
@@ -440,6 +461,17 @@ fn lift_compare_exchange(instruction: &Instruction) -> Option<Vec<Effect>> {
         source,
         bits,
     }])
+}
+
+fn lift_compare_exchange_16b(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 1
+        || instruction.op0_kind() != OpKind::Memory
+        || instruction.memory_size().size() != 16
+    {
+        return None;
+    }
+    let address = effective_address_with_absolute(instruction, true)?;
+    Some(vec![Effect::X86CompareExchange16B { address }])
 }
 
 fn extend_accumulator(source: Register, destination: Register) -> Option<Vec<Effect>> {
@@ -1706,6 +1738,21 @@ mod tests {
             assert_eq!(exact(bytes), [Effect::X86System { op }]);
             assert_eq!(lift_at(bytes, PRE_CORE).status, LiftStatus::Opaque);
         }
+        assert_eq!(
+            lift_at(&[0x0f, 0x01, 0xd0], crate::ir::X86_SIMD_IR_SCHEMA_VERSION).effects,
+            [Effect::X86System {
+                op: X86SystemOp::Xgetbv
+            }]
+        );
+        for schema in [
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+            crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        ] {
+            assert_eq!(
+                lift_at(&[0x0f, 0x01, 0xd0], schema).status,
+                LiftStatus::Opaque
+            );
+        }
         let syscall = lift(&[0x0f, 0x05]);
         assert_eq!(syscall.status, LiftStatus::Partial);
         let [
@@ -1976,10 +2023,50 @@ mod tests {
         let machine = run(&[0xf0, 0x01, 0x07], machine);
         assert_eq!(machine.load(0x900, 32), 0);
         assert_eq!(machine.flags, flags("111100"));
-        // cmpxchg16b is lockable but unmodeled: bounded, not everything.
+        // At legacy X86_CORE schema, cmpxchg16b stays bounded opaque; at schema 50+, it is exact.
         let (registers, _, changes_flags, memory) = bounded(&[0xf0, 0x48, 0x0f, 0xc7, 0x0f]);
         assert_eq!(registers, ["rax", "rdx"]);
         assert!(changes_flags && memory);
+        let locked16 = lift_at(
+            &[0xf0, 0x48, 0x0f, 0xc7, 0x0f],
+            crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(locked16.status, LiftStatus::Exact);
+        assert_eq!(locked16.effects[0], Effect::X86Lock);
+        assert!(matches!(
+            &locked16.effects[1],
+            Effect::X86CompareExchange16B { .. }
+        ));
+        // Equal case: RDX:RAX == [rdi] -> ZF=1 and stores RCX:RBX.
+        let mut eq16 = Machine::new(&[
+            ("rax", 0x1111_2222_3333_4444),
+            ("rdx", 0x5555_6666_7777_8888),
+            ("rbx", 0xaaaa_bbbb_cccc_dddd),
+            ("rcx", 0x1234_5678_9abc_def0),
+            ("rdi", 0x900),
+        ])
+        .with_flags(flags("101011"));
+        eq16.store(0x900, 64, 0x1111_2222_3333_4444);
+        eq16.store(0x908, 64, 0x5555_6666_7777_8888);
+        eq16.run(&locked16.effects);
+        assert_eq!(eq16.load(0x900, 64), 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(eq16.load(0x908, 64), 0x1234_5678_9abc_def0);
+        assert_eq!(eq16.flags, flags("101111"));
+        // Unequal case: ZF=0 and loads old [rdi] into RDX:RAX, other flags kept.
+        let mut neq16 = Machine::new(&[
+            ("rax", 1),
+            ("rdx", 2),
+            ("rbx", 3),
+            ("rcx", 4),
+            ("rdi", 0x900),
+        ])
+        .with_flags(flags("011111"));
+        neq16.store(0x900, 64, 0xdead_beef_cafe_babe);
+        neq16.store(0x908, 64, 0x0123_4567_89ab_cdef);
+        neq16.run(&locked16.effects);
+        assert_eq!(neq16.register("rax"), 0xdead_beef_cafe_babe);
+        assert_eq!(neq16.register("rdx"), 0x0123_4567_89ab_cdef);
+        assert_eq!(neq16.flags, flags("011011"));
     }
 
     #[test]
@@ -2083,5 +2170,78 @@ mod tests {
         let (registers, _, _, _) = bounded(&[0xc5, 0xfc, 0x77]);
         assert_eq!(registers.len(), 16);
         assert!(registers.iter().all(|root| root.starts_with("xmm")));
+    }
+
+    #[test]
+    fn crc32_pcmpistri_and_mem_reg_bit_tests_lift_and_evaluate() {
+        use crate::ir::x86_intrinsic::{X86IntrinsicOp, evaluate, evaluate_pcmpistri};
+
+        // CRC32 r32, r/m8 and r64, r/m64 lift to Exact X86Intrinsic Crc32.
+        let crc8 = lift_at(
+            &[0xf2, 0x0f, 0x38, 0xf0, 0xc1],
+            crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(crc8.status, LiftStatus::Exact);
+        let crc64 = lift_at(
+            &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1],
+            crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(crc64.status, LiftStatus::Exact);
+        // Standard Castagnoli CRC-32C check value for ASCII "123456789" is 0xe3069283.
+        let mut acc: u128 = 0xffff_ffff;
+        for &b in b"123456789" {
+            acc = evaluate(
+                X86IntrinsicOp::Crc32 { data_bits: 8 },
+                &[acc, u128::from(b)],
+            )
+            .expect("crc32 u8");
+        }
+        assert_eq!((acc as u32) ^ 0xffff_ffff, 0xe306_9283);
+
+        // PCMPISTRI xmm0, xmm1, 0x08 (equal-ordered byte substring search).
+        let pcmp = lift_at(
+            &[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x08],
+            crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(pcmp.status, LiftStatus::Exact);
+        assert!(matches!(
+            pcmp.effects.as_slice(),
+            [Effect::X86PackedStringIndex {
+                immediate: 0x08,
+                ..
+            }]
+        ));
+        let pack = |s: &[u8]| -> u128 {
+            let mut buf = [0u8; 16];
+            buf[..s.len()].copy_from_slice(s);
+            u128::from_le_bytes(buf)
+        };
+        // Find "cd" inside "abcdef": index 2, cf=true, zf=true (null in b), sf=true (null in a), of=false.
+        let (ecx, cf, zf, sf, of) = evaluate_pcmpistri(pack(b"cd"), pack(b"abcdef"), 0x0c);
+        assert_eq!((ecx, cf, zf, sf, of), (2, true, true, true, false));
+        // Equal-any: find any of "xy" in "abcxdef" -> index 3.
+        let (ecx, cf, _, _, _) = evaluate_pcmpistri(pack(b"xy"), pack(b"abcxdef"), 0x00);
+        assert_eq!((ecx, cf), (3, true));
+        // No match -> ecx=16, cf=false.
+        let (ecx, cf, _, _, _) = evaluate_pcmpistri(pack(b"zz"), pack(b"abcdef"), 0x00);
+        assert_eq!((ecx, cf), (16, false));
+
+        // BT/BTS/BTR/BTC [mem], reg with signed positive (>=64) and negative (<0) bit offsets.
+        // lock bts qword ptr [rdi], rcx (0xf0 48 0f ab 0f)
+        let locked_bts = lift_at(
+            &[0xf0, 0x48, 0x0f, 0xab, 0x0f],
+            crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(locked_bts.status, LiftStatus::Exact);
+        assert_eq!(locked_bts.effects[0], Effect::X86Lock);
+        assert!(matches!(
+            &locked_bts.effects[1],
+            Effect::X86BitTest {
+                target: Location::Memory { bits: 64, .. },
+                update: Some(X86BitUpdate::Set),
+                bits: 64,
+                ..
+            }
+        ));
     }
 }

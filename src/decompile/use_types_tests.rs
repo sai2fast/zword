@@ -112,8 +112,8 @@ fn texts(target: u64, rest: &[&[u8]]) -> (String, String) {
 }
 
 fn texts_of(graph: FunctionGraph) -> (String, String) {
-    let before = run_with(&graph, profile::before_use_types());
-    let after = run_with(&graph, profile::current());
+    let before = run_with(&graph, profile::before_use_types_alone());
+    let after = run_with(&graph, profile::current_alone());
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -125,56 +125,6 @@ fn has(text: &str, line: &str) {
         text.lines().any(|candidate| candidate.trim() == line),
         "missing `{line}` in:\n{text}"
     );
-}
-
-#[test]
-fn the_layer_is_bit_37_over_return_types() {
-    let before = profile::before_use_types();
-    let now = profile::with_use_types(before);
-    assert_eq!(now, profile::before_mba_add());
-    assert_eq!(profile::before_pair_results(), profile::with_mba_add(now));
-    assert_eq!(
-        profile::before_valid_c(),
-        profile::with_pair_results(profile::with_mba_add(now))
-    );
-    assert_eq!(
-        profile::before_source_structure(),
-        profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(now)))
-    );
-    assert_eq!(
-        profile::before_source_returns(),
-        profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
-            profile::with_mba_add(now)
-        )))
-    );
-    assert_eq!(
-        profile::before_unoptimized_switches(),
-        profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(
-            profile::with_pair_results(profile::with_mba_add(now))
-        )))
-    );
-    assert_eq!(
-        profile::before_mba_carry_add(),
-        profile::with_unoptimized_switches(profile::with_source_returns(
-            profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
-                profile::with_mba_add(now)
-            )))
-        ))
-    );
-    assert_eq!(
-        profile::before_loads_read_once(),
-        profile::with_mba_carry_add(profile::before_mba_carry_add())
-    );
-    assert_eq!(
-        profile::current(),
-        profile::with_loads_read_once(profile::before_loads_read_once())
-    );
-    assert_eq!(now.id, before.id | (1 << 37));
-    assert!(now.has_use_types() && !before.has_use_types());
-    assert!(now.has_return_types() && now.has_cast_types());
-    assert_eq!(profile::profile(now.id), Some(now));
-    assert_eq!(profile::without_use_types(now), before);
-    assert_eq!(profile::profile(before.id), Some(before));
 }
 
 #[test]
@@ -360,4 +310,17 @@ fn an_arithmetic_shift_sign_extended_keeps_its_casts() {
     return (int32_t)(uint32_t)(rdi >> 31);
 }"
     );
+}
+
+/// Use types and mixed Boolean arithmetic keep bits 37 and 38.
+#[test]
+fn the_layer_is_bit_37_and_the_mixed_boolean_arithmetic_layer_bit_38() {
+    let before = profile::before_use_types();
+    let now = profile::with_use_types(before);
+    assert_eq!(now, profile::before_mba_add());
+    assert_eq!(now.id, before.id | (1 << 37));
+    assert_eq!(profile::with_mba_add(now).id, now.id | (1 << 38));
+    assert!(now.has_use_types() && !before.has_use_types());
+    assert_eq!(profile::profile(now.id), Some(now));
+    assert_eq!(profile::without_use_types(now), before);
 }

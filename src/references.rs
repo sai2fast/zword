@@ -1522,6 +1522,7 @@ mod tests {
             selector: "edi".to_owned(),
             guard_address: 0x1243,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),

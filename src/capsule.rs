@@ -207,7 +207,7 @@ fn add_member(
         (*remaining).min(
             expected
                 .exact_bytes
-                .unwrap_or(crate::sweep_results::MAX_COMPRESSED_BATCH_BYTES),
+                .unwrap_or_else(|| crate::sweep_results::max_compressed_result_bytes(name)),
         )
     });
     let bytes = read_bounded(path, limit)?;
@@ -413,12 +413,7 @@ fn read_native_members(
         &mut members,
         &results,
         Role::ResultBatch,
-        |name| {
-            name.starts_with("batch-")
-                && (name.ends_with(".cbatch")
-                    || name.ends_with(".zbatch")
-                    || name.ends_with(".batch"))
-        },
+        crate::sweep_results::is_capsule_result_member,
         &mut remaining,
         retained.as_mut(),
     )?;
@@ -2964,6 +2959,304 @@ mod macos_acl_tests {
         );
         drop(destination);
         fs::remove_dir_all(parent)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, zword_linux))]
+mod run_and_private_bulk_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Build a minimal valid thin ARM64 Mach-O binary containing `count`
+    /// distinct functions (`movz w0, #i; ret`) declared in `LC_SYMTAB`.
+    fn synthetic_arm64_macho_functions(count: usize) -> Vec<u8> {
+        const SEG_VMADDR: u64 = 0x1_0000_0000;
+        const TEXT_OFF: usize = 0x1000;
+        const TEXT_VADDR: u64 = SEG_VMADDR + TEXT_OFF as u64;
+        const FN_STRIDE: usize = 8;
+
+        let mut text = Vec::with_capacity(count * FN_STRIDE);
+        for i in 0..count {
+            let movz = 0x5280_0000_u32 | (((i as u32) & 0xffff) << 5);
+            let ret = 0xd65f_03c0_u32;
+            text.extend_from_slice(&movz.to_le_bytes());
+            text.extend_from_slice(&ret.to_le_bytes());
+        }
+
+        let mut strtab = vec![0u8];
+        let mut symtab = Vec::with_capacity(count * 16);
+        for i in 0..count {
+            let strx = strtab.len() as u32;
+            strtab.extend_from_slice(format!("_fn_{i}\0").as_bytes());
+            symtab.extend_from_slice(&strx.to_le_bytes()); // n_strx
+            symtab.push(0x0f); // N_SECT | N_EXT
+            symtab.push(1); // n_sect = __text
+            symtab.extend_from_slice(&0u16.to_le_bytes()); // n_desc
+            symtab.extend_from_slice(&(TEXT_VADDR + (i * FN_STRIDE) as u64).to_le_bytes());
+        }
+
+        let mut fn_starts = Vec::with_capacity(count + 2);
+        // ULEB128(TEXT_OFF = 0x1000) = [0x80, 0x20], then `count - 1` deltas of 8.
+        fn_starts.extend_from_slice(&[0x80, 0x20]);
+        fn_starts.resize(fn_starts.len() + count.saturating_sub(1), FN_STRIDE as u8);
+        fn_starts.push(0);
+
+        let symtab_off = (TEXT_OFF + text.len() + 7) & !7;
+        let strtab_off = symtab_off + symtab.len();
+        let fn_starts_off = (strtab_off + strtab.len() + 7) & !7;
+        let total_len = (fn_starts_off + fn_starts.len() + 7) & !7;
+        let seg_filesize = (TEXT_OFF + text.len()) as u64;
+        let seg_vmsize = seg_filesize.div_ceil(0x4000) * 0x4000;
+        let linkedit_filesize = (total_len - symtab_off) as u64;
+        let linkedit_vmsize = linkedit_filesize.div_ceil(0x4000) * 0x4000;
+
+        let mut buf = vec![0u8; total_len];
+        // mach_header_64 (32 bytes)
+        buf[0..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes()); // MH_MAGIC_64
+        buf[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf[16..20].copy_from_slice(&4u32.to_le_bytes()); // ncmds
+        buf[20..24].copy_from_slice(&264u32.to_le_bytes()); // sizeofcmds (152 + 72 + 24 + 16)
+        // LC_SEGMENT_64 __TEXT (72 bytes) at offset 32
+        let seg = &mut buf[32..104];
+        seg[0..4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        seg[4..8].copy_from_slice(&152u32.to_le_bytes()); // cmdsize
+        seg[8..14].copy_from_slice(b"__TEXT");
+        seg[24..32].copy_from_slice(&SEG_VMADDR.to_le_bytes());
+        seg[32..40].copy_from_slice(&seg_vmsize.to_le_bytes());
+        seg[40..48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
+        seg[48..56].copy_from_slice(&seg_filesize.to_le_bytes()); // filesize
+        seg[56..60].copy_from_slice(&5u32.to_le_bytes()); // maxprot = r-x
+        seg[60..64].copy_from_slice(&5u32.to_le_bytes()); // initprot = r-x
+        seg[64..68].copy_from_slice(&1u32.to_le_bytes()); // nsects
+        // section_64 __text (80 bytes) at offset 104
+        let sec = &mut buf[104..184];
+        sec[0..6].copy_from_slice(b"__text");
+        sec[16..22].copy_from_slice(b"__TEXT");
+        sec[32..40].copy_from_slice(&TEXT_VADDR.to_le_bytes());
+        sec[40..48].copy_from_slice(&(text.len() as u64).to_le_bytes());
+        sec[48..52].copy_from_slice(&(TEXT_OFF as u32).to_le_bytes());
+        sec[52..56].copy_from_slice(&2u32.to_le_bytes()); // align = 2^2
+        sec[64..68].copy_from_slice(&0x8000_0400_u32.to_le_bytes()); // PURE_INSNS | SOME_INSNS
+        // LC_SEGMENT_64 __LINKEDIT (72 bytes) at offset 184
+        let le = &mut buf[184..256];
+        le[0..4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        le[4..8].copy_from_slice(&72u32.to_le_bytes()); // cmdsize
+        le[8..18].copy_from_slice(b"__LINKEDIT");
+        le[24..32].copy_from_slice(&(SEG_VMADDR + seg_vmsize).to_le_bytes());
+        le[32..40].copy_from_slice(&linkedit_vmsize.to_le_bytes());
+        le[40..48].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        le[48..56].copy_from_slice(&linkedit_filesize.to_le_bytes());
+        le[56..60].copy_from_slice(&1u32.to_le_bytes()); // maxprot = r--
+        le[60..64].copy_from_slice(&1u32.to_le_bytes()); // initprot = r--
+        // LC_SYMTAB (24 bytes) at offset 256
+        let sym = &mut buf[256..280];
+        sym[0..4].copy_from_slice(&0x02u32.to_le_bytes()); // LC_SYMTAB
+        sym[4..8].copy_from_slice(&24u32.to_le_bytes());
+        sym[8..12].copy_from_slice(&(symtab_off as u32).to_le_bytes());
+        sym[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+        sym[16..20].copy_from_slice(&(strtab_off as u32).to_le_bytes());
+        sym[20..24].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+        // LC_FUNCTION_STARTS (16 bytes) at offset 280
+        let fns = &mut buf[280..296];
+        fns[0..4].copy_from_slice(&0x26u32.to_le_bytes()); // LC_FUNCTION_STARTS
+        fns[4..8].copy_from_slice(&16u32.to_le_bytes());
+        fns[8..12].copy_from_slice(&(fn_starts_off as u32).to_le_bytes());
+        fns[12..16].copy_from_slice(&(fn_starts.len() as u32).to_le_bytes());
+
+        buf[TEXT_OFF..TEXT_OFF + text.len()].copy_from_slice(&text);
+        buf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+        buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+        buf[fn_starts_off..fn_starts_off + fn_starts.len()].copy_from_slice(&fn_starts);
+        buf
+    }
+
+    fn private_temp_dir(tag: &str) -> Result<PathBuf> {
+        let dir = std::env::temp_dir().canonicalize()?.join(format!(
+            "zword-{tag}-{}-{:x}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn capsule_round_trip_accepts_contiguous_run_result_files() -> Result<()> {
+        let dir = private_temp_dir("capsule-run")?;
+        let binary_path = dir.join("synthetic-160.macho");
+        fs::write(&binary_path, synthetic_arm64_macho_functions(160))?;
+
+        let store = dir.join("store");
+        fs::create_dir(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        let imported = crate::store::snapshot_input(&binary_path, &store, 1024 * 1024)
+            .context("snapshot_input")?;
+        let (runner, prepared) = crate::sweep::SweepRunner::prepare(
+            &store,
+            &imported.binary_id,
+            crate::discovery::DiscoveryLimits::default(),
+        )
+        .context("prepare")?;
+        assert_eq!(prepared.candidate_count, 160);
+        let (run, _) = runner
+            .run_to_completion_with_export(
+                &crate::sweep::SweepRunOptions {
+                    workers: Some(4),
+                    ..Default::default()
+                },
+                &mut |_| {},
+                &dir.join("sweep-export.c"),
+            )
+            .context("run_to_completion_with_export")?;
+        assert_eq!(run.progress.complete, 160);
+        assert_eq!(run.progress.pending, 0);
+
+        // Repack the 160 contiguous rows as a genuine `run-*.crun` file via
+        // `stage_publication_chunk` (the exact format written by contiguous
+        // sweeps > 32 rows) and verify full capsule seal/replay/restore.
+        let results_dir = store
+            .join("sweeps")
+            .join(&imported.binary_id)
+            .join(&prepared.sweep_id)
+            .join("results");
+        let index = crate::sweep_results::scan(&results_dir, 160)?;
+        let mut all_rows: Vec<(usize, SweepResult)> = Vec::with_capacity(160);
+        index.visit(&results_dir, 0..160, |ordinal, row: SweepResult| {
+            all_rows.push((ordinal, row));
+            Ok(())
+        })?;
+        all_rows.sort_by_key(|(ordinal, _)| *ordinal);
+        assert_eq!(all_rows.len(), 160);
+        for entry in fs::read_dir(&results_dir)? {
+            fs::remove_file(entry?.path())?;
+        }
+        let staged = crate::sweep_results::stage_publication_chunk(&results_dir, &all_rows)?;
+        staged.sync()?;
+        staged.publish()?;
+
+        let names: Vec<String> = fs::read_dir(&results_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0].starts_with("run-")
+                && (names[0].ends_with(".crun") || names[0].ends_with(".zrun")),
+            "expected single run-*.crun/.zrun, saw: {names:?}"
+        );
+
+        let capsule_path = dir.join("sealed.zcap");
+        let archive_path = dir.join("sealed.out");
+        let receipt = seal_store(
+            &store,
+            &imported.binary_id,
+            &prepared.sweep_id,
+            &capsule_path,
+            &archive_path,
+        )
+        .context("seal_store")?;
+        assert_eq!(receipt.complete_rows, 160);
+        assert_eq!(receipt.rows, 160);
+
+        let replayed_path = dir.join("replayed.out");
+        let replayed = replay(&capsule_path, &receipt.sha256, &replayed_path).context("replay")?;
+        assert_eq!(replayed.complete_rows, 160);
+        assert_eq!(fs::read(&archive_path)?, fs::read(&replayed_path)?);
+
+        let scratch_store = dir.join("scratch-store");
+        let restored =
+            restore_scratch(&capsule_path, &receipt.sha256, &scratch_store).context("restore")?;
+        assert_eq!(restored.complete_rows, 160);
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn private_bulk_multi_worker_preserves_packs_between_129_and_256_functions() -> Result<()> {
+        let dir = private_temp_dir("capsule-bulk-160")?;
+        let binary_path = dir.join("synthetic-160.macho");
+        fs::write(&binary_path, synthetic_arm64_macho_functions(160))?;
+
+        let store_path = dir.join("packed-store");
+        let archive_path = dir.join("packed.out");
+        let receipt = cold_bootstrap_store_with_workers(
+            binary_path.to_str().context("utf8 path")?,
+            &store_path,
+            &archive_path,
+            BootstrapWorkers::Automatic(4),
+            &mut |_| {},
+        )
+        .context("cold_bootstrap_store_with_workers")?;
+        assert_eq!(receipt.artifact.complete_rows, 160);
+        assert_eq!(receipt.artifact.rows, 160);
+
+        // Verify the persisted bootstrap capsule opens, authenticates, and
+        // retains all 160 functions and packs (including rows 128..159).
+        let boot = bootstrap::probe(&store_path)?.context("expected bootstrap store")?;
+        let lease = boot.open_read().context("bootstrap.open_read")?;
+        let lease_root = lease.root().to_owned();
+        let bootstrap::ReadLease::Snapshot(snap) = lease else {
+            anyhow::bail!("expected snapshot lease for freshly published bootstrap store");
+        };
+        assert_eq!(snap.receipt().complete_rows, 160);
+        assert_eq!(snap.receipt().rows, 160);
+        assert_eq!(snap.receipt().sha256, receipt.artifact.sha256);
+        // Confirm at least 2 packs exist (rows 0..127 and rows 128..159).
+        let packs_dir = lease_root
+            .join("objects")
+            .join(&receipt.artifact.binary_id[..2])
+            .join(&receipt.artifact.binary_id)
+            .join("packs");
+        let pack_count = fs::read_dir(&packs_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".zwb"))
+            .count();
+        assert!(
+            pack_count >= 2,
+            "expected at least 2 packs for 160 functions, got {pack_count}"
+        );
+        drop(snap);
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn seal_store_reports_explicit_256_candidate_limit_error() -> Result<()> {
+        let dir = private_temp_dir("capsule-cap-260")?;
+        let store = dir.join("store");
+        fs::create_dir(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        let binary_path = dir.join("synthetic-260.macho");
+        fs::write(&binary_path, synthetic_arm64_macho_functions(260))?;
+        let imported = crate::store::snapshot_input(&binary_path, &store, 1024 * 1024)?;
+        let (_runner, prepared) = crate::sweep::SweepRunner::prepare(
+            &store,
+            &imported.binary_id,
+            crate::discovery::DiscoveryLimits::default(),
+        )?;
+        assert_eq!(prepared.candidate_count, 260);
+        let err = match seal_store(
+            &store,
+            &imported.binary_id,
+            &prepared.sweep_id,
+            &dir.join("sealed.zcap"),
+            &dir.join("sealed.out"),
+        ) {
+            Ok(_) => anyhow::bail!("expected seal_store to reject 260 candidates"),
+            Err(err) => err,
+        };
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("260") && message.contains("256") && message.contains("candidates"),
+            "expected explicit 256-candidate cap diagnostic, got: {message}"
+        );
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

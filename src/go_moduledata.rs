@@ -17,6 +17,57 @@ pub(crate) fn find_text(
     table: &[u8],
     code: Range<u64>,
 ) -> Result<Option<Range<u64>>> {
+    Ok(find_module(data, table_address, table, code)?.map(|module| module.text))
+}
+
+pub(crate) struct Module<'a> {
+    pub text: Range<u64>,
+    record: &'a [u8],
+}
+
+impl Module<'_> {
+    /// Go added a word after gofunc when it moved funcdata into pclntab.
+    /// Bind both section mappings to this module's types and itablinks.
+    pub(crate) fn matches_itabs(&self, ro: &Range<u64>, links: &Range<u64>) -> bool {
+        let Some(record) = self.record.get(..51 * 8) else {
+            return false;
+        };
+        let at = if ro.contains(&word(record, 40, 8)) {
+            47
+        } else {
+            48
+        };
+        let count = word(record, at + 1, 8);
+        word(record, 37, 8) == ro.start
+            && word(record, 38, 8) == ro.end
+            && word(record, at, 8) == links.start
+            && count == word(record, at + 2, 8)
+            && count.checked_mul(8) == Some(links.end - links.start)
+    }
+
+    /// Go 1.20+ amd64. New linkers put go.func.* after the function
+    /// records. Older ones keep it within the read-only type data.
+    pub(crate) fn func_data(&self, pcln: &Range<u64>, ro: &Range<u64>) -> Option<Range<u64>> {
+        let record = self.record.get(..41 * 8)?;
+        let start = word(record, 40, 8);
+        if word(record, 39, 8) != ro.start || !start.is_multiple_of(4) {
+            return None;
+        }
+        if pcln.contains(&start) {
+            let end = word(self.record.get(..42 * 8)?, 41, 8);
+            let records_end = word(record, 13, 8).checked_add(word(record, 14, 8))?;
+            return (end == pcln.end && start >= records_end).then_some(start..end);
+        }
+        (ro.contains(&start) && word(record, 38, 8) == ro.end).then_some(start..ro.end)
+    }
+}
+
+pub(crate) fn find_module<'a>(
+    data: &'a [u8],
+    table_address: u64,
+    table: &[u8],
+    code: Range<u64>,
+) -> Result<Option<Module<'a>>> {
     let Some(&[0xf0 | 0xf1, 0xff, 0xff, 0xff, 0, 0, 1 | 4, width @ (4 | 8)]) = table.get(..8)
     else {
         return Ok(None);
@@ -51,7 +102,11 @@ pub(crate) fn find_text(
     let addresses = offsets.map(|offset| table_address.checked_add(offset));
     let ftab_len = nfunc + 1;
     let mut found = None;
-    for module in data.windows(MODULE_PREFIX_WORDS * width).step_by(width) {
+    for (index, module) in data
+        .windows(MODULE_PREFIX_WORDS * width)
+        .step_by(width)
+        .enumerate()
+    {
         let word = |index| word(module, index, width);
         if word(0) != table_address {
             continue;
@@ -98,7 +153,10 @@ pub(crate) fn find_text(
             && text.start.checked_add(last_pc) == Some(max_pc)
         {
             ensure!(found.is_none(), "ambiguous Go runtime text mapping");
-            found = Some(text);
+            found = Some(Module {
+                text,
+                record: &data[index * width..],
+            });
         }
     }
     Ok(found)
@@ -122,6 +180,34 @@ mod tests {
     use super::*;
 
     const MODULE_PREFIX_BYTES: usize = MODULE_PREFIX_WORDS * 8;
+
+    #[test]
+    fn trace_data_stays_within_the_verified_linker_extent() {
+        let mut bytes = [0; 42 * 8];
+        let range = |record: &[u8]| {
+            Module {
+                text: 0x100..0x200,
+                record,
+            }
+            .func_data(&(0x500..0x900), &(0x200..0x400))
+        };
+        for (i, v) in [
+            (13, 0x600),
+            (14, 0x100),
+            (38, 0x400),
+            (39, 0x200),
+            (40, 0x300),
+        ] {
+            set_word(&mut bytes, i, v);
+        }
+        assert_eq!(range(&bytes), Some(0x300..0x400));
+        set_word(&mut bytes, 40, 0x700);
+        assert_eq!(range(&bytes), None);
+        set_word(&mut bytes, 41, 0x900);
+        assert_eq!(range(&bytes), Some(0x700..0x900));
+        set_word(&mut bytes, 40, 0x6fc);
+        assert_eq!(range(&bytes), None);
+    }
 
     #[test]
     fn agrees_with_go_tables_and_accepts_text_after_non_go_code() -> Result<()> {

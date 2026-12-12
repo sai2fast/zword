@@ -33,13 +33,14 @@
 //! kept with the switch, so that evaluators can serve them as read-only
 //! image memory.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
 use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
-use super::id_hash::IdMap;
 
 /// Most selector values one recovered switch covers.
 pub const MAX_CASES: u64 = 1024;
@@ -53,18 +54,22 @@ const MAX_LOAD_BYTES: u64 = 16;
 pub struct Switch {
     /// The value compared at the guard, which the switch tests.
     pub sel: ValueId,
-    /// The guard block whose in-range arm is the dispatch.
-    pub guard: BlockId,
+    /// The guard block whose in-range arm is the dispatch (`None` for
+    /// exhaustive unguarded tables with no `default` guard).
+    pub guard: Option<BlockId>,
     /// Each selector value with the block it continues in, by value.
     pub cases: Vec<(u64, BlockId)>,
     /// Table bytes the target expression read, by address.
     pub image: Vec<(u64, u8)>,
     /// The evidence takes something beyond its bytes for granted.
     pub assumed: bool,
+    /// True when an exhaustive unguarded jump table (`default_address == None`)
+    /// evaluated every entry `0..N` cleanly into inferred successors.
+    pub exhaustive_unguarded: bool,
 }
 
 /// The switches of a function, by dispatch block.
-pub type Switches = IdMap<BlockId, Switch>;
+pub type Switches = FastHashMap<BlockId, Switch>;
 
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
@@ -143,8 +148,8 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
 }
 
 /// The table bytes, by address, from the evidence.
-fn table_bytes(evidence: &JumpTableEvidence) -> Option<HashMap<u64, u8>> {
-    let mut bytes = HashMap::new();
+pub(crate) fn table_bytes(evidence: &JumpTableEvidence) -> Option<FastHashMap<u64, u8>> {
+    let mut bytes = FastHashMap::default();
     if let Some(remap) = &evidence.index_remap {
         if remap.bytes.len() != evidence.entries.len().checked_mul(2)?
             || evidence.entries.len() > MAX_CASES as usize
@@ -168,7 +173,7 @@ fn table_bytes(evidence: &JumpTableEvidence) -> Option<HashMap<u64, u8>> {
 }
 
 fn insert_bytes(
-    image: &mut HashMap<u64, u8>,
+    image: &mut FastHashMap<u64, u8>,
     address: u64,
     text: &str,
     reject_conflicts: bool,
@@ -201,11 +206,11 @@ struct Evaluate<'a> {
     /// reads the stored value.
     forward: bool,
     value: u128,
-    table: &'a HashMap<u64, u8>,
+    table: &'a FastHashMap<u64, u8>,
     /// The table bytes read so far, by address.
     read: BTreeMap<u64, u8>,
     nodes: usize,
-    memo: IdMap<ValueId, u128>,
+    memo: FastHashMap<ValueId, u128>,
 }
 
 /// Most operations compared when two address expressions are matched.
@@ -404,6 +409,100 @@ impl Evaluate<'_> {
     }
 }
 
+/// Locate the selector value indexing a table load `*(table_address + sel * stride)`
+/// inside an unguarded dispatch target expression.
+fn find_unguarded_selector(
+    function: &Function,
+    root: ValueId,
+    table_address: u64,
+) -> Option<ValueId> {
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        if visited >= MAX_EXPRESSION_NODES {
+            break;
+        }
+        visited += 1;
+        let value = function.values.get(id as usize)?;
+        match &value.op {
+            Op::Load { addr, .. } => {
+                if let Some(Op::Bin(BinaryOp::Add, a, b)) =
+                    function.values.get(*addr as usize).map(|v| &v.op)
+                {
+                    let is_table = |v: ValueId| {
+                        matches!(
+                            function.values.get(v as usize).map(|val| &val.op),
+                            Some(Op::Const(c)) if c.get() == u128::from(table_address)
+                        )
+                    };
+                    let scaled = if is_table(*a) {
+                        Some(*b)
+                    } else if is_table(*b) {
+                        Some(*a)
+                    } else {
+                        None
+                    };
+                    if let Some(scaled) = scaled {
+                        let index = match function.values.get(scaled as usize).map(|v| &v.op) {
+                            Some(Op::Bin(BinaryOp::ShiftLeft, idx, shift))
+                                if matches!(
+                                    function.values.get(*shift as usize).map(|v| &v.op),
+                                    Some(Op::Const(c)) if matches!(c.get(), 1 | 2 | 3)
+                                ) =>
+                            {
+                                *idx
+                            }
+                            Some(Op::Bin(BinaryOp::Multiply, lhs, rhs)) => {
+                                let is_stride = |v: ValueId| {
+                                    matches!(
+                                        function.values.get(v as usize).map(|val| &val.op),
+                                        Some(Op::Const(c)) if matches!(c.get(), 2 | 4 | 8)
+                                    )
+                                };
+                                if is_stride(*rhs) {
+                                    *lhs
+                                } else if is_stride(*lhs) {
+                                    *rhs
+                                } else {
+                                    scaled
+                                }
+                            }
+                            _ => scaled,
+                        };
+                        let sel = match function.values.get(index as usize).map(|v| &v.op) {
+                            Some(Op::Ext { signed: false, v })
+                                if function
+                                    .values
+                                    .get(*v as usize)
+                                    .is_some_and(|inner| inner.bits > 0 && inner.bits <= 64) =>
+                            {
+                                *v
+                            }
+                            _ => index,
+                        };
+                        if function
+                            .values
+                            .get(sel as usize)
+                            .is_some_and(|v| v.bits > 0 && v.bits <= 64)
+                        {
+                            return Some(sel);
+                        }
+                    }
+                }
+            }
+            Op::Bin(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                stack.push(*v);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 /// With `reloads`, a load of the guard's selector from the same address in
 /// the same memory state is the selector too: unoptimized code compares a
@@ -414,8 +513,6 @@ fn recover_one(
     evidence: &JumpTableEvidence,
     reloads: bool,
 ) -> Option<Switch> {
-    // The HIR rule below proves a condition on an incoming branch.
-    evidence.default_address?;
     let block = function.blocks.get(dispatch as usize)?;
     let Terminator::IndirectJump {
         target, targets, ..
@@ -423,16 +520,35 @@ fn recover_one(
     else {
         return None;
     };
-    let &[guard] = block.preds.as_slice() else {
-        return None;
+    let (sel, high, guard, exhaustive_unguarded) = if evidence.default_address.is_some() {
+        let &[guard] = block.preds.as_slice() else {
+            return None;
+        };
+        if guard == dispatch {
+            return None;
+        }
+        let (sel, high) = admitted(function, guard, dispatch)?;
+        if high >= MAX_CASES {
+            return None;
+        }
+        (sel, high, Some(guard), false)
+    } else {
+        // Exhaustive unguarded jump table (e.g. Rust `enum` match without a
+        // runtime bounds check): locate the selector indexing `table_address`
+        // and verify every entry `0..N` evaluates into `targets`.
+        let count = u64::try_from(evidence.entries.len()).ok()?;
+        if !(2..=MAX_CASES).contains(&count) {
+            return None;
+        }
+        let sel = find_unguarded_selector(function, *target, evidence.table_address)?;
+        // A table whose rows no bound ends (sweep v151) may have too many
+        // or too few: shown, never exhaustive.
+        let bounded = !evidence
+            .assumptions
+            .iter()
+            .any(|assumption| assumption.starts_with(crate::jump_table::UNBOUNDED_ROWS));
+        (sel, count - 1, None, bounded)
     };
-    if guard == dispatch {
-        return None;
-    }
-    let (sel, high) = admitted(function, guard, dispatch)?;
-    if high >= MAX_CASES {
-        return None;
-    }
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {
             input_upper_bound,
@@ -449,7 +565,7 @@ fn recover_one(
         _ if high.checked_add(1)? > evidence.entries.len() as u64 => return None,
         _ => None,
     };
-    let destination: HashMap<u64, u64> = evidence
+    let destination: FastHashMap<u64, u64> = evidence
         .entries
         .iter()
         .map(|entry| (u64::from(entry.index), entry.target_address))
@@ -480,7 +596,7 @@ fn recover_one(
             table: &table,
             read: std::mem::take(&mut read),
             nodes: 0,
-            memo: Default::default(),
+            memo: FastHashMap::default(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -503,6 +619,7 @@ fn recover_one(
         cases,
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
+        exhaustive_unguarded,
     })
 }
 
@@ -518,7 +635,7 @@ pub fn recover_with(
     jump_tables: &[(u64, JumpTableEvidence)],
     reloads: bool,
 ) -> Switches {
-    let mut switches = Default::default();
+    let mut switches = Switches::default();
     if jump_tables.is_empty() {
         return switches;
     }

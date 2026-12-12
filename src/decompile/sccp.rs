@@ -10,6 +10,7 @@
 //! that constant, a branch on a constant becomes a jump, and blocks no edge
 //! reaches are removed with their instructions recorded as never executed.
 
+use crate::fast_hash::FastHashMap;
 use std::collections::HashSet;
 
 use super::dom;
@@ -18,9 +19,12 @@ use super::hir::{
     Block, BlockId, Class, Elimination, Fate, Function, IntrinsicDef, Op, Terminator, ValueId,
     ValueOp,
 };
-use super::id_hash::IdMap;
 use super::limits::{Budget, LimitHit, Stage};
 use super::rules::{self, SCCP_CONSTANT, low_mask};
+use super::scratch::{
+    MAX_SCRATCH_BLOCKS, MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES, clear_map_capped,
+    clear_set_capped, clear_vec_capped, reset_vec_filled,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lattice {
@@ -51,19 +55,59 @@ impl Outcome {
     }
 }
 
-struct Solver<'a> {
-    function: &'a Function,
+/// Reused scratch buffers for [`run_with_scratch`].
+#[derive(Default)]
+pub(crate) struct SccpScratch {
     lattice: Vec<Lattice>,
     block_of: Vec<u32>,
     user_offsets: Vec<u32>,
     users: Vec<u32>,
-    /// Blocks whose branch tests a value.
-    branches: IdMap<ValueId, Vec<BlockId>>,
+    next: Vec<u32>,
+    branches: FastHashMap<ValueId, Vec<BlockId>>,
     executable: Vec<bool>,
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     edges: HashSet<(BlockId, BlockId)>,
     flow: Vec<(BlockId, BlockId)>,
     pending: Vec<ValueId>,
+    branch_scratch: Vec<BlockId>,
+    folded: Vec<Option<BlockId>>,
+    remap: Vec<u32>,
+    block_ids: Vec<ValueId>,
+    consumed: Vec<ValueId>,
+}
+
+impl SccpScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.lattice, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_of, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.user_offsets, MAX_SCRATCH_VALUES + 1);
+        clear_vec_capped(&mut self.users, MAX_SCRATCH_VALUES * 2);
+        clear_vec_capped(&mut self.next, MAX_SCRATCH_VALUES + 1);
+        clear_map_capped(&mut self.branches, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.executable, MAX_SCRATCH_BLOCKS);
+        clear_set_capped(&mut self.edges, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.flow, MAX_SCRATCH_BLOCKS * 2);
+        clear_vec_capped(&mut self.pending, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.branch_scratch, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.folded, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.remap, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.block_ids, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.consumed, 64);
+    }
+}
+
+struct Solver<'a> {
+    function: &'a Function,
+    lattice: &'a mut [Lattice],
+    block_of: &'a [u32],
+    user_offsets: &'a [u32],
+    users: &'a [u32],
+    /// Blocks whose branch tests a value.
+    branches: &'a FastHashMap<ValueId, Vec<BlockId>>,
+    executable: &'a mut [bool],
+    edges: &'a mut HashSet<(BlockId, BlockId)>,
+    flow: &'a mut Vec<(BlockId, BlockId)>,
+    pending: &'a mut Vec<ValueId>,
+    branch_scratch: &'a mut Vec<BlockId>,
 }
 
 impl Solver<'_> {
@@ -193,11 +237,16 @@ impl Solver<'_> {
         budget.spend(range.len() as u64)?;
         self.pending.extend_from_slice(&self.users[range]);
         if let Some(blocks) = self.branches.get(&id) {
-            for block in blocks.clone() {
+            let start = self.branch_scratch.len();
+            self.branch_scratch.extend_from_slice(blocks);
+            let end = self.branch_scratch.len();
+            for idx in start..end {
+                let block = self.branch_scratch[idx];
                 if self.executable[block as usize] {
                     self.leave(block, budget)?;
                 }
             }
+            self.branch_scratch.truncate(start);
         }
         Ok(())
     }
@@ -218,18 +267,26 @@ impl Solver<'_> {
 
     /// Mark the edges that can leave a block.
     fn leave(&mut self, block: BlockId, budget: &mut Budget) -> Result<(), LimitHit> {
-        let targets = match self.taken(block) {
-            Err(()) => return Ok(()),
-            Ok(Some(target)) => vec![target],
-            Ok(None) => self.function.blocks[block as usize].succs.clone(),
-        };
-        budget.spend(targets.len() as u64 + 1)?;
-        for target in targets {
-            if self.edges.insert((block, target)) {
-                self.flow.push((block, target));
+        match self.taken(block) {
+            Err(()) => Ok(()),
+            Ok(Some(target)) => {
+                budget.spend(2)?;
+                if self.edges.insert((block, target)) {
+                    self.flow.push((block, target));
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                let succs = &self.function.blocks[block as usize].succs;
+                budget.spend(succs.len() as u64 + 1)?;
+                for &target in succs {
+                    if self.edges.insert((block, target)) {
+                        self.flow.push((block, target));
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     fn enter(&mut self, block: BlockId, budget: &mut Budget) -> Result<(), LimitHit> {
@@ -265,6 +322,16 @@ impl Solver<'_> {
 /// Propagate constants and fold what they decide. On a resource cap the
 /// function is left as it was.
 pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, LimitHit> {
+    let mut scratch = SccpScratch::default();
+    run_with_scratch(function, budget, &mut scratch)
+}
+
+/// As [`run`], reusing scratch buffers across fixpoint rounds and functions.
+pub(crate) fn run_with_scratch(
+    function: &mut Function,
+    budget: &mut Budget,
+    scratch: &mut SccpScratch,
+) -> Result<Outcome, LimitHit> {
     budget.enter(Stage::ConstantPropagation);
     let count = function.values.len();
     let blocks = function.blocks.len();
@@ -272,64 +339,76 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         return Ok(Outcome::default());
     }
     budget.spend(count as u64 + blocks as u64)?;
-    let mut lattice = vec![Lattice::Varies; count];
-    let mut block_of = vec![u32::MAX; count];
-    let mut branches: IdMap<ValueId, Vec<BlockId>> = IdMap::default();
+    reset_vec_filled(&mut scratch.lattice, count, Lattice::Varies);
+    reset_vec_filled(&mut scratch.block_of, count, u32::MAX);
+    scratch.branches.clear();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
-            block_of[id as usize] = index as u32;
-            lattice[id as usize] = Lattice::Unseen;
+            scratch.block_of[id as usize] = index as u32;
+            scratch.lattice[id as usize] = Lattice::Unseen;
         }
         if let Terminator::Branch { cond, .. } = &block.term {
-            branches.entry(*cond).or_default().push(index as BlockId);
+            scratch
+                .branches
+                .entry(*cond)
+                .or_default()
+                .push(index as BlockId);
         }
     }
-    let mut user_offsets = vec![0u32; count + 1];
+    reset_vec_filled(&mut scratch.user_offsets, count + 1, 0);
     for (index, value) in function.values.iter().enumerate() {
         if let Op::Const(constant) = value.op
             && value.class == Class::Int
         {
-            lattice[index] = Lattice::Constant(constant & low_mask(value.bits));
+            scratch.lattice[index] = Lattice::Constant(constant & low_mask(value.bits));
         }
         value
             .op
-            .for_each_operand(|operand| user_offsets[operand as usize + 1] += 1);
+            .for_each_operand(|operand| scratch.user_offsets[operand as usize + 1] += 1);
     }
     for index in 0..count {
-        user_offsets[index + 1] += user_offsets[index];
+        scratch.user_offsets[index + 1] += scratch.user_offsets[index];
     }
-    budget.spend(u64::from(user_offsets[count]))?;
-    let mut users = vec![0u32; user_offsets[count] as usize];
-    let mut next = user_offsets.clone();
+    let total_edges = scratch.user_offsets[count] as usize;
+    budget.spend(total_edges as u64)?;
+    reset_vec_filled(&mut scratch.users, total_edges, 0);
+    scratch.next.clear();
+    scratch.next.extend_from_slice(&scratch.user_offsets);
     for (index, value) in function.values.iter().enumerate() {
         value.op.for_each_operand(|operand| {
-            users[next[operand as usize] as usize] = index as u32;
-            next[operand as usize] += 1;
+            scratch.users[scratch.next[operand as usize] as usize] = index as u32;
+            scratch.next[operand as usize] += 1;
         });
     }
-    let mut solver = Solver {
-        function,
-        lattice,
-        block_of,
-        user_offsets,
-        users,
-        branches,
-        executable: vec![false; blocks],
-        edges: HashSet::new(),
-        flow: Vec::new(),
-        pending: Vec::new(),
-    };
-    solver.solve(budget)?;
-    let Solver {
-        lattice,
-        executable,
-        edges,
-        ..
-    } = solver;
+    reset_vec_filled(&mut scratch.executable, blocks, false);
+    scratch.edges.clear();
+    scratch.flow.clear();
+    scratch.pending.clear();
+    scratch.branch_scratch.clear();
+    {
+        let mut solver = Solver {
+            function,
+            lattice: &mut scratch.lattice,
+            block_of: &scratch.block_of,
+            user_offsets: &scratch.user_offsets,
+            users: &scratch.users,
+            branches: &scratch.branches,
+            executable: &mut scratch.executable,
+            edges: &mut scratch.edges,
+            flow: &mut scratch.flow,
+            pending: &mut scratch.pending,
+            branch_scratch: &mut scratch.branch_scratch,
+        };
+        solver.solve(budget)?;
+    }
+    let lattice = &scratch.lattice;
+    let executable = &scratch.executable;
+    let edges = &scratch.edges;
 
     // Dominators of the folded graph are computed before anything is
     // changed, so a cap leaves the function untouched.
-    let mut folded: Vec<Option<BlockId>> = vec![None; blocks];
+    reset_vec_filled(&mut scratch.folded, blocks, None);
+    let folded = &mut scratch.folded;
     let mut successors: Vec<Vec<u32>> = Vec::with_capacity(blocks);
     for (index, block) in function.blocks.iter().enumerate() {
         let index = index as BlockId;
@@ -362,7 +441,8 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         );
     }
     let order = dom::reverse_postorder(&successors, 0, budget)?;
-    let mut remap = vec![u32::MAX; blocks];
+    reset_vec_filled(&mut scratch.remap, blocks, u32::MAX);
+    let remap = &mut scratch.remap;
     for (position, &old) in order.iter().enumerate() {
         remap[old as usize] = position as u32;
     }
@@ -406,11 +486,15 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     // its users take it over.
     let mut outcome = Outcome::default();
     for &old in &order {
-        let ids: Vec<ValueId> = {
+        scratch.block_ids.clear();
+        {
             let block = &function.blocks[old as usize];
-            block.phis.iter().chain(&block.body).copied().collect()
-        };
-        for id in ids {
+            scratch
+                .block_ids
+                .extend(block.phis.iter().chain(&block.body).copied());
+        }
+        for idx in 0..scratch.block_ids.len() {
+            let id = scratch.block_ids[idx];
             let Lattice::Constant(constant) = lattice[id as usize] else {
                 continue;
             };
@@ -418,21 +502,22 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             if matches!(value.op, Op::Const(_)) || value.class != Class::Int {
                 continue;
             }
-            let mut consumed = Vec::new();
+            scratch.consumed.clear();
             match &value.op {
                 Op::Phi { inputs, .. } => {
                     for &(from, input) in inputs.iter() {
                         if edges.contains(&(from, old)) {
-                            consumed.push(input);
+                            scratch.consumed.push(input);
                         }
                     }
                 }
-                op => op.for_each_operand(|operand| consumed.push(operand)),
+                op => op.for_each_operand(|operand| scratch.consumed.push(operand)),
             }
+            let consumed = &scratch.consumed;
             let mut origin = value.origin;
             let mut basis = value.basis;
             for operand in consumed {
-                let operand = &function.values[operand as usize];
+                let operand = &function.values[*operand as usize];
                 origin = function.origins.union(origin, operand.origin);
                 basis = basis.weakest(operand.basis);
             }
@@ -573,15 +658,4 @@ pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option
         function.recount();
     }
     folded
-}
-
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
-#[cfg(test)]
-#[test]
-fn executable_edges_keep_the_default_hasher() {
-    fn check(solver: &Solver<'_>) {
-        super::id_hash::randomly_keyed_set(&solver.edges);
-    }
-    let _: fn(&Solver<'_>) = check;
 }

@@ -1,5 +1,5 @@
-//! Floating-point arguments and return values of Microsoft x64 functions
-//! in the pseudocode (semantic row 74).
+//! Floating-point arguments and return values of Microsoft x64 and System V
+//! AMD64 functions in the pseudocode (semantic row 74 and extended ABI arity).
 //!
 //! Each case is a function given by its instruction bytes. The expected
 //! text is worked out from the listing beside the case and the Microsoft
@@ -860,7 +860,7 @@ mod native {
                 "mxcsr" => 0x1f80,
                 "mxcsr_status" => 0,
                 root => match super::super::xmm_results::argument_register(
-                    super::super::xmm_results::FloatConvention::MicrosoftX64,
+                    crate::decompile::xmm_results::FloatConvention::MicrosoftX64,
                     root,
                 ) {
                     Some(index) => self.input.xmm[usize::from(index)],
@@ -1134,7 +1134,7 @@ mod native {
                     return None;
                 };
                 let register = super::super::xmm_results::argument_register(
-                    super::super::xmm_results::FloatConvention::MicrosoftX64,
+                    crate::decompile::xmm_results::FloatConvention::MicrosoftX64,
                     &function.var_name(var),
                 )?;
                 // The argument of a position is in that position's register.
@@ -1253,6 +1253,304 @@ mod native {
             &[(0, FloatLane::Double), (1, FloatLane::Double)],
         );
     }
+}
+
+#[test]
+fn win64_variadic_float_duplicate_and_tail_call_xmm_forward_discharge_cleanly() {
+    // Case 1: Microsoft x64 variadic float duplicate (e.g. snprintf(..., double)):
+    //   cvtsi2sd xmm1, rdx; movq r9, xmm1; movq xmm3, r9; mov ecx, 0x5f; call; ret
+    // R9 and XMM3 carry identical bits, so rendering R9 discharges XMM3.
+    let variadic_graph = block(&[
+        &[0x66, 0x0f, 0xef, 0xc9],       // pxor xmm1, xmm1
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xca], // cvtsi2sd xmm1, rdx
+        &[0x66, 0x49, 0x0f, 0x7e, 0xc9], // movq r9, xmm1
+        &[0x66, 0x49, 0x0f, 0x6e, 0xd9], // movq xmm3, r9
+        &[0xb9, 0x5f, 0x00, 0x00, 0x00], // mov ecx, 0x5f
+        &[0x45, 0x31, 0xc0],             // xor r8d, r8d
+        CALL,
+        RET,
+    ]);
+    // The profile the pipeline selects for the graph under `current()`.
+    let variadic = run_with(
+        &variadic_graph,
+        profile::for_graph(profile::current(), &variadic_graph),
+    );
+    assert_eq!(
+        variadic.status(),
+        DecompilationStatus::Complete,
+        "expected Win64 variadic float duplicate to discharge cleanly, issues={:?}\n{}",
+        variadic.float_issues(),
+        variadic.text()
+    );
+    assert!(variadic.float_issues().is_empty(), "{}", variadic.text());
+
+    // Case 2: Microsoft x64 tail call forwarding a callee's XMM0 return via
+    // `movupd xmm1, xmm0; jmp target` (exact pattern from MinGW sqlite3-pe).
+    let mut tail_graph = block(&[
+        CALL,                            // returns double in xmm0
+        &[0x48, 0x89, 0xd9],             // mov rcx, rbx
+        &[0x66, 0x0f, 0x10, 0xc8],       // movupd xmm1, xmm0
+        &[0xe9, 0x00, 0x20, 0x00, 0x00], // jmp ENTRY + 0x200d (tail call)
+    ]);
+    let tail_addr = tail_graph.blocks[0].instructions[3].address;
+    tail_graph.warnings.push(format!(
+        "{}jump at 0x{tail_addr:x} to 0x{:x}",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        tail_addr + 5 + 0x2000
+    ));
+    let tail = run_with(
+        &tail_graph,
+        profile::for_graph(profile::current(), &tail_graph),
+    );
+    assert_eq!(
+        tail.status(),
+        DecompilationStatus::Complete,
+        "expected Win64 movupd xmm1, xmm0 tail call to be complete, issues={:?}\n{}",
+        tail.float_issues(),
+        tail.text()
+    );
+    assert!(tail.float_issues().is_empty(), "{}", tail.text());
+    assert!(
+        tail.text().contains("__result_xmm0()"),
+        "expected forwarded xmm0 call result in tail call, got:\n{}",
+        tail.text()
+    );
+}
+
+#[test]
+fn sysv_amd64_renders_floating_point_call_arguments_and_xmm0_return() {
+    // System V AMD64 function:
+    //   cvtsi2sd xmm0, edi; cvtsi2sd xmm1, esi; mov edi, 7; call callee;
+    //   addsd xmm0, xmm0; ret
+    // Passes integer arg in rdi AND floating-point args in xmm0, xmm1, then
+    // returns a double in xmm0.
+    let mut sysv_graph = block(&[
+        &[0x66, 0x0f, 0xef, 0xc0],       // pxor xmm0, xmm0
+        &[0xf2, 0x0f, 0x2a, 0xc7],       // cvtsi2sd xmm0, edi
+        &[0x66, 0x0f, 0xef, 0xc9],       // pxor xmm1, xmm1
+        &[0xf2, 0x0f, 0x2a, 0xce],       // cvtsi2sd xmm1, esi
+        &[0xbf, 0x07, 0x00, 0x00, 0x00], // mov edi, 7
+        CALL,
+        &[0xf2, 0x0f, 0x58, 0xc0], // addsd xmm0, xmm0
+        RET,
+    ]);
+    sysv_graph.format = "elf".to_owned();
+    let res = run_with(
+        &sysv_graph,
+        profile::for_graph(profile::current(), &sysv_graph),
+    );
+    assert_eq!(
+        res.status(),
+        DecompilationStatus::Complete,
+        "expected SysV AMD64 FP call+return to be complete, issues={:?}\n{}",
+        res.float_issues(),
+        res.text()
+    );
+    let txt = res.text();
+    assert!(
+        txt.contains("(7,") && txt.contains("return "),
+        "expected SysV integer + FP call args and XMM0 return, got:\n{txt}"
+    );
+    assert!(
+        txt.contains("__result_xmm0()") || txt.contains("__x86_float_bits64_add"),
+        "expected XMM0 return computation in SysV output, got:\n{txt}"
+    );
+}
+
+#[test]
+fn sysv_variadic_prologue_does_not_fabricate_xmm_parameters() {
+    // Standard System V AMD64 variadic prologue (section 3.5.7):
+    //   block 0: sub rsp, 0xd8; mov [rsp+0x30], rsi; test al, al; je block 2
+    //   block 1: movaps [rsp+0x50..0xc0], xmm0..xmm7
+    //   block 2: mov eax, edi; add rsp, 0xd8; ret
+    let b0: &[&[u8]] = &[
+        &[0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00], // sub rsp, 0xd8
+        &[0x48, 0x89, 0x74, 0x24, 0x30],             // mov [rsp+0x30], rsi
+        &[0x84, 0xc0],                               // test al, al
+        &[0x74, 0x31],                               // je block 2 (+49 bytes = b1 size)
+    ];
+    let b1: &[&[u8]] = &[
+        &[0x0f, 0x29, 0x44, 0x24, 0x50], // movaps [rsp+0x50], xmm0 (5)
+        &[0x0f, 0x29, 0x4c, 0x24, 0x60], // movaps [rsp+0x60], xmm1 (5)
+        &[0x0f, 0x29, 0x54, 0x24, 0x70], // movaps [rsp+0x70], xmm2 (5)
+        &[0x0f, 0x29, 0x9c, 0x24, 0x80, 0x00, 0x00, 0x00], // movaps [rsp+0x80], xmm3 (8)
+        &[0x0f, 0x29, 0xa4, 0x24, 0x90, 0x00, 0x00, 0x00], // movaps [rsp+0x90], xmm4 (8)
+        &[0x0f, 0x29, 0xac, 0x24, 0xa0, 0x00, 0x00, 0x00], // movaps [rsp+0xa0], xmm5 (8)
+        &[0x0f, 0x29, 0xb4, 0x24, 0xb0, 0x00, 0x00, 0x00], // movaps [rsp+0xb0], xmm6 (8)
+        &[0x0f, 0x29, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00], // movaps [rsp+0xc0], xmm7 (8)
+    ];
+    // b1 total = 5*3 + 8*5 = 55 = 0x37
+    let b0_fixed: &[&[u8]] = &[b0[0], b0[1], b0[2], &[0x74, 0x37]];
+    let b2: &[&[u8]] = &[
+        &[0x89, 0xf8],                               // mov eax, edi
+        &[0x48, 0x81, 0xc4, 0xd8, 0x00, 0x00, 0x00], // add rsp, 0xd8
+        RET,
+    ];
+    let mut g = graph(&[(b0_fixed, &[1, 2]), (b1, &[2]), (b2, &[])]);
+    g.format = "elf".to_owned();
+    let res = run_with(&g, profile::current());
+    let txt = res.text();
+    let sig = txt.lines().find(|l| l.contains("sub_")).unwrap_or("");
+    for reg in [
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+    ] {
+        assert!(
+            !sig.contains(reg),
+            "SysV variadic prologue fabricated phantom {reg} parameter in signature:\n{txt}"
+        );
+    }
+}
+
+#[test]
+fn sysv_float_prototype_calls_pass_exact_integer_and_xmm_banks_without_phantom_results() {
+    use super::calls::{Callee, CalleeSource, Prototype};
+    use super::pipeline;
+    use super::protos;
+
+    struct MathCallees {
+        pow_addr: u64,
+        ldexp_addr: u64,
+        pow_proto: Prototype,
+        ldexp_proto: Prototype,
+    }
+    impl CalleeSource for MathCallees {
+        fn name(&self, address: u64) -> Option<String> {
+            if address == self.pow_addr {
+                Some("pow".to_owned())
+            } else if address == self.ldexp_addr {
+                Some("ldexp".to_owned())
+            } else {
+                None
+            }
+        }
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            match callee {
+                Callee::Address(a) if *a == self.pow_addr => Some(self.pow_proto),
+                Callee::Address(a) if *a == self.ldexp_addr => Some(self.ldexp_proto),
+                _ => None,
+            }
+        }
+    }
+
+    let pow_row = protos::lookup(protos::Family::Posix, None, "pow")
+        .expect("built-in pow prototype")
+        .prototype;
+    let ldexp_row = protos::lookup(protos::Family::Posix, None, "ldexp")
+        .expect("built-in ldexp prototype")
+        .prototype;
+    let pow_proto = Prototype {
+        row: pow_row.row_id().0,
+        parameters: pow_row.param_count() as u8,
+        variadic: pow_row.is_variadic(),
+    };
+    let ldexp_proto = Prototype {
+        row: ldexp_row.row_id().0,
+        parameters: ldexp_row.param_count() as u8,
+        variadic: ldexp_row.is_variadic(),
+    };
+
+    // Case 1: call sub_unknown (clobbers rdi/rsi/rdx); cvtsi2sd xmm0, rbx;
+    //         cvtsi2sd xmm1, r12; call pow; ret
+    // pow(double, double) has 0 integer params and 2 float params: must NOT
+    // consume garbage rdi/rsi, must NOT drop xmm0/xmm1 because rdi is unknown,
+    // and must NOT promote a phantom __result_rdx() from the preceding call.
+    let mut pow_graph = block(&[
+        CALL,                            // clobbers rdi, rsi, rdx
+        &[0x66, 0x0f, 0xef, 0xc0],       // pxor xmm0, xmm0
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xc3], // cvtsi2sd xmm0, rbx
+        &[0x66, 0x0f, 0xef, 0xc9],       // pxor xmm1, xmm1
+        &[0xf2, 0x49, 0x0f, 0x2a, 0xcc], // cvtsi2sd xmm1, r12
+        &[0xe8, 0x00, 0x20, 0x00, 0x00], // call pow
+        RET,
+    ]);
+    pow_graph.format = "elf".to_owned();
+    let pow_addr = pow_graph.blocks[0].instructions[5].address + 5 + 0x2000;
+    let callees = MathCallees {
+        pow_addr,
+        ldexp_addr: 0,
+        pow_proto,
+        ldexp_proto,
+    };
+    let out_pow = pipeline::run_with(
+        &pow_graph,
+        &pipeline::Context::for_profile(profile::current()),
+        &callees,
+    );
+    let pow_text: String = out_pow
+        .decompilation
+        .lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !pow_text.contains("__result_rdx"),
+        "pow(double, double) must not fabricate __result_rdx():\n{pow_text}"
+    );
+    let pow_line = pow_text
+        .lines()
+        .find(|l| l.contains("pow("))
+        .unwrap_or_else(|| panic!("expected pow(...) call in:\n{pow_text}"));
+    // Exactly 2 arguments (1 comma inside pow(...)).
+    let pow_inner = pow_line
+        .split_once("pow(")
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .map(|(inner, _)| inner)
+        .unwrap_or("");
+    assert_eq!(
+        pow_inner.matches(',').count(),
+        1,
+        "expected exactly 2 float arguments to pow(), got line:\n{pow_line}\nfull:\n{pow_text}"
+    );
+
+    // Case 2: ldexp(double, int) has 1 integer param (edi) and 1 float param (xmm0).
+    // Must pass 2 arguments total (NOT 2 integer + 1 float = 3).
+    let mut ldexp_graph = block(&[
+        &[0x66, 0x0f, 0xef, 0xc0],       // pxor xmm0, xmm0
+        &[0xf2, 0x0f, 0x2a, 0xc7],       // cvtsi2sd xmm0, edi
+        &[0xbf, 0x05, 0x00, 0x00, 0x00], // mov edi, 5
+        &[0xbe, 0x09, 0x00, 0x00, 0x00], // mov esi, 9 (unrelated, must not be passed)
+        &[0xe8, 0x00, 0x20, 0x00, 0x00], // call ldexp
+        RET,
+    ]);
+    ldexp_graph.format = "elf".to_owned();
+    let ldexp_addr = ldexp_graph.blocks[0].instructions[4].address + 5 + 0x2000;
+    let callees = MathCallees {
+        pow_addr: 0,
+        ldexp_addr,
+        pow_proto,
+        ldexp_proto,
+    };
+    let out_ldexp = pipeline::run_with(
+        &ldexp_graph,
+        &pipeline::Context::for_profile(profile::current()),
+        &callees,
+    );
+    let ldexp_text: String = out_ldexp
+        .decompilation
+        .lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ldexp_line = ldexp_text
+        .lines()
+        .find(|l| l.contains("ldexp("))
+        .unwrap_or_else(|| panic!("expected ldexp(...) call in:\n{ldexp_text}"));
+    let ldexp_inner = ldexp_line
+        .split_once("ldexp(")
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .map(|(inner, _)| inner)
+        .unwrap_or("");
+    assert_eq!(
+        ldexp_inner.matches(',').count(),
+        1,
+        "expected exactly 2 arguments (int + double) to ldexp(), got line:\n{ldexp_line}\nfull:\n{ldexp_text}"
+    );
+    assert!(
+        ldexp_inner.contains('5') && !ldexp_inner.contains('9'),
+        "ldexp() should pass edi=5 and xmm0, not stray esi=9:\n{ldexp_text}"
+    );
 }
 
 #[test]

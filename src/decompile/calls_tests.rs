@@ -470,6 +470,25 @@ fn summary_lists_used_parameter_places_of_each_convention() {
         "{text}"
     );
 
+    // Microsoft x64: an incoming stack parameter loaded in the entry block
+    // before a later spill back to that same slot is still a stack parameter.
+    let ir = program(vec![
+        write("rax", add(read("rcx"), load(based("rsp", 0x38)))),
+        store(based("rsp", 0x38), read("rax")),
+        ret(),
+    ]);
+    let output = run(&ir, Some(side("pe", "x86_64")));
+    let summary = &output.emitted.as_ref().unwrap().summary;
+    let names: Vec<&str> = summary
+        .params
+        .iter()
+        .map(|param| param.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["rcx", "rdx", "r8", "r9", "stack_28", "stack_30", "stack_38"]
+    );
+
     // System V: the seventh parameter is at entry RSP + 8.
     let ir = program(vec![
         write("rax", add(read("rsi"), load(based("rsp", 8)))),
@@ -733,6 +752,183 @@ fn a_tail_call_to_an_unknown_callee_forwards_the_function_own_parameters() {
 }
 
 #[test]
+fn a_join_of_entry_and_a_possible_second_result_does_not_add_tail_arguments() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    // Either jump straight to the exit or call a helper first. Nothing
+    // sets RDX for the tail jump unless the caller explicitly moves RSI.
+    let recover = |moved: bool, source: &dyn CalleeSource| {
+        let mut exit = vec![set("rdi", 7), set("rsi", 9)];
+        if moved {
+            exit.push(write("rdx", read("rsi")));
+        }
+        let mut info = side("elf", "x86_64");
+        info.tail_jumps = vec![0x20 + exit.len() as u64];
+        exit.push(branch(0xa000, None));
+        let ir = function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(2, &[0x20], vec![call(CallConvention::SysvAmd64, None)]),
+            block(0x20, &[0xa000], exit),
+        ]);
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(info),
+            crate::decompile::profile::current(),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            source,
+        );
+        let tail = output
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .calls
+            .iter()
+            .find(|c| c.tail)
+            .unwrap();
+        (tail.args.len(), tail.arity, text(&output))
+    };
+    let (n, arity, printed) = recover(false, &NoCallees);
+    assert_eq!((n, arity), (2, Source::Heuristic), "{printed}");
+    assert_eq!(recover(true, &NoCallees).0, 3);
+}
+
+#[test]
+fn indirect_tail_summary_and_rendering_agree_on_branch_writes() {
+    use crate::decompile::ssa_build::{
+        self,
+        tests::{block, branch, compare, function},
+    };
+    let abi = CallConvention::SysvAmd64;
+    let options = ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    for (arm, expected) in [(set("rdx", 5), 3), (call(abi, None), 2)] {
+        // RDX reaches the exit intact on the taken edge. The other
+        // edge either defines it or leaves a possible second result.
+        let ir = function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdx"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(2, &[0x20], vec![arm]),
+            block(
+                0x20,
+                &[],
+                vec![
+                    set("rdi", 7),
+                    set("rsi", 9),
+                    Effect::Branch {
+                        target: ControlTarget::Indirect {
+                            value: load(absolute(0x6000)),
+                        },
+                        condition: None,
+                    },
+                ],
+            ),
+        ]);
+        let mut built = ssa_build::build(&ir, &options).unwrap();
+        let summary = |f: &Function| {
+            let Terminator::IndirectJump { target, values, .. } = &f.blocks.last().unwrap().term
+            else {
+                panic!("expected an indirect jump");
+            };
+            shown_tail_arguments(
+                f,
+                *target,
+                values,
+                abi,
+                &call_instructions(f),
+                TailInputs::BranchWrites,
+            )
+            .unwrap()
+        };
+        let raw = summary(&built.function);
+        crate::decompile::call_results::name_extra_results(&mut built.function, None);
+        let (shown, beyond) = summary(&built.function);
+        assert_eq!(raw.0.len(), shown.len());
+        assert_eq!(raw.1.first_unshown, beyond.first_unshown);
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &options,
+            &NoCallees,
+        );
+        let tail = output
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .calls
+            .iter()
+            .find(|call| call.tail)
+            .unwrap();
+        assert_eq!(tail.args.len(), expected, "{}", text(&output));
+        assert_eq!(shown.len(), expected, "{}", text(&output));
+        assert_eq!(beyond.first_unshown, expected);
+        if expected == 2 {
+            assert!(beyond.held);
+        }
+    }
+}
+
+#[test]
+fn elf_exception_helpers_take_the_arguments_of_their_declarations() {
+    struct Runtime(bool);
+    impl CalleeSource for Runtime {
+        fn name(&self, _: u64) -> Option<String> {
+            Some("_ZSt17__throw_bad_allocv".to_owned())
+        }
+        fn is_import_stub(&self, _: u64) -> bool {
+            true
+        }
+        fn name_evidence(&self, _: u64) -> Option<String> {
+            self.0.then(|| "elf_import".to_owned())
+        }
+    }
+    let recover = |exact| {
+        crate::decompile::pipeline::native(
+            program(vec![
+                set("rdi", 9),
+                call(CallConvention::SysvAmd64, None),
+                ret(),
+            ]),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &Runtime(exact),
+        )
+    };
+    let output = recover(true);
+    let call = &output.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!(
+        (call.args.len(), call.arity),
+        (0, Source::Prototype),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        call.signature_evidence,
+        Some(SignatureEvidence::DocumentedDeclaration)
+    );
+    let lookalike = recover(false);
+    let call = &lookalike.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!((call.args.len(), call.arity), (1, Source::Heuristic));
+}
+
+#[test]
 fn a_tail_jump_after_a_join_passes_the_joined_arguments() {
     use crate::decompile::ssa_build::tests::{block, branch, compare, function};
     // python3.12 0x6f9400: `test rsi, rsi; je cold; L: mov edx, 9;
@@ -825,6 +1021,7 @@ fn a_tail_jump_keeps_the_note_of_a_table_row_outside_the_blocks() {
         selector: "rdi".to_owned(),
         guard_address: 0,
         alternate_guard_address: None,
+        extra_guard_addresses: Vec::new(),
         index_remap: None,
         selector_proof: None,
         reentry_guards: Vec::new(),
@@ -1816,6 +2013,240 @@ fn unproven_go_call(next: u64) -> Effect {
     }
 }
 
+#[test]
+fn go_indirect_call_can_consume_a_pointer_after_an_argument_gap() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::GoFrame;
+    struct Method;
+    impl CalleeSource for Method {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Stack(80))
+        }
+    }
+    let render = |overwrite, damage, layer| {
+        // The builder consumes a separate program for each alias scenario.
+        let mut effects = vec![
+            write("r12", load(based("rax", 16))),
+            write("rcx", add(read("rsp"), constant(8))),
+        ];
+        for i in (0..80).step_by(16) {
+            effects.push(Effect::Write {
+                destination: location("xmm0", 0, 128),
+                // IR owns the address of the source vector.
+                value: Value::Read {
+                    location: Box::new(memory(based("rsp", 8 + i), 128)),
+                },
+                zero_extend_upper: false,
+            });
+            for dest in [88 + i, -96 + i] {
+                effects.push(Effect::Write {
+                    destination: memory(based("rsp", dest), 128),
+                    value: read_bits("xmm0", 128),
+                    zero_extend_upper: false,
+                });
+            }
+        }
+        if damage {
+            effects.push(store(based("rsp", -64), constant(3)));
+        }
+        if overwrite {
+            effects.push(set("rcx", 0));
+        }
+        let Effect::AbiCall { go_evidence, .. } = unproven_go_call(12) else {
+            unreachable!()
+        };
+        effects.extend([
+            write("rax", add(read("rsp"), constant((-96i64) as u64))),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { value: read("r12") },
+                convention: CallConvention::GoInternalAmd64,
+                link_address: None,
+                go_evidence,
+            },
+            set("rax", 9),
+            ret(),
+        ]);
+        text(&pipeline::native(
+            program(effects),
+            Some(side("elf", "x86_64")),
+            layer,
+            &BuildOptions::default(),
+            &Method,
+        ))
+    };
+    let previous = profile::profile(0xffff_ffff_ffff_b43d).unwrap();
+    let old = render(false, false, previous);
+    assert!(old.contains("return stack_58;"), "{old}");
+    for damage in [false, true] {
+        let body = render(false, damage, profile::current());
+        assert!(body.contains("go_stack_80_t stack_8)"), "{body}");
+        assert!(
+            body.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+            "{body}"
+        );
+        assert!(!body.contains("stack_8.bytes"), "{body}");
+    }
+    let clean = render(true, false, profile::current());
+    assert!(clean.contains("return stack_58;"), "{clean}");
+}
+
+#[test]
+fn go_frame_returns_the_written_stack_value() {
+    use crate::decompile::{
+        pipeline, profile,
+        ssa_build::{
+            BuildOptions,
+            tests::{block, function},
+        },
+    };
+    use crate::go_pclntab::GoFrame;
+    struct Method;
+    impl CalleeSource for Method {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Stack(80))
+        }
+    }
+    let render = |count, profile, extra: Vec<Effect>| {
+        // The builder owns one straight-line program per alias scenario.
+        let mut effects = vec![write("rax", load(based("rax", 16)))];
+        for offset in (8..=count).step_by(8) {
+            effects.push(store(based("rsp", 80 + offset), load(based("rsp", offset))));
+        }
+        effects.extend(extra);
+        effects.push(unproven_go_call(12));
+        effects.push(write("rax", constant(9)));
+        effects.push(Effect::Return { stack_pop_bytes: 0 });
+        text(&pipeline::native(
+            function(vec![block(0, &[], effects)]),
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            &Method,
+        ))
+    };
+    let body = render(80, profile::current(), Vec::new());
+    assert!(
+        body.contains("go_stack_80_t sub_0(") && body.contains("go_stack_80_t stack_8)"),
+        "{body}"
+    );
+    assert!(body.contains("return stack_58;"), "{body}");
+    for fallback in [
+        render(72, profile::current(), Vec::new()),
+        render(
+            80,
+            profile::profile(0xffff_ffff_ffff_b249).unwrap(),
+            Vec::new(),
+        ),
+    ] {
+        assert!(
+            fallback.contains("return ") && !fallback.contains("go_stack_80_t"),
+            "{fallback}"
+        );
+    }
+
+    // Both versions consume a fresh sequence. Reloading a saved pointer
+    // hides the address of a store straddling the input and result.
+    let escape = || {
+        vec![
+            write("r10", add(read("rsp"), constant(84))),
+            store(absolute(0x7000), read("r10")),
+            write("r10", load(absolute(0x7000))),
+            store(based("r10", 0), constant(3)),
+        ]
+    };
+    let previous = profile::profile(0xffff_ffff_ffff_b3d9).unwrap();
+    assert!(render(80, previous, escape()).contains("return stack_58;"));
+    let escaped = render(
+        80,
+        profile::profile(0xffff_ffff_ffff_b43d).unwrap(),
+        escape(),
+    );
+    assert!(escaped.contains("return 9;"), "{escaped}");
+    let current = render(80, profile::current(), escape());
+    assert!(
+        current.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+        "{current}"
+    );
+    // The address escapes only on a side path outside the exit dominators.
+    use crate::decompile::ssa_build::tests::{branch, compare};
+    let mut exit = vec![write("rax", load(based("rax", 16)))];
+    for offset in (8..=80).step_by(8) {
+        exit.push(store(based("rsp", 80 + offset), load(based("rsp", offset))));
+    }
+    exit.extend([unproven_go_call(44), set("rax", 9), ret()]);
+    // Each block owns the effects consumed by the SSA builder.
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 32],
+            vec![compare(read("rax"), constant(0)), branch(32, Some("e"))],
+        ),
+        block(
+            2,
+            &[32],
+            vec![
+                store(absolute(0x7000), add(read("rsp"), constant(84))),
+                branch(32, None),
+            ],
+        ),
+        block(32, &[], exit),
+    ]);
+    let body = text(&pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &BuildOptions::default(),
+        &Method,
+    ));
+    assert!(
+        body.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+        "{body}"
+    );
+}
+
+#[test]
+fn go_restart_and_trace_identify_inputs_without_a_go_call() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::{GoFrame, GoGroups};
+    struct Evidence(u8);
+    impl CalleeSource for Evidence {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Spills(self.0))
+        }
+        fn go_input_groups(&self, _: u64) -> Option<GoGroups> {
+            GoGroups::from_mask(0b110)
+        }
+    }
+    let render = |count, p| {
+        // Each rendering consumes its IR. All three words are read independently.
+        text(&pipeline::native(
+            program(vec![
+                store(based("rcx", 0), read("rax")),
+                store(based("rcx", 8), read("rbx")),
+                Effect::Return { stack_pop_bytes: 0 },
+            ]),
+            Some(side("elf", "x86_64")),
+            p,
+            &BuildOptions::default(),
+            &Evidence(count),
+        ))
+    };
+    let grouped = render(3, profile::current());
+    assert!(
+        grouped.contains("go_arg1.rax") && grouped.contains("go_arg1.rbx"),
+        "{grouped}"
+    );
+    for fallback in [
+        render(2, profile::current()),
+        render(3, profile::profile(0xffff_ffff_ffff_b3d9).unwrap()),
+    ] {
+        assert!(
+            fallback.contains("rdi, ") && fallback.contains("rsi, "),
+            "{fallback}"
+        );
+    }
+}
+
 fn arm64(ir: FunctionIr, source: &dyn CalleeSource) -> crate::decompile::pipeline::Output {
     let options = crate::decompile::ssa_build::BuildOptions {
         call_results: true,
@@ -2709,6 +3140,1100 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
         listing.contains("/* inferred receiver */, ... /* argument count unknown */"),
         "{listing}"
     );
+}
+
+#[test]
+fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::ssa_build::tests::{call, constant, write};
+    use crate::ir::Effect;
+
+    struct AritySource(CalleeArity);
+    impl CalleeSource for AritySource {
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(self.0)
+        }
+    }
+
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+
+    // 1. Zero-argument exact callee: prints `sub_9000()` without `(?)`.
+    let zero_ir = program(vec![
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let zero_src = AritySource(CalleeArity {
+        reads: 0,
+        exact: true,
+        exact_extended: true,
+    });
+    let after = crate::decompile::pipeline::native(
+        zero_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &zero_src,
+    );
+    let printed = text(&after);
+    assert!(printed.contains("sub_9000()"), "{printed}");
+    assert!(!printed.contains("sub_9000(?)"), "{printed}");
+
+    // 2. Caller sets rdi and rsi, but callee's closed body only reads rdi:
+    // under current(), trims to 1 argument with Source::Summary; archived
+    // profile before_callee_arity() keeps the 2-argument heuristic.
+    let two_writes_ir = program(vec![
+        write("rdi", constant(1)),
+        write("rsi", constant(2)),
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let one_src = AritySource(CalleeArity {
+        reads: 0b1,
+        exact: true,
+        exact_extended: true,
+    });
+    let before = crate::decompile::pipeline::native(
+        two_writes_ir.clone(),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::before_callee_arity(),
+        &options,
+        &one_src,
+    );
+    assert!(
+        text(&before).contains("sub_9000(1, 2)"),
+        "{}",
+        text(&before)
+    );
+    let after = crate::decompile::pipeline::native(
+        two_writes_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &one_src,
+    );
+    let printed = text(&after);
+    assert!(printed.contains("sub_9000(1)"), "{printed}");
+    assert!(!printed.contains("sub_9000(1, 2)"), "{printed}");
+    assert_eq!(
+        after.emitted.as_ref().unwrap().calls.calls[0].arity,
+        Source::Summary
+    );
+}
+
+#[test]
+fn unrelated_plt_export_keeps_the_local_call_arguments() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::elf_plt_exports::{ElfPltExports, tests::listed_export};
+    use crate::decompile::profile;
+
+    struct Local;
+    impl CalleeSource for Local {
+        fn strict_shown_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 1,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+    let recover = |source: &dyn CalleeSource| {
+        // The pipeline consumes the four instructions each time.
+        let ir = program(vec![
+            set("rdi", 1),
+            set("rsi", 2),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]);
+        let out = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile::current(),
+            &Default::default(),
+            source,
+        );
+        let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (call.args.len(), call.arity)
+    };
+    let plain = recover(&Local);
+    assert_eq!(plain, (1, Source::Summary));
+    let wrapped = ElfPltExports::for_graph(&listed_export(), &Local).unwrap();
+    assert_eq!(recover(&wrapped), plain);
+}
+
+#[test]
+fn go_spilled_inputs_consume_a_result_only_when_every_path_supplies_it() {
+    use crate::decompile::ssa_build::{
+        BuildOptions,
+        tests::{block, branch, compare, function},
+    };
+    struct TwoWords;
+    impl CalleeSource for TwoWords {
+        fn start(&self, address: u64) -> Option<Start> {
+            (address == 0x9000).then_some(Start::Go)
+        }
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            (address == 0x9000).then_some(2)
+        }
+    }
+    let invoke = || call(CallConvention::GoInternalAmd64, None);
+    let recover = |ir| {
+        crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &TwoWords,
+        )
+    };
+    // Two calls to the same entry. Only the second takes a result in BX.
+    let out = recover(program(vec![
+        set("rax", 7),
+        set("rbx", 9),
+        invoke(),
+        invoke(),
+        ret(),
+    ]));
+    let calls = &out.emitted.as_ref().unwrap().calls.calls;
+    let printed = text(&out);
+    assert_eq!(calls[1].arity, Source::Summary, "{printed}");
+    assert_eq!(calls[1].args.len(), 2);
+    assert_ne!(calls[0].args[1].value, calls[1].args[1].value);
+    assert!(printed.contains("&rbx="), "{printed}");
+
+    // Each run consumes a fresh diamond. An opaque clobber on one edge
+    // makes the value at the join unsuitable for a full argument list.
+    for (effect, known) in [
+        (set("rbx", 17), true),
+        (bounded_opaque(&["rbx"], false, false), false),
+    ] {
+        let out = recover(function(vec![
+            block(
+                0,
+                &[0x10, 3],
+                vec![
+                    invoke(),
+                    compare(read("rax"), constant(5)),
+                    branch(0x10, Some("b")),
+                ],
+            ),
+            block(3, &[0x20], vec![effect, branch(0x20, None)]),
+            block(0x10, &[0x20], vec![branch(0x20, None)]),
+            block(0x20, &[], vec![invoke(), ret()]),
+        ]));
+        let calls = &out.emitted.as_ref().unwrap().calls.calls;
+        assert_eq!(calls.len(), 2, "{}", text(&out));
+        let call = &calls[1];
+        assert_eq!(call.target, Some(0x9000));
+        assert_eq!(call.arity == Source::Summary, known, "{}", text(&out));
+    }
+
+    // The loop carries either the previous word or a new constant. The
+    // back edge supplies no new value and cannot hide the entry edge.
+    let out = recover(function(vec![
+        block(0, &[0x10], vec![invoke(), branch(0x10, None)]),
+        block(
+            0x10,
+            &[0x20, 0x12],
+            vec![compare(read("rax"), constant(5)), branch(0x20, Some("b"))],
+        ),
+        block(0x12, &[0x20], vec![set("rbx", 17), branch(0x20, None)]),
+        block(
+            0x20,
+            &[0x10, 0x22],
+            vec![compare(read("rcx"), constant(3)), branch(0x10, Some("b"))],
+        ),
+        block(0x22, &[], vec![invoke(), ret()]),
+    ]));
+    let call = &out.emitted.as_ref().unwrap().calls.calls[1];
+    assert_eq!(call.arity, Source::Summary, "{}", text(&out));
+}
+
+#[test]
+fn go_input_proof_survives_a_large_join_of_ordinary_writes() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    struct OneWord;
+    impl CalleeSource for OneWord {
+        fn go_spilled_inputs(&self, _: u64) -> Option<u8> {
+            Some(1)
+        }
+    }
+    // A chain of conditional assignments, followed by a scratch write.
+    // Build the CFG once. Each join has a constant and the previous join.
+    let mut blocks = Vec::with_capacity(70);
+    blocks.push(block(0, &[4], vec![set("rax", 7), branch(4, None)]));
+    for i in 1..=34 {
+        let at = i * 4;
+        blocks.push(block(
+            at,
+            &[at + 4, at + 2],
+            vec![compare(read("rcx"), constant(i)), branch(at + 4, Some("e"))],
+        ));
+        blocks.push(block(
+            at + 2,
+            &[at + 4],
+            vec![set("rax", at), branch(at + 4, None)],
+        ));
+    }
+    blocks.push(block(
+        140,
+        &[],
+        vec![
+            set("rbx", 19),
+            call(CallConvention::GoInternalAmd64, None),
+            ret(),
+        ],
+    ));
+    let out = crate::decompile::pipeline::native(
+        function(blocks),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &Default::default(),
+        &OneWord,
+    );
+    let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!((call.arity, call.args.len()), (Source::Summary, 1));
+}
+
+#[test]
+fn go_spilled_inputs_bound_scratch_writes_and_keep_forwarded_values() {
+    struct GoTable(u8);
+    impl CalleeSource for GoTable {
+        fn start(&self, _: u64) -> Option<Start> {
+            Some(Start::Go)
+        }
+        fn go_spilled_inputs(&self, _: u64) -> Option<u8> {
+            Some(self.0)
+        }
+    }
+    let recover = |count, scratch| {
+        // The pipeline consumes the synthetic instructions on each run.
+        let mut effects = Vec::with_capacity(4);
+        if scratch {
+            effects.extend([set("rax", 7), set("rbx", 19)]);
+        }
+        effects.extend([call(CallConvention::GoInternalAmd64, None), ret()]);
+        let out = crate::decompile::pipeline::native(
+            program(effects),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &Default::default(),
+            &GoTable(count),
+        );
+        let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (c.args.len(), c.arity)
+    };
+    assert_eq!(recover(1, true), (1, Source::Summary));
+    assert_eq!(recover(2, false), (2, Source::Summary));
+    assert_eq!(recover(0, true), (2, Source::Heuristic));
+    assert_eq!(recover(10, true), (2, Source::Heuristic));
+}
+
+#[test]
+fn go_empty_input_area_disambiguates_unknown_and_scratch_arguments() {
+    use crate::decompile::callee_reads::CalleeArity;
+    struct GoTable(bool);
+    impl CalleeSource for GoTable {
+        fn start(&self, _: u64) -> Option<Start> {
+            Some(Start::Go)
+        }
+        fn strict_shown_arity(&self, _: u64, abi: CallConvention) -> Option<CalleeArity> {
+            (self.0 && is_go_register_convention(abi)).then_some(CalleeArity {
+                reads: 0,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+    for (abi, arch, reg) in [
+        (CallConvention::GoInternalAmd64, "x86_64", "rax"),
+        (CallConvention::GoInternalArm64, "aarch64", "x0"),
+    ] {
+        let recover = |proof, scratch| {
+            // Each run consumes its own instruction sequence.
+            let mut effects = Vec::with_capacity(3);
+            if scratch {
+                effects.push(set(reg, 17));
+            }
+            effects.extend([call(abi, None), ret()]);
+            let out = crate::decompile::pipeline::native(
+                program(effects),
+                Some(side("elf", arch)),
+                crate::decompile::profile::current(),
+                &Default::default(),
+                &GoTable(proof),
+            );
+            let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+            (c.args.len(), c.arity)
+        };
+        assert_eq!(recover(false, true), (1, Source::Heuristic));
+        assert_eq!(recover(true, true), (0, Source::Summary));
+        assert_eq!(recover(true, false), (0, Source::Summary));
+    }
+}
+
+#[test]
+fn an_indirect_target_can_itself_be_a_callback_argument() {
+    struct Callback(u8);
+    impl CalleeSource for Callback {
+        fn slot_name(&self, slot: u64) -> Option<String> {
+            // The test source returns an owned import name.
+            (slot == 0x4000).then(|| "callback".to_owned())
+        }
+
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            matches!(callee, Callee::Slot(0x4000)).then_some(Prototype {
+                parameters: self.0,
+                variadic: false,
+                row: 0,
+            })
+        }
+    }
+    let recover = |source: &dyn CalleeSource| {
+        // The same instructions implement f(x) and f(x, f).
+        let out = crate::decompile::pipeline::native(
+            program(vec![
+                set("rdi", 3),
+                write("rsi", load(absolute(0x4000))),
+                Effect::AbiCall {
+                    target: ControlTarget::Indirect { value: read("rsi") },
+                    convention: CallConvention::SysvAmd64,
+                    link_address: None,
+                    go_evidence: None,
+                },
+                ret(),
+            ]),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &Default::default(),
+            source,
+        );
+        let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (c.args.len(), c.arity)
+    };
+    assert_eq!(recover(&Callback(1)), (1, Source::Prototype));
+    assert_eq!(recover(&Callback(2)), (2, Source::Prototype));
+    assert_eq!(recover(&NoCallees), (2, Source::Heuristic));
+}
+
+#[test]
+fn extended_abi_arity_recovers_go_floats_runtime_stubs_and_noreturn_callees() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::ssa_build::tests::{add, call, constant, read};
+    use crate::ir::{ControlTarget, Effect};
+
+    struct GoRuntimeStubs;
+    impl CalleeSource for GoRuntimeStubs {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                0x9001 => Some("runtime.morestack_noctxt".to_owned()),
+                0x9002 => Some("runtime.gcWriteBarrier1".to_owned()),
+                _ => None,
+            }
+        }
+        fn start(&self, address: u64) -> Option<Start> {
+            matches!(address, 0x9001 | 0x9002).then_some(Start::Go)
+        }
+    }
+
+    let go_evidence = Some(Box::new(crate::analysis::GoCallEvidence {
+        layout: crate::go_pclntab::GoPclnLayout::Go120,
+        caller_entry: 0,
+        caller_table_entry_file_offset: 0x100,
+        callee: None,
+        stack_callee: None,
+        abi: None,
+    }));
+    let go_ir = program(vec![
+        store(based("rsp", 8), add(read("xmm0"), read("xmm1"))),
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9001 },
+            convention: CallConvention::GoMorestackAmd64,
+            link_address: Some(0x1002),
+            go_evidence: go_evidence.clone(),
+        },
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9002 },
+            convention: CallConvention::GoWriteBarrierAmd64,
+            link_address: Some(0x1003),
+            go_evidence: go_evidence.clone(),
+        },
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9003 },
+            convention: CallConvention::GoInternalAmd64,
+            link_address: Some(0x1004),
+            go_evidence,
+        },
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let before = crate::decompile::pipeline::native(
+        go_ir.clone(),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::before_extended_abi_arity(),
+        &options,
+        &GoRuntimeStubs,
+    );
+    let before_text = text(&before);
+    assert!(
+        before_text.contains("runtime_morestack_noctxt(?)"),
+        "{before_text}"
+    );
+    assert!(
+        before_text.contains("runtime_gcWriteBarrier1(?)"),
+        "{before_text}"
+    );
+    assert!(before.emitted.as_ref().unwrap().summary.params.is_empty());
+
+    let after = crate::decompile::pipeline::native(
+        go_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &GoRuntimeStubs,
+    );
+    let after_text = text(&after);
+    assert!(
+        after_text.contains("runtime_morestack_noctxt()"),
+        "{after_text}"
+    );
+    assert!(
+        after_text.contains("runtime_gcWriteBarrier1()"),
+        "{after_text}"
+    );
+    let param_names: Vec<&str> = after
+        .emitted
+        .as_ref()
+        .unwrap()
+        .summary
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(param_names, vec!["xmm0", "xmm1"]);
+
+    // NoReturn callee with `exact = false, exact_extended = true` drops `(?)`
+    // under current() while keeping archived output unchanged.
+    struct NoreturnCallee;
+    impl CalleeSource for NoreturnCallee {
+        fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            // Simulate legacy false-positive read from `xor esi, esi`.
+            (address == 0x9000).then_some(0b10)
+        }
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 0,
+                exact: false,
+                exact_extended: true,
+            })
+        }
+    }
+    let nr_ir = program(vec![
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let nr_after = crate::decompile::pipeline::native(
+        nr_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &NoreturnCallee,
+    );
+    let nr_text = text(&nr_after);
+    assert!(nr_text.contains("sub_9000()"), "{nr_text}");
+    assert!(!nr_text.contains("sub_9000(?)"), "{nr_text}");
+    let _ = constant(0);
+}
+
+#[test]
+fn relro_got_slot_resolves_indirect_call_target_and_arity() {
+    use crate::decompile::callee_reads::CalleeArity;
+
+    struct RelroGotCallees;
+    impl CalleeSource for RelroGotCallees {
+        fn slot_local_target(&self, slot: u64) -> Option<u64> {
+            (slot == 0x227_4438).then_some(0xb6_fc90)
+        }
+
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0xb6_fc90).then_some(CalleeArity {
+                reads: 0b01,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+
+    let ir = program(vec![
+        set("rdi", 0x42),
+        Effect::AbiCall {
+            target: ControlTarget::Indirect {
+                value: load(absolute(0x227_4438)),
+            },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &RelroGotCallees,
+    );
+    let rendered = text(&output);
+    assert!(
+        rendered.contains("sub_b6fc90(0x42)"),
+        "expected RELRO GOT slot to resolve to sub_b6fc90(0x42), got:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("(?)"),
+        "expected no (?) after RELRO GOT resolution, got:\n{rendered}"
+    );
+}
+
+#[test]
+fn go_internal_amd64_preserves_r14_xmm15_df_and_models_multi_returns() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::ssa_build::tests::{add, based, memory, read, read_bits, store, write};
+
+    let store_xmm = |base: &str, disp: i64, reg: &str| Effect::Write {
+        destination: memory(based(base, disp), 128),
+        value: read_bits(reg, 128),
+        zero_extend_upper: false,
+    };
+    let go_call = |convention: CallConvention, target: u64| Effect::AbiCall {
+        target: ControlTarget::Direct { address: target },
+        convention,
+        link_address: None,
+        go_evidence: None,
+    };
+
+    // Go amd64 ABIInternal function:
+    // 1. Calls runtime.morestack_noctxt (GoMorestackAmd64)
+    // 2. Calls a Go function returning (RAX, RBX) (string / (val, err))
+    // 3. Calls a Go function returning (RAX, RBX, RCX) (slice)
+    // 4. Reads R14 (goroutine g), XMM15 (zero reg), and multi-return results
+    //    (RAX, RBX, RCX) after the calls -> must be Complete with 0 unknowns.
+    let ir = program(vec![
+        go_call(CallConvention::GoMorestackAmd64, 0x2000),
+        store_xmm("rsp", 0x10, "xmm15"),
+        go_call(CallConvention::GoInternalAmd64, 0x2100),
+        store(based("r14", 0x10), read("rbx")),
+        go_call(CallConvention::GoInternalAmd64, 0x2200),
+        store_xmm("rsp", 0x20, "xmm15"),
+        write("rax", add(add(read("rax"), read("rbx")), read("rcx"))),
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    let rendered = text(&output);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Go ABIInternal function with r14/xmm15 and multi-returns to be complete, unknowns={:?}\n{rendered}",
+        output.decompilation.unknowns
+    );
+    assert!(
+        !rendered.contains("unknown_"),
+        "expected zero unknown_* in Go ABIInternal output, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("&rbx=") && rendered.contains("&rcx="),
+        "expected explicit Go multi-return results, got:\n{rendered}"
+    );
+
+    // Non-regression: reading a register that Go ABIInternal does NOT preserve
+    // or return in (r12) after a Go call must still produce an unknown read.
+    let clobbered_ir = program(vec![
+        go_call(CallConvention::GoInternalAmd64, 0x2100),
+        store(absolute(0x5000), read("r12")),
+        ret(),
+    ]);
+    let clobbered = crate::decompile::pipeline::native(
+        clobbered_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    assert_eq!(clobbered.decompilation.status, DecompilationStatus::Partial);
+    assert!(
+        text(&clobbered).contains("unknown_r12"),
+        "expected clobbered r12 after Go call to stay unknown, got:\n{}",
+        text(&clobbered)
+    );
+}
+
+#[test]
+fn go_indirect_tail_jump_uses_go_internal_convention() {
+    use crate::decompile::ssa_build::tests::{based, constant, load, read, write};
+
+    // Case 1 (calls::prepare path): Go amd64 ABIInternal function with an
+    // indirect tail jump through a preserved entry code pointer (`load(r14+0x10)`).
+    // Case 2 (structure_tail::indirect_tail_calls path): indirect tail jump
+    // through a register clobbered by the preceding Go call (`r13`).
+    // Both must inherit GoInternalAmd64 (passing rax=11, rbx=22), NOT SysvAmd64.
+    for target in [load(based("r14", 0x10)), read("r13")] {
+        let ir = program(vec![
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x2100 },
+                convention: CallConvention::GoInternalAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            write("rax", constant(11)),
+            write("rbx", constant(22)),
+            Effect::Branch {
+                target: ControlTarget::Indirect { value: target },
+                condition: None,
+            },
+        ]);
+        let options = crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..crate::decompile::ssa_build::BuildOptions::default()
+        };
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &options,
+            &crate::decompile::calls::NoCallees,
+        );
+        let rendered = text(&output);
+        let emitted = output.emitted.as_ref().expect("emitted output");
+        let tail_call = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| call.tail)
+            .unwrap_or_else(|| panic!("expected promoted indirect tail call in:\n{rendered}"));
+        assert_eq!(
+            tail_call.convention,
+            Some(CallConvention::GoInternalAmd64),
+            "indirect tail jump in Go function must inherit GoInternalAmd64:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("(11, 22)") || rendered.contains("(0xb, 0x16)"),
+            "Go indirect tail jump should pass Go register args rax=11, rbx=22:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn multi_arm_leaf_switch_promotes_all_indirect_tail_jumps() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+
+    // A leaf function that never touches `rsp` branches between two arms,
+    // both ending in indirect tail jumps through fixed GOT slots (one
+    // passing a constant in `rsi`, the other a different constant).
+    // Synthesizing `rsp` for the first converted arm must not leave the
+    // second arm missing `rsp` in its live `values` and stuck as
+    // `__jump_indirect`.
+    let mut ir = function(vec![
+        block(
+            0x1000,
+            &[0x1010, 0x1002],
+            vec![compare(read("rdi"), constant(0)), branch(0x1010, Some("e"))],
+        ),
+        block(
+            0x1002,
+            &[],
+            vec![
+                write("rsi", constant(2)),
+                Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: load(absolute(0x3008)),
+                    },
+                    condition: None,
+                },
+            ],
+        ),
+        block(
+            0x1010,
+            &[],
+            vec![
+                write("rsi", constant(1)),
+                Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: load(absolute(0x3000)),
+                    },
+                    condition: None,
+                },
+            ],
+        ),
+    ]);
+    ir.entry = 0x1000;
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    let rendered = text(&output);
+    let emitted = output.emitted.as_ref().expect("emitted output");
+    let tail_count = emitted.calls.calls.iter().filter(|call| call.tail).count();
+    assert_eq!(
+        tail_count, 2,
+        "every arm of a leaf switch must promote to a tail call (no __jump_indirect):\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("__jump_indirect"),
+        "leaf switch must not leave __jump_indirect:\n{rendered}"
+    );
+}
+
+#[test]
+fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
+    use crate::decompile::hir::{Class, Const128, Op, Value};
+    use crate::decompile::origin::Basis;
+    use crate::ir::BinaryOp;
+
+    let mut f = crate::decompile::ssa_build::build(
+        &program(vec![adjust("rsp", -8), ret()]),
+        &Default::default(),
+    )
+    .expect("build base function")
+    .function;
+    let sp = register(&f, "rsp").expect("rsp var");
+    let push_val = |f: &mut Function, op: Op| -> u32 {
+        let id = f.values.len() as u32;
+        f.values.push(Value {
+            op,
+            bits: 64,
+            class: Class::Int,
+            origin: 0,
+            basis: Basis::Observed,
+            uses: 0,
+            tainted: false,
+            rule: None,
+        });
+        id
+    };
+    let c16 = push_val(&mut f, Op::Const(Const128::new(16)));
+    let v1 = push_val(&mut f, Op::LiveIn(sp));
+    let v1_m16 = push_val(&mut f, Op::Bin(BinaryOp::Subtract, v1, c16));
+    // Drifting nested loop: v2 = Phi([v1, v3]), v5 = Phi([v2, v1_m16]), v3 = v5 + 16.
+    // The cycle v2 -> v5 -> v3 -> v2 adds +16 per iteration and must return None.
+    let v2 = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([]),
+        },
+    );
+    let v5 = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([(0, v2), (1, v1_m16)]),
+        },
+    );
+    let v3 = push_val(&mut f, Op::Bin(BinaryOp::Add, v5, c16));
+    f.values[v2 as usize].op = Op::Phi {
+        var: sp,
+        inputs: Box::new([(0, v1), (1, v3)]),
+    };
+    assert_eq!(
+        sp_entry_offset(&f, v2, sp),
+        None,
+        "nested Phi cycle with +16 net stack drift must be rejected"
+    );
+
+    // Zero-drift loop at non-zero frame offset (-16):
+    // z_phi = Phi([v1_m16, z_back]), z_sub = z_phi - 16, z_back = z_sub + 16.
+    let z_phi = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([]),
+        },
+    );
+    let z_sub = push_val(&mut f, Op::Bin(BinaryOp::Subtract, z_phi, c16));
+    let z_back = push_val(&mut f, Op::Bin(BinaryOp::Add, z_sub, c16));
+    f.values[z_phi as usize].op = Op::Phi {
+        var: sp,
+        inputs: Box::new([(0, v1_m16), (1, z_back)]),
+    };
+    assert_eq!(
+        sp_entry_offset(&f, z_phi, sp),
+        Some(-16),
+        "zero-drift loop at frame offset -16 must resolve to Some(-16)"
+    );
+}
+
+#[test]
+fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
+    use crate::decompile::protos::{self, Family};
+
+    let proto_of = |name: &str| -> Prototype {
+        let lookup = protos::lookup(Family::Posix, None, name).expect("posix row exists");
+        Prototype {
+            parameters: lookup.prototype.param_count() as u8,
+            variadic: lookup.prototype.is_variadic(),
+            row: lookup.prototype.row_id().0,
+        }
+    };
+
+    // 1. `ldexp(double, int)`: independent banks on SysV/AAPCS64, positional on
+    //    Microsoft x64, rejected on non-independent float ABIs (PPC64/MIPS).
+    let ldexp = proto_of("ldexp");
+    assert_eq!(
+        prototype_param_banks(ldexp, CallConvention::SysvAmd64),
+        Some((1, 1))
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::SysvAmd64),
+        Some(0b01)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::Aapcs64),
+        Some(0b01)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::MicrosoftX64),
+        Some(0b10)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::Ppc64ElfV2),
+        None
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::MipsO32),
+        None
+    );
+
+    // 2. `long double` (`ldexpl`) passes on the stack on SysV AMD64 and must
+    //    return None (never misclassified as an XMM float parameter).
+    let ldexpl = proto_of("ldexpl");
+    assert_eq!(
+        prototype_param_banks(ldexpl, CallConvention::SysvAmd64),
+        None
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexpl, CallConvention::SysvAmd64),
+        None
+    );
+
+    // 3. Composite return type (`div` returns `struct div_t`, potential hidden
+    //    `sret` register) must return None.
+    let div_proto = proto_of("div");
+    assert_eq!(
+        prototype_param_banks(div_proto, CallConvention::SysvAmd64),
+        None
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(div_proto, CallConvention::SysvAmd64),
+        None
+    );
+
+    // 4. 64-bit `long long` (`llabs`) fits in 1 register on 64-bit SysV AMD64
+    //    but requires 2 registers on 32-bit MIPS O32.
+    let llabs = proto_of("llabs");
+    assert_eq!(
+        prototype_param_banks(llabs, CallConvention::SysvAmd64),
+        Some((1, 0))
+    );
+    assert_eq!(prototype_param_banks(llabs, CallConvention::MipsO32), None);
+
+    // 5. `append_sysv_float_arguments` interleaves `ldexp(double x, int exp)`
+    //    in declared prototype parameter order `(xmm0, rdi)` rather than `(rdi, xmm0)`.
+    let ir = program(vec![
+        write("rdi", constant(5)),
+        Effect::Write {
+            destination: crate::ir::Location::Register {
+                slice: crate::ir::RegisterSlice {
+                    root: "xmm0".into(),
+                    low_bit: 0,
+                    bits: 128,
+                },
+            },
+            value: crate::ir::Value::Extend {
+                value: Box::new(load(based("rsp", 8))),
+                bits: 128,
+                signed: false,
+            },
+            zero_extend_upper: false,
+        },
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let sites = crate::decompile::xmm_results::sites(
+        &ir,
+        crate::decompile::xmm_results::FloatConvention::SysVAmd64,
+    );
+    let built = crate::decompile::ssa_build::build_with_float_sites(
+        &ir,
+        &options,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        &[],
+        &sites,
+    )
+    .expect("build");
+    let site = built
+        .function
+        .values
+        .iter()
+        .find_map(|v| match &v.op {
+            crate::decompile::hir::Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("call site");
+    let (args, source) = arguments(
+        &built.function,
+        site,
+        None,
+        Some(ldexp),
+        &NoCallees,
+        false,
+        0,
+        &BTreeSet::new(),
+        true,
+        true,
+        None,
+        ShownArity::Off,
+        false,
+    );
+    assert_eq!(source, Source::Prototype);
+    assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
+    assert!(
+        args[0].float.is_some(),
+        "param 0 of ldexp must be float (xmm0)"
+    );
+    assert!(
+        args[1].float.is_none(),
+        "param 1 of ldexp must be integer (rdi)"
+    );
+
+    // 5b. `ldexpl(long double, int)` with `xmm0` live must NOT append a spurious
+    //     `xmm0` argument via heuristic fallback.
+    let (ldexpl_args, ldexpl_source) = arguments(
+        &built.function,
+        site,
+        None,
+        Some(ldexpl),
+        &NoCallees,
+        false,
+        0,
+        &BTreeSet::new(),
+        true,
+        true,
+        None,
+        ShownArity::Off,
+        false,
+    );
+    assert_eq!(ldexpl_source, Source::Prototype);
+    assert!(
+        ldexpl_args.iter().all(|arg| arg.float.is_none()),
+        "ldexpl must not append heuristic xmm0: {:?}",
+        ldexpl_args
+    );
+}
+
+#[test]
+fn a_prototype_wider_than_the_written_bits_keeps_the_whole_register_under_strict_arity() {
+    // `mov dil, 1; call llabs`: only RDI's low byte written over its entry
+    // value, for a `long long` parameter.
+    let ir = program(vec![
+        Effect::Write {
+            destination: crate::decompile::ssa_build::tests::location("rdi", 0, 8),
+            value: crate::ir::Value::Constant { value: 1, bits: 8 },
+            zero_extend_upper: false,
+        },
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let built = crate::decompile::ssa_build::build_with_float_sites(
+        &ir,
+        &crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..Default::default()
+        },
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        &[],
+        &crate::decompile::xmm_results::sites(
+            &ir,
+            crate::decompile::xmm_results::FloatConvention::SysVAmd64,
+        ),
+    )
+    .expect("build");
+    let site = built
+        .function
+        .values
+        .iter()
+        .find_map(|v| match &v.op {
+            crate::decompile::hir::Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("call site");
+    let first_bits = |prototype: Option<Prototype>, shown: ShownArity| {
+        let (args, _) = arguments(
+            &built.function,
+            site,
+            None,
+            prototype,
+            &NoCallees,
+            false,
+            0,
+            &BTreeSet::new(),
+            true,
+            true,
+            None,
+            shown,
+            false,
+        );
+        built.function.value(args[0].value).bits
+    };
+    let llabs =
+        crate::decompile::protos::lookup(crate::decompile::protos::Family::Posix, None, "llabs")
+            .map(|lookup| Prototype {
+                parameters: lookup.prototype.param_count() as u8,
+                variadic: lookup.prototype.is_variadic(),
+                row: lookup.prototype.row_id().0,
+            });
+    assert!(llabs.is_some());
+    // The earlier arity proof narrowed the argument to the byte.
+    assert_eq!(first_bits(llabs, ShownArity::On), 8);
+    // The strict rules keep the 64-bit parameter whole.
+    assert_eq!(first_bits(llabs, ShownArity::Strict), 64);
+    // Without a prototype the written byte is the argument.
+    assert_eq!(first_bits(None, ShownArity::Strict), 8);
 }
 
 /// An ARM32 graph of a verified mode has AAPCS32 from IR schema 61, so its

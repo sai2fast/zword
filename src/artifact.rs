@@ -243,6 +243,9 @@ pub struct ArtifactInfo {
     /// The header fields of an NE, LE or LX executable, which is unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_executable: Option<crate::pe_header::legacy::LegacyExecutable>,
+    /// Observed packer or runtime indicators (UPX, PyInstaller, .NET, Go).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packaging: Vec<crate::packaging::PackagingNote>,
 }
 
 /// A relocatable object has no image layout until it is linked. `status`
@@ -1190,6 +1193,14 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     } else {
         None
     };
+    let packaging = if matches!(
+        kind,
+        ArtifactKind::Elf | ArtifactKind::Pe | ArtifactKind::MachO
+    ) {
+        crate::packaging::detect(path, image.as_ref())
+    } else {
+        Vec::new()
+    };
     Ok(ArtifactInfo {
         path: path.display().to_string(),
         size: metadata.len(),
@@ -1233,6 +1244,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
         pe_header,
         legacy_executable,
+        packaging,
     })
 }
 

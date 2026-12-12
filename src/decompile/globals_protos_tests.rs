@@ -112,8 +112,8 @@ fn decompile(
 
 /// The text before the layer and with it.
 fn texts(name: &str, ir: &FunctionIr, format: &str, image: &Image) -> (String, String) {
-    let before = decompile(ir, format, image, profile::before_use_types());
-    let after = decompile(ir, format, image, profile::current());
+    let before = decompile(ir, format, image, profile::before_use_types_alone());
+    let after = decompile(ir, format, image, profile::current_alone());
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     check_citations(name, &after);
@@ -479,4 +479,83 @@ fn a_load_of_other_data_stays_a_load() {
     let (before, after) = texts("not-constant-data", &ir, "macho", &image);
     assert_eq!(before, after);
     has(&after, "return g_2a8858;");
+}
+
+// --- Recorded runs ----------------------------------------------------------
+
+/// A sweep records the callee answers of its run and a later read replays
+/// them: the import pointers and the constant data the layer reads are among
+/// them, so the recorded run, the replay of its log after a round trip and
+/// the direct decompile print one text.
+#[test]
+fn a_recorded_run_and_its_replay_print_what_the_direct_decompile_prints() {
+    let mut image = darwin();
+    image.constants = vec![(0x2a_8858, 64, 0x1122_3344_0400_0100)];
+    // The canary case of `darwin_protected`, which also stores a constant
+    // datum.
+    let ir = function(vec![
+        block(
+            0,
+            &[0x20, 9],
+            vec![
+                store(absolute(0x41_d010), load(absolute(0x2a_8858))),
+                write("rax", load(absolute(GOT_GUARD))),
+                write("rax", load(based("rax", 0))),
+                store(based("rsp", -0x10), read("rax")),
+                store(absolute(0x41_d000), read("rdi")),
+                write("rdx", load(based("rsp", -0x10))),
+                write("rcx", load(absolute(GOT_GUARD))),
+                write("rcx", load(based("rcx", 0))),
+                compare(read("rdx"), read("rcx")),
+                branch(0x20, Some("ne")),
+            ],
+        ),
+        block(9, &[], vec![write("rax", constant(5)), ret()]),
+        block(
+            0x20,
+            &[],
+            vec![
+                store(absolute(0x41_d008), constant(1)),
+                write("rax", constant(0)),
+                ret(),
+            ],
+        ),
+    ]);
+    let dispatcher = profile::current();
+    let direct = decompile(&ir, "macho", &image, dispatcher)
+        .decompilation
+        .text();
+    assert!(
+        direct.contains("stack canary __stack_chk_guard is intact"),
+        "{direct}"
+    );
+    assert!(direct.contains("= 0x1122334404000100;"), "{direct}");
+
+    let options = super::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let recording = crate::decomp_store::Recording::new(&image);
+    let recorded = pipeline::native(
+        ir.clone(),
+        Some(side("macho", "x86_64")),
+        dispatcher,
+        &options,
+        &recording,
+    );
+    assert_eq!(recorded.decompilation.text(), direct);
+    let log = recording.into_log();
+    let bytes = log.encode_v2(0).expect("the log encodes");
+    // Version 12: the log holds import-pointer and read-only-value answers.
+    assert_eq!(bytes[0], 12);
+    let replayed = crate::decomp_store::CalleeLog::decode(&bytes, 0).expect("the log decodes");
+    assert_eq!(replayed, log);
+    let replay = pipeline::native(
+        ir,
+        Some(side("macho", "x86_64")),
+        dispatcher,
+        &options,
+        &replayed,
+    );
+    assert_eq!(replay.decompilation.text(), direct);
 }

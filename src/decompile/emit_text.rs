@@ -16,6 +16,7 @@
 //! that no token cites is reported with the reason, so the caller can
 //! record what became of every instruction.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 #[path = "emit_text_inferred.rs"]
@@ -48,6 +49,7 @@ use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
 use super::profile::SemanticProfile;
+use super::scratch::{MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled};
 use super::ssa_build::integer_return_register;
 use super::summary::{FunctionSummary, ParamPlace, Returns};
 use super::switch;
@@ -88,6 +90,7 @@ const MAX_CHAINED_STORES: usize = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmitStats {
+    pub(crate) import_abi_table_bases: u32,
     pub tree: TreeStats,
     /// Unknown values some printed expression reads.
     pub live_unknowns: u32,
@@ -188,10 +191,216 @@ impl Returned {
     }
 }
 
+const SPACES: &str = "                                                                                                                                ";
+
+/// Stack buffer for decimal/hex integer literals (`literal` without heap allocation).
+struct LiteralBuf {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl LiteralBuf {
+    #[inline]
+    fn format(constant: u128) -> Self {
+        let mut buf = [0u8; 48];
+        let len = if constant < 10 {
+            buf[0] = b'0' + constant as u8;
+            1
+        } else if constant <= u128::from(u64::MAX) {
+            buf[0] = b'0';
+            buf[1] = b'x';
+            2 + write_hex_u64(&mut buf[2..], constant as u64)
+        } else {
+            let prefix = b"__u128(0x";
+            buf[..prefix.len()].copy_from_slice(prefix);
+            let mut pos = prefix.len();
+            pos += write_hex_u64(&mut buf[pos..], (constant >> 64) as u64);
+            let mid = b", 0x";
+            buf[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            pos += write_hex_u64(&mut buf[pos..], constant as u64);
+            buf[pos] = b')';
+            pos + 1
+        };
+        Self { buf, len }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `format` writes only ASCII digits, lowercase hex, and punctuation.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for LiteralBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for LiteralBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stack buffer for `v<u32>` local names without heap allocation.
+struct VarNameBuf {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl VarNameBuf {
+    #[inline]
+    fn format(number: u32) -> Self {
+        let mut buf = [0u8; 16];
+        buf[0] = b'v';
+        let mut digits = [0u8; 10];
+        let mut n = number;
+        let mut dlen = 0;
+        if n == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while n > 0 {
+                digits[dlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                dlen += 1;
+            }
+        }
+        for i in 0..dlen {
+            buf[1 + i] = digits[dlen - 1 - i];
+        }
+        Self { buf, len: 1 + dlen }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `format` writes only ASCII `'v'` and decimal digits.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for VarNameBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Stack buffer for `<prefix><hex_u64>` names (`sub_...`, `g_...`) without heap allocation.
+struct HexPrefixedBuf {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl HexPrefixedBuf {
+    #[inline]
+    fn format(prefix: &[u8], value: u64) -> Self {
+        let mut buf = [0u8; 24];
+        let plen = prefix.len().min(8);
+        buf[..plen].copy_from_slice(&prefix[..plen]);
+        let len = plen + write_hex_u64(&mut buf[plen..], value);
+        Self { buf, len }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `prefix` is ASCII (`b"sub_"` or `b"g_"`) and hex digits are ASCII.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for HexPrefixedBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+#[inline]
+fn write_hex_u64(dst: &mut [u8], value: u64) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if value == 0 {
+        dst[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 16];
+    let mut n = value;
+    let mut len = 0;
+    while n > 0 {
+        tmp[len] = HEX[(n & 0xf) as usize];
+        n >>= 4;
+        len += 1;
+    }
+    for i in 0..len {
+        dst[i] = tmp[len - 1 - i];
+    }
+    len
+}
+
+/// Reused scratch buffers for [`emit_typed_scratch`].
+#[derive(Default)]
+pub(crate) struct EmitScratch {
+    names: Vec<u32>,
+    declared: Vec<bool>,
+    hoisted: Vec<bool>,
+    block_open: Vec<bool>,
+    open_blocks: Vec<u32>,
+    declared_in: Vec<u32>,
+    escaped: Vec<bool>,
+    cited: Vec<bool>,
+    unknown_seen: Vec<bool>,
+    hidden: Vec<Piece>,
+    folded: Vec<(VarIx, ValueId, ValueId)>,
+    top_declared: Vec<bool>,
+    named_used: Vec<bool>,
+    arrays_used: Vec<bool>,
+    struct_arrays_used: Vec<bool>,
+    stack_structs_used: Vec<bool>,
+    by_value: Vec<bool>,
+    ends_block: Vec<bool>,
+}
+
+impl EmitScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.names, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.declared, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.hoisted, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_open, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.open_blocks, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.declared_in, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.escaped, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.cited, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.unknown_seen, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.hidden, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.folded, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.top_declared, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.named_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.arrays_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.struct_arrays_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.stack_structs_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.by_value, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.ends_block, MAX_SCRATCH_VALUES);
+    }
+}
+
 impl Line {
     fn new(indent: usize) -> Self {
+        let spaces = indent.saturating_mul(4);
+        let mut text = String::with_capacity(spaces.saturating_add(64));
+        let mut rem = spaces;
+        while rem > 0 {
+            let take = rem.min(SPACES.len());
+            text.push_str(&SPACES[..take]);
+            rem -= take;
+        }
         Self {
-            text: " ".repeat(indent * 4),
+            text,
             tokens: Vec::new(),
             call_sites: Vec::new(),
             pieces: Vec::new(),
@@ -213,10 +422,66 @@ fn call_site_bytes(sites: &[CallSiteEvidence]) -> usize {
     sites.iter().map(CallSiteEvidence::encoded_size_hint).sum()
 }
 
-fn type_name(bits: u16) -> String {
+#[inline]
+fn type_name(bits: u16) -> Cow<'static, str> {
     match bits {
-        1 => "bool".to_owned(),
-        bits => format!("uint{bits}_t"),
+        1 => Cow::Borrowed("bool"),
+        8 => Cow::Borrowed("uint8_t"),
+        16 => Cow::Borrowed("uint16_t"),
+        32 => Cow::Borrowed("uint32_t"),
+        64 => Cow::Borrowed("uint64_t"),
+        80 => Cow::Borrowed("uint80_t"),
+        128 => Cow::Borrowed("uint128_t"),
+        bits => Cow::Owned(format!("uint{bits}_t")),
+    }
+}
+
+#[inline]
+fn signed_type_name(bits: u16) -> Cow<'static, str> {
+    match bits {
+        8 => Cow::Borrowed("int8_t"),
+        16 => Cow::Borrowed("int16_t"),
+        32 => Cow::Borrowed("int32_t"),
+        64 => Cow::Borrowed("int64_t"),
+        128 => Cow::Borrowed("int128_t"),
+        bits => Cow::Owned(format!("int{bits}_t")),
+    }
+}
+
+#[inline]
+fn ptr_type_name(bits: u16) -> Cow<'static, str> {
+    match bits {
+        8 => Cow::Borrowed("uint8_t *"),
+        16 => Cow::Borrowed("uint16_t *"),
+        32 => Cow::Borrowed("uint32_t *"),
+        64 => Cow::Borrowed("uint64_t *"),
+        128 => Cow::Borrowed("uint128_t *"),
+        bits => Cow::Owned(format!("uint{bits}_t *")),
+    }
+}
+
+#[inline]
+fn deref_cast(bits: u16) -> Cow<'static, str> {
+    match bits {
+        1 => Cow::Borrowed("*(bool*)"),
+        8 => Cow::Borrowed("*(uint8_t*)"),
+        16 => Cow::Borrowed("*(uint16_t*)"),
+        32 => Cow::Borrowed("*(uint32_t*)"),
+        64 => Cow::Borrowed("*(uint64_t*)"),
+        128 => Cow::Borrowed("*(uint128_t*)"),
+        bits => Cow::Owned(format!("*(uint{bits}_t*)")),
+    }
+}
+
+#[inline]
+fn deref_ptr_cast(width: u16) -> Cow<'static, str> {
+    match width {
+        8 => Cow::Borrowed("*(uint8_t **)"),
+        16 => Cow::Borrowed("*(uint16_t **)"),
+        32 => Cow::Borrowed("*(uint32_t **)"),
+        64 => Cow::Borrowed("*(uint64_t **)"),
+        128 => Cow::Borrowed("*(uint128_t **)"),
+        width => Cow::Owned(format!("*(uint{width}_t **)")),
     }
 }
 
@@ -232,18 +497,9 @@ fn mask(bits: u16) -> u128 {
     }
 }
 
-fn literal(constant: u128) -> String {
-    if constant < 10 {
-        format!("{constant}")
-    } else if constant <= u128::from(u64::MAX) {
-        format!("0x{constant:x}")
-    } else {
-        format!(
-            "__u128(0x{:x}, 0x{:x})",
-            (constant >> 64) as u64,
-            constant as u64
-        )
-    }
+#[inline]
+fn literal(constant: u128) -> LiteralBuf {
+    LiteralBuf::format(constant)
 }
 
 /// A C string literal holding the bytes of `text` (objc-swift track:
@@ -260,7 +516,12 @@ pub(crate) fn c_string_literal(text: &str) -> String {
                 out.push(byte as char);
             }
             0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\{byte:03o}")),
+            _ => {
+                out.push('\\');
+                out.push((b'0' + (byte >> 6)) as char);
+                out.push((b'0' + ((byte >> 3) & 7)) as char);
+                out.push((b'0' + (byte & 7)) as char);
+            }
         }
     }
     out.push('"');
@@ -278,7 +539,7 @@ pub(crate) fn c_string_literal(text: &str) -> String {
 pub(crate) fn signed_literal(constant: u128, bits: u16) -> String {
     let constant = constant & mask(bits);
     if constant >> (bits - 1) & 1 == 0 {
-        return literal(constant);
+        return literal(constant).as_str().to_owned();
     }
     let magnitude = (mask(bits) - constant + 1) & mask(bits);
     if magnitude == constant && bits >= 32 {
@@ -451,9 +712,6 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
-    /// Semantic row 83: the function is a register thunk, and its tail
-    /// call says that every register passes through
-    /// (`xmm_results::thunk_note`).
     thunk_note: bool,
     /// What a return statement gives its value to (`Dest`).
     return_dest: Dest,
@@ -461,6 +719,17 @@ struct Printer<'a> {
     named_used: Vec<bool>,
     /// Which arrays at fixed addresses the text printed (array-types).
     arrays_used: Vec<bool>,
+    /// Which global struct arrays the text printed (field-types).
+    struct_arrays_used: Vec<bool>,
+    /// Which local stack structures the text printed (field-types).
+    stack_structs_used: Vec<bool>,
+    /// The field-types layer (`PassSet::FIELD_TYPES`).
+    field_types: bool,
+    /// The variable-storage comment layer (`PassSet::VAR_STORAGE`).
+    var_storage: bool,
+    /// Observed backing storage (`eax | ram 0x4060`) per `VarIx`, computed
+    /// once when `var_storage` is enabled.
+    var_storage_labels: &'a [String],
     /// The array-types layer: a library field is read only through a
     /// pointer the text holds (a variable or a leaf), never through
     /// address arithmetic printed in place (`(rsp - 0x1d8)->st_dev`).
@@ -831,8 +1100,8 @@ impl Printer<'_> {
         self.names[slot]
     }
 
-    fn var_name(&mut self, var: VarIx) -> String {
-        format!("v{}", self.number(var))
+    fn var_name(&mut self, var: VarIx) -> VarNameBuf {
+        VarNameBuf::format(self.number(var))
     }
 
     /// Note that a statement here names a variable: one declared in a
@@ -955,8 +1224,9 @@ impl Printer<'_> {
     }
 
     /// A write of a variable, with its type the first time a variable
-    /// that is not declared at the top is written.
-    fn var_write(&mut self, line: &mut Line, var: VarIx, origin: OriginId, basis: Basis) {
+    /// that is not declared at the top is written. Returns `true` when this
+    /// write emitted the variable's inline declaration.
+    fn var_write(&mut self, line: &mut Line, var: VarIx, origin: OriginId, basis: Basis) -> bool {
         let info = self.tree.vars[var as usize];
         // A variable declared once for the whole function is declared at
         // its first assignment when that is the first time the text names
@@ -966,17 +1236,25 @@ impl Printer<'_> {
             self.declare_at_top(var);
         }
         self.named(var);
-        if !std::mem::replace(&mut self.declared[var as usize], true) {
+        let declared_here = !std::mem::replace(&mut self.declared[var as usize], true);
+        if declared_here {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
             let typed = self
                 .types
                 .and_then(|types| types.var_type(var))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
-            let name = typed
-                .map(str::to_owned)
-                .or(inferred.clone())
-                .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            let decl = self.decls.var(var);
+            let inferred = decl.map(|decl| self.decls.spelling(decl));
+            let name: Cow<'_, str> = match decl {
+                Some(super::inferred_types::Decl::Struct(_)) => inferred
+                    .as_deref()
+                    .map(Cow::Borrowed)
+                    .unwrap_or_else(|| self.type_of(info.bits, info.class)),
+                _ => typed
+                    .map(Cow::Borrowed)
+                    .or_else(|| inferred.as_deref().map(Cow::Borrowed))
+                    .unwrap_or_else(|| self.type_of(info.bits, info.class)),
+            };
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
             } else {
@@ -998,11 +1276,24 @@ impl Printer<'_> {
             Some(EntityRef::Variable { id: number }),
             None,
         );
+        declared_here
     }
 
-    fn type_of(&self, bits: u16, class: Class) -> String {
+    fn append_var_storage(&self, line: &mut Line, var: VarIx) {
+        if !self.var_storage {
+            return;
+        }
+        if let Some(label) = self.var_storage_labels.get(var as usize)
+            && !label.is_empty()
+        {
+            line.text.push_str(" // ");
+            line.text.push_str(label);
+        }
+    }
+
+    fn type_of(&self, bits: u16, class: Class) -> Cow<'static, str> {
         match class {
-            Class::Flags => "flags_t".to_owned(),
+            Class::Flags => Cow::Borrowed("flags_t"),
             _ => type_name(bits),
         }
     }
@@ -1164,8 +1455,14 @@ impl Printer<'_> {
                     .summary
                     .params
                     .iter()
-                    .any(|param| param.place == ParamPlace::Register(*var));
-                let kind = if parameter {
+                    .position(|param| param.place == ParamPlace::Register(*var));
+                let kind = if let Some((group, ..)) =
+                    parameter.and_then(|i| calls.go_input_groups?.field(i))
+                {
+                    self.token(line, group, TokenKind::Param, value.origin, value.basis);
+                    line.text.push('.');
+                    TokenKind::Field
+                } else if parameter.is_some() {
                     TokenKind::Param
                 } else {
                     TokenKind::Global
@@ -1240,6 +1537,38 @@ impl Printer<'_> {
                 line.text.push_str(", ");
             }
             self.operand(line, arg, TERNARY + 1);
+        }
+        line.text.push(')');
+    }
+
+    fn x86_intrinsic_call(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+        trailing: Option<&str>,
+    ) {
+        let value = self.function.value(id);
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        for (index, &arg) in args.iter().enumerate() {
+            if index > 0 {
+                line.text.push_str(", ");
+            }
+            self.operand(line, arg, TERNARY + 1);
+        }
+        if let Some(trailing) = trailing {
+            if !args.is_empty() {
+                line.text.push_str(", ");
+            }
+            self.token(
+                line,
+                trailing,
+                TokenKind::Literal,
+                value.origin,
+                value.basis,
+            );
         }
         line.text.push(')');
     }
@@ -1328,8 +1657,22 @@ impl Printer<'_> {
 
     fn cast(&mut self, line: &mut Line, id: ValueId, name: &str) {
         let value = self.function.value(id);
-        let text = format!("({name})");
-        self.token(line, &text, TokenKind::Type, value.origin, value.basis);
+        let start = line.text.len() as u32;
+        let total_len = name.len().saturating_add(2);
+        line.tokens.push(Token {
+            start,
+            len: total_len.min(usize::from(u16::MAX)) as u16,
+            kind: TokenKind::Type,
+            origin: value.origin,
+            basis: value.basis,
+            origin_truncated: self.function.origins.truncated(value.origin),
+            entity: None,
+            assumption: None,
+        });
+        line.text.reserve(total_len);
+        line.text.push('(');
+        line.text.push_str(name);
+        line.text.push(')');
     }
 
     /// An empty token citing what `id` computes where the readable-text
@@ -1338,6 +1681,22 @@ impl Printer<'_> {
     fn cite(&mut self, line: &mut Line, id: ValueId) {
         let value = self.function.value(id);
         self.token(line, "", TokenKind::Type, value.origin, value.basis);
+    }
+
+    /// Cite `id` and any inline binary operands inside it except `stop` (which
+    /// is printed itself), so provenance covers elided scaling arithmetic.
+    fn cite_until(&mut self, line: &mut Line, id: ValueId, stop: ValueId, depth: usize) {
+        if id == stop {
+            return;
+        }
+        self.cite(line, id);
+        if depth >= 4 || (depth > 0 && self.tree.var(id).is_some()) {
+            return;
+        }
+        if let Op::Bin(_, a, b) = self.function.value(id).op {
+            self.cite_until(line, a, stop, depth + 1);
+            self.cite_until(line, b, stop, depth + 1);
+        }
     }
 
     /// The operand of a signed comparison at `bits`, after its `(intN_t)`
@@ -1485,6 +1844,18 @@ impl Printer<'_> {
     fn give(&mut self, line: &mut Line, id: ValueId, dest: Dest, min: u8, operation: bool) {
         // The inferred-types layer: a destination of M bits reads the low
         // M bits of what it is given.
+        // The field-types layer: an operation printing a pointer field load
+        // into an integer destination converts to `uint64_t`.
+        if operation
+            && self.field_types
+            && matches!(dest, Dest::Unsigned(64) | Dest::Other)
+            && (self.pointer_field_load(id).is_some()
+                || self.typed_pointer_field_load(id).is_some())
+        {
+            self.cast(line, id, "uint64_t");
+            self.operation(line, id, UNARY);
+            return;
+        }
         if let Dest::Unsigned(bits) = dest
             && self.inferred()
             && self.bits(id) >= bits
@@ -1509,10 +1880,28 @@ impl Printer<'_> {
         // The struct-types layer: a join of the pointer's group or 0 is a
         // pointer to the structure; anything else is converted to one.
         if let Dest::StructPointer(index) = dest {
-            // A load of a field that points to the structure is one too.
-            if operation
+            // A load of a field that points to the structure is one too, and
+            // so is a step of the pointer by its size (field-types layer, both
+            // as a variable's own statement and as an inline phi copy).
+            let inline = operation || self.tree.var(id).is_none();
+            if inline
                 && (self.pointer_field_load(id) == Some(index)
-                    || self.named_slot_load(id) == Some(super::inferred_types::Decl::Struct(index)))
+                    || self.named_slot_load(id) == Some(super::inferred_types::Decl::Struct(index))
+                    || self
+                        .decls
+                        .step(id)
+                        .is_some_and(|(base, _)| self.struct_pointer(base) == Some(index))
+                    || self
+                        .decls
+                        .struct_array_addr(id)
+                        .is_some_and(|(entry, array, _)| {
+                            !entry.field && array.structure == usize::from(index)
+                        })
+                    || (self.field_types
+                        && self
+                            .decls
+                            .stack_struct_addr(id)
+                            .is_some_and(|(_, ss)| ss.structure == usize::from(index))))
             {
                 self.operation(line, id, min);
                 return;
@@ -1530,7 +1919,25 @@ impl Printer<'_> {
                     .decls
                     .spelling(super::inferred_types::Decl::Struct(index));
                 self.cast(line, id, &spelling);
-                if self.data_address_pointer(line, id, operation) {
+                if inline
+                    && let Op::Const(_) = self.function.value(id).op
+                    && let Some(shown) = self.calls.constants.get(id)
+                    && let Some(bare) = without_integer_cast(&shown.text, self.bits(id))
+                {
+                    let value = self.function.value(id);
+                    let (kind, entity) = super::literals::token_of(shown);
+                    let comment = shown.comment.clone();
+                    self.token_with(
+                        line,
+                        bare,
+                        kind,
+                        value.origin,
+                        value.basis.weakest(Basis::Assumed),
+                        entity,
+                        None,
+                    );
+                    line.text.push_str(&comment);
+                } else if self.data_address_pointer(line, id, operation) {
                 } else if operation {
                     self.operation(line, id, UNARY);
                 } else {
@@ -1543,12 +1950,49 @@ impl Printer<'_> {
             if self.data_address_pointer(line, id, operation) {
                 return;
             }
-            // A join or step of the pointer's group, a load of it, or 0 is
-            // a pointer; anything else is converted to one.
+            // A join or step of the pointer's group, a load of it, a field
+            // address of a matching field (field-types layer), or 0 is a
+            // pointer; anything else is converted to one.
+            let matching_field_addr =
+                self.decls
+                    .field_addr(id)
+                    .is_some_and(|(base, index, field)| {
+                        self.struct_pointer(base) == Some(index as u16)
+                            && field.pointee.is_none()
+                            && field.typed_pointee.is_none()
+                            && field.bits == bits
+                    })
+                    || self
+                        .decls
+                        .struct_array_addr(id)
+                        .is_some_and(|(_, _, field)| {
+                            field.is_some_and(|f| {
+                                f.pointee.is_none() && f.typed_pointee.is_none() && f.bits == bits
+                            })
+                        });
             let pointer = if operation {
-                self.decls.pointer_loads.contains_key(&id) || self.pointer_step_of(id)
+                if self.field_types {
+                    self.decls.pointer_loads.get(&id) == Some(&bits)
+                        || self.typed_pointer_field_load(id) == Some(bits)
+                        || self
+                            .decls
+                            .step(id)
+                            .and_then(|(base, _)| self.typed_pointer(base))
+                            == Some(bits)
+                        || matching_field_addr
+                } else {
+                    self.decls.pointer_loads.contains_key(&id)
+                        || self.pointer_step_of(id)
+                        || matching_field_addr
+                }
             } else {
-                (self.pointer_expression(id) && self.decls.taken_slot(id).is_none())
+                let matching_expr = if self.field_types {
+                    self.expr_pointer_decl(id) == Some(super::inferred_types::Decl::Pointer(bits))
+                } else {
+                    self.pointer_expression(id) && self.decls.taken_slot(id).is_none()
+                };
+                matching_expr
+                    || (self.tree.var(id).is_none() && matching_field_addr)
                     || (self.tree.var(id).is_none()
                         && matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0))
             };
@@ -1563,7 +2007,7 @@ impl Printer<'_> {
                 }
                 self.pointer_ok = None;
             } else {
-                self.cast(line, id, &format!("uint{bits}_t *"));
+                self.cast(line, id, &ptr_type_name(bits));
                 if operation {
                     self.operation(line, id, UNARY);
                 } else {
@@ -2023,7 +2467,7 @@ impl Printer<'_> {
             if self.use_types && self.signed_already(a, bits) {
                 self.cite(line, id);
             } else {
-                self.cast(line, id, &format!("int{bits}_t"));
+                self.cast(line, id, &signed_type_name(bits));
             }
             self.signed_operand(line, a, bits);
             let _ = write!(line.text, " >> {count})");
@@ -2194,7 +2638,7 @@ impl Printer<'_> {
             line.text.push('(');
         }
         if signed {
-            let name = format!("int{bits}_t");
+            let name = signed_type_name(bits);
             if self.inferred()
                 && (self.signed_already(a, bits) || self.promoted_nonnegative(a, bits))
             {
@@ -2232,11 +2676,14 @@ impl Printer<'_> {
             }
         } else if self.inferred() {
             // A typed pointer compared with 0 is compared as a pointer.
+            // Under the field-types layer, two pointers of the same declared
+            // pointer type are compared as pointers directly.
             let null = |side: ValueId| {
                 self.tree.var(side).is_none()
                     && matches!(self.function.value(side).op, Op::Const(c) if c.get() == 0)
             };
-            if equality && null(b) {
+            let same_ptr = self.field_types && self.same_pointer_decl(a, b);
+            if (equality && null(b)) || same_ptr {
                 self.pointer_ok = Some(a);
             }
             // The use-types layer: a cut printed as a signed integer of the
@@ -2252,7 +2699,7 @@ impl Printer<'_> {
             line.text.push(' ');
             self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
             line.text.push(' ');
-            if equality && null(a) {
+            if (equality && null(a)) || same_ptr {
                 self.pointer_ok = Some(b);
             }
             if equality && self.signed_cut(b, bits) {
@@ -2290,6 +2737,99 @@ impl Printer<'_> {
             return;
         }
         if self.inferred() && self.pointer_step(line, id, min) {
+            return;
+        }
+        // The field-types layer: an unscaled index variable's RHS prints its
+        // unscaled index expression (`v4 = v3 - 0x80000000;`).
+        if self.inferred()
+            && let Some(unscaled) = self.decls.unscaled_var(id)
+        {
+            self.cite_until(line, id, unscaled, 0);
+            self.operand(line, unscaled, min);
+            return;
+        }
+        // The field-types layer: the address of a global struct-array element
+        // or field (`&arr[i]`, `&arr[i].field_18`).
+        if self.inferred()
+            && let Some((entry, array, field)) = self.decls.struct_array_addr(id)
+        {
+            let name = array.display_name();
+            let base = array.base;
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.token(line, "&", TokenKind::Operator, value.origin, value.basis);
+            self.token_with(
+                line,
+                &name,
+                TokenKind::Global,
+                value.origin,
+                value.basis,
+                Some(EntityRef::Address { address: base }),
+                None,
+            );
+            if let Op::Bin(_, a, b) = value.op {
+                self.cite_until(line, a, entry.index, 0);
+                self.cite_until(line, b, entry.index, 0);
+            }
+            line.text.push('[');
+            self.give(line, entry.index, Dest::Unsigned(64), TOP, false);
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            if let Some(field) = field {
+                self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+                self.token(
+                    line,
+                    &field.name(),
+                    TokenKind::Field,
+                    value.origin,
+                    Basis::Assumed,
+                );
+            }
+            if parens {
+                line.text.push(')');
+            }
+            self.struct_arrays_used[entry.array] = true;
+            return;
+        }
+        // The field-types layer: the address of a structure field
+        // (`&p->field_18`).
+        if self.inferred()
+            && let Some((base, index, field)) = self.decls.field_addr(id)
+            && self.struct_pointer(base) == Some(index as u16)
+        {
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            if let Op::Bin(_, a, b) = value.op {
+                self.cite(line, if a == base { b } else { a });
+            }
+            self.token(line, "&", TokenKind::Operator, value.origin, value.basis);
+            self.pointer_ok = Some(base);
+            self.operand(line, base, PRIMARY);
+            self.pointer_ok = None;
+            self.token(line, "->", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        // The field-types layer: the address of a recovered stack structure
+        // (`&local_20`).
+        if self.field_types
+            && let Some((ss_idx, ss)) = self.decls.stack_struct_addr(id)
+        {
+            let name = format!("&{}", ss.name());
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            self.stack_structs_used[ss_idx] = true;
             return;
         }
         // The address of a named frame slot passed to a call.
@@ -2366,7 +2906,7 @@ impl Printer<'_> {
                         self.cite(line, id);
                         self.signed_operand(line, *v, from);
                     } else {
-                        self.cast(line, id, &format!("int{from}_t"));
+                        self.cast(line, id, &signed_type_name(from));
                         self.operand(line, *v, UNARY);
                     }
                 } else {
@@ -2563,6 +3103,14 @@ impl Printer<'_> {
                     self.dereference(line, inner, bits, addr);
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
+                } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X86Intrinsic { op },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    let mut args = Vec::new();
+                    emit::printed_operands(function, self.calls, id, &mut args);
+                    let shown = args.get(op.hidden_operands()..).unwrap_or(&[]);
+                    self.x86_intrinsic_call(line, id, op.name(), shown, op.trailing_argument());
                 } else if self.repeated_constant(line, id) {
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
@@ -2672,6 +3220,24 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        if let Some((super::calls::StackAccess::Objects(sp), bytes)) = self.calls.go_stack_pair
+            && let Some(at) = super::calls::entry_stack_offset(self.function, address, sp)
+            && (8..8 + 2 * i64::from(bytes)).contains(&at)
+        {
+            let start = if at < 8 + i64::from(bytes) {
+                8
+            } else {
+                8 + i64::from(bytes)
+            };
+            self.cite(line, address);
+            self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+            let _ = write!(
+                line.text,
+                "(uint{bits}_t*)(stack_{start:x}.bytes + {})",
+                at - start
+            );
+            return;
+        }
         if let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
             && !(self.array_types
                 && self.tree.var(base).is_none()
@@ -2719,6 +3285,61 @@ impl Printer<'_> {
                 value.origin,
                 Basis::Assumed,
             );
+            return;
+        }
+        // The field-types layer: a field of a recovered stack structure
+        // (`local_20.field_8`).
+        if self.field_types
+            && !self.decls.pointer_loads.contains_key(&id)
+            && let Some((ss_idx, ss, field)) = self.decls.stack_struct_field(address, bits)
+        {
+            let name = ss.name();
+            self.cite(line, address);
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.stack_structs_used[ss_idx] = true;
+            return;
+        }
+        // An element of a global struct array (field-types layer).
+        if self.inferred()
+            && self.tree.var(address).is_none()
+            && let Some((entry, array, field)) = self.decls.struct_array_field(address, bits)
+        {
+            let computed = self.function.value(address);
+            let name = array.display_name();
+            let base = array.base;
+            self.token_with(
+                line,
+                &name,
+                TokenKind::Global,
+                computed.origin,
+                computed.basis,
+                Some(EntityRef::Address { address: base }),
+                None,
+            );
+            if let Op::Bin(_, a, b) = computed.op {
+                self.cite_until(line, a, entry.index, 0);
+                self.cite_until(line, b, entry.index, 0);
+            }
+            line.text.push('[');
+            self.give(line, entry.index, Dest::Unsigned(64), TOP, false);
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.struct_arrays_used[entry.array] = true;
             return;
         }
         // An element of an array at a fixed address (array-types layer).
@@ -2873,12 +3494,15 @@ impl Printer<'_> {
                 self.named_used[index] = true;
                 return;
             }
-            let name = self.decls.named_name(named);
-            let kind = match named.place {
-                super::inferred_types::Place::Frame(_) => TokenKind::Local,
-                super::inferred_types::Place::Global(_) => TokenKind::Global,
+            let name = self.decls.named_name(index);
+            let (kind, entity) = match named.place {
+                super::inferred_types::Place::Frame(_) => (TokenKind::Local, None),
+                super::inferred_types::Place::Global(addr) => (
+                    TokenKind::Global,
+                    (self.field_types || self.use_types)
+                        .then_some(EntityRef::Address { address: addr }),
+                ),
             };
-            let entity = place_entity(named.place);
             self.cite(line, address);
             self.token_with(line, &name, kind, value.origin, value.basis, entity, None);
             self.named_used[index] = true;
@@ -2898,8 +3522,8 @@ impl Printer<'_> {
         }
         let text = match self.decls.pointer_loads.get(&id) {
             // The value of a pointer the inferred-types layer types.
-            Some(&width) if self.inferred() => format!("*(uint{width}_t **)"),
-            _ => format!("*({}*)", type_name(bits)),
+            Some(&width) if self.inferred() => deref_ptr_cast(width),
+            _ => deref_cast(bits),
         };
         self.token(line, &text, TokenKind::Operator, value.origin, value.basis);
         // The start of a stack buffer is a name (`readable_text`).
@@ -3186,7 +3810,7 @@ impl Printer<'_> {
                     if !matches!(named.place, super::inferred_types::Place::Frame(_)) {
                         return None;
                     }
-                    let name = self.decls.named_name(named);
+                    let name = self.decls.named_name(index);
                     (FoldTarget::Slot(index, bits), Some(name))
                 }
             }
@@ -3600,7 +4224,7 @@ impl Printer<'_> {
                 );
             }
             (None, Target::Direct { address }) => {
-                let name = format!("sub_{address:x}");
+                let name = HexPrefixedBuf::format(b"sub_", address);
                 self.token_with(line, &name, kind, site_origin, basis, entity, None);
                 line.text.push('(');
             }
@@ -4347,6 +4971,7 @@ impl Printer<'_> {
             .filter_map(|&bind| self.tree.var(bind).map(|var| (bind, var)))
             .collect();
         let mut after: Vec<(ValueId, VarIx)> = Vec::new();
+        let mut declared_line_var = None;
         match &value.op {
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
@@ -4412,6 +5037,9 @@ impl Printer<'_> {
                     } else if let Some(pointee) = self.pointer_field(*addr, bits) {
                         // A field that points to a recovered structure.
                         Dest::StructPointer(pointee)
+                    } else if let Some(width) = self.typed_pointer_field(*addr, bits) {
+                        // A field that points to scalars of one width (field-types layer).
+                        Dest::TypedPointer(width)
                     } else if self.readable_text && !field && width {
                         Dest::Unsigned(bits)
                     } else {
@@ -4481,14 +5109,20 @@ impl Printer<'_> {
                     if !self.declared[var as usize] {
                         let mut declaration = Line::new(indent);
                         let source = function.value(bind);
-                        self.var_write(&mut declaration, var, source.origin, source.basis);
+                        let declared =
+                            self.var_write(&mut declaration, var, source.origin, source.basis);
                         declaration.text.push(';');
+                        if declared {
+                            self.append_var_storage(&mut declaration, var);
+                        }
                         self.push(declaration);
                     }
                 }
                 if let Some(&(result, var)) = results.iter().find(|&&(bind, _)| !further(bind)) {
                     let source = function.value(result);
-                    self.var_write(&mut line, var, source.origin, source.basis);
+                    if self.var_write(&mut line, var, source.origin, source.basis) {
+                        declared_line_var = Some(var);
+                    }
                     line.text.push_str(" = ");
                     // A pointer the inferred-types layer declares, from
                     // the integer the call returns.
@@ -4577,14 +5211,20 @@ impl Printer<'_> {
                         if !self.declared[var as usize] {
                             let mut declaration = Line::new(indent);
                             let source = function.value(bind);
-                            self.var_write(&mut declaration, var, source.origin, source.basis);
+                            let declared =
+                                self.var_write(&mut declaration, var, source.origin, source.basis);
                             declaration.text.push(';');
+                            if declared {
+                                self.append_var_storage(&mut declaration, var);
+                            }
                             self.push(declaration);
                         }
                     }
                 } else if let Some(&(bind, var)) = results.first() {
                     let source = function.value(bind);
-                    self.var_write(&mut line, var, source.origin, source.basis);
+                    if self.var_write(&mut line, var, source.origin, source.basis) {
+                        declared_line_var = Some(var);
+                    }
                     line.text.push_str(" = ");
                 }
                 self.intrinsic_effect(&mut line, id, &results);
@@ -4599,6 +5239,9 @@ impl Printer<'_> {
         }
         line.text.push(';');
         self.notes(&mut line, condense::NoteHost::Effect(id));
+        if let Some(var) = declared_line_var {
+            self.append_var_storage(&mut line, var);
+        }
         self.push(line);
         for (bind, var) in after {
             let source = function.value(bind);
@@ -4610,7 +5253,7 @@ impl Printer<'_> {
                 continue;
             };
             let mut line = Line::new(indent);
-            self.var_write(&mut line, var, source.origin, source.basis);
+            let declared = self.var_write(&mut line, var, source.origin, source.basis);
             line.text.push_str(" = ");
             let text = format!("__result_{}()", function.var_name(register));
             self.token(
@@ -4621,6 +5264,9 @@ impl Printer<'_> {
                 source.basis,
             );
             line.text.push(';');
+            if declared {
+                self.append_var_storage(&mut line, var);
+            }
             self.push(line);
         }
     }
@@ -4735,32 +5381,41 @@ impl Printer<'_> {
             Stmt::Assign { var, value } => {
                 let source = function.value(*value);
                 let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, source.origin, source.basis);
+                let declared = self.var_write(&mut line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
                 self.give(&mut line, *value, dest, TERNARY, true);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *var);
+                }
                 self.push(line);
             }
             Stmt::Copy { var, source } => {
                 let value = function.value(*source);
                 let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, value.origin, value.basis);
+                let declared = self.var_write(&mut line, *var, value.origin, value.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
                 self.give(&mut line, *source, dest, TERNARY, false);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *var);
+                }
                 self.push(line);
             }
             Stmt::Move { dst, src } => {
                 let mut line = Line::new(indent);
                 self.declare_at_top(*src);
-                self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
+                let declared = self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
                 line.text.push_str(" = ");
                 self.named(*src);
                 let name = self.var_name(*src);
                 line.text.push_str(&name);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *dst);
+                }
                 self.push(line);
             }
             Stmt::Effect { value, .. } if self.condensed.is_quiet(*value) => self.hide(statement),
@@ -4818,6 +5473,21 @@ impl Printer<'_> {
                     self.operand(line, target, TERNARY + 1);
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
+                }
+                if let Some((access, bytes)) = self.calls.go_stack_pair {
+                    match access {
+                        super::calls::StackAccess::Objects(_) => {
+                            let _ = write!(line.text, " stack_{:x};", bytes + 8);
+                        }
+                        super::calls::StackAccess::Memory => {
+                            let _ = write!(
+                                line.text,
+                                " *(go_stack_{bytes}_t*)(entry_rsp + {:#x});",
+                                bytes + 8
+                            );
+                        }
+                    }
+                    return;
                 }
                 if let Some(value) = emit::returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
@@ -5148,7 +5818,8 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if emit::pac_lr_return_target(self.function, *target).is_some()
+        if self.calls.go_stack_pair.is_some()
+            || emit::pac_lr_return_target(self.function, *target).is_some()
             || emit::pair_returned(self.function, values).is_some()
         {
             return None;
@@ -6563,9 +7234,11 @@ impl Printer<'_> {
             _ => None,
         };
         let (addr, first, bits) = store(nodes.get(start)?)?;
-        // A field that points to a recovered structure is given its value
-        // on its own line (`effect`).
-        if self.pointer_field(addr, bits).is_some() {
+        // A field that points to a recovered structure or typed scalar is
+        // given its value on its own line (`effect`).
+        if self.pointer_field(addr, bits).is_some()
+            || self.typed_pointer_field(addr, bits).is_some()
+        {
             return None;
         }
         // The value is evaluated once: a variable, a constant or an entry
@@ -6603,6 +7276,7 @@ impl Printer<'_> {
             let (other, at) = self.base_offset(next);
             if width != bits
                 || self.pointer_field(next, width).is_some()
+                || self.typed_pointer_field(next, width).is_some()
                 || !same_value(v)
                 || !self.same_base(base, other)
                 || taken
@@ -6767,7 +7441,7 @@ impl Printer<'_> {
         }
     }
 
-    fn header(&mut self) {
+    fn header(&mut self, import_bases: u32) {
         let function = self.function;
         let assumed: Vec<&RecoveredCall> = self
             .calls
@@ -6786,6 +7460,13 @@ impl Printer<'_> {
             .collect();
         // What the text rests on, in one line.
         let mut parts = Vec::new();
+        if import_bases != 0 {
+            // The header owns its formatted assumptions until the line is emitted.
+            parts.push(format!(
+                "import ABI preserves {import_bases} jump table base{}",
+                if import_bases == 1 { "" } else { "s" }
+            ));
+        }
         if let Some(first) = assumed.first() {
             parts.push(format!(
                 "{} at {} call{} with inferred arguments",
@@ -6802,11 +7483,12 @@ impl Printer<'_> {
         // addresses are passed to calls: what that rests on.
         if self.inferred()
             && self.decls.escapes_assumed
-            && self
+            && (self
                 .decls
                 .named
                 .iter()
                 .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
+                || !self.decls.stack_structs.is_empty())
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
         }
@@ -7026,6 +7708,17 @@ impl Printer<'_> {
         } else {
             "uint64_t"
         };
+        // Build the spelling once for the declaration, input and result.
+        let stack_type = self.calls.go_stack_pair.map(|(_, bytes)| {
+            let name = format!("go_stack_{bytes}_t");
+            let mut def = Line::new(0);
+            let _ = write!(
+                def.text,
+                "typedef struct {{ uint8_t bytes[{bytes}]; }} {name};"
+            );
+            self.push(def);
+            name
+        });
         let typed_return = self.types.and_then(|types| types.return_type());
         // The use-types layer: a function whose every return gives one
         // structure pointer variable (or 0) returns that pointer type.
@@ -7039,6 +7732,7 @@ impl Printer<'_> {
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
         let returns = match self.summary.returns {
+            _ if let Some(name) = &stack_type => name.as_str(),
             // The pair-results layer: a return shows the second integer
             // return register's value beside the first, the two halves of
             // a 16-byte result.
@@ -7058,10 +7752,20 @@ impl Printer<'_> {
         // nothing against it.
         let mut float_lanes: Vec<FloatLane> = Vec::new();
         let mut integer_returns = false;
+        // XMM0 on x86-64, V0 on AArch64.
+        let mut float_register = "xmm0";
         for block in &function.blocks {
             if let Terminator::Return { values, .. } = &block.term {
                 match emit::float_returned_lane(function, values) {
-                    Some(lane) => float_lanes.push(lane),
+                    Some(lane) => {
+                        float_lanes.push(lane);
+                        // The lane is the return's vector register's value.
+                        if values.iter().any(|&(loc, _)| {
+                            matches!(loc, RetLoc::Vector(var) if function.var_is(var, "v0"))
+                        }) {
+                            float_register = "v0";
+                        }
+                    }
                     None => integer_returns |= emit::returned(function, values).is_some(),
                 }
             }
@@ -7081,14 +7785,7 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
-                // The convention's own return register: `xmm0` for the
-                // Microsoft x64 and System V AMD64 rows, `v0` for AAPCS64.
-                let register = self
-                    .summary
-                    .convention
-                    .and_then(super::xmm_results::FloatConvention::of)
-                    .map_or("xmm0", |convention| convention.return_register());
-                self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
+                self.float_label(&mut line, lane, float_register, EMPTY_ORIGIN, None);
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",
@@ -7147,10 +7844,17 @@ impl Printer<'_> {
             None,
         );
         line.text.push('(');
-        let params = self.summary.params.clone();
+        let params = &self.summary.params;
         for (index, param) in params.iter().enumerate() {
-            if index > 0 {
+            let field = self
+                .calls
+                .go_input_groups
+                .and_then(|groups| groups.field(index));
+            if index > 0 && !matches!(field, Some((_, false, _))) {
                 line.text.push_str(", ");
+            }
+            if matches!(field, Some((_, true, _))) {
+                line.text.push_str("struct { ");
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
@@ -7185,6 +7889,10 @@ impl Printer<'_> {
                     "uint64_t"
                 } else if float {
                     "uint128_t"
+                } else if matches!(param.place, ParamPlace::Stack { .. })
+                    && let Some(name) = &stack_type
+                {
+                    name
                 } else {
                     typed.or(inferred.as_deref()).unwrap_or(scalar_type)
                 });
@@ -7194,13 +7902,46 @@ impl Printer<'_> {
             self.token(
                 &mut line,
                 renamed.unwrap_or(&param.name),
-                TokenKind::Param,
+                if field.is_some() {
+                    TokenKind::Field
+                } else {
+                    TokenKind::Param
+                },
                 EMPTY_ORIGIN,
                 Basis::Assumed,
             );
+            if let Some((group, _, last)) = field {
+                line.text.push_str("; ");
+                if last {
+                    line.text.push_str("} ");
+                    self.token(
+                        &mut line,
+                        group,
+                        TokenKind::Param,
+                        EMPTY_ORIGIN,
+                        Basis::Derived,
+                    );
+                }
+            }
         }
         line.text.push_str(") {");
         self.push(line);
+        if let (Some((access, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
+            let mut result = Line::new(1);
+            if matches!(access, super::calls::StackAccess::Memory) {
+                result.text.push_str(
+                    "uint64_t entry_rsp = rsp; // stack_8 at entry rsp + 8, possible stack alias",
+                );
+            } else {
+                let _ = write!(
+                    result.text,
+                    "{name} stack_{:x}; // input at entry rsp + 8, result at entry rsp + {:#x}",
+                    bytes + 8,
+                    bytes + 8
+                );
+            }
+            self.push(result);
+        }
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
         self.header_end = self.lines.len();
@@ -7234,11 +7975,15 @@ impl Printer<'_> {
         // A pointer the inferred-types layer declares is declared on a line
         // of its own, as a library type is.
         let typed = |var: usize| -> Option<String> {
+            let decl = decls.var(var as VarIx);
+            if let Some(decl @ super::inferred_types::Decl::Struct(_)) = decl {
+                return Some(decls.spelling(decl));
+            }
             types
                 .and_then(|types| types.var_type(var as VarIx))
                 .or_else(|| narrow_result_type(types, decls, var as VarIx))
                 .map(str::to_owned)
-                .or_else(|| match decls.var(var as VarIx) {
+                .or_else(|| match decl {
                     Some(
                         decl @ (super::inferred_types::Decl::Pointer(_)
                         | super::inferred_types::Decl::Struct(_)
@@ -7277,9 +8022,15 @@ impl Printer<'_> {
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
-            // 128 bits: a spilled vector register (the use-types layer).
-            for bits in [8u16, 16, 32, 64, 128] {
-                let names: Vec<(String, Option<EntityRef>)> = self
+            // 128 bits: a spilled vector register (the field-types and
+            // use-types layers).
+            let widths: &[u16] = if global || !(self.field_types || self.use_types) {
+                &[8, 16, 32, 64]
+            } else {
+                &[8, 16, 32, 64, 128]
+            };
+            for &bits in widths {
+                let entries: Vec<(String, super::inferred_types::Place)> = self
                     .decls
                     .named
                     .iter()
@@ -7291,9 +8042,9 @@ impl Printer<'_> {
                             && matches!(named.place, super::inferred_types::Place::Global(_))
                                 == global
                     })
-                    .map(|(_, named)| (self.decls.named_name(named), place_entity(named.place)))
+                    .map(|(index, named)| (self.decls.named_name(index), named.place))
                     .collect();
-                if names.is_empty() {
+                if entries.is_empty() {
                     continue;
                 }
                 let mut line = Line::new(1);
@@ -7301,7 +8052,14 @@ impl Printer<'_> {
                     line.text.push_str("extern ");
                 }
                 line.text.push_str(&type_name(bits));
-                for (index, (name, entity)) in names.iter().enumerate() {
+                for (index, (name, place)) in entries.iter().enumerate() {
+                    // The use-types layer: a saved global name reaches its
+                    // declaration, with the data symbol's address after it.
+                    let entity = &if self.use_types {
+                        place_entity(*place)
+                    } else {
+                        None
+                    };
                     line.text.push_str(if index == 0 { " " } else { ", " });
                     let kind = if global {
                         TokenKind::Global
@@ -7313,6 +8071,9 @@ impl Printer<'_> {
                     self.symbol_comment(&mut line, name, *entity);
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    append_named_places_storage(&mut line, &entries);
+                }
                 lines.push(line);
             }
         }
@@ -7339,13 +8100,77 @@ impl Printer<'_> {
             line.text.push_str("[]");
             self.symbol_comment(&mut line, &name, Some(EntityRef::Address { address: base }));
             line.text.push(';');
+            if self.var_storage {
+                let _ = write!(line.text, " // ram 0x{base:x}");
+            }
+            lines.push(line);
+        }
+        // The field-types layer: arrays of structures at fixed addresses
+        // (`extern struct s_1270_1 stock[];`).
+        for (index, array) in self.decls.struct_arrays.iter().enumerate() {
+            if !self.struct_arrays_used[index] {
+                continue;
+            }
+            let Some(structure) = self.decls.structs.get(array.structure) else {
+                continue;
+            };
+            let mut line = Line::new(1);
+            line.text.push_str("extern struct ");
+            line.text.push_str(&structure.name);
+            line.text.push(' ');
+            let name = array.display_name();
+            self.token_with(
+                &mut line,
+                &name,
+                TokenKind::Global,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                Some(EntityRef::Address {
+                    address: array.base,
+                }),
+                None,
+            );
+            line.text.push_str("[];");
+            if self.var_storage {
+                let _ = write!(line.text, " // ram 0x{:x}", array.base);
+            }
+            lines.push(line);
+        }
+        // The field-types layer: recovered local stack structures
+        // (`struct s_1000_1 local_20;`).
+        for (index, ss) in self.decls.stack_structs.iter().enumerate() {
+            if !self.stack_structs_used[index] {
+                continue;
+            }
+            let Some(structure) = self.decls.structs.get(ss.structure) else {
+                continue;
+            };
+            let mut line = Line::new(1);
+            line.text.push_str("struct ");
+            line.text.push_str(&structure.name);
+            line.text.push(' ');
+            self.token(
+                &mut line,
+                &ss.name(),
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            line.text.push(';');
+            if self.var_storage {
+                let _ = write!(
+                    line.text,
+                    " // {}",
+                    place_storage(super::inferred_types::Place::Frame(ss.offset))
+                );
+            }
             lines.push(line);
         }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
         for global in [false, true] {
-            let mut groups: Vec<(&str, Vec<(String, Option<EntityRef>)>)> = Vec::new();
+            let mut groups: Vec<(&str, Vec<(String, super::inferred_types::Place)>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
                 let Some(ty) = self.decls.named_types.get(&index) else {
                     continue;
@@ -7355,20 +8180,16 @@ impl Printer<'_> {
                 {
                     continue;
                 }
+                let entry = (self.decls.named_name(index), named.place);
                 match groups
                     .iter_mut()
                     .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
                 {
-                    Some((_, names)) => {
-                        names.push((self.decls.named_name(named), place_entity(named.place)))
-                    }
-                    None => groups.push((
-                        ty.as_str(),
-                        vec![(self.decls.named_name(named), place_entity(named.place))],
-                    )),
+                    Some((_, entries)) => entries.push(entry),
+                    None => groups.push((ty.as_str(), vec![entry])),
                 }
             }
-            for (ty, names) in groups {
+            for (ty, entries) in groups {
                 let mut line = Line::new(1);
                 if global {
                     line.text.push_str("extern ");
@@ -7379,7 +8200,14 @@ impl Printer<'_> {
                 } else {
                     TokenKind::Local
                 };
-                for (index, (name, entity)) in names.iter().enumerate() {
+                for (index, (name, place)) in entries.iter().enumerate() {
+                    // The use-types layer: a saved global name reaches its
+                    // declaration, with the data symbol's address after it.
+                    let entity = &if self.use_types {
+                        place_entity(*place)
+                    } else {
+                        None
+                    };
                     if index > 0 {
                         line.text.push_str(", ");
                     } else if !ty.ends_with('*') {
@@ -7390,6 +8218,9 @@ impl Printer<'_> {
                     self.symbol_comment(&mut line, name, *entity);
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    append_named_places_storage(&mut line, &entries);
+                }
                 lines.push(line);
             }
         }
@@ -7421,7 +8252,7 @@ impl Printer<'_> {
             lines.push(line);
         }
         for (bits, class, ty) in widths {
-            let mut names: Vec<u32> = self
+            let mut vars: Vec<(u32, VarIx)> = self
                 .tree
                 .vars
                 .iter()
@@ -7433,20 +8264,20 @@ impl Printer<'_> {
                         && typed(*var).as_deref() == ty.as_deref()
                         && self.names[*var] != 0
                 })
-                .map(|(var, _)| self.names[var])
+                .map(|(var, _)| (self.names[var], var as VarIx))
                 .collect();
-            names.sort_unstable();
-            let groups: Vec<Vec<u32>> = match ty {
-                Some(_) => names.into_iter().map(|name| vec![name]).collect(),
-                None => vec![names],
+            vars.sort_unstable();
+            let groups: Vec<Vec<(u32, VarIx)>> = match ty {
+                Some(_) => vars.into_iter().map(|entry| vec![entry]).collect(),
+                None => vec![vars],
             };
-            for names in groups {
+            for vars in groups {
                 let mut line = Line::new(1);
                 match &ty {
                     Some(ty) => line.text.push_str(ty),
                     None => line.text.push_str(&self.type_of(bits, class)),
                 }
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, _)) in vars.iter().enumerate() {
                     let separator = match (index, line.text.ends_with('*')) {
                         (0, true) => "",
                         (0, false) => " ",
@@ -7464,6 +8295,22 @@ impl Printer<'_> {
                     );
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    if let [(_, var)] = vars.as_slice() {
+                        self.append_var_storage(&mut line, *var);
+                    } else {
+                        let mut first = true;
+                        for (name, var) in &vars {
+                            if let Some(label) = self.var_storage_labels.get(*var as usize)
+                                && !label.is_empty()
+                            {
+                                line.text.push_str(if first { " // " } else { "; " });
+                                let _ = write!(line.text, "v{name}: {label}");
+                                first = false;
+                            }
+                        }
+                    }
+                }
                 lines.push(line);
             }
         }
@@ -7815,17 +8662,15 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
     labels.join(" ")
 }
 
-/// Whether `name` is an argument register of `convention` the text shows as
-/// a floating-point value (semantic rows 74 and 83).
+/// Where a register stands among Go's further integer result registers
+/// (`ssa_build::go_further_result_registers`), on either architecture.
 fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
     convention
         .and_then(super::xmm_results::FloatConvention::of)
-        .and_then(|convention| super::xmm_results::argument_register(convention, name))
+        .and_then(|abi| super::xmm_results::argument_register(abi, name))
         .is_some()
 }
 
-/// Where a register stands among Go's further integer result registers
-/// (`ssa_build::go_further_result_registers`), on either architecture.
 fn go_result_position(register: &str) -> usize {
     use crate::ir::CallConvention;
     [
@@ -7888,6 +8733,33 @@ pub fn emit_typed(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<Emitted, EmitError> {
+    let mut scratch = EmitScratch::default();
+    emit_typed_scratch(
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+        &mut scratch,
+    )
+}
+
+/// As [`emit_typed`], reusing scratch buffers across functions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_typed_scratch(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+    scratch: &mut EmitScratch,
+) -> Result<Emitted, EmitError> {
     emit_with(
         ir,
         function,
@@ -7898,6 +8770,7 @@ pub fn emit_typed(
         budget,
         false,
         types,
+        scratch,
     )
     .map(|(emitted, _)| emitted)
 }
@@ -7915,6 +8788,7 @@ pub fn emit_recorded(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Recorded), EmitError> {
+    let mut scratch = EmitScratch::default();
     let (emitted, recorded) = emit_with(
         ir,
         function,
@@ -7925,6 +8799,7 @@ pub fn emit_recorded(
         budget,
         true,
         types,
+        &mut scratch,
     )?;
     Ok((
         emitted,
@@ -7943,8 +8818,17 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
+    scratch: &mut EmitScratch,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
     let switches = switch::recover_with(function, jump_tables, profile.has_unoptimized_switches());
+    let mut import_bases = 0u32;
+    if profile.has_strict_tables() {
+        for (_, table) in jump_tables {
+            if super::table_bases::uses_import_abi(table) {
+                import_bases = import_bases.saturating_add(1);
+            }
+        }
+    }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
     let params: Vec<&str> = summary
@@ -7964,6 +8848,8 @@ fn emit_with(
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
+        crate::ir::has_x86_simd(profile.ir_schema) || profile.has_merged_exits(),
+        profile.has_merged_exits(),
         profile.has_use_types(),
         profile.has_source_structure(),
         source_returns,
@@ -8076,6 +8962,20 @@ fn emit_with(
                     .as_ref()
                     .is_some_and(|rendered| rendered.var_type(var).is_some())
             },
+            |var| {
+                rendered.as_ref().is_some_and(|rendered| {
+                    matches!(
+                        rendered.var_type(var),
+                        Some(
+                            "char *"
+                                | "const char *"
+                                | "unsigned char *"
+                                | "void *"
+                                | "const void *"
+                        )
+                    )
+                })
+            },
             // Only a parameter the header declares can take a type: any
             // other register is the entry value `include/zword.h` declares.
             |register| {
@@ -8089,49 +8989,106 @@ fn emit_with(
                             || rendered.param_name(register).is_some()
                     })
             },
-            // A pointer of big-endian code would read in the target's byte
-            // order, which the text's loads do not.
-            !emit::big_endian_memory(summary.convention),
-            Some(super::inferred_types::FrameInputs {
-                in_buffer: &in_buffer,
-                buffers: rendered
-                    .as_ref()
-                    .map(|rendered| rendered.buffer_extents())
-                    .unwrap_or_default(),
-                typed_slot: &typed_slot,
-                slot_type: &slot_type,
-                home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
-                plain_entry: &plain_entry,
-                aggregate: &aggregate,
-                arm32_stack: profile.names_arm32_frame(),
-            }),
-            profile.has_exact_casts(),
-            // The struct-types layer names its structures after the entry.
-            profile.has_struct_types().then_some(ir.entry),
-            // The propagated-types layer reads the fold plan the text is
-            // printed with (a second printing only folds less).
-            (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
-                super::inferred_types::PropagateInputs {
-                    folded: &folded,
-                    var_type: &var_type,
-                    var_unsigned: &var_unsigned,
-                    var_word_type: &var_word_type,
-                    integer_argument: &integer_argument,
-                    argument_type: &argument_type,
-                    uses: profile.has_cast_types() && profile.has_use_types(),
-                },
-            ),
-            // The array-types layer: scaled indexes print as subscripts.
-            profile.has_exact_casts() && profile.has_array_types(),
-            // The cast-types layer: 64-bit signed variables.
-            profile.has_exact_casts() && profile.has_cast_types(),
-            // The use-types layer: signed parameters.
-            profile.has_exact_casts() && profile.has_cast_types() && profile.has_use_types(),
+            super::inferred_types::InferOptions {
+                // A pointer of big-endian code would read in the target's byte
+                // order, which the text's loads do not.
+                pointers: !emit::big_endian_memory(summary.convention),
+                frame: Some(super::inferred_types::FrameInputs {
+                    in_buffer: &in_buffer,
+                    buffers: rendered
+                        .as_ref()
+                        .map(|rendered| rendered.buffer_extents())
+                        .unwrap_or_default(),
+                    typed_slot: &typed_slot,
+                    slot_type: &slot_type,
+                    home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
+                    arm32_stack: profile.names_arm32_frame(),
+                    plain_entry: &plain_entry,
+                    aggregate: &aggregate,
+                }),
+                exact: profile.has_exact_casts(),
+                // The struct-types layer names its structures after the entry.
+                structs: profile.has_struct_types().then_some(ir.entry),
+                // The propagated-types layer reads the fold plan the text is
+                // printed with (a second printing only folds less).
+                propagate: (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
+                    super::inferred_types::PropagateInputs {
+                        folded: &folded,
+                        var_type: &var_type,
+                        var_unsigned: &var_unsigned,
+                        var_word_type: &var_word_type,
+                        integer_argument: &integer_argument,
+                        argument_type: &argument_type,
+                        uses: profile.has_cast_types() && profile.has_use_types(),
+                    },
+                ),
+                // The array-types layer: scaled indexes print as subscripts.
+                arrays: profile.has_exact_casts() && profile.has_array_types(),
+                // The cast-types layer: 64-bit signed variables.
+                casts: profile.has_exact_casts() && profile.has_cast_types(),
+                // The field-types layer: addresses are no steps; structures
+                // step by their size; global struct arrays and named scalars.
+                fields: profile.has_exact_casts() && profile.has_field_types(),
+                // The use-types layer: signed parameters.
+                uses: profile.has_exact_casts()
+                    && profile.has_cast_types()
+                    && profile.has_use_types(),
+                regions_compared: profile.has_recorded_answers(),
+            },
         )
     } else {
         super::inferred_types::Inferred::default()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
+    let var_storage = profile.has_var_storage();
+    let var_storage_labels = if var_storage {
+        compute_var_storage(ir, function, &tree)
+    } else {
+        Vec::new()
+    };
+    let reclaim_printer = |printer: Printer<'_>, scratch: &mut EmitScratch| {
+        scratch.names = printer.names;
+        scratch.declared = printer.declared;
+        scratch.hoisted = printer.hoisted;
+        scratch.block_open = printer.block_open;
+        scratch.open_blocks = printer.open_blocks;
+        scratch.declared_in = printer.declared_in;
+        scratch.escaped = printer.escaped;
+        scratch.cited = printer.cited;
+        scratch.unknown_seen = printer.unknown_seen;
+        scratch.hidden = printer.hidden;
+        scratch.folded = printer.folded;
+        scratch.top_declared = printer.top_declared;
+        scratch.named_used = printer.named_used;
+        scratch.arrays_used = printer.arrays_used;
+        scratch.struct_arrays_used = printer.struct_arrays_used;
+        scratch.stack_structs_used = printer.stack_structs_used;
+    };
+    let print = |hoisted: Vec<bool>, condensed: condense::Plan, scratch: &mut EmitScratch| {
+        reset_vec_filled(&mut scratch.names, tree.vars.len(), 0);
+        reset_vec_filled(&mut scratch.declared, tree.vars.len(), false);
+        scratch.block_open.clear();
+        scratch.block_open.push(true);
+        scratch.open_blocks.clear();
+        scratch.open_blocks.push(0);
+        reset_vec_filled(&mut scratch.declared_in, tree.vars.len(), 0);
+        reset_vec_filled(&mut scratch.escaped, tree.vars.len(), false);
+        reset_vec_filled(&mut scratch.cited, function.insns.len(), false);
+        reset_vec_filled(&mut scratch.unknown_seen, function.values.len(), false);
+        scratch.hidden.clear();
+        scratch.folded.clear();
+        reset_vec_filled(&mut scratch.top_declared, tree.vars.len(), false);
+        reset_vec_filled(&mut scratch.named_used, decls.named.len(), false);
+        reset_vec_filled(&mut scratch.arrays_used, decls.global_arrays.len(), false);
+        reset_vec_filled(
+            &mut scratch.struct_arrays_used,
+            decls.struct_arrays.len(),
+            false,
+        );
+        reset_vec_filled(
+            &mut scratch.stack_structs_used,
+            decls.stack_structs.len(),
+            false,
+        );
         let mut printer = Printer {
             ir,
             function,
@@ -8145,31 +9102,32 @@ fn emit_with(
             explicit_call_arguments: profile.has_explicit_call_arguments(),
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
-            names: vec![0; tree.vars.len()],
+            names: std::mem::take(&mut scratch.names),
             next_name: 0,
-            declared: vec![false; tree.vars.len()],
+            declared: std::mem::take(&mut scratch.declared),
             hoisted,
             // Block zero is the function body, which never ends.
-            block_open: vec![true],
-            open_blocks: vec![0],
-            declared_in: vec![0; tree.vars.len()],
-            escaped: vec![false; tree.vars.len()],
-            cited: vec![false; function.insns.len()],
-            unknown_seen: vec![false; function.values.len()],
+            block_open: std::mem::take(&mut scratch.block_open),
+            open_blocks: std::mem::take(&mut scratch.open_blocks),
+            declared_in: std::mem::take(&mut scratch.declared_in),
+            escaped: std::mem::take(&mut scratch.escaped),
+            cited: std::mem::take(&mut scratch.cited),
+            unknown_seen: std::mem::take(&mut scratch.unknown_seen),
             substitute: None,
             stats: EmitStats {
+                import_abi_table_bases: import_bases,
                 tree: tree.stats,
                 ..EmitStats::default()
             },
             record,
-            hidden: Vec::new(),
+            hidden: std::mem::take(&mut scratch.hidden),
             runs: Vec::new(),
             orphans: 0,
             orphan_joins: 0,
             condensed,
-            folded: Vec::new(),
+            folded: std::mem::take(&mut scratch.folded),
             fold_failed: false,
-            top_declared: vec![false; tree.vars.len()],
+            top_declared: std::mem::take(&mut scratch.top_declared),
             header_end: 0,
             types: rendered.as_ref(),
             readable_text: profile.has_readable_text(),
@@ -8190,10 +9148,15 @@ fn emit_with(
                 && profile.has_inferred_types()
                 && profile.has_exact_casts()
                 && profile.has_propagated_types(),
-            named_used: vec![false; decls.named.len()],
-            arrays_used: vec![false; decls.global_arrays.len()],
+            named_used: std::mem::take(&mut scratch.named_used),
+            arrays_used: std::mem::take(&mut scratch.arrays_used),
+            struct_arrays_used: std::mem::take(&mut scratch.struct_arrays_used),
+            stack_structs_used: std::mem::take(&mut scratch.stack_structs_used),
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+            field_types: profile.has_exact_casts() && profile.has_field_types(),
+            var_storage,
+            var_storage_labels: &var_storage_labels,
             use_types: profile.has_exact_casts()
                 && profile.has_cast_types()
                 && profile.has_use_types(),
@@ -8210,7 +9173,7 @@ fn emit_with(
             printer.count_gotos();
         }
         printer.number_all(&tree.nodes);
-        printer.header();
+        printer.header(import_bases);
         match printer.trailing_return(&tree.nodes) {
             // A `void` function's last statement `return;` is its closing
             // brace: the brace cites the return and stands for it.
@@ -8243,21 +9206,28 @@ fn emit_with(
             *quiet = true;
         }
     }
-    let mut printer = print(vec![false; tree.vars.len()], condensed.clone());
+    reset_vec_filled(&mut scratch.hoisted, tree.vars.len(), false);
+    let initial_hoisted = std::mem::take(&mut scratch.hoisted);
+    let mut printer = print(initial_hoisted, condensed.clone(), scratch);
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
-        drop(printer);
+        reclaim_printer(printer, scratch);
         let mut plain = condensed;
         plain.fold.iter_mut().for_each(|fold| *fold = false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        reset_vec_filled(&mut scratch.hoisted, tree.vars.len(), false);
+        let hoisted = std::mem::take(&mut scratch.hoisted);
+        printer = print(hoisted, plain, scratch);
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
         let (hoisted, plan) = {
-            let first = printer;
-            (first.escaped, first.condensed)
+            let mut first = printer;
+            let hoisted = std::mem::take(&mut first.escaped);
+            let plan = std::mem::take(&mut first.condensed);
+            reclaim_printer(first, scratch);
+            (hoisted, plan)
         };
-        printer = print(hoisted, plan);
+        printer = print(hoisted, plan, scratch);
     }
     let Printer {
         mut lines,
@@ -8270,8 +9240,34 @@ fn emit_with(
         orphans,
         orphan_joins,
         names,
+        declared,
+        hoisted,
+        block_open,
+        open_blocks,
+        declared_in,
+        escaped,
+        unknown_seen,
+        folded,
+        top_declared,
+        named_used,
+        arrays_used,
+        struct_arrays_used,
+        stack_structs_used,
         ..
     } = printer;
+    scratch.declared = declared;
+    scratch.hoisted = hoisted;
+    scratch.block_open = block_open;
+    scratch.open_blocks = open_blocks;
+    scratch.declared_in = declared_in;
+    scratch.escaped = escaped;
+    scratch.unknown_seen = unknown_seen;
+    scratch.folded = folded;
+    scratch.top_declared = top_declared;
+    scratch.named_used = named_used;
+    scratch.arrays_used = arrays_used;
+    scratch.struct_arrays_used = struct_arrays_used;
+    scratch.stack_structs_used = stack_structs_used;
     // Under the source-returns layer a long control line prints on several
     // lines (`wrap_headers`).
     if source_shape && (!record || runs.len() == lines.len()) {
@@ -8284,7 +9280,22 @@ fn emit_with(
     let mut inferred = Vec::new();
     for (var, &number) in names.iter().enumerate() {
         if let Some(decl) = decls.var(var as VarIx).filter(|_| number != 0) {
-            inferred.push((format!("v{number}"), "local", decl));
+            let local_name = format!("v{number}");
+            // When the field-types layer refined a generic library pointer
+            // (`char *`, `void *`) into a structure pointer, drop the stale
+            // library entry so metadata reports one consistent type.
+            if matches!(decl, super::inferred_types::Decl::Struct(_))
+                && let Some(report) = library_types.as_mut()
+            {
+                let before = report.variables.len();
+                report
+                    .variables
+                    .retain(|v| !(v.kind == "local" && v.name == local_name));
+                let removed = before - report.variables.len();
+                report.counts.typed_variables =
+                    report.counts.typed_variables.saturating_sub(removed);
+            }
+            inferred.push((local_name, "local", decl));
         }
     }
     for param in &summary.params {
@@ -8382,7 +9393,7 @@ fn emit_with(
             via: Vec::new(),
             role: format!(
                 "a frame object of {:#x} bytes whose address is let go of; every access inside it is a field at a constant offset",
-                layout.size
+                layout.size.unwrap_or(0)
             ),
         });
     }
@@ -8489,9 +9500,9 @@ fn emit_with(
     for (index, block) in function.blocks.iter().enumerate() {
         // A dispatch laid out as a switch goes nowhere but its cases, unless
         // its table evidence takes more than the table's bytes for granted.
-        let switched = switches
-            .get(&(index as BlockId))
-            .is_some_and(|switch| !switch.assumed);
+        let switched = switches.get(&(index as BlockId)).is_some_and(|switch| {
+            !switch.assumed || (!profile.has_strict_tables() && switch.exhaustive_unguarded)
+        });
         let address = (block.insn_count > 0)
             .then(|| {
                 function
@@ -8512,6 +9523,13 @@ fn emit_with(
             _ => {}
         }
     }
+    if import_bases != 0 {
+        for (jump, table) in jump_tables {
+            if super::table_bases::uses_import_abi(table) {
+                result.unknown(Some(*jump), super::table_bases::IMPORT_ABI);
+            }
+        }
+    }
     if stats.live_unknowns > 0 {
         result.unknown(
             None,
@@ -8529,19 +9547,43 @@ fn emit_with(
             tokens: Vec::new(),
         });
     }
-    // The struct-types layer: the structures the text names, defined
-    // above the function. The lines cite nothing; the mechanised check
+    // The struct-types layer: the structures the text names (as pointers,
+    // arrays, or values, plus any transitively referenced by pointer fields),
+    // defined above the function. The lines cite nothing; the mechanised check
     // compares the text after them (`type_definition_lines`).
+    let mut needed = vec![false; decls.structs.len()];
+    for (index, structure) in decls.structs.iter().enumerate() {
+        let spelled = format!("struct {} ", structure.name);
+        if lines.iter().any(|line| line.text.contains(&spelled)) {
+            needed[index] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (index, structure) in decls.structs.iter().enumerate() {
+            if !needed[index] {
+                continue;
+            }
+            for field in &structure.fields {
+                if let Some(target) = field.pointee
+                    && let Some(slot) = needed.get_mut(usize::from(target))
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let definitions: Vec<SourceLine> = decls
         .structs
         .iter()
-        .filter(|structure| {
-            // A pointer to it (`struct s_1 *v1`), or a frame object of
-            // it (`struct s_1 local_48`, the use-types layer).
-            let spelled = format!("struct {} ", structure.name);
-            lines.iter().any(|line| line.text.contains(&spelled))
-        })
-        .flat_map(|structure| decls.definition(structure))
+        .enumerate()
+        .filter(|&(index, _)| needed[index])
+        .flat_map(|(_, structure)| decls.definition(structure))
         .map(|text| SourceLine {
             text,
             source: None,
@@ -8556,20 +9598,21 @@ fn emit_with(
     result.lines = lines;
 
     // What became of every instruction no token cites.
-    let mut by_value = vec![false; function.insns.len()];
+    reset_vec_filled(&mut scratch.by_value, function.insns.len(), false);
     for value in &function.values {
         for &instruction in function.origins.members(value.origin) {
-            if let Some(slot) = by_value.get_mut(instruction as usize) {
+            if let Some(slot) = scratch.by_value.get_mut(instruction as usize) {
                 *slot = true;
             }
         }
     }
-    let mut ends_block = vec![false; function.insns.len()];
+    reset_vec_filled(&mut scratch.ends_block, function.insns.len(), false);
     for block in &function.blocks {
         if block.insn_count > 0
             && matches!(block.term, Terminator::Jump(_) | Terminator::Branch { .. })
-            && let Some(slot) =
-                ends_block.get_mut((block.first_insn + block.insn_count - 1) as usize)
+            && let Some(slot) = scratch
+                .ends_block
+                .get_mut((block.first_insn + block.insn_count - 1) as usize)
         {
             *slot = true;
         }
@@ -8581,15 +9624,18 @@ fn emit_with(
         }
         let reason = if limited {
             Elimination::OutputLimit
-        } else if by_value[index] {
+        } else if scratch.by_value[index] {
             Elimination::Unobserved
-        } else if ends_block[index] {
+        } else if scratch.ends_block[index] {
             Elimination::Structured
         } else {
             Elimination::Forwarded
         };
         elided.push((index as InsnIx, reason));
     }
+    scratch.names = names;
+    scratch.cited = cited;
+    scratch.hidden = hidden;
     Ok((
         Emitted {
             decompilation: result,
@@ -8599,6 +9645,195 @@ fn emit_with(
         },
         recorded,
     ))
+}
+
+/// Maximum storage locations shown per variable in a `PassSet::VAR_STORAGE`
+/// comment (`// eax | ebx | ram 0x4060`).
+const MAX_VAR_STORAGE_ENTRIES: usize = 4;
+
+fn place_storage(place: super::inferred_types::Place) -> String {
+    match place {
+        super::inferred_types::Place::Frame(offset) if offset < 0 => {
+            format!("stack -0x{:x}", offset.unsigned_abs())
+        }
+        super::inferred_types::Place::Frame(offset) => format!("stack +0x{offset:x}"),
+        super::inferred_types::Place::Global(address) => format!("ram 0x{address:x}"),
+    }
+}
+
+fn append_named_places_storage(
+    line: &mut Line,
+    entries: &[(String, super::inferred_types::Place)],
+) {
+    if let [(_, place)] = entries {
+        line.text.push_str(" // ");
+        line.text.push_str(&place_storage(*place));
+        return;
+    }
+    for (index, (name, place)) in entries.iter().enumerate() {
+        line.text.push_str(if index == 0 { " // " } else { "; " });
+        let _ = write!(line.text, "{name}: {}", place_storage(*place));
+    }
+}
+
+fn is_non_storage_register(root: &str) -> bool {
+    matches!(
+        root,
+        "rsp" | "esp" | "sp" | "rip" | "eip" | "pc" | "rflags" | "eflags" | "flags" | "nzcv"
+    )
+}
+
+fn storage_register_name(root: &str, bits: u16) -> String {
+    match (root, bits) {
+        ("rax", 32) => "eax".to_owned(),
+        ("rax", 16) => "ax".to_owned(),
+        ("rax", 8) => "al".to_owned(),
+        ("rbx", 32) => "ebx".to_owned(),
+        ("rbx", 16) => "bx".to_owned(),
+        ("rbx", 8) => "bl".to_owned(),
+        ("rcx", 32) => "ecx".to_owned(),
+        ("rcx", 16) => "cx".to_owned(),
+        ("rcx", 8) => "cl".to_owned(),
+        ("rdx", 32) => "edx".to_owned(),
+        ("rdx", 16) => "dx".to_owned(),
+        ("rdx", 8) => "dl".to_owned(),
+        ("rsi", 32) => "esi".to_owned(),
+        ("rsi", 16) => "si".to_owned(),
+        ("rsi", 8) => "sil".to_owned(),
+        ("rdi", 32) => "edi".to_owned(),
+        ("rdi", 16) => "di".to_owned(),
+        ("rdi", 8) => "dil".to_owned(),
+        ("rbp", 32) => "ebp".to_owned(),
+        ("rbp", 16) => "bp".to_owned(),
+        ("rbp", 8) => "bpl".to_owned(),
+        (r, 32) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}d")
+        }
+        (r, 16) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}w")
+        }
+        (r, 8) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}b")
+        }
+        (x, 32) if x.starts_with('x') && x[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("w{}", &x[1..])
+        }
+        _ => root.to_owned(),
+    }
+}
+
+fn load_storage_location(function: &Function, addr: ValueId) -> Option<String> {
+    match &function.value(addr).op {
+        Op::Const(constant) => {
+            let address = u64::try_from(constant.get()).ok()?;
+            (address != 0).then(|| format!("ram 0x{address:x}"))
+        }
+        Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), left, right) => {
+            let Op::LiveIn(var_id) = function.value(*left).op else {
+                return None;
+            };
+            let Variable::Register { root } = &function.vars.get(var_id as usize)?.variable else {
+                return None;
+            };
+            if !matches!(root.as_str(), "rsp" | "esp" | "sp") {
+                return None;
+            }
+            let Op::Const(constant) = function.value(*right).op else {
+                return None;
+            };
+            let raw = constant.get() as u64;
+            let signed = if *op == BinaryOp::Subtract {
+                (raw as i64).checked_neg()?
+            } else {
+                raw as i64
+            };
+            Some(place_storage(super::inferred_types::Place::Frame(signed)))
+        }
+        _ => None,
+    }
+}
+
+fn compute_var_storage(ir: &FunctionIr, function: &Function, tree: &Tree) -> Vec<String> {
+    let mut regs: Vec<Vec<String>> = vec![Vec::new(); tree.vars.len()];
+    let mut mems: Vec<Vec<String>> = vec![Vec::new(); tree.vars.len()];
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        if list.len() < MAX_VAR_STORAGE_ENTRIES && !list.contains(&item) {
+            list.push(item);
+        }
+    };
+    for (slot, &var) in tree.var_of.iter().enumerate() {
+        let Some(var_regs) = regs.get_mut(var as usize) else {
+            continue;
+        };
+        let var_mems = &mut mems[var as usize];
+        let value = &function.values[slot];
+        match &value.op {
+            Op::LiveIn(var_id) | Op::Phi { var: var_id, .. } => {
+                if let Some(Variable::Register { root }) =
+                    function.vars.get(*var_id as usize).map(|v| &v.variable)
+                    && !is_non_storage_register(root)
+                {
+                    push_unique(var_regs, storage_register_name(root, value.bits));
+                }
+            }
+            Op::CallResult { loc, .. } => {
+                let var_id = loc.var();
+                if let Some(Variable::Register { root }) =
+                    function.vars.get(var_id as usize).map(|v| &v.variable)
+                    && !is_non_storage_register(root)
+                {
+                    push_unique(var_regs, storage_register_name(root, value.bits));
+                }
+            }
+            Op::Load { addr, .. } => {
+                if let Some(mem) = load_storage_location(function, *addr) {
+                    push_unique(var_mems, mem);
+                }
+            }
+            _ => {}
+        }
+        let members = function.origins.members(value.origin);
+        let inspect_ir = members.len() == 1
+            || (matches!(value.op, Op::Load { .. }) && !members.is_empty() && members.len() <= 2);
+        if inspect_ir {
+            for &insn_ix in members {
+                let Some(insn) = function.insns.get(insn_ix as usize) else {
+                    continue;
+                };
+                let Some(ir_insn) = ir
+                    .blocks
+                    .get(insn.ir_block as usize)
+                    .and_then(|block| block.instructions.get(insn.ir_index as usize))
+                else {
+                    continue;
+                };
+                for effect in &ir_insn.effects {
+                    if let Effect::Write {
+                        destination: Location::Register { slice },
+                        ..
+                    } = effect
+                        && !is_non_storage_register(&slice.root)
+                    {
+                        push_unique(
+                            var_regs,
+                            storage_register_name(&slice.root, u16::from(slice.bits)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    regs.into_iter()
+        .zip(mems)
+        .map(|(mut r, m)| {
+            for entry in m {
+                if r.len() < MAX_VAR_STORAGE_ENTRIES && !r.contains(&entry) {
+                    r.push(entry);
+                }
+            }
+            r.join(" | ")
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -8782,5 +10017,80 @@ mod tests {
             "{listing}"
         );
         assert!(!listing.contains("&spu_r3_w0="), "{listing}");
+    }
+
+    #[test]
+    fn var_storage_layer_annotates_register_ram_and_stack_declarations() {
+        let addr_4060 = || {
+            crate::ir::EffectiveAddress::from(crate::ir::EffectiveAddressParts {
+                segment: None,
+                linear_bits: None,
+                base: None,
+                index: None,
+                index_signed: false,
+                scale: 1,
+                displacement: 0,
+                address_bits: 64,
+                absolute: Some(0x4060),
+            })
+        };
+        let ir = straight_line(vec![
+            instruction(
+                0,
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: Location::Register {
+                        slice: RegisterSlice {
+                            root: "rax".into(),
+                            low_bit: 0,
+                            bits: 32,
+                        },
+                    },
+                    value: IrValue::Read {
+                        location: Box::new(Location::Memory {
+                            address: addr_4060(),
+                            bits: 32,
+                        }),
+                    },
+                    zero_extend_upper: true,
+                }],
+            ),
+            instruction(
+                4,
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: Location::Memory {
+                        address: addr_4060(),
+                        bits: 32,
+                    },
+                    value: IrValue::Binary {
+                        op: BinaryOp::Add,
+                        left: Box::new(read_bits("rax", 32)),
+                        right: Box::new(IrValue::Constant { value: 1, bits: 32 }),
+                        bits: 32,
+                    },
+                    zero_extend_upper: false,
+                }],
+            ),
+            instruction(
+                8,
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            ),
+        ]);
+        let before = run_profile(
+            &ir,
+            Some(side("elf", "x86_64")),
+            profile::before_var_storage(),
+        );
+        let before_text = text(&before);
+        assert!(!before_text.contains("// ram 0x4060"), "{before_text}");
+
+        let now = run_profile(&ir, Some(side("elf", "x86_64")), profile::current());
+        let now_text = text(&now);
+        assert!(
+            now_text.contains("// ram 0x4060") || now_text.contains("// eax | ram 0x4060"),
+            "{now_text}"
+        );
     }
 }

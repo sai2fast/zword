@@ -377,7 +377,7 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
             inside = false;
             continue;
         }
-        let Some(rest) = line.trim().strip_suffix(';') else {
+        let Some(rest) = without_storage_comment(line).trim().strip_suffix(';') else {
             continue;
         };
         let Some((ty, name)) = rest.rsplit_once(' ') else {
@@ -393,6 +393,7 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
             "uint16_t" => 2,
             "uint32_t" => 4,
             "uint64_t" | "pointer" => 8,
+            "uint128_t" => 16,
             _ => continue,
         };
         if !name.starts_with("field_") {
@@ -410,6 +411,12 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
     fields
 }
 
+/// A declaration line without the trailing comment the variable-storage
+/// layer adds (`// stack -0xc`, `// ram 0x4010`).
+fn without_storage_comment(line: &str) -> &str {
+    line.split_once(" // ").map_or(line, |(code, _)| code)
+}
+
 /// The bytes of each frame slot and global the inferred-types layer names
 /// (`local_<hex>`, `local_<hex>_<bits>`, `g_<hex>`), read from their
 /// declarations: `uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
@@ -420,9 +427,16 @@ fn named_widths<'l>(
     lines: impl Iterator<Item = &'l str>,
     pointer_size: u64,
 ) -> HashMap<String, u64> {
-    let named = |name: &str| {
+    let named = |name: &str, is_extern: bool| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if is_extern {
+            return !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !name.as_bytes()[0].is_ascii_digit();
+        }
         match name.strip_prefix("local_") {
             Some(rest) => match rest.split_once('_') {
                 Some((offset, bits)) => {
@@ -435,15 +449,21 @@ fn named_widths<'l>(
     };
     let mut widths: HashMap<String, Option<u64>> = HashMap::new();
     for line in lines {
-        let Some(declaration) = line.trim().strip_suffix(';') else {
+        // The variable-storage layer ends a declaration with a comment
+        // (`uint32_t local_c; // stack -0xc`): the declaration is before it.
+        let Some(declaration) = without_storage_comment(line).trim().strip_suffix(';') else {
             continue;
         };
-        let declaration = declaration.strip_prefix("extern ").unwrap_or(declaration);
+        let (is_extern, declaration) = match declaration.strip_prefix("extern ") {
+            Some(rest) => (true, rest),
+            None => (false, declaration),
+        };
         let (bytes, names): (u64, Vec<&str>) = match declaration.split_once(' ') {
             Some(("uint8_t", names)) => (1, names.split(", ").collect()),
             Some(("uint16_t", names)) => (2, names.split(", ").collect()),
             Some(("uint32_t", names)) => (4, names.split(", ").collect()),
             Some(("uint64_t", names)) => (8, names.split(", ").collect()),
+            Some(("uint128_t", names)) => (16, names.split(", ").collect()),
             // The use-types layer's code pointers (`extern code_ptr_t g_1400353a0;`).
             Some(("code_ptr_t", names)) => (pointer_size, names.split(", ").collect()),
             _ => match declaration.rsplit_once(" *") {
@@ -452,7 +472,7 @@ fn named_widths<'l>(
             },
         };
         for name in names {
-            if !named(name) {
+            if !named(name, is_extern) {
                 continue;
             }
             widths
@@ -2174,7 +2194,7 @@ impl Context<'_> {
             }
             // A field of an inferred structure through a typed pointer.
             if matches!(token.kind, TokenKind::Param | TokenKind::Local)
-                && let Some(edit) = self.inferred_field(text, &tokens, index)
+                && let Some(edit) = self.inferred_field(text, &tokens, index, false)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -2182,7 +2202,15 @@ impl Context<'_> {
             }
             // A frame slot or a global the inferred-types layer names.
             if matches!(token.kind, TokenKind::Local | TokenKind::Global)
-                && let Some(edit) = self.named_place(original, start, token.kind)
+                && let Some(edit) = self.named_place(original, start, token.kind, token.entity)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
+            // The address of a frame slot a debug file names.
+            if original == self.stack_pointer
+                && let Some(edit) = self.slot_address(text, start)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -2274,7 +2302,13 @@ impl Context<'_> {
     /// declaration on the page gives its width: the local or parameter
     /// placed at the slot with that size, the global (or its member)
     /// at the address with that size.
-    fn named_place(&mut self, original: &str, start: usize, kind: TokenKind) -> Option<LineEdit> {
+    fn named_place(
+        &mut self,
+        original: &str,
+        start: usize,
+        kind: TokenKind,
+        entity: Option<EntityRef>,
+    ) -> Option<LineEdit> {
         let (taken, name) = match original.strip_prefix('&') {
             Some(name) => (true, name),
             None => (false, original),
@@ -2298,7 +2332,10 @@ impl Context<'_> {
                 if self.globals.is_empty() {
                     return None;
                 }
-                let address = u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?;
+                let address = match entity {
+                    Some(EntityRef::Address { address }) => address,
+                    _ => u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?,
+                };
                 (self.global(address, size)?.0, "global")
             }
             _ => return None,
@@ -2327,12 +2364,15 @@ impl Context<'_> {
         text: &str,
         tokens: &[&crate::decompile::tokens::Token],
         index: usize,
+        planning: bool,
     ) -> Option<LineEdit> {
         let base = tokens[index];
         let start = base.start as usize;
         let arrow_at = start + usize::from(base.len);
         let ident = text.get(start..arrow_at)?;
-        if self.struct_fields.is_empty() || !self.vars.contains_key(ident) {
+        if self.struct_fields.is_empty()
+            || (!planning && self.vars.get(ident)?.applied && !self.declared_vars.contains(ident))
+        {
             return None;
         }
         let (arrow, field) = (tokens.get(index + 1)?, tokens.get(index + 2)?);
@@ -2360,8 +2400,15 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, _) = self.member(&base_text, &pointee, offset, size)?;
-        self.note_used(ident);
+        let element = self.size_of(&pointee)?;
+        if u64::try_from(offset).ok()?.checked_add(size)? > element {
+            return None;
+        }
+        let def = self.aggregate(&pointee)?;
+        let (member, _) = self.member_in(&base_text, &pointee, &def, element, offset, size)?;
+        if !planning {
+            self.note_used(ident);
+        }
         Some(LineEdit {
             start,
             end,
@@ -2887,12 +2934,13 @@ impl Context<'_> {
         if lines.iter().all(|line| line.tokens.is_empty()) {
             return Err("the stored pseudocode has no tokens, so its declaration cannot be read");
         }
-        let element = *self.printed_pointers.get(ident).ok_or(
-            "the stored text does not declare it as a pointer whose element type is known",
-        )?;
-        // A parameter whose declared pointer steps by the elements the
-        // stored text counts in keeps every use as printed.
-        if parameter && pointee.is_none() && self.pointer_element_size(&var.ty) == Some(element) {
+        let element = self.printed_pointers.get(ident).copied();
+        let unknown_element =
+            "the stored text does not declare it as a pointer whose element type is known";
+        if element.is_none() && (parameter || self.struct_fields.is_empty()) {
+            return Err(unknown_element);
+        }
+        if parameter && pointee.is_none() && self.pointer_element_size(&var.ty) == element {
             return Ok(None);
         }
         let rendered = c::render(&safe_ty(&var.ty), "");
@@ -2906,7 +2954,7 @@ impl Context<'_> {
         } else {
             format!("{rendered} ")
         };
-        let element_i64 = i64::try_from(element).map_err(|_| "its element size is not usable")?;
+        let mut proved_field = false;
         // The structure, resolved once for every use.
         let layout = match &pointee {
             Some(pointee) => {
@@ -2987,6 +3035,18 @@ impl Context<'_> {
                     continue;
                 }
                 // `p[k]` with a constant k in elements of the stored type.
+                // An inferred struct has field widths, but no proven array stride.
+                // Commit its new declaration only if each access has a matching member.
+                let Some(element) = element else {
+                    if let Some(edit) = self.inferred_field(text, tokens, index, true) {
+                        proved_field = true;
+                        edits.push((line_index, edit));
+                        continue;
+                    }
+                    return Err(unknown_element);
+                };
+                let element_i64 =
+                    i64::try_from(element).map_err(|_| "its element size is not usable")?;
                 if let Some((close, elements)) = subscript(text, tokens, index) {
                     let offset = elements.checked_mul(element_i64);
                     match field(self, offset, element) {
@@ -3132,6 +3192,9 @@ impl Context<'_> {
                     "a use of it depends on its element type (a dynamic index or other arithmetic)"
                         .to_owned(),
                 ));
+            }
+            if element.is_none() && !proved_field {
+                return Err(unknown_element);
             }
             if occurrences.is_empty() {
                 return Err(if lines.iter().all(|line| line.tokens.is_empty()) {
@@ -3294,7 +3357,7 @@ impl Context<'_> {
         line: &SourceLine,
         tokens: &[&crate::decompile::tokens::Token],
         index: usize,
-        element: u64,
+        element: Option<u64>,
     ) -> Option<(usize, usize, String)> {
         let token = tokens[index];
         let start = token.start as usize;
@@ -3307,6 +3370,7 @@ impl Context<'_> {
                 && let Some(text) = line.text.get(previous_start..start)
                 && text.ends_with('*')
                 && !text.starts_with('(')
+                && (element.is_some() || text.starts_with("struct s_"))
             {
                 return Some((previous_start, start, text.to_owned()));
             }
@@ -3315,7 +3379,7 @@ impl Context<'_> {
         if token.kind == TokenKind::Param
             && let Some((type_start, ty)) = header_parameter_type(line, start, end)
         {
-            return (element_size(pointee_type(ty), &self.abi, &self.resolvers) == Some(element))
+            return (element_size(pointee_type(ty), &self.abi, &self.resolvers) == Some(element?))
                 .then(|| (type_start, start, ty.to_owned()));
         }
         let raw = line.text.get(..start)?;
@@ -3331,7 +3395,9 @@ impl Context<'_> {
             return None;
         }
         let head = pointee_type(prefix);
-        if element_size(head, &self.abi, &self.resolvers) != Some(element) {
+        if (element.is_none() && !head.starts_with("struct s_"))
+            || element_size(head, &self.abi, &self.resolvers) != element
+        {
             return None;
         }
         let type_start = raw.len() - raw.trim_start().len();
@@ -4581,6 +4647,46 @@ mod tests {
 
     /// A page that is not the whole function keeps the declaration and the
     /// subscripts: a later page's uses are not here to be rewritten too.
+    #[test]
+    fn inferred_pointer_requires_the_member_offset_and_width() {
+        let set = pointer_set(
+            "struct account { unsigned pad; unsigned balance; };",
+            "v1",
+            "struct account *",
+        );
+        for (decl, field, expected) in [
+            ("    uint32_t field_4;", "field_4", true),
+            ("    uint64_t field_4;", "field_4", false),
+            ("    uint32_t field_8;", "field_8", false),
+        ] {
+            let input = [
+                tokened("struct s_1000_1 {", &[]),
+                tokened(decl, &[]),
+                tokened("};", &[]),
+                tokened(
+                    "    struct s_1000_1 *v1;",
+                    &[(4, 17, TokenKind::Type), (21, 2, TokenKind::Local)],
+                ),
+                tokened(
+                    &format!("    return v1->{field};"),
+                    &[
+                        (11, 2, TokenKind::Local),
+                        (13, 2, TokenKind::Operator),
+                        (15, 7, TokenKind::Field),
+                    ],
+                ),
+            ];
+            let (shown, info) = shown_lines(&set, &input, true);
+            if expected {
+                assert_eq!(shown[3], "    struct account *v1;", "{info}");
+                assert_eq!(shown[4], "    return v1->balance;");
+            } else {
+                assert_eq!(shown[3], input[3].text);
+                assert_eq!(shown[4], input[4].text);
+            }
+        }
+    }
+
     #[test]
     fn a_partial_page_leaves_declarations_and_subscripts_alone() {
         let set = pointer_set(

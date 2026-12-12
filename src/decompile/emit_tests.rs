@@ -1641,3 +1641,106 @@ fn a_join_that_both_arms_copied_is_not_laid_out_again_after_them() {
         "{text}"
     );
 }
+
+#[test]
+fn aarch64_scalar_fp_after_call_slices_callee_saved_v8_and_filters_fpsr() {
+    use crate::analysis::{
+        AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
+    };
+    use crate::decompile::DecompilationStatus;
+    use crate::ir::lift_function;
+
+    let graph_for = |base: u64, words: &[u32]| -> FunctionGraph {
+        let instructions: Vec<InstructionRecord> = words
+            .iter()
+            .enumerate()
+            .map(|(i, &word)| InstructionRecord {
+                address: base + (i as u64) * 4,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
+                text: String::new(),
+                flow: "".into(),
+                successors: smallvec::SmallVec::new(),
+                jump_table: None,
+                go_call: None,
+                thumb_it: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            })
+            .collect();
+        let count = instructions.len();
+        FunctionGraph {
+            schema_version: 1,
+            exception_cleanup: None,
+            stage: "test".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: base,
+            limits: Limits {
+                max_instructions: 100,
+                max_blocks: 10,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: count,
+            blocks: vec![Block {
+                start: base,
+                instructions,
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    };
+
+    // Function:
+    //   bl #0x2000           ; clobbers v0..v7, upper 64 bits of v8..v15, fpsr
+    //   fadd d0, d8, d0      ; reads low 64 bits of callee-saved v8 and return d0
+    //   scvtf d1, x0         ; converts return x0 without reading old v1
+    //   fcvt d2, s1          ; converts s1 without reading old v2
+    //   fadd d0, d0, d2      ; combines results, updates fpsr (unread)
+    //   ret
+    let ir = lift_function(&graph_for(
+        0x1000,
+        &[
+            0x9400_0400, // bl 0x2000
+            0x1e60_2900, // fadd d0, d8, d0
+            0x9e62_0001, // scvtf d1, x0
+            0x1e22_c022, // fcvt d2, s1
+            0x1e62_2800, // fadd d0, d0, d2
+            0xd65f_03c0, // ret
+        ],
+    ));
+    let output = run(&ir, Some(side("elf", "aarch64")));
+    let rendered = text(&output);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "scalar FP after call should be complete with 0 unknowns; unknowns={:?}\n{rendered}",
+        output.decompilation.unknowns
+    );
+    assert_eq!(
+        output.emitted.as_ref().unwrap().stats.live_unknowns,
+        0,
+        "{rendered}"
+    );
+
+    // Negative check: a genuine 128-bit vector read of v8 after a call (stored
+    // to memory so all 128 bits are live) must still report the clobbered
+    // upper 64 bits as unknown.
+    let vector_ir = lift_function(&graph_for(
+        0x1100,
+        &[
+            0x9400_03c0, // bl 0x2000
+            0x4ea0_8500, // add v0.4s, v8.4s, v0.4s (128-bit read of v8)
+            0x3d80_0020, // str q0, [x1]
+            0xd65f_03c0, // ret
+        ],
+    ));
+    let vector_output = run(&vector_ir, Some(side("elf", "aarch64")));
+    assert!(
+        vector_output.emitted.as_ref().unwrap().stats.live_unknowns > 0,
+        "128-bit vector read of v8 after call must keep upper-half unknown"
+    );
+}

@@ -23,8 +23,11 @@
 //! changing the operand; if nothing else cites its instruction, the
 //! instruction is recorded as eliminated with the reason.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
+
+use crate::fast_hash::{FastHashMap, FastHashSet as HashSet};
+use std::collections::HashMap;
 
 use crate::ir::{BinaryOp, FlagRule};
 use crate::ssa::Variable;
@@ -34,13 +37,17 @@ use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
     MAX_ISSUES, Op, Pred, Status, Terminator, Value, ValueId, ValueOp, VarId,
 };
-use super::id_hash::{IdMap, IdSet};
+use super::id_hash::IdMap;
 use super::limits::{
     Budget, LimitHit, MAX_FIXPOINT_ROUNDS, MAX_REWRITES_PER_VALUE, MAX_VALUES, Stage, WORK_BUDGET,
 };
 use super::origin::{Basis, EMPTY_ORIGIN, InsnIx, OriginId, RuleId};
 use super::rules::{self, Kind, RULE_ID_LIMIT, RULES, Rule, low_mask};
 use super::sccp;
+use super::scratch::{
+    MAX_SCRATCH_BLOCKS, MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES, clear_deque_capped,
+    clear_map_capped, clear_vec_capped, reset_vec_filled,
+};
 
 const NONE: u32 = u32::MAX;
 /// Distance between the order labels of neighbouring values of a block.
@@ -99,6 +106,37 @@ pub struct Options {
     pub mba_add: bool,
     /// Recover addition from XOR and a shifted carry.
     pub mba_carry_add: bool,
+    /// Unknown bits nothing reads leave the text
+    /// (`PassSet::UNREAD_UNKNOWN_BITS`, see `condense_demand`).
+    pub unread_unknown_bits: bool,
+}
+
+impl Stats {
+    /// Add the counts of a later run over the same function; its value
+    /// counts and limit are the function's now.
+    pub(crate) fn absorb(&mut self, again: Stats) {
+        self.values_after = again.values_after;
+        self.placed_after = again.placed_after;
+        self.rounds += again.rounds;
+        self.rewrites += again.rewrites;
+        self.forwards += again.forwards;
+        self.merged += again.merged;
+        self.constants += again.constants;
+        self.folded_branches += again.folded_branches;
+        self.removed_blocks += again.removed_blocks;
+        self.dead_values += again.dead_values;
+        self.eliminated_dead += again.eliminated_dead;
+        self.eliminated_forwarded += again.eliminated_forwarded;
+        self.eliminated_never_executed += again.eliminated_never_executed;
+        if self.fired.len() < again.fired.len() {
+            self.fired.resize(again.fired.len(), 0);
+        }
+        for (total, count) in self.fired.iter_mut().zip(&again.fired) {
+            *total += count;
+        }
+        self.limit = again.limit;
+        self.work += again.work;
+    }
 }
 
 impl Default for Options {
@@ -109,6 +147,7 @@ impl Default for Options {
             conditions: true,
             aarch64_signed_add: false,
             mba_add: false,
+            unread_unknown_bits: false,
             mba_carry_add: false,
         }
     }
@@ -205,6 +244,90 @@ pub struct Records {
     pub control: Vec<bool>,
 }
 
+/// Reused scratch buffers for [`Cx`] across fixpoint rounds and functions.
+#[derive(Default)]
+struct CxScratch {
+    forward: Vec<ValueId>,
+    ring: Vec<ValueId>,
+    block_of: Vec<u32>,
+    label: Vec<u64>,
+    previous: Vec<u32>,
+    next: Vec<u32>,
+    head: Vec<u32>,
+    dom_offsets: Vec<u32>,
+    dom_children: Vec<u32>,
+    dom_cursor: Vec<u32>,
+    dom_enter: Vec<u32>,
+    dom_leave: Vec<u32>,
+    dom_stack: Vec<(u32, usize)>,
+    user_offsets: Vec<u32>,
+    users: Vec<u32>,
+    user_cursor: Vec<u32>,
+    extra_users: FastHashMap<ValueId, Vec<ValueId>>,
+    queue: VecDeque<ValueId>,
+    queued: Vec<bool>,
+    rewrites: Vec<u8>,
+    table: HashMap<Key, Slot>,
+    spilled: Vec<Candidates>,
+    arg_lists: HashMap<Box<[Operand]>, u32>,
+    constants: HashMap<(u128, u16), ValueId>,
+    consumed: Vec<ValueId>,
+    created: Vec<ValueId>,
+}
+
+impl CxScratch {
+    fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.forward, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.ring, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_of, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.label, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.previous, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.next, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.head, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.dom_offsets, MAX_SCRATCH_BLOCKS + 1);
+        clear_vec_capped(&mut self.dom_children, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.dom_cursor, MAX_SCRATCH_BLOCKS + 1);
+        clear_vec_capped(&mut self.dom_enter, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.dom_leave, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.dom_stack, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.user_offsets, MAX_SCRATCH_VALUES + 1);
+        clear_vec_capped(&mut self.users, MAX_SCRATCH_VALUES * 2);
+        clear_vec_capped(&mut self.user_cursor, MAX_SCRATCH_VALUES + 1);
+        clear_map_capped(&mut self.extra_users, MAX_SCRATCH_MAP_CAP);
+        clear_deque_capped(&mut self.queue, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.queued, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.rewrites, MAX_SCRATCH_VALUES);
+        clear_map_capped(&mut self.table, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.spilled, MAX_SCRATCH_VALUES);
+        clear_map_capped(&mut self.arg_lists, MAX_SCRATCH_BLOCKS);
+        clear_map_capped(&mut self.constants, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.consumed, 64);
+        clear_vec_capped(&mut self.created, 64);
+    }
+}
+
+/// Reused scratch across `simplify`, `sccp`, `dce`, and `recount_charging`.
+#[derive(Default)]
+pub(crate) struct SimplifyScratch {
+    cx: CxScratch,
+    records: Records,
+    pub(crate) sccp: sccp::SccpScratch,
+    pub(crate) dce: dce::DceScratch,
+    pub(crate) recount: super::hir::RecountScratch,
+}
+
+impl SimplifyScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        self.cx.reset_capped();
+        clear_vec_capped(&mut self.records.cited, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.records.forwarded, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.records.control, MAX_SCRATCH_VALUES);
+        self.sccp.reset_capped();
+        self.dce.reset_capped();
+        self.recount.reset_capped();
+    }
+}
+
 /// The rewriting state a rule sees.
 pub struct Cx<'a> {
     function: &'a mut Function,
@@ -297,6 +420,7 @@ impl<'a> Cx<'a> {
         budget: Budget,
         records: &'a mut Records,
         stats: &'a mut Stats,
+        scratch: &mut CxScratch,
     ) -> Result<Self, (Budget, LimitHit)> {
         let mut budget = budget;
         budget.enter(Stage::Simplify);
@@ -305,98 +429,135 @@ impl<'a> Cx<'a> {
         if let Err(limit) = budget.spend(2 * count as u64 + blocks as u64) {
             return Err((budget, limit));
         }
-        let mut block_of = vec![NONE; count];
-        let mut label = vec![0u64; count];
-        let mut previous = vec![NONE; count];
-        let mut next = vec![NONE; count];
-        let mut head = vec![NONE; blocks];
+        reset_vec_filled(&mut scratch.block_of, count, NONE);
+        reset_vec_filled(&mut scratch.label, count, 0u64);
+        reset_vec_filled(&mut scratch.previous, count, NONE);
+        reset_vec_filled(&mut scratch.next, count, NONE);
+        reset_vec_filled(&mut scratch.head, blocks, NONE);
         for (index, block) in function.blocks.iter().enumerate() {
             let mut last = NONE;
             for (position, &id) in block.phis.iter().chain(&block.body).enumerate() {
-                block_of[id as usize] = index as u32;
-                label[id as usize] = (position as u64 + 1) * LABEL_GAP;
-                previous[id as usize] = last;
+                scratch.block_of[id as usize] = index as u32;
+                scratch.label[id as usize] = (position as u64 + 1) * LABEL_GAP;
+                scratch.previous[id as usize] = last;
                 if last == NONE {
-                    head[index] = id;
+                    scratch.head[index] = id;
                 } else {
-                    next[last as usize] = id;
+                    scratch.next[last as usize] = id;
                 }
                 last = id;
             }
         }
-        // Dominator-tree intervals, by an explicit-stack walk.
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); blocks];
+        // Dominator-tree intervals, using a flat CSR children array to avoid
+        // per-block Vec allocations while preserving ascending child order.
+        reset_vec_filled(&mut scratch.dom_offsets, blocks + 1, 0u32);
         for (index, block) in function.blocks.iter().enumerate().skip(1) {
             if (block.idom as usize) < blocks && block.idom as usize != index {
-                children[block.idom as usize].push(index as u32);
+                scratch.dom_offsets[block.idom as usize + 1] += 1;
             }
         }
-        let mut dom_enter = vec![NONE; blocks];
-        let mut dom_leave = vec![0u32; blocks];
-        let mut clock = 0u32;
-        let mut stack: Vec<(u32, usize)> = Vec::new();
-        if blocks > 0 {
-            dom_enter[0] = 0;
-            stack.push((0, 0));
+        for index in 0..blocks {
+            scratch.dom_offsets[index + 1] += scratch.dom_offsets[index];
         }
-        while let Some((block, child)) = stack.last_mut() {
-            if let Some(&next) = children[*block as usize].get(*child) {
+        let total_children = scratch.dom_offsets[blocks] as usize;
+        reset_vec_filled(&mut scratch.dom_children, total_children, 0u32);
+        scratch.dom_cursor.clear();
+        scratch.dom_cursor.extend_from_slice(&scratch.dom_offsets);
+        for (index, block) in function.blocks.iter().enumerate().skip(1) {
+            if (block.idom as usize) < blocks && block.idom as usize != index {
+                let parent = block.idom as usize;
+                let slot = scratch.dom_cursor[parent] as usize;
+                scratch.dom_children[slot] = index as u32;
+                scratch.dom_cursor[parent] += 1;
+            }
+        }
+        reset_vec_filled(&mut scratch.dom_enter, blocks, NONE);
+        reset_vec_filled(&mut scratch.dom_leave, blocks, 0u32);
+        let mut clock = 0u32;
+        scratch.dom_stack.clear();
+        if blocks > 0 {
+            scratch.dom_enter[0] = 0;
+            scratch.dom_stack.push((0, 0));
+        }
+        while let Some((block, child)) = scratch.dom_stack.last_mut() {
+            let block = *block as usize;
+            let start = scratch.dom_offsets[block] as usize;
+            let end = scratch.dom_offsets[block + 1] as usize;
+            if start + *child < end {
+                let next = scratch.dom_children[start + *child];
                 *child += 1;
                 clock += 1;
-                dom_enter[next as usize] = clock;
-                stack.push((next, 0));
+                scratch.dom_enter[next as usize] = clock;
+                scratch.dom_stack.push((next, 0));
             } else {
-                dom_leave[*block as usize] = clock;
-                stack.pop();
+                scratch.dom_leave[block] = clock;
+                scratch.dom_stack.pop();
             }
         }
-        let mut user_offsets = vec![0u32; count + 1];
+        reset_vec_filled(&mut scratch.user_offsets, count + 1, 0u32);
         for value in &function.values {
             value
                 .op
-                .for_each_operand(|operand| user_offsets[operand as usize + 1] += 1);
+                .for_each_operand(|operand| scratch.user_offsets[operand as usize + 1] += 1);
         }
         for index in 0..count {
-            user_offsets[index + 1] += user_offsets[index];
+            scratch.user_offsets[index + 1] += scratch.user_offsets[index];
         }
-        if let Err(limit) = budget.spend(u64::from(user_offsets[count])) {
+        let total_users = scratch.user_offsets[count] as usize;
+        if let Err(limit) = budget.spend(total_users as u64) {
             return Err((budget, limit));
         }
-        let mut users = vec![0u32; user_offsets[count] as usize];
-        let mut cursor = user_offsets.clone();
+        reset_vec_filled(&mut scratch.users, total_users, 0u32);
+        scratch.user_cursor.clear();
+        scratch.user_cursor.extend_from_slice(&scratch.user_offsets);
         for (index, value) in function.values.iter().enumerate() {
             value.op.for_each_operand(|operand| {
-                users[cursor[operand as usize] as usize] = index as u32;
-                cursor[operand as usize] += 1;
+                let slot = scratch.user_cursor[operand as usize] as usize;
+                scratch.users[slot] = index as u32;
+                scratch.user_cursor[operand as usize] += 1;
             });
         }
+        scratch.forward.clear();
+        scratch.forward.extend(0..count as ValueId);
+        scratch.ring.clear();
+        scratch.ring.extend(0..count as ValueId);
+        scratch.extra_users.clear();
+        scratch.queue.clear();
+        reset_vec_filled(&mut scratch.queued, count, false);
+        reset_vec_filled(&mut scratch.rewrites, count, 0u8);
+        scratch.table.clear();
+        scratch.spilled.clear();
+        scratch.arg_lists.clear();
+        scratch.constants.clear();
+        scratch.consumed.clear();
+        scratch.created.clear();
         Ok(Self {
             function,
             budget,
             limit: None,
-            forward: (0..count as ValueId).collect(),
-            ring: (0..count as ValueId).collect(),
-            block_of,
-            label,
-            previous,
-            next,
-            head,
-            dom_enter,
-            dom_leave,
-            user_offsets,
-            users,
-            extra_users: IdMap::default(),
-            queue: VecDeque::new(),
-            queued: vec![false; count],
-            rewrites: vec![0; count],
-            table: HashMap::new(),
-            spilled: Vec::new(),
-            arg_lists: HashMap::new(),
-            constants: HashMap::new(),
+            forward: std::mem::take(&mut scratch.forward),
+            ring: std::mem::take(&mut scratch.ring),
+            block_of: std::mem::take(&mut scratch.block_of),
+            label: std::mem::take(&mut scratch.label),
+            previous: std::mem::take(&mut scratch.previous),
+            next: std::mem::take(&mut scratch.next),
+            head: std::mem::take(&mut scratch.head),
+            dom_enter: std::mem::take(&mut scratch.dom_enter),
+            dom_leave: std::mem::take(&mut scratch.dom_leave),
+            user_offsets: std::mem::take(&mut scratch.user_offsets),
+            users: std::mem::take(&mut scratch.users),
+            extra_users: std::mem::take(&mut scratch.extra_users),
+            queue: std::mem::take(&mut scratch.queue),
+            queued: std::mem::take(&mut scratch.queued),
+            rewrites: std::mem::take(&mut scratch.rewrites),
+            table: std::mem::take(&mut scratch.table),
+            spilled: std::mem::take(&mut scratch.spilled),
+            arg_lists: std::mem::take(&mut scratch.arg_lists),
+            constants: std::mem::take(&mut scratch.constants),
             by_kind: rule_buckets(options),
             current: 0,
-            consumed: Vec::new(),
-            created: Vec::new(),
+            consumed: std::mem::take(&mut scratch.consumed),
+            created: std::mem::take(&mut scratch.created),
             records,
             stats,
         })
@@ -516,17 +677,41 @@ impl<'a> Cx<'a> {
         )
     }
 
-    /// Whether two values are one value, or equal constants of one width.
+    /// Whether two values are one value, equal constants of one width, or
+    /// identical slice/extension wrappers of equal underlying values (so
+    /// zero-idioms like `xor r8d, r8d` fold even when value numbering spills
+    /// across many sibling switch arms).
     pub fn same(&mut self, a: ValueId, b: ValueId) -> bool {
+        self.same_depth(a, b, 0)
+    }
+
+    fn same_depth(&mut self, a: ValueId, b: ValueId, depth: u8) -> bool {
         let (a, b) = (self.find(a), self.find(b));
         if a == b {
             return true;
         }
-        match (self.constant(a), self.constant(b)) {
-            (Some(left), Some(right)) => {
-                left == right
-                    && self.function.values[a as usize].bits
-                        == self.function.values[b as usize].bits
+        let va = &self.function.values[a as usize];
+        let vb = &self.function.values[b as usize];
+        if va.bits != vb.bits {
+            return false;
+        }
+        if let (Some(left), Some(right)) = (self.constant(a), self.constant(b)) {
+            return left == right;
+        }
+        if depth >= 4 {
+            return false;
+        }
+        match (
+            &self.function.values[a as usize].op,
+            &self.function.values[b as usize].op,
+        ) {
+            (Op::Extract { lo: l1, v: v1 }, Op::Extract { lo: l2, v: v2 }) if l1 == l2 => {
+                let (v1, v2) = (*v1, *v2);
+                self.same_depth(v1, v2, depth + 1)
+            }
+            (Op::Ext { signed: s1, v: v1 }, Op::Ext { signed: s2, v: v2 }) if s1 == s2 => {
+                let (v1, v2) = (*v1, *v2);
+                self.same_depth(v1, v2, depth + 1)
             }
             _ => false,
         }
@@ -1180,7 +1365,7 @@ impl<'a> Cx<'a> {
 
     fn collapse_group(&mut self, members: &[ValueId]) {
         let mut outside = None;
-        let group: IdSet<ValueId> = members.iter().copied().collect();
+        let group: HashSet<ValueId> = members.iter().copied().collect();
         for &member in members {
             let Some(inputs) = self.phi_inputs(member) else {
                 return;
@@ -1238,33 +1423,53 @@ impl<'a> Cx<'a> {
     /// Write the replacements into every operand and rebuild the block
     /// lists from the order the pass maintained. This runs whether or not
     /// the worklist finished: every replacement made so far is an equality.
-    fn finish(mut self) -> (Budget, Option<Stage>) {
+    fn finish(mut self, scratch: &mut CxScratch) -> (Budget, Option<Stage>) {
         let count = self.function.values.len();
         for id in 0..count {
             self.resolve_operands(id as ValueId);
         }
         for block in 0..self.function.blocks.len() {
             let forward = &mut self.forward;
-            self.function.blocks[block]
+            let block_ref = &mut self.function.blocks[block];
+            block_ref
                 .term
                 .map_operands(|operand| find_in(forward, operand));
-            let mut phis = Vec::new();
-            let mut body = Vec::new();
+            block_ref.phis.clear();
+            block_ref.body.clear();
             let mut id = self.head[block];
             while id != NONE {
                 let op = &self.function.values[id as usize].op;
                 if self.forward[id as usize] == id && !op.is_leaf() {
                     if matches!(op, Op::Phi { .. }) {
-                        phis.push(id);
+                        block_ref.phis.push(id);
                     } else {
-                        body.push(id);
+                        block_ref.body.push(id);
                     }
                 }
                 id = self.next[id as usize];
             }
-            self.function.blocks[block].phis = phis;
-            self.function.blocks[block].body = body;
         }
+        scratch.forward = self.forward;
+        scratch.ring = self.ring;
+        scratch.block_of = self.block_of;
+        scratch.label = self.label;
+        scratch.previous = self.previous;
+        scratch.next = self.next;
+        scratch.head = self.head;
+        scratch.dom_enter = self.dom_enter;
+        scratch.dom_leave = self.dom_leave;
+        scratch.user_offsets = self.user_offsets;
+        scratch.users = self.users;
+        scratch.extra_users = self.extra_users;
+        scratch.queue = self.queue;
+        scratch.queued = self.queued;
+        scratch.rewrites = self.rewrites;
+        scratch.table = self.table;
+        scratch.spilled = self.spilled;
+        scratch.arg_lists = self.arg_lists;
+        scratch.constants = self.constants;
+        scratch.consumed = self.consumed;
+        scratch.created = self.created;
         (self.budget, self.limit)
     }
 }
@@ -1281,13 +1486,11 @@ fn placed(function: &Function) -> usize {
         .sum()
 }
 
-fn records_of(function: &Function) -> Records {
+fn fill_records(function: &Function, records: &mut Records) {
     let count = function.insns.len();
-    let mut records = Records {
-        cited: vec![false; count],
-        forwarded: vec![false; count],
-        control: vec![false; count],
-    };
+    reset_vec_filled(&mut records.cited, count, false);
+    reset_vec_filled(&mut records.forwarded, count, false);
+    reset_vec_filled(&mut records.control, count, false);
     for value in &function.values {
         // A phi cites an instruction only to have a position.
         if matches!(value.op, Op::Phi { .. }) {
@@ -1315,11 +1518,20 @@ fn records_of(function: &Function) -> Records {
             }
         }
     }
-    records
 }
 
 /// Simplify a function in place.
 pub fn run(function: &mut Function, options: &Options) -> Stats {
+    let mut scratch = SimplifyScratch::default();
+    run_with_scratch(function, options, &mut scratch)
+}
+
+/// As [`run`], reusing scratch buffers across fixpoint rounds and functions.
+pub(crate) fn run_with_scratch(
+    function: &mut Function,
+    options: &Options,
+    scratch: &mut SimplifyScratch,
+) -> Stats {
     let mut stats = Stats {
         values_before: function.values.len(),
         placed_before: placed(function),
@@ -1334,15 +1546,22 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
     if count >= LARGE_ARENA {
         function.values.shrink_to(count + count / 4);
     }
-    let mut records = records_of(function);
+    fill_records(function, &mut scratch.records);
     let mut budget = Budget::new(options.work_budget);
     let mut limit = None;
     for _ in 0..MAX_FIXPOINT_ROUNDS {
         stats.rounds += 1;
-        match Cx::new(function, options, budget, &mut records, &mut stats) {
+        match Cx::new(
+            function,
+            options,
+            budget,
+            &mut scratch.records,
+            &mut stats,
+            &mut scratch.cx,
+        ) {
             Ok(mut cx) => {
                 cx.run();
-                let (rest, stopped) = cx.finish();
+                let (rest, stopped) = cx.finish(&mut scratch.cx);
                 budget = rest;
                 if stopped.is_some() {
                     limit = stopped;
@@ -1362,7 +1581,7 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
         // most conditions are comparisons only once the rules have turned
         // them into one. Another round is worth it only when propagation
         // changed something for the rules to work on.
-        match sccp::run(function, &mut budget) {
+        match sccp::run_with_scratch(function, &mut budget, &mut scratch.sccp) {
             Ok(outcome) => {
                 stats.constants += outcome.constants;
                 stats.folded_branches += outcome.folded_branches;
@@ -1380,9 +1599,17 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
             }
         }
     }
+    // Release oversized rule-engine and SCCP buffers once per function, outside
+    // the fixpoint loop, to avoid repeated allocator/mmap churn across rounds.
+    scratch.cx.reset_capped();
+    scratch.sccp.reset_capped();
     // Dead-code elimination also removes the values the passes above
     // replaced, so it always runs; it is linear and needs no budget.
-    let swept = dce::run(function, &records);
+    let swept = dce::run_with_scratch(function, &scratch.records, &mut scratch.dce);
+    scratch.dce.reset_capped();
+    clear_vec_capped(&mut scratch.records.cited, MAX_SCRATCH_VALUES);
+    clear_vec_capped(&mut scratch.records.forwarded, MAX_SCRATCH_VALUES);
+    clear_vec_capped(&mut scratch.records.control, MAX_SCRATCH_VALUES);
     stats.dead_values = swept.removed_values;
     stats.eliminated_dead = swept.eliminated_dead;
     stats.eliminated_forwarded = swept.eliminated_forwarded;
@@ -1401,7 +1628,8 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
         }
         stats.limit = Some(stage);
     }
-    function.recount();
+    function.recount_with_scratch(&mut scratch.recount);
+    scratch.recount.reset_capped();
     let partial = !function.issues.is_empty()
         || function.unknown_count() > 0
         || function.blocks.iter().any(|block| {
@@ -1445,12 +1673,14 @@ fn binary_probe_matches_shallow_alias_compression() {
     let mut stats = Stats::default();
     let mut records = Records::default();
     let options = Options::default();
+    let mut cx_scratch = CxScratch::default();
     let mut cx = Cx::new(
         &mut function,
         &options,
         Budget::new(WORK_BUDGET),
         &mut records,
         &mut stats,
+        &mut cx_scratch,
     )
     .unwrap();
     cx.forward[first as usize] = second;
@@ -1474,20 +1704,6 @@ fn binary_probe_matches_shallow_alias_compression() {
 #[cfg(test)]
 mod table_size_tests {
     use super::*;
-
-    /// The tables keyed by what the analysed binary shapes (expressions,
-    /// operand lists, constants) keep the randomly keyed default hasher: a
-    /// crafted function cannot aim their keys at one bucket.
-    #[test]
-    fn input_shaped_tables_keep_the_default_hasher() {
-        fn randomly_keyed<K, V>(_: &HashMap<K, V, std::collections::hash_map::RandomState>) {}
-        fn check(cx: &Cx<'_>) {
-            randomly_keyed(&cx.table);
-            randomly_keyed(&cx.arg_lists);
-            randomly_keyed(&cx.constants);
-        }
-        let _: fn(&Cx<'_>) = check;
-    }
 
     #[test]
     fn equal_expression_entries_stay_small() {

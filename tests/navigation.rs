@@ -471,23 +471,21 @@ fn pe_x64_packed_conversion_lifts_in_fresh_sweep_and_selected_paths() {
 }
 
 #[test]
-fn pe_x64_vex_packed_conversion_stays_opaque_and_partial() {
+fn pe_x64_vex_packed_conversion_lifts_under_x86_simd_schema() {
     let scratch = fixtures::Scratch::new("pe-x64-vex-packed-convert");
     let store = &scratch.0;
     let mut input = fixtures::pe64();
-    // vcvtdq2pd xmm1, xmm0; ret: the VEX form also clears the upper half
-    // of YMM1, which the IR does not track.
+    // vcvtdq2pd xmm1, xmm0; ret: IR schema 50 tracks ymmh1 and lifts VEX
+    // packed conversions completely.
     input[0x200..0x205].copy_from_slice(&[0xc5, 0xfa, 0xe6, 0xc8, 0xc3]);
     let id = import(store, &input);
     let entry = "0x140001000";
 
     ok(store, &["analyze-id", &id, "--address", entry]);
     let standalone = ok(store, &["decompile-id", &id, "--address", entry]);
-    // XMM1 is named first, so the function selects row 72 (IR schema 48),
-    // which lifts no VEX conversion either.
-    assert_eq!(standalone["ir_schema_version"], 48);
-    assert_eq!(standalone["status"], "partial", "{standalone}");
-    assert_eq!(standalone["coverage"]["rendered_opaque"], 1);
+    assert_eq!(standalone["ir_schema_version"], 50);
+    assert_eq!(standalone["status"], "complete", "{standalone}");
+    assert_eq!(standalone["coverage"]["rendered_opaque"], 0);
 }
 
 /// `decompile-id` at the fixture's entry with its text as `lines`, and

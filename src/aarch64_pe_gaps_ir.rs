@@ -20,8 +20,8 @@
 //! thread; alignment faults and memory ordering are outside it.
 
 use super::{
-    Effect, LiftStatus, Location, RegisterSlice, Value, memory_address, memory_writeback, register,
-    register_offset_load, write,
+    Aarch64VectorFloatOp, Effect, LiftStatus, Location, RegisterSlice, Value, memory_address,
+    memory_writeback, read, register, register_offset_load, write,
 };
 use crate::ir::{Aarch64IntrinsicOp, Aarch64Permute};
 
@@ -30,6 +30,17 @@ pub(crate) fn candidate(word: u32) -> bool {
     structure_shape(word).is_some()
         || lane_shape(word).is_some()
         || signed_register_offset(word).is_some()
+        || pairwise_extreme_shape(word).is_some()
+        || is_advsimd_fp_convert(word)
+        || is_extra_fmov(word)
+        || is_fccmp(word)
+        || super::simd::is_scalar_shift_immediate(word)
+}
+
+fn is_fccmp(word: u32) -> bool {
+    word & 0x7e00_0000 == 0x1e00_0000
+        && matches!((word >> 22) & 3, 0 | 1)
+        && word & 0xff20_0c00 == 0x1e20_0400
 }
 
 pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
@@ -42,7 +53,11 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
             true,
         ));
     }
-    structures(word).or_else(|| lanes(word))
+    structures(word)
+        .or_else(|| lanes(word))
+        .or_else(|| pairwise_extreme(word))
+        .or_else(|| advsimd_fp_convert(word))
+        .or_else(|| extra_fmov(word))
 }
 
 /// A single-structure transfer: LD1 to LD4 and ST1 to ST4 of one lane, or
@@ -414,6 +429,338 @@ fn structures(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         }
     }
     Some((LiftStatus::Exact, effects))
+}
+
+/// Pairwise integer vector extrema: `UMAXP`, `SMAXP`, `UMINP`, `SMINP`
+/// (Advanced SIMD three same, DDI 0602).
+fn pairwise_extreme_shape(word: u32) -> Option<(bool, bool, u8, u8)> {
+    if word & 0x9f20_f400 != 0x0e20_a400 {
+        return None;
+    }
+    let size = (word >> 22) & 3;
+    if size == 3 {
+        return None;
+    }
+    let bits = if word & (1 << 30) != 0 { 128 } else { 64 };
+    let signed = word & (1 << 29) == 0;
+    let maximum = word & (1 << 11) == 0;
+    let lane = 8u8 << size;
+    Some((maximum, signed, bits, lane))
+}
+
+fn pairwise_extreme(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    let (maximum, signed, bits, lane) = pairwise_extreme_shape(word)?;
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    let rm = (word >> 16) & 31;
+    let read_v = |reg: u32| Value::Read {
+        location: Box::new(Location::Register {
+            slice: RegisterSlice {
+                root: format!("v{reg}").into(),
+                low_bit: 0,
+                bits,
+            },
+        }),
+    };
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination: vector(rd),
+            value: Value::Aarch64Intrinsic {
+                op: Aarch64IntrinsicOp::PairwiseExtreme {
+                    maximum,
+                    signed,
+                    bits,
+                    lane,
+                },
+                operands: vec![read_v(rn), read_v(rm)],
+            },
+            zero_extend_upper: false,
+        }],
+    ))
+}
+
+fn is_advsimd_fp_convert(word: u32) -> bool {
+    matches!(word & 0xdfbf_fc00, 0x5e21_d800 | 0x5ea1_b800)
+        || matches!(word & 0x9fbf_fc00, 0x0e21_d800 | 0x0ea1_b800)
+        || matches!(word & 0xdf80_fc00, 0x5f00_e400 | 0x5f00_fc00)
+        || matches!(word & 0x9f80_fc00, 0x0f00_e400 | 0x0f00_fc00)
+}
+
+/// Advanced SIMD scalar and vector integer/fixed-point <-> float conversions:
+/// `SCVTF`, `UCVTF`, `FCVTZS`, `FCVTZU` (32- and 64-bit lanes).
+fn advsimd_fp_convert(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    let unsigned = word & (1 << 29) != 0;
+    let (op, bits, lane_bits) = if matches!(word & 0xdfbf_fc00, 0x5e21_d800 | 0x5ea1_b800) {
+        let to_int = word & 0x0080_0000 != 0;
+        let lane = 32u8 << ((word >> 22) & 1);
+        let op = match (to_int, unsigned) {
+            (false, false) => Aarch64VectorFloatOp::ConvertFromSigned,
+            (false, true) => Aarch64VectorFloatOp::ConvertFromUnsigned,
+            (true, false) => Aarch64VectorFloatOp::ConvertToSignedTowardZero,
+            (true, true) => Aarch64VectorFloatOp::ConvertToUnsignedTowardZero,
+        };
+        (op, lane, lane)
+    } else if matches!(word & 0x9fbf_fc00, 0x0e21_d800 | 0x0ea1_b800) {
+        let quad = word & (1 << 30) != 0;
+        let sz = (word >> 22) & 1;
+        if sz == 1 && !quad {
+            return None;
+        }
+        let to_int = word & 0x0080_0000 != 0;
+        let bits = if quad { 128 } else { 64 };
+        let lane = 32u8 << sz;
+        let op = match (to_int, unsigned) {
+            (false, false) => Aarch64VectorFloatOp::ConvertFromSigned,
+            (false, true) => Aarch64VectorFloatOp::ConvertFromUnsigned,
+            (true, false) => Aarch64VectorFloatOp::ConvertToSignedTowardZero,
+            (true, true) => Aarch64VectorFloatOp::ConvertToUnsignedTowardZero,
+        };
+        (op, bits, lane)
+    } else if matches!(word & 0xdf80_fc00, 0x5f00_e400 | 0x5f00_fc00)
+        || matches!(word & 0x9f80_fc00, 0x0f00_e400 | 0x0f00_fc00)
+    {
+        let scalar = word & (1 << 28) != 0;
+        let quad = word & (1 << 30) != 0;
+        let to_int = word & 0x0000_1800 == 0x0000_1800;
+        let immh = (word >> 19) & 0xf;
+        let immb = (word >> 16) & 7;
+        let imm = (immh << 3) | immb;
+        let (lane, fbits) = if immh & 0b1100 == 0b0100 {
+            (32u8, (64 - imm) as u8)
+        } else if immh & 0b1000 == 0b1000 {
+            if !scalar && !quad {
+                return None;
+            }
+            (64u8, (128 - imm) as u8)
+        } else {
+            return None;
+        };
+        let bits = if scalar {
+            lane
+        } else if quad {
+            128
+        } else {
+            64
+        };
+        let op = Aarch64VectorFloatOp::ConvertFixed {
+            signed: !unsigned,
+            to_int,
+            fractional_bits: fbits,
+        };
+        (op, bits, lane)
+    } else {
+        return None;
+    };
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Aarch64VectorFloat {
+            op,
+            bits: u16::from(bits),
+            lane_bits: u16::from(lane_bits),
+            operands: vec![RegisterSlice {
+                root: format!("v{rn}").into(),
+                low_bit: 0,
+                bits,
+            }],
+            destination: RegisterSlice {
+                root: format!("v{rd}").into(),
+                low_bit: 0,
+                bits: 128,
+            },
+        }],
+    ))
+}
+
+fn expand_fp_immediate(imm8: u64, bits: u8) -> u64 {
+    let exponent_bits = match bits {
+        16 => 5,
+        32 => 8,
+        _ => 11,
+    };
+    let fraction_bits = bits - exponent_bits - 1;
+    let sign = imm8 >> 7;
+    let exp_bit = (imm8 >> 6) & 1;
+    let repeated = exp_bit * ((1 << (exponent_bits - 3)) - 1);
+    let exponent = ((exp_bit ^ 1) << (exponent_bits - 1)) | (repeated << 2) | ((imm8 >> 4) & 3);
+    let fraction = (imm8 & 15) << (fraction_bits - 4);
+    (sign << (bits - 1)) | (exponent << fraction_bits) | fraction
+}
+
+fn is_extra_fmov(word: u32) -> bool {
+    matches!(
+        word & 0xffff_fc00,
+        0x9eae_0000
+            | 0x9eaf_0000
+            | 0x1ee6_0000
+            | 0x9ee6_0000
+            | 0x1ee7_0000
+            | 0x9ee7_0000
+            | 0x1ee0_4000
+    ) || word & 0xffe0_1fe0 == 0x1ee0_1000
+        || word & 0xbff8_fc00 == 0x0f00_f400
+        || word & 0xfff8_fc00 == 0x6f00_f400
+}
+
+/// `FMOV` encodings omitted from earlier schemas:
+/// - `FMOV Xd, Vn.D[1]` (`0x9eae_0000`) and `FMOV Vd.D[1], Xn` (`0x9eaf_0000`)
+/// - AdvSIMD vector immediate `FMOV Vd.2S/4S/2D, #imm`
+/// - FP16 scalar `FMOV` bit-copies (`Hd <-> Wn/Xn/Hn/#imm`).
+fn extra_fmov(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    match word & 0xffff_fc00 {
+        // FMOV Xd, Vn.D[1]
+        0x9eae_0000 => {
+            if rd == 31 {
+                return Some((LiftStatus::Exact, vec![Effect::Nop]));
+            }
+            let src = Value::Read {
+                location: Box::new(Location::Register {
+                    slice: RegisterSlice {
+                        root: format!("v{rn}").into(),
+                        low_bit: 64,
+                        bits: 64,
+                    },
+                }),
+            };
+            return Some((LiftStatus::Exact, vec![write(rd, 64, false, src)?]));
+        }
+        // FMOV Vd.D[1], Xn (preserves Vd.D[0])
+        0x9eaf_0000 => {
+            let src = read(rn, 64, false);
+            return Some((
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: Location::Register {
+                        slice: RegisterSlice {
+                            root: format!("v{rd}").into(),
+                            low_bit: 64,
+                            bits: 64,
+                        },
+                    },
+                    value: src,
+                    zero_extend_upper: false,
+                }],
+            ));
+        }
+        // FMOV Wd/Xd, Hn
+        0x1ee6_0000 | 0x9ee6_0000 => {
+            if rd == 31 {
+                return Some((LiftStatus::Exact, vec![Effect::Nop]));
+            }
+            let dst_bits = if word >> 31 != 0 { 64 } else { 32 };
+            let src = Value::Extend {
+                value: Box::new(Value::Read {
+                    location: Box::new(Location::Register {
+                        slice: RegisterSlice {
+                            root: format!("v{rn}").into(),
+                            low_bit: 0,
+                            bits: 16,
+                        },
+                    }),
+                }),
+                bits: u16::from(dst_bits),
+                signed: false,
+            };
+            return Some((LiftStatus::Exact, vec![write(rd, dst_bits, false, src)?]));
+        }
+        // FMOV Hd, Wn/Xn
+        0x1ee7_0000 | 0x9ee7_0000 => {
+            let src = Value::Extend {
+                value: Box::new(read(rn, 16, false)),
+                bits: 128,
+                signed: false,
+            };
+            return Some((
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: vector(rd),
+                    value: src,
+                    zero_extend_upper: false,
+                }],
+            ));
+        }
+        // FMOV Hd, Hn
+        0x1ee0_4000 => {
+            let src = Value::Extend {
+                value: Box::new(Value::Read {
+                    location: Box::new(Location::Register {
+                        slice: RegisterSlice {
+                            root: format!("v{rn}").into(),
+                            low_bit: 0,
+                            bits: 16,
+                        },
+                    }),
+                }),
+                bits: 128,
+                signed: false,
+            };
+            return Some((
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: vector(rd),
+                    value: src,
+                    zero_extend_upper: false,
+                }],
+            ));
+        }
+        _ => {}
+    }
+    // FMOV Hd, #imm
+    if word & 0xffe0_1fe0 == 0x1ee0_1000 {
+        let imm8 = u64::from((word >> 13) & 0xff);
+        let value = Value::Extend {
+            value: Box::new(Value::Constant {
+                value: expand_fp_immediate(imm8, 16),
+                bits: 16,
+            }),
+            bits: 128,
+            signed: false,
+        };
+        return Some((
+            LiftStatus::Exact,
+            vec![Effect::Write {
+                destination: vector(rd),
+                value,
+                zero_extend_upper: false,
+            }],
+        ));
+    }
+    // AdvSIMD vector immediate FMOV Vd.2S/4S/2D, #imm
+    let (total_bits, lane_bits) = if word & 0xbff8_fc00 == 0x0f00_f400 {
+        (if word & (1 << 30) != 0 { 128u16 } else { 64u16 }, 32u8)
+    } else if word & 0xfff8_fc00 == 0x6f00_f400 {
+        (128u16, 64u8)
+    } else {
+        return None;
+    };
+    let imm8 = u64::from((((word >> 16) & 7) << 5) | ((word >> 5) & 0x1f));
+    let mut value = Value::RepeatLane {
+        value: Box::new(Value::Constant {
+            value: expand_fp_immediate(imm8, lane_bits),
+            bits: u16::from(lane_bits),
+        }),
+        bits: total_bits,
+        lane_bits: u16::from(lane_bits),
+    };
+    if total_bits == 64 {
+        value = Value::Extend {
+            value: Box::new(value),
+            bits: 128,
+            signed: false,
+        };
+    }
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination: vector(rd),
+            value,
+            zero_extend_upper: false,
+        }],
+    ))
 }
 
 #[cfg(test)]

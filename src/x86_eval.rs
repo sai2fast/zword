@@ -407,6 +407,31 @@ impl Machine {
                     }
                 }
             }
+            Effect::X86CompareExchange16B { address } => {
+                let at = self.address(address);
+                let old_lo = self.load(at, 64);
+                let old_hi = self.load(at.wrapping_add(8), 64);
+                let exp_lo = self.register("rax");
+                let exp_hi = self.register("rdx");
+                let equal = old_lo == exp_lo && old_hi == exp_hi;
+                after.flags = self.flags;
+                after.flags.zf = Some(equal);
+                if equal {
+                    let new_lo = self.register("rbx");
+                    let new_hi = self.register("rcx");
+                    for (offset, val) in [(0u64, new_lo), (8u64, new_hi)] {
+                        for byte in 0..8u64 {
+                            after.memory.insert(
+                                at.wrapping_add(offset + byte),
+                                ((val >> (byte * 8)) & 0xff) as u8,
+                            );
+                        }
+                    }
+                } else {
+                    after.registers.insert("rax".to_owned(), old_lo);
+                    after.registers.insert("rdx".to_owned(), old_hi);
+                }
+            }
             Effect::X86CountBranch {
                 target,
                 counter,
@@ -621,6 +646,15 @@ impl Machine {
                 zf: Some(left & 0x40 != 0),
                 sf: Some(left & 0x80 != 0),
                 of: self.flags.of,
+                df: self.flags.df,
+            },
+            FlagRule::X86VectorTest => Flags {
+                zf: Some(left & mask(bits) == 0),
+                cf: Some(right & mask(bits) == 0),
+                sf: Some(false),
+                of: Some(false),
+                pf: Some(false),
+                af: Some(false),
                 df: self.flags.df,
             },
             other => panic!("flag rule is not evaluated: {other:?}"),

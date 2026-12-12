@@ -62,6 +62,7 @@ pub(crate) fn evidence(targets: &[u64]) -> JumpTableEvidence {
         selector: "rcx".to_owned(),
         guard_address: 0,
         alternate_guard_address: None,
+        extra_guard_addresses: Vec::new(),
         index_remap: None,
         selector_proof: None,
         reentry_guards: Vec::new(),
@@ -724,6 +725,110 @@ fn case_labels_merge_runs_of_three_or_more_values() {
     );
     assert_eq!(case_labels(&[3]), "case 3:");
     assert_eq!(case_labels(&[16, 17, 18, 19]), "case 0x10 ... 0x13:");
+}
+
+/// The unguarded dispatch of the tests below: three rows, no guard, and
+/// the table's assumption.
+fn unguarded_dispatch(
+    assumption: &str,
+    profile: &'static super::super::profile::SemanticProfile,
+) -> Output {
+    let dests: [u64; 3] = [0x10, 0x20, 0x20];
+    let mut ev = evidence(&dests);
+    ev.default_address = None;
+    ev.assumptions.push(assumption.to_owned());
+    let mut ir = defaulted_dispatch();
+    // Replace block 0 with a direct unconditional jump into the dispatch block
+    // (removing the guard comparison so there is no `default` branch).
+    let dispatch_start = ir.blocks[1].start;
+    ir.blocks[0] = block(
+        0,
+        &[dispatch_start],
+        vec![Effect::Branch {
+            target: crate::ir::ControlTarget::Direct {
+                address: dispatch_start,
+            },
+            condition: None,
+        }],
+    );
+    ir.blocks[1].successors.retain(|&s| s != 0x100);
+    ir.blocks.retain(|b| b.start != 0x100);
+    crate::decompile::emit::tests::run_profile(&ir, Some(pe_side(3, ev)), profile)
+}
+
+#[test]
+fn only_historical_profiles_accept_an_assumed_extent_as_exhaustive() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::profile;
+    let note = "no guard bounds the selector";
+    let current = unguarded_dispatch(note, profile::current());
+    assert_eq!(current.decompilation.status, DecompilationStatus::Partial);
+    let output = unguarded_dispatch(note, profile::before_strict_tables());
+    let text = text(&output);
+    assert!(text.contains("switch ("), "expected switch in:\n{text}");
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Complete for exhaustive unguarded switch, got unknowns: {:?}",
+        output.decompilation.unknowns
+    );
+}
+
+/// A table whose rows no bound ends (sweep v151) may miss cases: its
+/// dispatch never makes the function complete.
+#[test]
+fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
+    use crate::decompile::DecompilationStatus;
+    let output = unguarded_dispatch(
+        &format!(
+            "{}: they stop at the first destination inside an instruction",
+            crate::jump_table::UNBOUNDED_ROWS
+        ),
+        crate::decompile::profile::current(),
+    );
+    assert_ne!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "{}",
+        text(&output)
+    );
+}
+
+/// A copy of a dispatch whose selector is a constant reads one fixed row of
+/// its table: under the static-jump-targets layer (profile bit 61) that row
+/// is its value, and the jump goes to its destination.
+#[test]
+fn a_dispatch_with_a_constant_selector_jumps_where_its_row_says() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile::{before_static_jump_targets, current};
+    // 0x00: rcx = 2; 0x01: jmp [0x5000 + rcx * 8]; row 2 leads to 0x10.
+    let ir = function(vec![
+        block(0, &[1], vec![write("rcx", constant(2))]),
+        block(1, &[0x10, 0x20, 0x30], vec![dispatch("rcx")]),
+        block(0x10, &[], vec![write("rax", constant(1)), ret()]),
+        block(0x20, &[], vec![write("rax", constant(2)), ret()]),
+        block(0x30, &[], vec![write("rax", constant(3)), ret()]),
+    ]);
+    let mut table = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    table.default_address = None;
+    let now = text(&run_profile(
+        &ir,
+        Some(pe_side(1, table.clone())),
+        current(),
+    ));
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    assert!(now.contains("return 1;"), "{now}");
+    assert!(!now.contains("return 2;"), "{now}");
+    let before = text(&run_profile(
+        &ir,
+        Some(pe_side(1, table.clone())),
+        before_static_jump_targets(),
+    ));
+    assert!(before.contains("__jump_indirect"), "{before}");
+    // A row the table's recovery did not read is not folded.
+    table.entries.truncate(2);
+    let unread = text(&run_profile(&ir, Some(pe_side(1, table)), current()));
+    assert!(unread.contains("__jump_indirect"), "{unread}");
 }
 
 /// The variable an unoptimized function keeps in its frame: the 64 bits at

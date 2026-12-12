@@ -47,7 +47,9 @@
 //! source, the callee or structure that gave it, and the role it played.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -605,7 +607,7 @@ pub struct Typing {
     /// parameters, outside a variadic tail (exact-casts layer).
     prototyped: IdSet<super::origin::InsnIx>,
     // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    integer_args: HashSet<(super::origin::InsnIx, ValueId)>,
+    integer_args: std::collections::HashSet<(super::origin::InsnIx, ValueId)>,
     /// The use-types layer: each argument that passes a parameter of a
     /// call's prototype whose type is an integer or a pointer, outside a
     /// variadic tail, with the parameter's spelling and size in bytes.
@@ -951,7 +953,7 @@ pub fn infer_all(
         named: named && declarations && readable,
         propagated: propagated && named && declarations && readable,
         table,
-        bodies: HashMap::new(),
+        bodies: HashMap::default(),
         arrays: arrays && propagated && named && declarations && readable,
         layouts: (arrays && propagated && named && declarations && readable)
             .then(|| known::AbiLayouts::for_image(format, architecture))
@@ -1006,7 +1008,7 @@ pub fn void_call_results(
         named: false,
         propagated: false,
         table,
-        bodies: HashMap::new(),
+        bodies: HashMap::default(),
         arrays: false,
         layouts: None,
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
@@ -1206,11 +1208,11 @@ impl<'a> Pass<'a> {
         table: &CallTable,
     ) -> (
         IdSet<super::origin::InsnIx>,
-        HashSet<(super::origin::InsnIx, ValueId)>,
+        std::collections::HashSet<(super::origin::InsnIx, ValueId)>,
         Vec<(ValueId, String, u8)>,
     ) {
-        let mut prototyped = IdSet::default();
-        let mut integer = HashSet::new();
+        let mut prototyped = HashSet::default();
+        let mut integer = std::collections::HashSet::default();
         let mut typed = Vec::new();
         for call in &table.calls {
             let Some((signature, mapping, _)) = self.signature(call) else {
@@ -1302,7 +1304,7 @@ impl<'a> Pass<'a> {
         &self,
         profile: Option<&'static SemanticProfile>,
     ) -> HashMap<u64, Arc<BodySignature>> {
-        let mut bodies = HashMap::new();
+        let mut bodies = HashMap::default();
         let Some(profile) = profile else {
             return bodies;
         };
@@ -1834,7 +1836,7 @@ impl<'a> Pass<'a> {
             }
         }
         if !weak.is_empty() {
-            let mut documented: IdSet<u32> = IdSet::default();
+            let mut documented: HashSet<u32> = HashSet::default();
             for &id in seeds.keys() {
                 if (id as usize) < parent.len() {
                     documented.insert(find(&mut parent, id));
@@ -2018,7 +2020,7 @@ impl<'a> Pass<'a> {
             named: self.named,
             use_types: self.use_types,
             prototyped: Default::default(),
-            integer_args: Default::default(),
+            integer_args: std::collections::HashSet::default(),
             argument_types: Vec::new(),
         };
         self.check(&mut typing);
@@ -2604,7 +2606,7 @@ impl<'a> Pass<'a> {
     /// Mark the groups whose type the text cannot show without changing
     /// what it means, and record the field accesses it prints.
     fn check(&self, typing: &mut Typing) {
-        let mut field_addresses = IdMap::default();
+        let mut field_addresses = HashMap::default();
         let mut byte_arithmetic = Vec::new();
         let pointers = if self.readable {
             pointer_members(typing)
@@ -3084,7 +3086,7 @@ impl Typing {
         tree: &Tree,
         folded: &dyn Fn(ValueId) -> bool,
     ) -> Rendered<'t> {
-        let mut blocked = IdSet::default();
+        let mut blocked = HashSet::default();
         for (&address, &(base, _)) in &self.field_addresses {
             if tree.var(address).is_some()
                 && let Some(&group) = self.group_of.get(&base)
@@ -3143,8 +3145,8 @@ impl Typing {
                 chosen.filter(|&group| printable(group))
             })
             .collect();
-        let mut params = IdMap::default();
-        let mut untypable: IdSet<VarId> = IdSet::default();
+        let mut params = HashMap::default();
+        let mut untypable: HashSet<VarId> = HashSet::default();
         for (id, value) in function.values.iter().enumerate() {
             if let Op::LiveIn(var) = value.op
                 && let Some(&group) = self.group_of.get(&(id as ValueId))
@@ -3158,7 +3160,7 @@ impl Typing {
         }
         // An entry parameter the body never reads still has its documented
         // type and name; one the text cannot type keeps its register.
-        let mut entry_params = IdMap::default();
+        let mut entry_params = HashMap::default();
         if let Some(entry) = &self.entry {
             for &(var, name, index) in &entry.params {
                 let Some((_, ty)) = entry.signature.params.get(index) else {
@@ -3184,7 +3186,7 @@ impl Typing {
         // A buffer whose frame address the text keeps in a variable would
         // assign an array to an integer: it is not declared.
         let mut buffers = Vec::new();
-        let mut buffer_of = IdMap::default();
+        let mut buffer_of = HashMap::default();
         for (index, buffer) in readable
             .map_or(&[][..], |readable| readable.buffers.as_slice())
             .iter()
@@ -3205,7 +3207,7 @@ impl Typing {
         let narrow = if self.named {
             self.narrow_params(function, &printable)
         } else {
-            Default::default()
+            HashMap::default()
         };
         // The byte size of each pointer-typed parameter's element, by the
         // tree's variable: a printed byte step on it is scaled by C.
@@ -3252,8 +3254,8 @@ impl Typing {
         &self,
         function: &Function,
         printable: &dyn Fn(usize) -> bool,
-    ) -> IdMap<(VarId, u16), usize> {
-        let mut found: IdMap<(VarId, u16), Option<usize>> = IdMap::default();
+    ) -> HashMap<(VarId, u16), usize> {
+        let mut found: HashMap<(VarId, u16), Option<usize>> = HashMap::default();
         for (id, value) in function.values.iter().enumerate() {
             let Op::Extract { lo: 0, v } = value.op else {
                 continue;
@@ -3989,15 +3991,564 @@ pub struct TypeCounts {
     pub conflicts: usize,
 }
 
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
-#[cfg(test)]
-#[test]
-fn integer_arguments_keep_the_default_hasher() {
-    fn check(typing: &Typing) {
-        super::id_hash::randomly_keyed_set(&typing.integer_args);
+/// Compact binary encoding of [`LibraryTypes`] and [`BodySignature`] for
+/// `compact_manifest` v2 and `CalleeLog` v8/v9. Every struct and enum is
+/// destructured exhaustively so adding a field requires updating this codec.
+pub(crate) mod binary_codec {
+    use anyhow::{Context, Result, bail, ensure};
+
+    use super::{
+        BodyReturn, BodySignature, EntrySignature, LibraryTypes, NotRendered, NotRenderedReason,
+        SharedClass, SharedPointee, SharedType, TypeConflict, TypeCounts, TypedName,
+    };
+
+    const MAX_LIST: usize = 1 << 16;
+    const MAX_STRING_BYTES: usize = 64 * 1024;
+    const MAX_TYPE_DEPTH: usize = 32;
+
+    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
     }
-    let _: fn(&Typing) = check;
+
+    fn push_str(out: &mut Vec<u8>, text: &str) {
+        push_varint(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    fn push_str_list(out: &mut Vec<u8>, items: &[String]) {
+        push_varint(out, items.len() as u64);
+        for item in items {
+            push_str(out, item);
+        }
+    }
+
+    fn push_typed_name(out: &mut Vec<u8>, item: &TypedName) {
+        let TypedName {
+            name,
+            kind,
+            ty,
+            c_type,
+            source,
+            via,
+            role,
+        } = item;
+        push_str(out, name);
+        match kind.as_str() {
+            "local" => out.push(0),
+            "parameter" => out.push(1),
+            "stack_slot" => out.push(2),
+            "global" => out.push(3),
+            "return" => out.push(4),
+            _ => {
+                out.push(255);
+                push_str(out, kind);
+            }
+        }
+        push_str(out, ty);
+        if c_type == ty {
+            out.push(0);
+        } else {
+            out.push(1);
+            push_str(out, c_type);
+        }
+        match source.as_str() {
+            "built_in_table" => out.push(0),
+            "symbol" => out.push(1),
+            "imported" => out.push(2),
+            "declared" => out.push(3),
+            "debug_info" => out.push(4),
+            "inferred_from_use" => out.push(5),
+            "callee_body" => out.push(6),
+            _ => {
+                out.push(255);
+                push_str(out, source);
+            }
+        }
+        push_str_list(out, via);
+        push_str(out, role);
+    }
+
+    pub(crate) fn encode_library_types(types: &LibraryTypes, out: &mut Vec<u8>) {
+        let LibraryTypes {
+            basis,
+            variables,
+            memory,
+            conflicts,
+            not_rendered,
+            entry,
+            returns,
+            inferred,
+            counts,
+            rounds,
+        } = types;
+        let mut flags = 0_u8;
+        if basis != "inferred" {
+            flags |= 1 << 0;
+        }
+        if !variables.is_empty() {
+            flags |= 1 << 1;
+        }
+        if !memory.is_empty() {
+            flags |= 1 << 2;
+        }
+        if !conflicts.is_empty() {
+            flags |= 1 << 3;
+        }
+        if !not_rendered.is_empty() {
+            flags |= 1 << 4;
+        }
+        if entry.is_some() {
+            flags |= 1 << 5;
+        }
+        if returns.is_some() {
+            flags |= 1 << 6;
+        }
+        if !inferred.is_empty() {
+            flags |= 1 << 7;
+        }
+        out.push(flags);
+        if flags & (1 << 0) != 0 {
+            push_str(out, basis);
+        }
+        if !variables.is_empty() {
+            push_varint(out, variables.len() as u64);
+            for item in variables {
+                push_typed_name(out, item);
+            }
+        }
+        if !memory.is_empty() {
+            push_varint(out, memory.len() as u64);
+            for item in memory {
+                push_typed_name(out, item);
+            }
+        }
+        if !conflicts.is_empty() {
+            push_varint(out, conflicts.len() as u64);
+            for TypeConflict { name, types, via } in conflicts {
+                push_str(out, name);
+                push_str_list(out, types);
+                push_str_list(out, via);
+            }
+        }
+        if !not_rendered.is_empty() {
+            push_varint(out, not_rendered.len() as u64);
+            for NotRendered { reason, groups } in not_rendered {
+                out.push(match reason {
+                    NotRenderedReason::Signed => 0,
+                    NotRenderedReason::PointerArithmetic => 1,
+                    NotRenderedReason::FieldAddressVariable => 2,
+                    NotRenderedReason::NotScalar => 3,
+                    NotRenderedReason::Width => 4,
+                });
+                push_varint(out, *groups as u64);
+            }
+        }
+        if let Some(EntrySignature {
+            signature,
+            entry,
+            application,
+        }) = entry
+        {
+            push_str(out, signature);
+            push_str(out, entry);
+            push_str(out, application);
+        }
+        if let Some(returns) = returns {
+            push_typed_name(out, returns);
+        }
+        if !inferred.is_empty() {
+            push_varint(out, inferred.len() as u64);
+            for item in inferred {
+                push_typed_name(out, item);
+            }
+        }
+        let TypeCounts {
+            variables,
+            typed_variables,
+            parameters,
+            typed_parameters,
+            typed_memory,
+            conflicts,
+        } = *counts;
+        push_varint(out, variables as u64);
+        push_varint(out, typed_variables as u64);
+        push_varint(out, parameters as u64);
+        push_varint(out, typed_parameters as u64);
+        push_varint(out, typed_memory as u64);
+        push_varint(out, conflicts as u64);
+        push_varint(out, *rounds as u64);
+    }
+
+    fn push_shared_type(out: &mut Vec<u8>, ty: &SharedType) {
+        let SharedType {
+            spelling,
+            canon,
+            c_type,
+            bytes,
+            class,
+        } = ty;
+        let same_canon = canon == spelling;
+        let same_c_type = c_type == spelling;
+        let class_tag = match class {
+            SharedClass::Unsigned => 0_u8,
+            SharedClass::Signed => 1_u8,
+            SharedClass::Other => 2_u8,
+            SharedClass::Pointer(SharedPointee::Opaque) => 3_u8,
+            SharedClass::Pointer(SharedPointee::Type(_)) => 4_u8,
+        };
+        let head = class_tag | (u8::from(same_canon) << 4) | (u8::from(same_c_type) << 5);
+        out.push(head);
+        out.push(*bytes);
+        push_str(out, spelling);
+        if !same_canon {
+            push_str(out, canon);
+        }
+        if !same_c_type {
+            push_str(out, c_type);
+        }
+        if let SharedClass::Pointer(SharedPointee::Type(inner)) = class {
+            push_shared_type(out, inner);
+        }
+    }
+
+    pub(crate) fn encode_body_signature(signature: &BodySignature, out: &mut Vec<u8>) {
+        let BodySignature {
+            name,
+            params,
+            returns,
+        } = signature;
+        push_str(out, name);
+        push_varint(out, params.len() as u64);
+        for param in params {
+            match param {
+                None => out.push(0),
+                Some(ty) => {
+                    out.push(1);
+                    push_shared_type(out, ty);
+                }
+            }
+        }
+        match returns {
+            BodyReturn::Unknown => out.push(0),
+            BodyReturn::Void => out.push(1),
+            BodyReturn::Typed(ty) => {
+                out.push(2);
+                push_shared_type(out, ty);
+            }
+        }
+    }
+
+    struct Cursor<'a>(&'a [u8]);
+
+    impl<'a> Cursor<'a> {
+        fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+            ensure!(self.0.len() >= count, "binary library types truncated");
+            let (head, tail) = self.0.split_at(count);
+            self.0 = tail;
+            Ok(head)
+        }
+
+        fn byte(&mut self) -> Result<u8> {
+            Ok(self.take(1)?[0])
+        }
+
+        fn varint(&mut self) -> Result<u64> {
+            let mut value = 0_u64;
+            for shift in (0..64).step_by(7) {
+                let byte = self.byte()?;
+                let bits = u64::from(byte & 0x7f);
+                ensure!(
+                    shift < 63 || bits <= 1,
+                    "binary library types varint overflows"
+                );
+                value |= bits << shift;
+                if byte & 0x80 == 0 {
+                    ensure!(
+                        byte != 0 || shift == 0,
+                        "binary library types varint is not minimal"
+                    );
+                    return Ok(value);
+                }
+            }
+            bail!("binary library types varint is too long")
+        }
+
+        fn count(&mut self, min_item_bytes: usize) -> Result<usize> {
+            let count = usize::try_from(self.varint()?).context("binary list count overflow")?;
+            ensure!(
+                count <= MAX_LIST && count <= self.0.len() / min_item_bytes.max(1),
+                "binary library types list count exceeds bounds"
+            );
+            Ok(count)
+        }
+
+        fn usize(&mut self) -> Result<usize> {
+            usize::try_from(self.varint()?).context("binary library types usize overflow")
+        }
+
+        fn string(&mut self) -> Result<String> {
+            let len = usize::try_from(self.varint()?).context("binary string length overflow")?;
+            ensure!(
+                len <= MAX_STRING_BYTES,
+                "binary library types string exceeds limit"
+            );
+            let raw = self.take(len)?;
+            Ok(std::str::from_utf8(raw)
+                .context("binary library types string is not UTF-8")?
+                .to_owned())
+        }
+
+        fn string_list(&mut self) -> Result<Vec<String>> {
+            let count = self.count(1)?;
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(count)
+                .context("allocating binary string list")?;
+            for _ in 0..count {
+                items.push(self.string()?);
+            }
+            Ok(items)
+        }
+
+        fn typed_name(&mut self) -> Result<TypedName> {
+            let name = self.string()?;
+            let kind = match self.byte()? {
+                0 => "local".to_owned(),
+                1 => "parameter".to_owned(),
+                2 => "stack_slot".to_owned(),
+                3 => "global".to_owned(),
+                4 => "return".to_owned(),
+                255 => self.string()?,
+                _ => bail!("invalid binary typed name kind"),
+            };
+            let ty = self.string()?;
+            let c_type = match self.byte()? {
+                0 => ty.clone(),
+                1 => self.string()?,
+                _ => bail!("invalid binary c_type flag"),
+            };
+            let source = match self.byte()? {
+                0 => "built_in_table".to_owned(),
+                1 => "symbol".to_owned(),
+                2 => "imported".to_owned(),
+                3 => "declared".to_owned(),
+                4 => "debug_info".to_owned(),
+                5 => "inferred_from_use".to_owned(),
+                6 => "callee_body".to_owned(),
+                255 => self.string()?,
+                _ => bail!("invalid binary typed name source"),
+            };
+            let via = self.string_list()?;
+            let role = self.string()?;
+            Ok(TypedName {
+                name,
+                kind,
+                ty,
+                c_type,
+                source,
+                via,
+                role,
+            })
+        }
+
+        fn typed_name_list(&mut self) -> Result<Vec<TypedName>> {
+            let count = self.count(6)?;
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(count)
+                .context("allocating binary typed names")?;
+            for _ in 0..count {
+                items.push(self.typed_name()?);
+            }
+            Ok(items)
+        }
+
+        fn shared_type(&mut self, depth: usize) -> Result<SharedType> {
+            ensure!(
+                depth < MAX_TYPE_DEPTH,
+                "binary shared type nesting exceeds depth limit"
+            );
+            let head = self.byte()?;
+            ensure!(head & !0x37 == 0, "invalid binary shared type flags");
+            let class_tag = head & 0x0f;
+            let same_canon = head & (1 << 4) != 0;
+            let same_c_type = head & (1 << 5) != 0;
+            let bytes = self.byte()?;
+            let spelling = self.string()?;
+            let canon = if same_canon {
+                spelling.clone()
+            } else {
+                self.string()?
+            };
+            let c_type = if same_c_type {
+                spelling.clone()
+            } else {
+                self.string()?
+            };
+            let class = match class_tag {
+                0 => SharedClass::Unsigned,
+                1 => SharedClass::Signed,
+                2 => SharedClass::Other,
+                3 => SharedClass::Pointer(SharedPointee::Opaque),
+                4 => SharedClass::Pointer(SharedPointee::Type(Box::new(
+                    self.shared_type(depth + 1)?,
+                ))),
+                _ => bail!("invalid binary shared type class"),
+            };
+            Ok(SharedType {
+                spelling,
+                canon,
+                c_type,
+                bytes,
+                class,
+            })
+        }
+    }
+
+    pub(crate) fn decode_library_types(bytes: &[u8]) -> Result<LibraryTypes> {
+        let mut cursor = Cursor(bytes);
+        let flags = cursor.byte()?;
+        let basis = if flags & (1 << 0) != 0 {
+            cursor.string()?
+        } else {
+            "inferred".to_owned()
+        };
+        let variables = if flags & (1 << 1) != 0 {
+            cursor.typed_name_list()?
+        } else {
+            Vec::new()
+        };
+        let memory = if flags & (1 << 2) != 0 {
+            cursor.typed_name_list()?
+        } else {
+            Vec::new()
+        };
+        let conflicts = if flags & (1 << 3) != 0 {
+            let count = cursor.count(3)?;
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(count)
+                .context("allocating binary type conflicts")?;
+            for _ in 0..count {
+                items.push(TypeConflict {
+                    name: cursor.string()?,
+                    types: cursor.string_list()?,
+                    via: cursor.string_list()?,
+                });
+            }
+            items
+        } else {
+            Vec::new()
+        };
+        let not_rendered = if flags & (1 << 4) != 0 {
+            let count = cursor.count(2)?;
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(count)
+                .context("allocating binary not_rendered")?;
+            for _ in 0..count {
+                let reason = match cursor.byte()? {
+                    0 => NotRenderedReason::Signed,
+                    1 => NotRenderedReason::PointerArithmetic,
+                    2 => NotRenderedReason::FieldAddressVariable,
+                    3 => NotRenderedReason::NotScalar,
+                    4 => NotRenderedReason::Width,
+                    _ => bail!("invalid binary not_rendered reason"),
+                };
+                items.push(NotRendered {
+                    reason,
+                    groups: cursor.usize()?,
+                });
+            }
+            items
+        } else {
+            Vec::new()
+        };
+        let entry = if flags & (1 << 5) != 0 {
+            Some(EntrySignature {
+                signature: cursor.string()?,
+                entry: cursor.string()?,
+                application: cursor.string()?,
+            })
+        } else {
+            None
+        };
+        let returns = if flags & (1 << 6) != 0 {
+            Some(cursor.typed_name()?)
+        } else {
+            None
+        };
+        let inferred = if flags & (1 << 7) != 0 {
+            cursor.typed_name_list()?
+        } else {
+            Vec::new()
+        };
+        let counts = TypeCounts {
+            variables: cursor.usize()?,
+            typed_variables: cursor.usize()?,
+            parameters: cursor.usize()?,
+            typed_parameters: cursor.usize()?,
+            typed_memory: cursor.usize()?,
+            conflicts: cursor.usize()?,
+        };
+        let rounds = cursor.usize()?;
+        ensure!(
+            cursor.0.is_empty(),
+            "binary library types has trailing bytes"
+        );
+        Ok(LibraryTypes {
+            basis,
+            variables,
+            memory,
+            conflicts,
+            not_rendered,
+            entry,
+            returns,
+            inferred,
+            counts,
+            rounds,
+        })
+    }
+
+    pub(crate) fn decode_body_signature(bytes: &[u8]) -> Result<BodySignature> {
+        let mut cursor = Cursor(bytes);
+        let name = cursor.string()?;
+        let count = cursor.count(1)?;
+        let mut params = Vec::new();
+        params
+            .try_reserve_exact(count)
+            .context("allocating binary body signature params")?;
+        for _ in 0..count {
+            params.push(match cursor.byte()? {
+                0 => None,
+                1 => Some(cursor.shared_type(0)?),
+                _ => bail!("invalid binary body signature param tag"),
+            });
+        }
+        let returns = match cursor.byte()? {
+            0 => BodyReturn::Unknown,
+            1 => BodyReturn::Void,
+            2 => BodyReturn::Typed(cursor.shared_type(0)?),
+            _ => bail!("invalid binary body signature return tag"),
+        };
+        ensure!(
+            cursor.0.is_empty(),
+            "binary body signature has trailing bytes"
+        );
+        Ok(BodySignature {
+            name,
+            params,
+            returns,
+        })
+    }
 }
 
 #[cfg(test)]

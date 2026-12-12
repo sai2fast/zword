@@ -1012,15 +1012,15 @@ fn the_by_kind_reader_has_an_analyzer_id_of_its_own() {
 #[test]
 fn an_unindexed_exception_directory_flags_every_function() {
     let mut bytes = fixture();
-    // The second owner starts inside the first: overlapping ranges still
-    // leave the directory unindexed.
+    // Extend the first unwind row so it overlaps the second row.
     let pdata = 0x400
         + SECTIONS
             .iter()
             .take_while(|row| row.0 != ".pdata")
             .map(|row| row.3 as usize)
             .sum::<usize>();
-    bytes[pdata + 12..pdata + 16].copy_from_slice(&0x1f2001_u32.to_le_bytes());
+    let second_start = u32::from_le_bytes(bytes[pdata + 12..pdata + 16].try_into().unwrap());
+    bytes[pdata + 4..pdata + 8].copy_from_slice(&(second_start + 4).to_le_bytes());
     let opened = open(&bytes, "overlapping");
     let result = opened
         .0
@@ -1046,9 +1046,6 @@ fn an_out_of_order_exception_directory_is_sorted_not_refused() {
     let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
     first.swap_with_slice(second);
     let opened = open(&bytes, "out-of-order");
-    // The plain reader: SCOPE_BEGIN is a continuation entry, so an indexed
-    // directory returns its owner (a scope or an owner-local refusal), not
-    // the `None` that a directory-level failure leaves.
     let scopes = opened
         .0
         .pe_x64_exception_scopes(BASE + SCOPE_BEGIN, false, false);
@@ -1063,10 +1060,6 @@ fn an_out_of_order_exception_directory_is_sorted_not_refused() {
         by_kind.is_ok(),
         "the handler-kind index refused an out-of-order table"
     );
-    // The by-kind index binary-searches its owners by start, so the moved
-    // owner must still resolve to the evidence the sorted table gives: the
-    // row's file position (and so its runtime_file_offset) may move, but
-    // its kind, table address, bytes and handler must not.
     let identity = |evidence: &PeOwnerEvidence| match evidence {
         PeOwnerEvidence::Absent => "absent".to_owned(),
         PeOwnerEvidence::Note(text) => format!("note:{text}"),
@@ -1097,6 +1090,26 @@ fn an_out_of_order_exception_directory_is_sorted_not_refused() {
         identity(&ordered_kind),
         "the owner moved by the sort keeps its by-kind evidence"
     );
+}
+
+#[test]
+fn unsorted_disjoint_and_zero_pdata_rows_still_index_valid_owners() {
+    let mut bytes = fixture();
+    let pdata = 0x400
+        + SECTIONS
+            .iter()
+            .take_while(|row| row.0 != ".pdata")
+            .map(|row| row.3 as usize)
+            .sum::<usize>();
+    // Swap the first two disjoint unwind rows (as the Go Windows linker emits).
+    let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
+    first.swap_with_slice(second);
+    let opened = open(&bytes, "unsorted_disjoint");
+    let evidence = opened
+        .0
+        .pe_x64_exception_scopes_by_kind(BASE + 0x1f2000, false, false)
+        .expect("disjoint unsorted pdata should still index");
+    assert!(!matches!(evidence, PeOwnerEvidence::Absent));
 }
 
 /// Not a pass or fail test. Writes the fixture image and the two changed

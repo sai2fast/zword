@@ -128,3 +128,124 @@ fn a_register_only_a_later_call_could_take_is_not_a_result() {
     assert!(!printed.contains("unknown"), "{printed}");
     assert!(printed.contains("sub_9000(1);"), "{printed}");
 }
+
+#[test]
+fn sysv_two_register_return_forwarded_to_next_call_resolves_without_unknown() {
+    use crate::decompile::DecompilationStatus;
+    use crate::ir::ControlTarget;
+
+    // Rust/SysV 16-byte return (&str / Result / Option) in (RAX, RDX) moved
+    // into (RDI, RSI) and forwarded directly to a second call:
+    //   call 0x9000; mov rdi, rax; mov rsi, rdx; call 0x9100; ret
+    let ir = program(vec![
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9000 },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        write("rdi", read("rax")),
+        write("rsi", read("rdx")),
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9100 },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    let printed = text(&output);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected forwarded SysV RAX+RDX return to be complete, unknowns={:?}\n{printed}",
+        output.decompilation.unknowns
+    );
+    assert!(
+        printed.contains("__result_rdx()") || printed.contains("&rdx="),
+        "{printed}"
+    );
+    assert!(!printed.contains("unknown_rdx"), "{printed}");
+    assert!(
+        printed.contains("sub_9100(v1, v2)"),
+        "expected exactly 2 forwarded arguments on sub_9100, got:\n{printed}"
+    );
+}
+
+#[test]
+fn aapcs64_two_register_return_forwarded_to_known_arity_callee_resolves_without_unknown() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::calls::CalleeSource;
+    use crate::ir::ControlTarget;
+
+    struct TwoArgCallee;
+    impl CalleeSource for TwoArgCallee {
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9100).then_some(CalleeArity {
+                reads: 0b11,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+
+    // AArch64 16-byte return in (X0, X1) passed directly to a 2-arg callee
+    // without copying X1 into another register:
+    //   bl 0x9000; bl 0x9100; ret
+    let ir = program(vec![
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9000 },
+            convention: CallConvention::Aapcs64,
+            link_address: Some(0x1001),
+            go_evidence: None,
+        },
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9100 },
+            convention: CallConvention::Aapcs64,
+            link_address: Some(0x1002),
+            go_evidence: None,
+        },
+        Effect::RegisterReturn {
+            target: read("x30"),
+        },
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "aarch64")),
+        crate::decompile::profile::current(),
+        &options,
+        &TwoArgCallee,
+    );
+    let printed = text(&output);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected forwarded AArch64 X0+X1 return to be complete, unknowns={:?}\n{printed}",
+        output.decompilation.unknowns
+    );
+    assert!(
+        printed.contains("__result_x1()") || printed.contains("&x1="),
+        "{printed}"
+    );
+    assert!(!printed.contains("unknown_x1"), "{printed}");
+    assert!(
+        printed.contains("sub_9100(v1, v2)"),
+        "expected exactly 2 forwarded arguments on sub_9100, got:\n{printed}"
+    );
+}

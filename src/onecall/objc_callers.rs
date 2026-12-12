@@ -336,6 +336,9 @@ fn analyse(
     let (quick, kept) = match outcome {
         Ok((QuickOutcome::Decompiled(quick), kept)) => (*quick, kept),
         Ok((QuickOutcome::Unsupported { message, .. }, _)) => return Err(message),
+        Ok((QuickOutcome::TimedOut { address }, _)) => {
+            return Err(format!("decompilation of function 0x{address:x} timed out"));
+        }
         Err(error) => return Err(format!("{error:#}")),
     };
     let output = match kept {

@@ -278,6 +278,80 @@ fn a_tail_one_jump_reaches_moves_to_the_jump() {
     assert!(!used[5]);
 }
 
+/// A 5-line cleanup epilogue (e.g. `if (len == 0) return; heap = ...; free(...); return;`).
+fn five_line_exit(block: u32) -> Vec<Node> {
+    vec![
+        Node::Label(block),
+        branch(block, 30, vec![Node::Exit { block }]),
+        effect(31),
+        effect(32),
+        Node::Exit { block },
+    ]
+}
+
+#[test]
+fn merged_exits_merges_five_line_epilogue_and_folds_chain_without_gotos() {
+    let tail = five_line_exit(5);
+    let mut nodes = vec![
+        branch(0, 10, tail.clone()),
+        branch(1, 11, tail.clone()),
+        branch(2, 12, tail.clone()),
+        effect(20),
+    ];
+    nodes.extend(tail);
+    let mut old_nodes = nodes.clone();
+    let mut old_used = vec![false; 8];
+    assert_eq!(
+        merge_tails_with_options(
+            &mut old_nodes,
+            &mut old_used,
+            &[false; 8],
+            &[false; 8],
+            false
+        ),
+        0
+    );
+
+    let mut used = vec![false; 8];
+    let merged = merge_tails_with_options(&mut nodes, &mut used, &[false; 8], &[false; 8], true);
+    assert_eq!(merged, 3);
+    assert!(used[5]);
+    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true);
+    assert_eq!(folded, 3);
+    assert!(!used[5]);
+}
+
+#[test]
+fn merged_exits_guards_intervening_named_label_when_folding_nested_exits() {
+    let inner = five_line_exit(6);
+    let mut outer = vec![Node::Label(5), effect(40)];
+    outer.extend(inner.clone());
+    // 6 copies of `outer` (saving 5*5 - 1 = 24) vs 7 copies of `inner` (saving 6*4 - 1 = 23):
+    // round 1 merges `outer` (label 5), round 2 merges the remaining `inner` (label 6).
+    let mut nodes = vec![
+        branch(0, 10, outer.clone()),
+        branch(1, 11, outer.clone()),
+        branch(2, 12, outer.clone()),
+        branch(3, 13, outer.clone()),
+        branch(4, 14, outer.clone()),
+        effect(40),
+        branch(7, 15, inner),
+        effect(41),
+    ];
+    nodes.extend(outer);
+    let mut used = vec![false; 8];
+    let merged = merge_tails_with_options(&mut nodes, &mut used, &[false; 8], &[false; 8], true);
+    assert_eq!(merged, 6);
+    assert!(used[5]);
+    assert!(used[6]);
+    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true);
+    assert_eq!(folded, 5);
+    // Label 5's jumps all folded away; label 6 remains at top level (not pulled inside an if).
+    assert!(!used[5]);
+    assert!(used[6]);
+    assert!(nodes.iter().any(|node| matches!(node, Node::Label(6))));
+}
+
 fn if_else(block: u32, value: u32, negate: bool, then_: Vec<Node>, else_: Vec<Node>) -> Node {
     Node::If {
         block,

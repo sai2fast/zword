@@ -558,18 +558,28 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
 
     let mut previous_start = 0;
     let mut previous_end = 0;
-    let mut unwind_rvas = Vec::new();
+    let mut unwind_rvas = Vec::with_capacity(runtime.len() / 12);
     // Every row, for the extent of a handler routine.
     let mut rows = BTreeMap::new();
     let mut declared = BTreeMap::new();
     // The Windows loader sorts the directory by BeginAddress when it maps an
     // image; the file's row order carries no meaning (see `pe_eh::read_index`).
-    let mut ordered: Vec<&[u8]> = runtime.chunks_exact(12).collect();
-    ordered.sort_unstable_by_key(|row| dword(row, 0));
+    // Borrow sorted tables directly. Only disordered tables need an index.
+    let records = runtime.as_chunks::<12>().0;
+    let mut order = Vec::new();
+    if !records.is_sorted_by_key(|row| dword(row, 0)) {
+        order.extend(0..records.len());
+        order.sort_unstable_by_key(|&i| dword(&records[i], 0));
+    }
     // Starts of rows whose end is not after their start, which only the
     // index of a directory of any size sets apart (see below).
     let mut empty_starts = HashSet::new();
-    for row in ordered {
+    for (i, original) in records.iter().enumerate() {
+        let row = if order.is_empty() {
+            original
+        } else {
+            &records[order[i]]
+        };
         let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
         // A row whose end is not after its start describes no address. The
         // system's lookup is a binary search that takes a row when
@@ -602,6 +612,9 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         if unwind != 0 && unwind.is_multiple_of(4) {
             unwind_rvas.push(unwind);
         }
+    }
+    if rows.is_empty() {
+        return Err("overlapping or empty PE exception owners");
     }
     unwind_rvas.sort_unstable();
     unwind_rvas.dedup();

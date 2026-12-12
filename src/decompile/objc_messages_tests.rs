@@ -485,40 +485,56 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // The other lazy twins of `current()` (constant literals, library
     // types, readable text, inferred types, readable structure, readable
     // declarations, named types, exact casts, struct types, propagated
-    // types, callee types, array types, cast types, names, return types) apply to every
-    // format.
+    // types, callee types, array types, cast types, names, return types,
+    // field types, AAPCS64 floating-point results, recorded answers, shown
+    // arity, strict shown arity, unread unknown bits, callee preserved
+    // registers, callee-saved table bases) apply to every format.
+    let elf_below_float_results = profile::without_aapcs64_float_results(
+        profile::without_recorded_answers(profile::without_shown_arity(
+            profile::without_strict_shown_arity(profile::without_unread_unknown_bits(
+                profile::without_callee_preserved_regs(profile::without_callee_saved_table_bases(
+                    profile::without_strict_callee_proofs(profile::without_indirect_tail_targets(
+                        profile::without_static_jump_targets(profile::without_pair_results(
+                            profile::without_valid_c(profile::without_source_structure(
+                                profile::without_source_returns(
+                                    profile::without_unoptimized_switches(
+                                        profile::without_mba_carry_add(
+                                            profile::without_loads_read_once(
+                                                profile::without_strict_tables(
+                                                    profile::without_argument_evidence(elf),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            )),
+                        )),
+                    )),
+                )),
+            )),
+        )),
+    );
     assert_eq!(
-        elf,
-        profile::with_loads_read_once(profile::with_mba_carry_add(
-            profile::with_unoptimized_switches(profile::with_source_returns(
-                profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
-                    profile::with_mba_add(profile::with_use_types(profile::with_return_types(
-                        profile::with_names(profile::with_cast_types(profile::with_array_types(
-                            profile::with_callee_types(profile::with_propagated_types(
-                                profile::with_struct_types(profile::with_exact_casts(
-                                    profile::with_named_types(profile::with_readable_declarations(
-                                        profile::with_readable_structure(
-                                            profile::with_inferred_types(
-                                                profile::with_readable_text(
-                                                    profile::with_library_types(
-                                                        profile::with_constant_literals(
-                                                            profile::for_graph(
-                                                                profile::before_objc_messages(),
-                                                                &graph
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    ))
-                                ))
-                            ))
-                        )))
-                    )))
-                )))
+        profile::without_extended_abi_arity(profile::without_var_storage(
+            profile::without_merged_exits(profile::without_sliced_strings(
+                profile::without_callee_arity(profile::without_field_types(
+                    profile::without_use_types(profile::without_mba_add(elf_below_float_results),)
+                ))
             ))
-        ))
+        )),
+        profile::with_return_types(profile::with_names(profile::with_cast_types(
+            profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
+                profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
+                    profile::with_readable_declarations(profile::with_readable_structure(
+                        profile::with_inferred_types(profile::with_readable_text(
+                            profile::with_library_types(profile::with_constant_literals(
+                                profile::for_graph(profile::before_objc_messages(), &graph)
+                            ))
+                        ))
+                    ))
+                )))
+            )))
+        )))
     );
     // Every published profile keeps its id and passes: the dispatcher ids
     // published before semantic rows 83, 84 and 85 still resolve, and the
@@ -532,7 +548,8 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         0x3fb055
     );
     for id in [
-        0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050,
+        0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050, 0x1fb052, 0x1f_b056,
+        0x1f_b057,
     ] {
         let row = profile::profile(id).expect("published");
         assert!(!row.renders_objc_messages(), "{id:#x}");

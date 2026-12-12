@@ -536,7 +536,7 @@ impl Pass<'_> {
             if other || (stores.is_empty() && loads.is_empty()) {
                 continue;
             }
-            if let Some(ty) = self.slot_type(calls, inputs, &stores, &loads, &string_var) {
+            if let Some(ty) = self.slot_type(calls, inputs, vars, &stores, &loads, &string_var) {
                 inferred.named_types.insert(index, ty);
             }
         }
@@ -548,6 +548,7 @@ impl Pass<'_> {
         &self,
         calls: &CallTable,
         inputs: &PropagateInputs<'_>,
+        vars: &[Option<Decl>],
         stores: &[ValueId],
         loads: &[ValueId],
         string_var: &dyn Fn(VarIx) -> bool,
@@ -597,10 +598,19 @@ impl Pass<'_> {
             }
             (None, _) => false,
         };
+        let word_type = |var: VarIx| {
+            if matches!(
+                vars.get(var as usize).copied().flatten(),
+                Some(Decl::Struct(_))
+            ) {
+                return None;
+            }
+            (inputs.var_word_type)(var)
+        };
         for &v in stores {
             match self.tree.var(v) {
                 Some(var) => {
-                    if !agree((inputs.var_word_type)(var)) {
+                    if !agree(word_type(var)) {
                         return None;
                     }
                 }
@@ -612,7 +622,7 @@ impl Pass<'_> {
         for &load in loads {
             match self.tree.var(load) {
                 Some(var) if !(inputs.folded)(load) => {
-                    if !agree((inputs.var_word_type)(var)) {
+                    if !agree(word_type(var)) {
                         return None;
                     }
                 }

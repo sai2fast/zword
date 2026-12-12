@@ -28,13 +28,25 @@ use crate::ir::CallConvention;
 /// already names keeps its name.
 pub(crate) struct ElfPltExports<'a> {
     inner: &'a dyn CalleeSource,
+    /// Older rows omitted these queries even for unrelated local calls.
+    proofs: Option<&'a dyn CalleeSource>,
     /// `(stub, symbol)` in stub order.
     stubs: Vec<(u64, String)>,
 }
 
 impl<'a> ElfPltExports<'a> {
     /// The wrapper, for a graph with evidence of such stubs.
+    #[cfg(test)]
     pub(crate) fn for_graph(graph: &FunctionGraph, inner: &'a dyn CalleeSource) -> Option<Self> {
+        Self::for_profile(graph, inner, super::profile::current())
+    }
+
+    pub(crate) fn for_profile(
+        graph: &FunctionGraph,
+        inner: &'a dyn CalleeSource,
+        profile: &SemanticProfile,
+    ) -> Option<Self> {
+        // The owned pipeline drops the graph before the last name lookup.
         let mut stubs: Vec<(u64, String)> = graph
             .warnings
             .iter()
@@ -43,7 +55,12 @@ impl<'a> ElfPltExports<'a> {
             .collect();
         stubs.sort();
         stubs.dedup_by_key(|stub| stub.0);
-        (!stubs.is_empty()).then_some(Self { inner, stubs })
+        let proofs = profile.has_call_proofs().then_some(inner);
+        (!stubs.is_empty()).then_some(Self {
+            inner,
+            proofs,
+            stubs,
+        })
     }
 
     /// The symbol of the stub at `address`, when the inner source gives
@@ -61,6 +78,10 @@ impl<'a> ElfPltExports<'a> {
 }
 
 impl CalleeSource for ElfPltExports<'_> {
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.export(address).is_none() && self.inner.is_import_stub(address)
+    }
+
     fn arm32_vfp_arguments(&self) -> bool {
         self.inner.arm32_vfp_arguments()
     }
@@ -146,6 +167,82 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.argument_reads(address, convention)
     }
 
+    // Keep the address queried. A warning names a symbol but cannot bind
+    // its stub to the image's definition. Only the inner source can do so.
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.proofs?.strict_shown_arity(address, convention)
+    }
+
+    fn input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.proofs?.input_arity(address, convention)
+    }
+
+    fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+        self.proofs?.go_spilled_inputs(address)
+    }
+
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.proofs?.go_area_words(address)
+    }
+
+    fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame(address)
+    }
+
+    fn go_frame_with_padding(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame_with_padding(address)
+    }
+
+    fn go_frame_with_aligned_restart(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame_with_aligned_restart(address)
+    }
+
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.proofs?.go_input_groups(address)
+    }
+
+    fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame_with_flat_traces(address)
+    }
+
+    fn go_frame_with_provenance(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame_with_provenance(address)
+    }
+
+    fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.proofs?.go_flat_groups(address)
+    }
+
+    fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.proofs?.go_bounded_groups(address)
+    }
+
+    fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_bounded_frame(address)
+    }
+
+    fn local_plt_target(&self, address: u64) -> Option<u64> {
+        self.proofs?.local_plt_target(address)
+    }
+
+    fn callee_preserved(
+        &self,
+        address: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+    ) -> u64 {
+        self.proofs
+            .map_or(0, |source| source.callee_preserved(address, abi, wanted))
+    }
+
     fn body_signature(
         &self,
         address: u64,
@@ -187,10 +284,17 @@ impl CalleeSource for ElfPltExports<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::analysis::{AnalysisStatus, BoundaryConfidence, Limits};
     use crate::decompile::calls::NoCallees;
+
+    pub(crate) fn listed_export() -> FunctionGraph {
+        graph(&[
+            "plt export: stub 0x1060 jumps through slot 0x4008, bound to the symbol \
+                release, which this image defines at 0x1090; another definition may answer",
+        ])
+    }
 
     fn graph(warnings: &[&str]) -> FunctionGraph {
         FunctionGraph {

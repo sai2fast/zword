@@ -149,8 +149,8 @@ fn decompile(ir: &FunctionIr, dispatcher: &'static SemanticProfile) -> Output {
 
 /// The text before the layer and with it.
 fn texts(name: &str, ir: &FunctionIr) -> (String, String) {
-    let before = decompile(ir, profile::before_use_types());
-    let after = decompile(ir, profile::current());
+    let before = decompile(ir, profile::before_use_types_alone());
+    let after = decompile(ir, profile::current_alone());
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -278,8 +278,8 @@ fn elf_texts(rest: &[&[u8]]) -> (String, String) {
         let side = pipeline::GraphSideInfo::for_semantics(&graph, selected, &Imports);
         pipeline::native(ir, side, selected, &options, &Imports)
     };
-    let before = run(profile::before_use_types());
-    let after = run(profile::current());
+    let before = run(profile::before_use_types_alone());
+    let after = run(profile::current_alone());
     assert!(after.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
     (before.decompilation.text(), after.decompilation.text())

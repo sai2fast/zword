@@ -1343,7 +1343,8 @@ fn stored_decompilation(
         .ok()?;
     match outcome {
         crate::lookup::QuickOutcome::Decompiled(quick) => Some(*quick),
-        crate::lookup::QuickOutcome::Unsupported { .. } => None,
+        crate::lookup::QuickOutcome::Unsupported { .. }
+        | crate::lookup::QuickOutcome::TimedOut { .. } => None,
     }
 }
 

@@ -488,16 +488,14 @@ fn a_binary_without_imports_gets_no_import_fields() {
     );
 }
 
-/// A struct type applied to a variable the readable-text layer declares
-/// `uint32_t *` reaches the subscript accesses and the declaration; a type
-/// the pseudocode cannot show is stored but reported partial, not applied.
+/// Applying a type to an inferred pointer rewrites its declaration and
+/// accesses when the member has the same offset and width.
 #[test]
 fn an_applied_struct_type_reaches_a_pointer_variable() {
     let scratch = fixtures::Scratch::new("interop-types-pointer");
     let store = scratch.0.join("store");
     // call sub_2000; mov ecx, [rax+0x38]; mov edx, [rax+0x38]; add ecx,
-    // edx; mov eax, ecx; ret. The loaded pointer is read twice through
-    // `uint32_t *`, which the inferred-types layer prints `v1[0xe]`.
+    // edx; mov eax, ecx; ret.
     let code = [
         0xe8_u8, 0xfb, 0x0f, 0x00, 0x00, 0x8b, 0x48, 0x38, 0x8b, 0x50, 0x38, 0x01, 0xd1, 0x89,
         0xc8, 0xc3,
@@ -508,11 +506,10 @@ fn an_applied_struct_type_reaches_a_pointer_variable() {
     let id = plain["binary_id"].as_str().unwrap().to_owned();
     let text = plain["pseudocode"].as_str().unwrap();
     assert!(
-        text.contains("uint32_t *v1 = (uint32_t *)sub_2000(/* unknown arguments */)"),
+        text.contains("struct s_1000_1 *v1 = (struct s_1000_1 *)sub_2000(/* unknown arguments */)"),
         "{text}"
     );
-    assert!(text.contains("v1[0xe] + v1[0xe]"), "{text}");
-
+    assert!(text.contains("v1->field_38 + v1->field_38"), "{text}");
     let defined = run(
         &store,
         &[

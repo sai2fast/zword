@@ -1883,3 +1883,74 @@ fn default_options_spend_within_the_function_budget() {
     assert_eq!(stats.values_before, build.stats.values);
     assert_eq!(stats.values_after, function.values.len());
 }
+
+#[test]
+fn xor_zero_idiom_folds_across_many_sibling_switch_arms() {
+    // 20 sibling arms each compute `Extract(0, r8, 32) ^ Extract(0, r8, 32)`,
+    // overflowing the per-key value-numbering candidate list. `Cx::same` must
+    // still fold every arm to 0 so `LiveIn(r8)` has no surviving uses.
+    let mut s = Sketch::new();
+    let r8 = s.int(64);
+    let sel = s.int(64);
+    let arm_count = 20usize;
+    let mut chains = Vec::with_capacity(arm_count);
+    let mut conds = Vec::with_capacity(arm_count);
+    for i in 0..arm_count {
+        let blk = if i == 0 { 0u32 } else { s.block() };
+        chains.push(blk);
+        let k = s.k(i as u128, 64);
+        conds.push(s.place(
+            Op::Cmp {
+                pred: Pred::Eq,
+                a: sel,
+                b: k,
+            },
+            1,
+            Class::Int,
+        ));
+    }
+    let mut arms = Vec::with_capacity(arm_count);
+    for i in 0..arm_count {
+        let arm = s.block();
+        let e1 = s.place(Op::Extract { lo: 0, v: r8 }, 32, Class::Int);
+        let e2 = s.place(Op::Extract { lo: 0, v: r8 }, 32, Class::Int);
+        let zero = s.bin(BinaryOp::Xor, e1, e2, 32);
+        let z64 = s.place(
+            Op::Ext {
+                signed: false,
+                v: zero,
+            },
+            64,
+            Class::Int,
+        );
+        let tag = s.k(i as u128, 64);
+        let res = s.bin(BinaryOp::Add, z64, tag, 64);
+        s.returns(arm, &[res]);
+        arms.push(arm);
+    }
+    for i in 0..arm_count {
+        let cur = chains[i];
+        if i + 1 < arm_count {
+            s.terminate(
+                cur,
+                Terminator::Branch {
+                    cond: conds[i],
+                    then_: arms[i],
+                    else_: chains[i + 1],
+                },
+            );
+        } else {
+            s.terminate(cur, Terminator::Jump(arms[i]));
+        }
+    }
+    let before = s.finish();
+    let (after, _) = simplified(&before);
+    check_structure("xor_zero_idiom_20_arms", &before, &after);
+    // Every arm returns its tag constant directly; r8 LiveIn is completely gone.
+    for (i, &arm) in arms.iter().enumerate() {
+        let Terminator::Return { values, .. } = &after.blocks[arm as usize].term else {
+            panic!("expected return in arm {i}");
+        };
+        assert_eq!(after.value(values[0].1).op, Op::constant(i as u128));
+    }
+}

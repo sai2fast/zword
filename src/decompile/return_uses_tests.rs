@@ -474,8 +474,15 @@ fn without_an_answer_the_result_stays() {
     ] {
         let after = decompile(&ir, &source, profile::current());
         let text = after.decompilation.text();
+        let strip_storage = |listing: &str| -> String {
+            listing
+                .lines()
+                .map(|line| line.split(" // ").next().unwrap_or(line).trim_end())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         if !source.documented {
-            assert_eq!(text, before.decompilation.text());
+            assert_eq!(strip_storage(&text), before.decompilation.text());
         }
         assert!(text.contains("return 0x4000;"), "{text}");
     }
@@ -559,49 +566,82 @@ fn a_float_a_caller_may_hand_on_keeps_the_result() {
 #[test]
 fn the_return_types_layer_is_bit_36_over_array_types() {
     let before = profile::before_return_types();
-    let now = profile::before_use_types();
+    let now = profile::before_field_types();
     assert_eq!(now, profile::with_return_types(before));
-    assert_eq!(profile::before_mba_add(), profile::with_use_types(now));
+    assert_eq!(
+        profile::before_mba_add(),
+        profile::with_use_types(profile::before_use_types())
+    );
+    assert_eq!(
+        profile::before_aapcs64_float_results(),
+        profile::with_mba_add(profile::before_mba_add())
+    );
+    assert_eq!(
+        profile::before_recorded_answers(),
+        profile::with_aapcs64_float_results(profile::before_aapcs64_float_results())
+    );
+    assert_eq!(
+        profile::before_shown_arity(),
+        profile::with_recorded_answers(profile::before_recorded_answers())
+    );
+    assert_eq!(
+        profile::before_strict_shown_arity(),
+        profile::with_shown_arity(profile::before_shown_arity())
+    );
+    assert_eq!(
+        profile::before_unread_unknown_bits(),
+        profile::with_strict_shown_arity(profile::before_strict_shown_arity())
+    );
+    assert_eq!(
+        profile::before_callee_preserved_regs(),
+        profile::with_unread_unknown_bits(profile::before_unread_unknown_bits())
+    );
+    assert_eq!(
+        profile::before_callee_saved_table_bases(),
+        profile::with_callee_preserved_regs(profile::before_callee_preserved_regs())
+    );
+    assert_eq!(
+        profile::before_strict_callee_proofs(),
+        profile::with_callee_saved_table_bases(profile::before_callee_saved_table_bases())
+    );
+    assert_eq!(
+        profile::before_indirect_tail_targets(),
+        profile::with_strict_callee_proofs(profile::before_strict_callee_proofs())
+    );
+    assert_eq!(
+        profile::before_static_jump_targets(),
+        profile::with_indirect_tail_targets(profile::before_indirect_tail_targets())
+    );
     assert_eq!(
         profile::before_pair_results(),
-        profile::with_mba_add(profile::with_use_types(now))
+        profile::with_static_jump_targets(profile::before_static_jump_targets())
     );
     assert_eq!(
         profile::before_valid_c(),
-        profile::with_pair_results(profile::with_mba_add(profile::with_use_types(now)))
+        profile::with_pair_results(profile::before_pair_results())
     );
     assert_eq!(
         profile::before_source_structure(),
-        profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(
-            profile::with_use_types(now)
-        )))
+        profile::with_valid_c(profile::before_valid_c())
     );
     assert_eq!(
         profile::before_source_returns(),
-        profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
-            profile::with_mba_add(profile::with_use_types(now))
-        )))
+        profile::with_source_structure(profile::before_source_structure())
     );
     assert_eq!(
         profile::before_unoptimized_switches(),
-        profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(
-            profile::with_pair_results(profile::with_mba_add(profile::with_use_types(now)))
-        )))
+        profile::with_source_returns(profile::before_source_returns())
     );
     assert_eq!(
         profile::before_mba_carry_add(),
-        profile::with_unoptimized_switches(profile::with_source_returns(
-            profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(
-                profile::with_mba_add(profile::with_use_types(now))
-            )))
-        ))
+        profile::with_unoptimized_switches(profile::before_unoptimized_switches())
     );
     assert_eq!(
         profile::before_loads_read_once(),
         profile::with_mba_carry_add(profile::before_mba_carry_add())
     );
     assert_eq!(
-        profile::current(),
+        profile::before_strict_tables(),
         profile::with_loads_read_once(profile::before_loads_read_once())
     );
     assert_eq!(now.id, before.id | (1 << 36));

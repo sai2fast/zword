@@ -5,9 +5,10 @@
 //! a backward worklist: O(E * V / 64) word operations.
 
 use super::limits::{Budget, LimitHit};
+use super::scratch::{MAX_SCRATCH_BIT_WORDS, MAX_SCRATCH_BLOCKS, clear_vec_capped};
 
 /// `rows` bit sets of `bits` bits each, stored contiguously.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BitMatrix {
     words: usize,
     bits: usize,
@@ -22,6 +23,22 @@ impl BitMatrix {
             bits,
             data: vec![0; rows * words],
         }
+    }
+
+    /// Resize and zero the matrix in place while reusing its backing buffer.
+    pub(crate) fn reset(&mut self, rows: usize, bits: usize) {
+        let words = bits.div_ceil(64);
+        self.words = words;
+        self.bits = bits;
+        self.data.clear();
+        self.data.resize(rows * words, 0);
+    }
+
+    /// Clear the matrix and release excess capacity beyond `max_words`.
+    pub(crate) fn clear_capped(&mut self, max_words: usize) {
+        self.words = 0;
+        self.bits = 0;
+        clear_vec_capped(&mut self.data, max_words);
     }
 
     pub fn words(&self) -> usize {
@@ -90,6 +107,26 @@ pub struct Liveness {
     pub live_out: BitMatrix,
 }
 
+/// Reused scratch buffers for [`solve_into`].
+#[derive(Default)]
+pub(crate) struct LivenessScratch {
+    pub(crate) live_in: BitMatrix,
+    pub(crate) live_out: BitMatrix,
+    pending: Vec<u32>,
+    queued: Vec<bool>,
+    word_scratch: Vec<u64>,
+}
+
+impl LivenessScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        self.live_in.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.live_out.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        clear_vec_capped(&mut self.pending, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.queued, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.word_scratch, 256);
+    }
+}
+
 /// Solve `in(b) = uses(b) | (out(b) & !defs(b))`, `out(b) = union in(s)`.
 /// `exit_uses` lists variables observed when control leaves the function
 /// at the end of a block; they are live out of that block.
@@ -101,43 +138,79 @@ pub fn solve(
     exit_uses: &BitMatrix,
     budget: &mut Budget,
 ) -> Result<Liveness, LimitHit> {
+    let mut scratch = LivenessScratch::default();
+    solve_into(
+        successors,
+        predecessors,
+        uses,
+        defs,
+        exit_uses,
+        budget,
+        &mut scratch,
+    )?;
+    Ok(Liveness {
+        live_in: scratch.live_in,
+        live_out: scratch.live_out,
+    })
+}
+
+/// As [`solve`], writing `live_in` and `live_out` into `scratch` with buffer reuse.
+pub(crate) fn solve_into(
+    successors: &[Vec<u32>],
+    predecessors: &[Vec<u32>],
+    uses: &BitMatrix,
+    defs: &BitMatrix,
+    exit_uses: &BitMatrix,
+    budget: &mut Budget,
+    scratch: &mut LivenessScratch,
+) -> Result<(), LimitHit> {
     let blocks = successors.len();
     let bits = uses.bits();
     let words = uses.words() as u64;
-    let mut live_in = BitMatrix::new(blocks, bits);
-    let mut live_out = BitMatrix::new(blocks, bits);
+    scratch.live_in.reset(blocks, bits);
+    scratch.live_out.reset(blocks, bits);
     // Later blocks first reaches a fixed point sooner on forward-ordered graphs.
-    let mut pending: Vec<u32> = (0..blocks as u32).collect();
-    let mut queued = vec![true; blocks];
-    let mut scratch = vec![0u64; uses.words()];
-    while let Some(block) = pending.pop() {
+    scratch.pending.clear();
+    scratch.pending.extend(0..blocks as u32);
+    scratch.queued.clear();
+    scratch.queued.resize(blocks, true);
+    scratch.word_scratch.clear();
+    scratch.word_scratch.resize(uses.words(), 0);
+    while let Some(block) = scratch.pending.pop() {
         let block = block as usize;
-        queued[block] = false;
-        scratch.copy_from_slice(exit_uses.row(block));
+        scratch.queued[block] = false;
+        scratch.word_scratch.copy_from_slice(exit_uses.row(block));
         for &successor in &successors[block] {
             budget.spend(words + 1)?;
-            for (out, &input) in scratch.iter_mut().zip(live_in.row(successor as usize)) {
+            for (out, &input) in scratch
+                .word_scratch
+                .iter_mut()
+                .zip(scratch.live_in.row(successor as usize))
+            {
                 *out |= input;
             }
         }
-        live_out.row_mut(block).copy_from_slice(&scratch);
+        scratch
+            .live_out
+            .row_mut(block)
+            .copy_from_slice(&scratch.word_scratch);
         budget.spend(words + 1)?;
         let mut changed = false;
         let (block_uses, block_defs) = (uses.row(block), defs.row(block));
-        for (index, slot) in live_in.row_mut(block).iter_mut().enumerate() {
-            let value = block_uses[index] | (scratch[index] & !block_defs[index]);
+        for (index, slot) in scratch.live_in.row_mut(block).iter_mut().enumerate() {
+            let value = block_uses[index] | (scratch.word_scratch[index] & !block_defs[index]);
             changed |= value != *slot;
             *slot = value;
         }
         if changed {
             for &predecessor in &predecessors[block] {
-                if !std::mem::replace(&mut queued[predecessor as usize], true) {
-                    pending.push(predecessor);
+                if !std::mem::replace(&mut scratch.queued[predecessor as usize], true) {
+                    scratch.pending.push(predecessor);
                 }
             }
         }
     }
-    Ok(Liveness { live_in, live_out })
+    Ok(())
 }
 
 #[cfg(test)]

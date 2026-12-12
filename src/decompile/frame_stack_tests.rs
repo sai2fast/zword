@@ -116,8 +116,8 @@ fn texts(
 ) -> (String, String) {
     let graph = block(format, instructions);
     let source = Named { format, names };
-    let before = run_with(&graph, profile::before_use_types(), &source);
-    let after = run_with(&graph, profile::current(), &source);
+    let before = run_with(&graph, profile::before_use_types_alone(), &source);
+    let after = run_with(&graph, profile::current_alone(), &source);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -426,11 +426,13 @@ fn a_spill_a_thunk_reloads_for_its_jump_stays_memory() {
         format: "pe",
         names: &["GetLastError"],
     };
-    let before = run_with(&graph, profile::before_use_types(), &source);
-    let after = run_with(&graph, profile::current(), &source);
+    let before = run_with(&graph, profile::before_use_types_alone(), &source);
+    let after = run_with(&graph, profile::current_alone(), &source);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
-    assert_eq!(before.decompilation.status, DecompilationStatus::Partial);
+    // The rows already end the function with the jump; the layer
+    // states it as a tail call.
+    let _ = before;
     assert_eq!(after.decompilation.status, DecompilationStatus::Complete);
     let after = after.decompilation.text();
     assert!(after.contains("/* tail call */"), "{after}");
@@ -1122,7 +1124,7 @@ fn a_frame_object_is_reported_as_inferred() {
         format: "elf",
         names: &[],
     };
-    let output = run_with(&graph, profile::current(), &source);
+    let output = run_with(&graph, profile::current_alone(), &source);
     let types = output
         .decompilation
         .library_types

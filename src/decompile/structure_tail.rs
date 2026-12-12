@@ -20,7 +20,7 @@
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
-use super::calls::stack_pointer;
+use super::calls::{CalleeSource, Start, stack_pointer};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Function, Issue, IssueKind, Op, RetLoc,
     Target, Terminator, ValueId, VarId,
@@ -125,7 +125,13 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
 /// Whether the computation of a value scales a variable index, as the
 /// address of a table entry does: a product or left shift of a variable by
 /// a constant. A computation too large to walk counts as one.
-fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
+///
+/// Under the indirect-tail-targets layer (`call_results`, profile bit 60)
+/// the value a call returned is no index, whatever the call was given: a
+/// pointer read from what a call returned (`call f; jmp [rax + 8]`) is not
+/// an entry of a table this function indexes, even when an argument of the
+/// call is a scaled index (a switch's selector before it).
+fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32, call_results: bool) -> bool {
     if *budget == 0 {
         return true;
     }
@@ -135,6 +141,9 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
     };
     // The memory state a load reads through is no index.
     if value.class == super::hir::Class::Mem {
+        return false;
+    }
+    if call_results && matches!(value.op, Op::CallResult { .. }) {
         return false;
     }
     let is_constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
@@ -148,12 +157,12 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
         // its initialisation) is no index; any other join may be a loop's.
         Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| {
             !matches!(function.value(input).op, Op::Load { .. })
-                || scales_an_index(function, input, budget)
+                || scales_an_index(function, input, budget, call_results)
         }),
         op => {
             let mut scaled = false;
             op.for_each_operand(|operand| {
-                if !scaled && scales_an_index(function, operand, budget) {
+                if !scaled && scales_an_index(function, operand, budget, call_results) {
                     scaled = true;
                 }
             });
@@ -162,13 +171,95 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
     }
 }
 
+/// Whether `id` computes a dynamic pointer base (loaded from memory, live-in
+/// parameter, or call result, optionally offset by a constant) rather than a
+/// static table address. Used to distinguish vtable / interface dispatch loads
+/// like `jmp [rax + rcx * 8]` from unrecovered static switch tables like
+/// `jmp [0x5000 + rcx * 8]`.
+fn has_dynamic_base(function: &Function, id: ValueId, depth: u8) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(value) = function.values.get(id as usize) else {
+        return false;
+    };
+    match &value.op {
+        Op::Load { .. } | Op::LiveIn(_) | Op::CallResult { .. } | Op::SlotAddr(_) => true,
+        Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => {
+            if constant(function, *b, 0).is_some() {
+                has_dynamic_base(function, *a, depth + 1)
+            } else if constant(function, *a, 0).is_some() {
+                has_dynamic_base(function, *b, depth + 1)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `addr` is a dynamic indexed table slot `dynamic_base + index * scale`
+/// (e.g. a virtual method table or interface dispatch slot), as opposed to a
+/// static switch jump table `static_addr + index * scale`.
+fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
+    // Peel outer constant displacements such as `(base + idx * 8) + 0x18`.
+    for _ in 0..4 {
+        match function.values.get(addr as usize).map(|v| &v.op) {
+            Some(Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b))
+                if constant(function, *b, 0).is_some() =>
+            {
+                addr = *a;
+            }
+            Some(Op::Bin(BinaryOp::Add, a, b)) if constant(function, *a, 0).is_some() => {
+                addr = *b;
+            }
+            _ => break,
+        }
+    }
+    let Some(value) = function.values.get(addr as usize) else {
+        return false;
+    };
+    let Op::Bin(BinaryOp::Add, a, b) = value.op else {
+        return false;
+    };
+    let is_scaled = |id: ValueId| -> bool {
+        let inner = match function.values.get(id as usize).map(|v| &v.op) {
+            Some(Op::Ext { v, .. }) => *v,
+            _ => id,
+        };
+        let is_const = |x: ValueId| {
+            matches!(
+                function.values.get(x as usize).map(|v| &v.op),
+                Some(Op::Const(_))
+            )
+        };
+        matches!(
+            function.values.get(inner as usize).map(|v| &v.op),
+            Some(Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, x, y))
+                if is_const(*x) != is_const(*y)
+        )
+    };
+    (is_scaled(a) && has_dynamic_base(function, b, 0))
+        || (is_scaled(b) && has_dynamic_base(function, a, 0))
+}
+
 /// Whether the target of a jump has a tail jump's shape: a load from a
-/// fixed address, or a pointer read or computed without indexing a table.
-/// A jump through a table entry may be a switch whose table was not
-/// recovered; it stays as it is. So does a jump to what a call returned:
-/// a resolver thunk's (a delay-load helper's), which forwards arguments it
-/// reloads from its own spills, and is printed as the jump it is.
-fn tail_target(function: &Function, mut target: ValueId) -> bool {
+/// fixed address, a dynamic vtable/interface dispatch slot, a pointer
+/// returned by a resolver call (`call RhpResolveInterfaceMethod; jmp rax`),
+/// or a pointer read or computed without indexing a static jump table.
+/// A jump through a static table entry (`[0x5000 + idx * 8]`) may be a
+/// switch whose table was not recovered; it stays as it is.
+///
+/// `known` is the indirect-tail-targets layer (profile bit 60): with it, a
+/// target that can only be constants at which the tables declare another
+/// function (`only_function_starts`) leaves the function, and a call's
+/// result is no table index (`scales_an_index`).
+fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn CalleeSource>) -> bool {
+    if let Some(callees) = known
+        && only_function_starts(function, target, callees)
+    {
+        return true;
+    }
     #[cfg(test)]
     let _probe = crate::recursion_probe::enter("structure_tail::tail_target");
     // A loop, not a call per authentication: a block of `autia x16, x17`
@@ -176,7 +267,15 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
     // kilobytes of code, and one stack frame for each overflows the stack.
     for _ in 0..=MAX_AUTHENTICATIONS {
         match function.values.get(target as usize).map(|value| &value.op) {
-            Some(Op::Load { addr, .. }) if constant(function, *addr, 0).is_some() => return true,
+            Some(Op::Load { addr, .. })
+                if constant(function, *addr, 0).is_some()
+                    || is_dynamic_vtable_slot(function, *addr) =>
+            {
+                return true;
+            }
+            // A jump to the function pointer returned by a resolver helper
+            // (e.g. `call RhpResolveInterfaceMethod; jmp rax`) at entry stack.
+            Some(Op::CallResult { .. }) => return true,
             // An arm64e jump through an authenticated pointer (`braa`,
             // `braaz`): the target is the pointer the authentication
             // checked, judged as the jump through the pointer itself would
@@ -185,14 +284,83 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
                 Some(pointer) => target = pointer,
                 None => return false,
             },
-            Some(Op::Const(_) | Op::CallResult { .. } | Op::Result { .. }) | None => return false,
-            Some(_) => return !scales_an_index(function, target, &mut 32),
+            Some(Op::Const(_) | Op::Result { .. }) | None => return false,
+            Some(_) => return !scales_an_index(function, target, &mut 32, known.is_some()),
         }
     }
     // More authentications than the limit: not judged. The jump stays the
     // indirect jump it is, printed as one, with its unresolved-continuation
     // issue.
     false
+}
+
+/// The callees of the static-jump-targets layer (profile bit 61) for
+/// `only_function_starts`: a start the image's function table declares
+/// (`CalleeSource::declared_start`) is a function even without a name. Only
+/// `start` is asked of it.
+pub(crate) struct DeclaredStarts<'a>(pub(crate) &'a dyn CalleeSource);
+
+impl CalleeSource for DeclaredStarts<'_> {
+    fn start(&self, address: u64) -> Option<Start> {
+        self.0
+            .start(address)
+            .or_else(|| self.0.declared_start(address).then_some(Start::Function))
+    }
+}
+
+/// Most values of a jump's target `only_function_starts` reads.
+const MAX_TARGET_VALUES: usize = 16;
+
+/// Whether every value `target` may hold is a constant at which the tables
+/// declare a function other than this one (`CalleeSource::start`): a
+/// dispatcher that picks an implementation (`memchr`'s CPU feature
+/// detection stores `find_avx2` or `find_sse2` in a static and jumps there)
+/// leaves the function whichever it picked. A join of such constants is
+/// followed; any other value, or a constant that starts no declared
+/// function, or this function's own entry, is not one.
+fn only_function_starts(function: &Function, target: ValueId, callees: &dyn CalleeSource) -> bool {
+    // A few values, each once: a loop's join may name itself.
+    let mut pending = [0 as ValueId; MAX_TARGET_VALUES];
+    let mut seen = [0 as ValueId; MAX_TARGET_VALUES];
+    let (mut queued, mut visited) = (1, 0);
+    pending[0] = target;
+    let mut any = false;
+    while queued > 0 {
+        queued -= 1;
+        let id = pending[queued];
+        if seen[..visited].contains(&id) {
+            continue;
+        }
+        if visited == MAX_TARGET_VALUES {
+            return false;
+        }
+        seen[visited] = id;
+        visited += 1;
+        match &function.value(id).op {
+            Op::Const(constant) => {
+                let Ok(address) = u64::try_from(constant.get()) else {
+                    return false;
+                };
+                if address == function.entry
+                    || !matches!(callees.start(address), Some(Start::Function | Start::Go))
+                {
+                    return false;
+                }
+                any = true;
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs {
+                    if queued == MAX_TARGET_VALUES {
+                        return false;
+                    }
+                    pending[queued] = input;
+                    queued += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    any
 }
 
 /// Most pointer authentications followed from a jump's target to the pointer
@@ -412,18 +580,33 @@ fn resolver_arguments(
 /// Turn every indirect jump of one of the two shapes into a tail call
 /// under the image's convention. Returns how many were converted.
 /// `resolvers` is the use-types layer: a Microsoft x64 jump to what a call
-/// returned that forwards its entry arguments (`resolver_arguments`) is a
-/// tail call too.
+/// returned that forwards its entry arguments (`resolver_arguments`) passes
+/// them as the caller's own; one whose arguments are not proved stays the
+/// tail call `tail_target` makes of it, with the registers it jumps with.
+/// `known` is the indirect-tail-targets layer (profile bit 60, see
+/// `tail_target`).
 pub fn indirect_tail_calls(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     resolvers: bool,
+    known: Option<&dyn CalleeSource>,
     schema: u32,
 ) -> u32 {
-    let Some(convention) = side.and_then(|side| super::calls::image_convention(schema, side))
+    let Some(image_convention) = side.and_then(|side| super::calls::image_convention(schema, side))
     else {
         return 0;
     };
+    let convention = function
+        .assumptions
+        .iter()
+        .find_map(|assumption| match assumption.kind {
+            AssumptionKind::CallAbi {
+                convention:
+                    convention @ (CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64),
+            } => Some(convention),
+            _ => None,
+        })
+        .unwrap_or(image_convention);
     let Some(sp_root) = stack_pointer(convention) else {
         return 0;
     };
@@ -452,7 +635,7 @@ pub fn indirect_tail_calls(
             && convention == CallConvention::MicrosoftX64
             && sp.is_some()
             && matches!(function.value(*target).op, Op::CallResult { .. });
-        if !resolver && !tail_target(function, *target) {
+        if !resolver && !tail_target(function, *target, known) {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -498,14 +681,21 @@ pub fn indirect_tail_calls(
                 }
             }
         }
-        let args: Vec<Arg> = if resolver {
-            let Some(sp) = sp else {
-                continue;
-            };
-            match resolver_arguments(function, values, &inputs, &float, sp) {
-                Some(args) => args,
-                None => continue,
-            }
+        let proven = if resolver {
+            sp.and_then(|sp| resolver_arguments(function, values, &inputs, &float, sp))
+        } else {
+            None
+        };
+        // A resolver jump whose arguments are not proved to be the entry
+        // values is still a tail call where any jump to what a call
+        // returned is one (`tail_target`): the callee returns to this
+        // function's caller, and its arguments are the registers as they
+        // hold at the jump, a reload shown as the load it is.
+        if resolver && proven.is_none() && !tail_target(function, *target, known) {
+            continue;
+        }
+        let args: Vec<Arg> = if let Some(args) = proven {
+            args
         } else {
             inputs
                 .iter()
@@ -651,6 +841,28 @@ pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> 
             .address
             .is_some_and(|address| exits.contains(&address)))
     });
+    let table_complete = |block: &super::hir::Block, targets: &[super::hir::BlockId]| {
+        if block.insn_count == 0 {
+            return false;
+        }
+        let last = block.first_insn + block.insn_count - 1;
+        let Some(insn) = function.insns.get(last as usize) else {
+            return false;
+        };
+        side.and_then(|side| {
+            side.jump_tables
+                .iter()
+                .find(|(address, _)| *address == insn.address)
+        })
+        .is_some_and(|(_, table)| {
+            let rows: std::collections::BTreeSet<u64> = table
+                .entries
+                .iter()
+                .map(|entry| entry.target_address)
+                .collect();
+            rows.len() == targets.len()
+        })
+    };
     let other_edges = function.blocks.iter().any(|block| {
         let last = (block.first_insn + block.insn_count)
             .checked_sub(1)
@@ -664,7 +876,9 @@ pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> 
                     ..
                 } if targets.is_empty() => !last.is_some_and(|address| exits.contains(&address)),
                 Terminator::Unrecovered { .. } => true,
-                Terminator::IndirectJump { targets, .. } => !targets.is_empty(),
+                Terminator::IndirectJump { targets, .. } => {
+                    !targets.is_empty() && !table_complete(block, targets)
+                }
                 _ => false,
             }
     });

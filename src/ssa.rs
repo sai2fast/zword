@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::ir::{
     AARCH64_ARITHMETIC_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
-    AARCH64_ROUNDING_IR_SCHEMA_VERSION, AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_IR_SCHEMA_VERSION, ARM32_TRANSFERS_IR_SCHEMA_VERSION,
-    ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition, Aarch64FloatOp, Aarch64RoundingMode,
-    Aarch64VectorFloatOp, Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect,
-    EffectiveAddress, FlagRule, FunctionIr, LEGACY_IR_SCHEMA_VERSION, LiftStatus, Location,
-    RegisterSlice, SelectCondition, Value, X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Repeat,
-    X86StringOp, X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION, AARCH64_VECTOR_IR_SCHEMA_VERSION,
+    ARM32_TRANSFERS_IR_SCHEMA_VERSION, ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition,
+    Aarch64FloatOp, Aarch64RoundingMode, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
+    CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr,
+    LEGACY_IR_SCHEMA_VERSION, LiftStatus, Location, RegisterSlice, SelectCondition, Value,
+    X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
+    r5900_gpr_slice, supports_schema,
 };
 
 pub const SSA_SCHEMA_VERSION: u32 = 8;
@@ -408,6 +409,10 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
                     }));
                     if *flags {
                         bounded.insert(Variable::Flags);
+                        if ir.schema_version >= crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+                        {
+                            bounded.insert(Variable::Nzcv);
+                        }
                     }
                     if *memory {
                         bounded.insert(Variable::Memory);
@@ -693,7 +698,6 @@ pub(crate) fn simple_effect_variables<'a>(
 ) -> Option<bool> {
     let mut remaining_nodes = MAX_EXPRESSION_NODES;
     match effect {
-        // The rules of `effect_access` for these effects.
         Effect::Write {
             destination,
             value,
@@ -802,6 +806,11 @@ fn flags_guarded(effect: &Effect, schema_version: u32) -> Result<bool, SsaIssue>
             || guarded
             || !matches!(bits, 8 | 16 | 32 | 64)
             || (*rule == FlagRule::X86StoreAh && *bits != 8))
+    {
+        return Err(SsaIssue::SourceSchema);
+    }
+    if *rule == FlagRule::X86VectorTest
+        && (!crate::ir::has_x86_simd(schema_version) || guarded || *bits != 128)
     {
         return Err(SsaIssue::SourceSchema);
     }
@@ -1006,14 +1015,19 @@ fn effect_access(
             if !op.to_integer() && !op.is_packed() {
                 access.reads.insert(root.clone());
             }
-            access.reads.insert(register("mxcsr"));
-            access.reads.insert(register("mxcsr_status"));
-            let status = register("mxcsr_status");
-            access.writes = if op.is_comparison() {
-                Writes::Many(Box::new([Variable::Flags, status]))
+            let x87_compare = op.is_comparison() && slice.root == "st0";
+            if x87_compare {
+                access.writes = Writes::One(Variable::Flags);
             } else {
-                Writes::Many(Box::new([root, status]))
-            };
+                access.reads.insert(register("mxcsr"));
+                access.reads.insert(register("mxcsr_status"));
+                let status = register("mxcsr_status");
+                access.writes = if op.is_comparison() {
+                    Writes::Many(Box::new([Variable::Flags, status]))
+                } else {
+                    Writes::Many(Box::new([root, status]))
+                };
+            }
         }
         Effect::X86WideMultiply {
             multiplier, bits, ..
@@ -1044,7 +1058,7 @@ fn effect_access(
                     schema_version >= AARCH64_ROUNDING_IR_SCHEMA_VERSION
                         && matches!(bits, 16 | 32 | 64)
                         && (!exact || *round == Aarch64RoundingMode::Fpcr)
-                        && destination == merge_from
+                        && (merge_from.is_none() || destination == merge_from)
                 }
                 Aarch64FloatOp::Maximum
                 | Aarch64FloatOp::Minimum
@@ -1052,13 +1066,19 @@ fn effect_access(
                 | Aarch64FloatOp::MinimumNumber => {
                     schema_version >= AARCH64_PACKED_FP_IR_SCHEMA_VERSION && matches!(bits, 32 | 64)
                 }
+                Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
+                    schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+                        && matches!(bits, 32 | 64)
+                        && *code < 16
+                        && *fallback < 16
+                }
                 _ => matches!(bits, 32 | 64),
             };
             if schema_version < AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
                 || !valid_width
                 || operands.len() != op.operand_count()
-                || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || destination.is_none() != op.writes_nzcv()
+                || (destination.is_none() && merge_from.is_some())
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
@@ -1085,6 +1105,12 @@ fn effect_access(
                 }
             }
             value_reads(operands, &mut access.reads, remaining_nodes)?;
+            if matches!(
+                op,
+                Aarch64FloatOp::ConditionalCompare { code, .. } if *code < 14
+            ) {
+                access.reads.insert(Variable::Nzcv);
+            }
             access.reads.insert(register("fpcr"));
             if let Some(source) = merge_from {
                 access.reads.insert(register(&source.root));
@@ -1112,6 +1138,11 @@ fn effect_access(
                     let result_bits = if *upper { 128 } else { 64 };
                     (128, *upper, *bits == result_bits && *lane_bits == 32)
                 }
+                _ if op.allows_scalar_lane() => (
+                    *bits,
+                    false,
+                    matches!((bits, lane_bits), (32, 32) | (64, 32 | 64) | (128, 32 | 64)),
+                ),
                 _ => (
                     *bits,
                     false,
@@ -1187,7 +1218,7 @@ fn effect_access(
                     && destination
                         .as_ref()
                         .is_some_and(|slice| aarch64_fp_register(slice, 128))
-                    && destination == merge_from
+                    && (merge_from.is_none() || destination == merge_from)
             };
             if !valid {
                 return Err(SsaIssue::SourceSchema);
@@ -1300,6 +1331,8 @@ fn effect_access(
         | Effect::X86RotateCarry { .. }
         | Effect::X86DoubleShift { .. }
         | Effect::X86CompareExchange { .. }
+        | Effect::X86CompareExchange16B { .. }
+        | Effect::X86PackedStringIndex { .. }
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
         | Effect::X86System { .. }
@@ -1408,6 +1441,24 @@ fn x86_core_access(
                 Writes::Many(Box::new([target, rax, Variable::Flags]))
             };
         }
+        Effect::X86CompareExchange16B { address } => {
+            address_reads(address, &mut access.reads);
+            access
+                .reads
+                .extend(["rax", "rdx", "rbx", "rcx"].into_iter().map(register));
+            access.reads.insert(Variable::Flags);
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::Many(Box::new([
+                Variable::Memory,
+                register("rax"),
+                register("rdx"),
+                Variable::Flags,
+            ]));
+        }
+        Effect::X86PackedStringIndex { left, right, .. } => {
+            value_reads([left, right], &mut access.reads, remaining_nodes)?;
+            access.writes = Writes::Many(Box::new([register("rcx"), Variable::Flags]));
+        }
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
@@ -1468,6 +1519,10 @@ fn x86_core_access(
                 access.writes = writes_from(["rax", "rbx", "rcx", "rdx"].map(register).to_vec());
             }
             X86SystemOp::Rdtsc => {
+                access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
+            }
+            X86SystemOp::Xgetbv => {
+                access.reads.insert(register("rcx"));
                 access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
             }
             X86SystemOp::Syscall => {
@@ -1598,17 +1653,15 @@ fn value_reads<'a>(
     )
 }
 
-/// The values a walk has still to visit, last in first out. Most
-/// expressions are small: the first `INLINE_PENDING` values stay on the
-/// stack, and only a deeper walk allocates.
+/// The values a walk has still to visit, last in first out. Most expressions
+/// are small: the first `INLINE_PENDING` values stay on the stack, and only
+/// a deeper walk allocates.
 const INLINE_PENDING: usize = 16;
 
 #[derive(Default)]
 struct Pending<'a> {
     inline: [Option<&'a Value>; INLINE_PENDING],
     len: usize,
-    /// Values pushed while the inline slots were full; every one is newer
-    /// than every inline value, so they are taken first.
     spilled: Vec<&'a Value>,
 }
 
@@ -1663,6 +1716,10 @@ fn value_reads_each<'a>(
             },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            // IR schema 50: traversed here so `effect_variables` tracks reads
+            // of XMM and YMM halves for `xmm_results`. Legacy `build_ssa`
+            // rejects schema 50 up front.
+            Value::X86Intrinsic { operands, .. } => pending.extend(operands.iter()),
             Value::ReadMemoryLanes {
                 address,
                 bits,

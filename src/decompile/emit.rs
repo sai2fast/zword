@@ -36,7 +36,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -47,7 +47,6 @@ use super::hir::{
     BlockId, Class, Function, IntrinsicDef, IssueKind, Op, RetLoc, Target, Terminator, ValueId,
     ValueOp, VarId,
 };
-use super::id_hash::IdMap;
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
 use super::summary::returned_value;
@@ -360,6 +359,69 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
     })
 }
 
+fn is_cumulative_fp_status(function: &Function, var: super::hir::VarId) -> bool {
+    function.vars.get(usize::from(var)).is_some_and(|entry| {
+        matches!(
+            &entry.variable,
+            crate::ssa::Variable::Register { root } if root == "fpsr" || root == "mxcsr_status"
+        )
+    })
+}
+
+/// If `Op::Result { of, index }` selects a cumulative FP status register
+/// (`fpsr` or `mxcsr_status`) that `of` also reads to accumulate flags,
+/// return that read operand so liveness tracks it when (and only when)
+/// something reads the updated status.
+pub(super) fn cumulative_fp_status_input(
+    function: &Function,
+    of: ValueId,
+    index: u8,
+) -> Option<ValueId> {
+    let Op::Intrinsic { name, args } = &function.value(of).op else {
+        return None;
+    };
+    let IntrinsicDef::Effect { reads, writes, .. } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    if reads.len() != args.len() {
+        return None;
+    }
+    let &written = writes.get(usize::from(index))?;
+    if !is_cumulative_fp_status(function, written) {
+        return None;
+    }
+    let pos = reads.iter().position(|&var| var == written)?;
+    args.get(pos).copied()
+}
+
+fn push_intrinsic_operands(
+    function: &Function,
+    name: u32,
+    args: &[ValueId],
+    out: &mut Vec<ValueId>,
+) {
+    if let Some(IntrinsicDef::Effect { reads, writes, .. }) = function.intrinsics.get(name as usize)
+        && reads.len() == args.len()
+    {
+        for (&var, &arg) in reads.iter().zip(args.iter()) {
+            if function.value(arg).class == Class::Mem {
+                continue;
+            }
+            if is_cumulative_fp_status(function, var) && writes.contains(&var) {
+                continue;
+            }
+            out.push(arg);
+        }
+    } else {
+        out.extend(
+            args.iter()
+                .copied()
+                .filter(|&arg| function.value(arg).class != Class::Mem),
+        );
+    }
+}
+
 /// The operands of a value that the output shows, in print order.
 pub fn printed_operands(
     function: &Function,
@@ -392,7 +454,7 @@ pub fn printed_operands(
         | Op::SlotAddr(_) => {}
         Op::Load { addr, .. } => out.push(*addr),
         Op::Store { addr, v, .. } => out.extend([*addr, *v]),
-        Op::Intrinsic { args, .. } => {
+        Op::Intrinsic { name, args } => {
             if let Some(divide) = mips_division(function, id) {
                 let (left, right) = (divide.left, divide.right);
                 // Match the occurrences printed by the guards and both arms,
@@ -408,21 +470,13 @@ pub fn printed_operands(
                 }
                 out.extend([left, right]);
             } else {
-                out.extend(
-                    args.iter()
-                        .copied()
-                        .filter(|&arg| function.value(arg).class != Class::Mem),
-                );
+                push_intrinsic_operands(function, *name, args, out);
             }
         }
         // The compare intrinsic holds the operands of the relation.
         Op::FloatCmp { compare, .. } => {
-            if let Op::Intrinsic { args, .. } = &function.value(*compare).op {
-                out.extend(
-                    args.iter()
-                        .copied()
-                        .filter(|&arg| function.value(arg).class != Class::Mem),
-                );
+            if let Op::Intrinsic { name, args } = &function.value(*compare).op {
+                push_intrinsic_operands(function, *name, args, out);
             }
         }
         op => op.for_each_operand(|operand| out.push(operand)),
@@ -505,8 +559,9 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 ///
 /// A return observes a floating-point return register only where a value
 /// reaches it that the function computed and nothing else shows (semantic
-/// rows 74 and 83, `xmm_results`): a compiler leaves such a value there to
-/// return it. The Microsoft x64 and System V AMD64 conventions return it in
+/// row 74 on Microsoft x64, the extended-ABI-arity layer on System V AMD64,
+/// the AAPCS64 floating-point results layer on AArch64; `xmm_results`): a
+/// compiler leaves such a value there to return it. The Microsoft x64 and System V AMD64 conventions return it in
 /// XMM0, AAPCS64 in V0, so that value is what the return shows unless the
 /// function also made a value in the integer return register for this
 /// return alone. What the integer register holds is no such value when it
@@ -1100,7 +1155,7 @@ struct Plan {
     var_of: Vec<u32>,
     vars: Vec<VarInfo>,
     /// Results of each effect statement, in definition order.
-    binds: IdMap<ValueId, Vec<ValueId>>,
+    binds: FastHashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
 }
 
@@ -1393,9 +1448,22 @@ fn plan(
                     );
                 }
             }
-            Op::Result { of, .. } => {
-                if !std::mem::replace(&mut marked[*of as usize], true) {
-                    work.push(*of);
+            Op::Result { of, index } => {
+                let of = *of;
+                let index = *index;
+                if !std::mem::replace(&mut marked[of as usize], true) {
+                    work.push(of);
+                }
+                if let Some(status_arg) = cumulative_fp_status_input(function, of, index) {
+                    let block = positions.block[of as usize];
+                    read(
+                        status_arg,
+                        block,
+                        &mut marked,
+                        &mut uses,
+                        &mut use_block,
+                        &mut work,
+                    );
                 }
             }
             _ => {
@@ -1428,7 +1496,7 @@ fn plan(
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
-    let mut binds: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
+    let mut binds: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             let value = function.value(id);
@@ -1647,7 +1715,7 @@ fn coalesce(
     let mut defs = BitMatrix::new(blocks, total);
     let mut exit_uses = BitMatrix::new(blocks, total);
     // Last position in each block at which a candidate is read.
-    let mut last_use: HashMap<(u32, u32), i64> = HashMap::new();
+    let mut last_use: FastHashMap<(u32, u32), i64> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut BitMatrix| {
             let candidate = number[operand as usize];
@@ -1870,6 +1938,7 @@ type EdgeCopy = (VarIx, ValueId, Vec<VarIx>);
 /// Readiness never ends, so taking the lowest ready index each time gives
 /// the same order as the search did.
 fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, ValueId)>) {
+    use crate::fast_hash::FastHashMap;
     use std::collections::BTreeSet;
     #[cfg(test)]
     let step = || ORDER_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -1877,8 +1946,8 @@ fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, Va
     let step = || {};
     // The distinct variables each copy reads, and per variable the copies
     // that read it and the copies that write it.
-    let mut reading: IdMap<VarIx, Vec<usize>> = IdMap::default();
-    let mut writing: IdMap<VarIx, Vec<usize>> = IdMap::default();
+    let mut reading: FastHashMap<VarIx, Vec<usize>> = FastHashMap::default();
+    let mut writing: FastHashMap<VarIx, Vec<usize>> = FastHashMap::default();
     let mut distinct = Vec::with_capacity(copies.len());
     for (index, (target, _, reads)) in copies.iter().enumerate() {
         let mut vars = reads.clone();
@@ -1891,7 +1960,7 @@ fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, Va
         writing.entry(*target).or_default().push(index);
         distinct.push(vars);
     }
-    let mut readers: IdMap<VarIx, usize> = reading
+    let mut readers: FastHashMap<VarIx, usize> = reading
         .iter()
         .map(|(&var, list)| (var, list.len()))
         .collect();
@@ -2036,6 +2105,9 @@ struct Builder<'a> {
     emitted: Vec<bool>,
     reserved: Vec<u32>,
     label_used: Vec<bool>,
+    /// Number of blocks marked in `label_used`, so `drain_arm_leftovers`
+    /// skips arms that introduced no jump target in constant time.
+    labels_marked: u32,
     /// Blocks that print nothing but a return or a trap.
     bare_exit: Vec<bool>,
     /// Starts of short tails that are copied wherever they are reached
@@ -2087,6 +2159,10 @@ struct Builder<'a> {
     /// Plain post-dominators (`NONE` for the virtual exit), under the
     /// readable-structure layer only.
     joins: Vec<u32>,
+    /// Place loop header labels before `do`/`while (true)` and lay out
+    /// arm-dominated jump targets inside their enclosing branch arm before
+    /// the join, preventing dead-looking code after `return`.
+    clean_loops: bool,
     /// The source-structure layer (`build_shaped`).
     source: bool,
     /// The source-returns layer found an unoptimized frame
@@ -2392,7 +2468,10 @@ impl Builder<'_> {
             self.depth -= 1;
             return result;
         }
-        self.label_used[target as usize] = true;
+        if !self.label_used[target as usize] {
+            self.label_used[target as usize] = true;
+            self.labels_marked += 1;
+        }
         self.stats.gotos += 1;
         let cause = self.goto_cause(from, target);
         self.goto_causes.push(cause);
@@ -3082,6 +3161,9 @@ impl Builder<'_> {
         end: BlockId,
         out: &mut Vec<Node>,
     ) -> Result<(), EmitError> {
+        if self.depth >= MAX_NESTING * 2 {
+            return Err(EmitError::Internal("copied region exceeded nesting limit"));
+        }
         let function = self.function;
         let mut block = block;
         loop {
@@ -3135,13 +3217,19 @@ impl Builder<'_> {
                     // and the copy goes on from there once.
                     let join = self.region_join(block, then_, else_, end);
                     let arm_end = join.unwrap_or(end);
-                    for (arm, target) in [(&mut then_arm, then_), (&mut else_arm, else_)] {
-                        if self.region_stops(target, arm_end) {
-                            self.region_leave(block, target, arm_end, arm)?;
-                        } else {
-                            self.copy_region(target, arm_end, arm)?;
+                    self.depth += 1;
+                    let copied = (|| -> Result<(), EmitError> {
+                        for (arm, target) in [(&mut then_arm, then_), (&mut else_arm, else_)] {
+                            if self.region_stops(target, arm_end) {
+                                self.region_leave(block, target, arm_end, arm)?;
+                            } else {
+                                self.copy_region(target, arm_end, arm)?;
+                            }
                         }
-                    }
+                        Ok(())
+                    })();
+                    self.depth -= 1;
+                    copied?;
                     self.stats.ifs += 1;
                     if let Some(join) = join {
                         let (negate, then_arm, else_arm) =
@@ -3229,11 +3317,13 @@ impl Builder<'_> {
         }
         let mut work = vec![then_, else_];
         let mut seen = vec![then_, else_];
+        let mut reached_join = false;
         while let Some(at) = work.pop() {
             if at == join {
+                reached_join = true;
                 continue;
             }
-            if at == end || seen.len() > MAX_JOIN_WALK {
+            if at == end || at == block || seen.len() > MAX_JOIN_WALK {
                 return None;
             }
             if self.region_stops(at, end) {
@@ -3246,7 +3336,7 @@ impl Builder<'_> {
                 }
             }
         }
-        Some(join)
+        reached_join.then_some(join)
     }
 
     /// The end of one path of a copied region.
@@ -3374,7 +3464,10 @@ impl Builder<'_> {
                 }
                 self.flush_all(out);
                 for target in targets {
-                    self.label_used[target as usize] = true;
+                    if !self.label_used[target as usize] {
+                        self.label_used[target as usize] = true;
+                        self.labels_marked += 1;
+                    }
                 }
                 out.push(Node::Exit { block });
                 for (target, copies) in landings {
@@ -3470,7 +3563,11 @@ impl Builder<'_> {
             for (arm, target) in arms.iter_mut().zip([then_, else_]) {
                 let inline = self.dominated_child(block, target);
                 if let Flow::Inline(next) = self.transfer(block, target, Some(join), inline, arm)? {
+                    let labels_before = self.labels_marked;
                     self.nested(next, Some(join), arm)?;
+                    if self.clean_loops && self.labels_marked > labels_before {
+                        self.drain_arm_leftovers(next, join, arm)?;
+                    }
                 }
             }
             self.release(join);
@@ -4048,7 +4145,7 @@ impl Builder<'_> {
                 .find(|&(dispatch, _)| {
                     self.switches
                         .get(&dispatch)
-                        .is_some_and(|switch| switch.guard == guard)
+                        .is_some_and(|switch| switch.guard == Some(guard))
                 })?;
         if dispatch == default || self.emitted[dispatch as usize] {
             return None;
@@ -4412,7 +4509,10 @@ impl Builder<'_> {
         };
         self.emitted[header as usize] = true;
         self.stats.loops += 1;
-        let mut head = vec![Node::Label(header)];
+        let mut head = Vec::new();
+        if !self.clean_loops {
+            head.push(Node::Label(header));
+        }
         self.block_statements(header, &mut head)?;
 
         // A single latch that ends in the loop's own test makes a
@@ -4470,6 +4570,9 @@ impl Builder<'_> {
                 {
                     self.nested(next, Some(header), &mut body)?;
                 }
+                if self.clean_loops {
+                    head.insert(0, Node::Label(header));
+                }
                 out.push(Node::While {
                     header,
                     prelude: head,
@@ -4498,6 +4601,9 @@ impl Builder<'_> {
                     self.transfer(header, inside, Some(header), inline, &mut body)?
                 {
                     self.nested(next, Some(header), &mut body)?;
+                }
+                if self.clean_loops {
+                    out.push(Node::Label(header));
                 }
                 out.push(Node::Loop { header, body });
             }
@@ -4550,6 +4656,9 @@ impl Builder<'_> {
             let exit_copies = self.edge_copies(latch, latch_exit)?;
             self.flush_all(&mut body);
             if back_copies.is_empty() && exit_copies.is_empty() && latch_exit == exit {
+                if self.clean_loops {
+                    out.push(Node::Label(header));
+                }
                 out.push(Node::DoWhile {
                     latch,
                     body,
@@ -4572,6 +4681,9 @@ impl Builder<'_> {
                     else_: Vec::new(),
                 });
                 body.extend(back_copies);
+                if self.clean_loops {
+                    out.push(Node::Label(header));
+                }
                 out.push(Node::Loop { header, body });
             }
             self.loops.pop();
@@ -4595,6 +4707,9 @@ impl Builder<'_> {
         if let Flow::Inline(next) = self.finish(header, Some(header), &mut body)? {
             self.nested(next, Some(header), &mut body)?;
         }
+        if self.clean_loops {
+            out.push(Node::Label(header));
+        }
         out.push(Node::Loop { header, body });
         self.loops.pop();
         if let Some(exit) = exit {
@@ -4602,6 +4717,75 @@ impl Builder<'_> {
         }
         self.after_loop(header, exit, follow, out)
     }
+
+    /// Lay out unemitted jump targets strictly dominated by a branch arm's
+    /// root inside that arm, before the branch join, so they do not spill
+    /// to the end of the function after a `return`.
+    fn drain_arm_leftovers(
+        &mut self,
+        root: BlockId,
+        join: BlockId,
+        arm: &mut Vec<Node>,
+    ) -> Result<(), EmitError> {
+        if self.depth + 1 >= MAX_NESTING {
+            return Ok(());
+        }
+        let root_rpo = self.graph.dom.rpo_index[root as usize];
+        if root_rpo == NONE {
+            return Ok(());
+        }
+        let start = root_rpo as usize + 1;
+        let rpo_len = self.graph.dom.rpo.len();
+        loop {
+            let mut progressed = false;
+            for i in start..rpo_len {
+                let candidate = self.graph.dom.rpo[i];
+                let slot = candidate as usize;
+                if candidate == root
+                    || candidate == join
+                    || self.emitted[slot]
+                    || !self.label_used[slot]
+                    || self.reserved[slot] != 0
+                    || !self.graph.dom.dominates(root, candidate)
+                    || self.loops.last().is_some_and(|ctx| {
+                        ctx.header != NONE && !self.in_loop(ctx.header, candidate)
+                    })
+                {
+                    continue;
+                }
+                if !never_falls_through(arm) {
+                    let from = last_block_in(arm).unwrap_or(root);
+                    self.explicit(from, join, arm)?;
+                }
+                self.nested(candidate, Some(join), arm)?;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The last block referenced at the top level of `nodes`, used to cite a
+/// fallthrough jump when arm-dominated blocks are placed after it.
+fn last_block_in(nodes: &[Node]) -> Option<BlockId> {
+    for node in nodes.iter().rev() {
+        match node {
+            Node::Label(block) => return Some(*block & !super::structure_merge::COPY_MARK),
+            Node::If { block, .. }
+            | Node::Switch { block, .. }
+            | Node::Exit { block }
+            | Node::Break { block }
+            | Node::Continue { block }
+            | Node::Goto { block, .. } => return Some(*block),
+            Node::While { header, .. } | Node::Loop { header, .. } => return Some(*header),
+            Node::DoWhile { latch, .. } => return Some(*latch),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Most statements a copied tail may print, its control lines included.
@@ -5045,9 +5229,74 @@ pub fn build_declared(
     declared: bool,
     use_types: bool,
 ) -> Result<Tree, EmitError> {
+    build_with_layout_options(
+        function, calls, convention, switches, budget, readable, structured, declared, false,
+        false, use_types,
+    )
+}
+
+/// As `build_declared`; `clean_loops` places loop header labels outside
+/// `do`/`while (true)` and lays out arm-dominated jump targets inside their
+/// enclosing branch arm before the join.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_options(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    clean_loops: bool,
+) -> Result<Tree, EmitError> {
+    build_with_layout_options(
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        declared,
+        clean_loops,
+        false,
+        false,
+    )
+}
+
+/// As `build_with_options`; `merged_exits` (`PassSet::MERGED_EXITS`) also
+/// merges repeated 4-to-7 line exit epilogues and guards intervening named
+/// labels when folding forward jumps.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_layout_options(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    clean_loops: bool,
+    merged_exits: bool,
+    use_types: bool,
+) -> Result<Tree, EmitError> {
     build_shaped(
-        function, calls, convention, switches, budget, readable, structured, declared, use_types,
-        false, false, false,
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        declared,
+        clean_loops,
+        merged_exits,
+        use_types,
+        false,
+        false,
+        false,
     )
 }
 
@@ -5084,6 +5333,8 @@ pub fn build_shaped(
     readable: bool,
     structured: bool,
     declared: bool,
+    clean_loops: bool,
+    merged_exits: bool,
     use_types: bool,
     source: bool,
     source_returns: bool,
@@ -5092,8 +5343,21 @@ pub fn build_shaped(
     let structured = structured && readable;
     if !readable {
         return build_inner(
-            function, calls, convention, switches, budget, false, false, false, declared, false,
-            false, false, read_once,
+            function,
+            calls,
+            convention,
+            switches,
+            budget,
+            false,
+            false,
+            false,
+            declared,
+            clean_loops,
+            merged_exits,
+            false,
+            false,
+            false,
+            read_once,
         );
     }
     if source_returns {
@@ -5107,6 +5371,8 @@ pub fn build_shaped(
             true,
             structured,
             declared,
+            clean_loops,
+            merged_exits,
             use_types,
             structured && source,
             true,
@@ -5129,6 +5395,8 @@ pub fn build_shaped(
             true,
             true,
             declared,
+            clean_loops,
+            merged_exits,
             use_types,
             true,
             false,
@@ -5151,6 +5419,8 @@ pub fn build_shaped(
             true,
             true,
             declared,
+            clean_loops,
+            merged_exits,
             use_types,
             false,
             false,
@@ -5174,6 +5444,8 @@ pub fn build_shaped(
         true,
         false,
         declared,
+        clean_loops,
+        merged_exits,
         false,
         false,
         false,
@@ -5192,6 +5464,8 @@ pub fn build_shaped(
         false,
         false,
         declared,
+        clean_loops,
+        merged_exits,
         false,
         false,
         false,
@@ -5201,8 +5475,21 @@ pub fn build_shaped(
         result => return result,
     }
     build_inner(
-        function, calls, convention, switches, budget, false, false, false, declared, false, false,
-        false, read_once,
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        false,
+        false,
+        false,
+        declared,
+        clean_loops,
+        merged_exits,
+        false,
+        false,
+        false,
+        read_once,
     )
 }
 
@@ -5217,6 +5504,8 @@ fn build_inner(
     cycles: bool,
     structured: bool,
     declared: bool,
+    clean_loops: bool,
+    merged_exits: bool,
     use_types: bool,
     source: bool,
     source_returns: bool,
@@ -5382,6 +5671,7 @@ fn build_inner(
             emitted: vec![false; blocks],
             reserved: vec![0; blocks],
             label_used: vec![false; blocks],
+            labels_marked: 0,
             bare_exit: bare_exit.clone(),
             tail: tail.clone(),
             passing: passing.clone(),
@@ -5410,6 +5700,7 @@ fn build_inner(
             } else {
                 Vec::new()
             },
+            clean_loops,
             source,
             source_returns,
             fall: fall.clone(),
@@ -5430,11 +5721,12 @@ fn build_inner(
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
     if structured {
-        let merged = super::structure_merge::merge_tails(
+        let merged = super::structure_merge::merge_tails_with_options(
             &mut nodes,
             &mut label_used,
             &builder.tail,
             &builder.copied,
+            merged_exits,
         );
         goto_causes.extend(std::iter::repeat_n(GotoCause::SharedTail, merged as usize));
         // A label an indirect jump may reach stays named.
@@ -5446,7 +5738,12 @@ fn build_inner(
                 }
             }
         }
-        let folded = super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        let folded = super::structure_merge::fold_forward_jumps_with_options(
+            &mut nodes,
+            &mut label_used,
+            &kept,
+            merged_exits,
+        );
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }

@@ -14,24 +14,33 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 /// Identifies a registered cancellation flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CancelId(u64);
 
-fn registry() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
+struct CancelEntry {
+    flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+fn registry() -> &'static Mutex<HashMap<u64, CancelEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, CancelEntry>>> = OnceLock::new();
     REGISTRY.get_or_init(Default::default)
 }
 
 impl CancelId {
-    /// True once the token was cancelled or dropped. A dropped token has no
-    /// owner left to use the output, so the run may stop.
+    /// True once the token was cancelled, passed its deadline, or dropped.
+    /// A dropped token has no owner left to use the output, so the run may stop.
     pub fn is_cancelled(self) -> bool {
         let registry = registry().lock().unwrap_or_else(|error| error.into_inner());
-        registry
-            .get(&self.0)
-            .is_none_or(|flag| flag.load(Ordering::SeqCst))
+        registry.get(&self.0).is_none_or(|entry| {
+            entry.flag.load(Ordering::SeqCst)
+                || entry
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        })
     }
 }
 
@@ -40,23 +49,39 @@ impl CancelId {
 pub struct CancelToken {
     id: u64,
     flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 impl CancelToken {
     pub fn new() -> Self {
-        Self::with_flag(Arc::new(AtomicBool::new(false)))
+        Self::with_flag_and_deadline(Arc::new(AtomicBool::new(false)), None)
     }
 
     /// A token over a flag the caller already shares, such as a sweep's
     /// cancellation flag.
     pub fn with_flag(flag: Arc<AtomicBool>) -> Self {
+        Self::with_flag_and_deadline(flag, None)
+    }
+
+    /// A token that cancels automatically once `deadline` is reached.
+    pub fn with_deadline(deadline: Instant) -> Self {
+        Self::with_flag_and_deadline(Arc::new(AtomicBool::new(false)), Some(deadline))
+    }
+
+    fn with_flag_and_deadline(flag: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         registry()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(id, Arc::clone(&flag));
-        Self { id, flag }
+            .insert(
+                id,
+                CancelEntry {
+                    flag: Arc::clone(&flag),
+                    deadline,
+                },
+            );
+        Self { id, flag, deadline }
     }
 
     pub fn id(&self) -> CancelId {
@@ -69,6 +94,9 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -233,5 +261,20 @@ mod tests {
             assert_eq!(ambient(), Some(outer.id()));
         });
         assert_eq!(ambient(), None);
+    }
+
+    #[test]
+    fn a_deadline_token_cancels_once_the_deadline_passes() {
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        let expired = CancelToken::with_deadline(past);
+        assert!(expired.is_cancelled());
+        assert!(expired.id().is_cancelled());
+        assert!(with_ambient(Some(expired.id()), ambient_cancelled));
+
+        let future = Instant::now() + std::time::Duration::from_secs(60);
+        let live = CancelToken::with_deadline(future);
+        assert!(!live.is_cancelled());
+        assert!(!live.id().is_cancelled());
+        assert!(!with_ambient(Some(live.id()), ambient_cancelled));
     }
 }

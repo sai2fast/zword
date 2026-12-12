@@ -272,6 +272,7 @@ fn finish(
             selector: register_name(setup.index),
             guard_address: setup.guard.ip(),
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             reentry_guards: Vec::new(),
             default_address: Some(setup.guard.near_branch_target()),
             table_address,

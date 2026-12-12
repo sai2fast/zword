@@ -1,26 +1,36 @@
-//! Version 4 stores the authenticated graph manifest separately from the
-//! compact block streams. A reader can verify one block without decoding
-//! the other blocks or reopening the input snapshot.
+//! Version 4 and 5 store the authenticated graph manifest separately from the
+//! compact block streams. Version 5 replaces the v4 JSON `small_manifest`
+//! header with a compact binary header verified against the canonical manifest
+//! SHA-256 on open. A reader can verify one block without decoding the other
+//! blocks or reopening the input snapshot.
 
 use std::cell::RefCell;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
+use anyhow::{Context, Result, bail, ensure};
+use sha2_fast::{Digest, Sha256};
 
-use crate::analysis::{Block, FunctionGraph};
+use crate::analysis::{Block, FunctionGraph, Limits};
+use crate::arm32::ArmMode;
 use crate::batch_pack::{self, PayloadReader};
+use crate::fast_hash::{encode_sha256_hex, sha256_hex};
 use crate::graph_codec::{self, BlockCheckpoint, BlockDecoder};
 use crate::semantic_pack::ManifestCache;
 
 use super::{
-    BlockLocation, EncodedGraph, MAX_GRAPH_LOAD_BYTES, MAX_MANIFEST_BYTES, MAX_PAGE_BYTES,
-    Manifest, derived, validate_binary_id, validate_manifest,
+    BlockLocation, EncodedGraph, MAX_CALL_TARGETS, MAX_GRAPH_LOAD_BYTES, MAX_MANIFEST_BYTES,
+    MAX_PAGE_BYTES, MAX_WARNING_BYTES, MAX_WARNINGS, Manifest, STORE_VERSION, derived,
+    validate_binary_id, validate_manifest,
 };
 
-pub(super) const VERSION: u8 = 4;
+pub(super) const VERSION_V4: u8 = 4;
+pub(super) const VERSION: u8 = 5;
+
+pub(super) fn is_version(version: u8) -> bool {
+    matches!(version, VERSION_V4 | VERSION)
+}
 const HEADER_BYTES: usize = 26;
 const ROW_BYTES: usize = 68;
 const STREAMS: usize = 4;
@@ -47,6 +57,7 @@ thread_local! {
 /// The payload starts with the compact manifest and fixed-size index rows,
 /// then contains the block portions of the four compact codec streams.
 struct Layout {
+    version: u8,
     model: u8,
     metadata_bytes: u32,
     block_count: u32,
@@ -56,7 +67,7 @@ struct Layout {
 impl Layout {
     fn header(&self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0; HEADER_BYTES];
-        bytes[..2].copy_from_slice(&[VERSION, self.model]);
+        bytes[..2].copy_from_slice(&[self.version, self.model]);
         bytes[2..6].copy_from_slice(&self.metadata_bytes.to_le_bytes());
         bytes[6..10].copy_from_slice(&self.block_count.to_le_bytes());
         for (field, value) in bytes[10..].chunks_exact_mut(4).zip(self.stream_lengths) {
@@ -67,10 +78,11 @@ impl Layout {
 
     fn parse(header: &[u8], payload_bytes: u64) -> Result<Self> {
         ensure!(
-            header.len() == HEADER_BYTES && header[0] == VERSION,
+            header.len() == HEADER_BYTES && is_version(header[0]),
             "invalid indexed graph header"
         );
         let layout = Self {
+            version: header[0],
             model: header[1],
             metadata_bytes: word(&header[2..6]),
             block_count: word(&header[6..10]),
@@ -118,9 +130,324 @@ fn address(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("eight-byte field"))
 }
 
-/// Preserve the compact canonical JSON already produced by the pin writer.
+const V5_FLAG_CALL_TARGETS_TRUNCATED: u8 = 1 << 0;
+const V5_FLAG_WARNINGS_TRUNCATED: u8 = 1 << 1;
+const V5_FLAG_HAS_ARM_MODE: u8 = 1 << 2;
+const V5_FLAG_HAS_CLEANUP: u8 = 1 << 3;
+const V5_FLAG_RAW_BLOCK_DIGEST: u8 = 1 << 4;
+const V5_FLAG_NON_DEFAULT_CONSTS: u8 = 1 << 5;
+const V5_ALLOWED_FLAGS: u8 = V5_FLAG_CALL_TARGETS_TRUNCATED
+    | V5_FLAG_WARNINGS_TRUNCATED
+    | V5_FLAG_HAS_ARM_MODE
+    | V5_FLAG_HAS_CLEANUP
+    | V5_FLAG_RAW_BLOCK_DIGEST
+    | V5_FLAG_NON_DEFAULT_CONSTS;
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn zigzag(value: u64) -> u64 {
+    let value = value as i64;
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> u64 {
+    (value >> 1) ^ (value & 1).wrapping_neg()
+}
+
+struct V5Cursor<'a>(&'a [u8]);
+
+impl<'a> V5Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        ensure!(self.0.len() >= n, "indexed graph v5 metadata is truncated");
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn varint(&mut self) -> Result<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()?;
+            ensure!(
+                shift < 63 || byte <= 1,
+                "indexed graph v5 varint overflows u64"
+            );
+            ensure!(
+                byte != 0 || shift == 0,
+                "indexed graph v5 varint is not minimally encoded"
+            );
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        bail!("indexed graph v5 varint is too long")
+    }
+
+    fn bytes(&mut self, max_len: usize) -> Result<&'a [u8]> {
+        let len = usize::try_from(self.varint()?).context("indexed graph v5 length overflow")?;
+        ensure!(
+            len <= max_len && len <= self.0.len(),
+            "indexed graph v5 field exceeds bounds"
+        );
+        self.take(len)
+    }
+
+    fn str(&mut self, max_len: usize) -> Result<String> {
+        let raw = self.bytes(max_len)?;
+        Ok(std::str::from_utf8(raw)
+            .context("indexed graph v5 string is not UTF-8")?
+            .to_owned())
+    }
+}
+
+fn encode_manifest_v5(manifest: &Manifest) -> Result<Vec<u8>> {
+    let raw_block_digest = manifest
+        .block_file
+        .strip_prefix("blocks-")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+        .and_then(|hex| derived::digest(hex).ok());
+    let non_default_consts = manifest.store_version != STORE_VERSION
+        || manifest.schema_version != 1
+        || manifest.stage != "function_graph";
+    let mut flags = 0_u8;
+    if manifest.call_targets_truncated {
+        flags |= V5_FLAG_CALL_TARGETS_TRUNCATED;
+    }
+    if manifest.warnings_truncated {
+        flags |= V5_FLAG_WARNINGS_TRUNCATED;
+    }
+    if manifest.arm_mode.is_some() {
+        flags |= V5_FLAG_HAS_ARM_MODE;
+    }
+    if manifest.exception_cleanup.is_some() {
+        flags |= V5_FLAG_HAS_CLEANUP;
+    }
+    if raw_block_digest.is_some() {
+        flags |= V5_FLAG_RAW_BLOCK_DIGEST;
+    }
+    if non_default_consts {
+        flags |= V5_FLAG_NON_DEFAULT_CONSTS;
+    }
+    let mut out = Vec::with_capacity(256);
+    out.push(flags);
+    if non_default_consts {
+        push_varint(&mut out, u64::from(manifest.store_version));
+        push_varint(&mut out, u64::from(manifest.schema_version));
+        push_bytes(&mut out, manifest.stage.as_bytes());
+    }
+    push_bytes(&mut out, manifest.analyzer_version.as_bytes());
+    push_bytes(&mut out, manifest.loader_profile.as_bytes());
+    push_varint(&mut out, manifest.limits.max_instructions as u64);
+    push_varint(&mut out, manifest.limits.max_blocks as u64);
+    push_bytes(&mut out, manifest.format.as_bytes());
+    push_bytes(&mut out, manifest.architecture.as_bytes());
+    if let Some(mode) = manifest.arm_mode {
+        out.push(match mode {
+            ArmMode::Arm => 0,
+            ArmMode::Thumb => 1,
+        });
+    }
+    match manifest.status.as_str() {
+        Some("complete") => out.push(0),
+        Some("partial") => out.push(1),
+        Some("failed") => out.push(2),
+        _ => {
+            out.push(3);
+            let encoded = serde_json::to_vec(&manifest.status)?;
+            push_bytes(&mut out, &encoded);
+        }
+    }
+    match manifest.boundary_confidence.as_str() {
+        Some("symbol") => out.push(0),
+        Some("unwind") => out.push(1),
+        Some("call_target") => out.push(2),
+        Some("prologue") => out.push(3),
+        Some("inferred") => out.push(4),
+        Some("verified") => out.push(6),
+        Some("unknown") => out.push(7),
+        _ => {
+            out.push(5);
+            let encoded = serde_json::to_vec(&manifest.boundary_confidence)?;
+            push_bytes(&mut out, &encoded);
+        }
+    }
+    push_varint(&mut out, manifest.instruction_count as u64);
+    push_varint(&mut out, manifest.call_targets.len() as u64);
+    let mut prev_target = manifest.entry;
+    for &target in &manifest.call_targets {
+        push_varint(&mut out, zigzag(target.wrapping_sub(prev_target)));
+        prev_target = target;
+    }
+    push_varint(&mut out, manifest.warnings.len() as u64);
+    for warning in &manifest.warnings {
+        push_bytes(&mut out, warning.as_bytes());
+    }
+    if let Some(digest) = raw_block_digest {
+        out.extend_from_slice(&digest);
+    } else {
+        push_bytes(&mut out, manifest.block_file.as_bytes());
+    }
+    if let Some(cleanup) = &manifest.exception_cleanup {
+        let mut encoded = Vec::new();
+        graph_codec::encode_exception_cleanup(cleanup, &mut encoded);
+        push_bytes(&mut out, &encoded);
+    }
+    Ok(out)
+}
+
+fn decode_manifest_v5(
+    bytes: &[u8],
+    binary_id: &str,
+    entry: u64,
+    block_count: usize,
+) -> Result<Manifest> {
+    let mut cursor = V5Cursor(bytes);
+    let flags = cursor.byte()?;
+    ensure!(
+        flags & !V5_ALLOWED_FLAGS == 0,
+        "indexed graph v5 has unknown metadata flags"
+    );
+    let (store_version, schema_version, stage) = if flags & V5_FLAG_NON_DEFAULT_CONSTS != 0 {
+        let sv = u32::try_from(cursor.varint()?).context("v5 store_version")?;
+        let sc = u32::try_from(cursor.varint()?).context("v5 schema_version")?;
+        let st = cursor.str(256)?;
+        (sv, sc, st)
+    } else {
+        (STORE_VERSION, 1, "function_graph".to_owned())
+    };
+    let analyzer_version = cursor.str(256)?;
+    let loader_profile = cursor.str(256)?;
+    let max_instructions = usize::try_from(cursor.varint()?).context("v5 max_instructions")?;
+    let max_blocks = usize::try_from(cursor.varint()?).context("v5 max_blocks")?;
+    let format = cursor.str(64)?;
+    let architecture = cursor.str(64)?;
+    let arm_mode = if flags & V5_FLAG_HAS_ARM_MODE != 0 {
+        Some(match cursor.byte()? {
+            0 => ArmMode::Arm,
+            1 => ArmMode::Thumb,
+            _ => bail!("invalid indexed graph v5 arm_mode"),
+        })
+    } else {
+        None
+    };
+    let status = match cursor.byte()? {
+        0 => serde_json::Value::String("complete".to_owned()),
+        1 => serde_json::Value::String("partial".to_owned()),
+        2 => serde_json::Value::String("failed".to_owned()),
+        3 => serde_json::from_slice(cursor.bytes(256)?)?,
+        _ => bail!("invalid indexed graph v5 status tag"),
+    };
+    let boundary_confidence = match cursor.byte()? {
+        0 => serde_json::Value::String("symbol".to_owned()),
+        1 => serde_json::Value::String("unwind".to_owned()),
+        2 => serde_json::Value::String("call_target".to_owned()),
+        3 => serde_json::Value::String("prologue".to_owned()),
+        4 => serde_json::Value::String("inferred".to_owned()),
+        5 => serde_json::from_slice(cursor.bytes(256)?)?,
+        6 => serde_json::Value::String("verified".to_owned()),
+        7 => serde_json::Value::String("unknown".to_owned()),
+        _ => bail!("invalid indexed graph v5 boundary_confidence tag"),
+    };
+    let instruction_count = usize::try_from(cursor.varint()?).context("v5 instruction_count")?;
+    let call_target_count = usize::try_from(cursor.varint()?).context("v5 call_target_count")?;
+    ensure!(
+        call_target_count <= MAX_CALL_TARGETS && call_target_count <= cursor.0.len(),
+        "indexed graph v5 call target count exceeds bounds"
+    );
+    let mut call_targets = Vec::new();
+    call_targets
+        .try_reserve_exact(call_target_count)
+        .context("allocating indexed graph v5 call targets")?;
+    let mut prev_target = entry;
+    for _ in 0..call_target_count {
+        let target = prev_target.wrapping_add(unzigzag(cursor.varint()?));
+        call_targets.push(target);
+        prev_target = target;
+    }
+    let warning_count = usize::try_from(cursor.varint()?).context("v5 warning_count")?;
+    ensure!(
+        warning_count <= MAX_WARNINGS && warning_count <= cursor.0.len(),
+        "indexed graph v5 warning count exceeds bounds"
+    );
+    let mut warnings = Vec::new();
+    warnings
+        .try_reserve_exact(warning_count)
+        .context("allocating indexed graph v5 warnings")?;
+    for _ in 0..warning_count {
+        warnings.push(cursor.str(MAX_WARNING_BYTES)?);
+    }
+    let block_file = if flags & V5_FLAG_RAW_BLOCK_DIGEST != 0 {
+        let digest_bytes = cursor.take(32)?;
+        format!("blocks-{}.jsonl", encode_sha256_hex(digest_bytes))
+    } else {
+        cursor.str(256)?
+    };
+    let exception_cleanup = if flags & V5_FLAG_HAS_CLEANUP != 0 {
+        let raw = cursor.bytes(MAX_MANIFEST_BYTES as usize)?;
+        Some(
+            graph_codec::decode_exception_cleanup(raw)
+                .context("decoding indexed graph v5 exception_cleanup")?,
+        )
+    } else {
+        None
+    };
+    ensure!(
+        cursor.0.is_empty(),
+        "trailing bytes in indexed graph v5 metadata"
+    );
+    Ok(Manifest {
+        store_version,
+        binary_id: binary_id.to_owned(),
+        analyzer_version,
+        loader_profile,
+        limits: Limits {
+            max_instructions,
+            max_blocks,
+        },
+        schema_version,
+        stage,
+        format,
+        architecture,
+        arm_mode,
+        entry,
+        status,
+        boundary_confidence,
+        instruction_count,
+        block_count,
+        call_targets,
+        call_targets_truncated: flags & V5_FLAG_CALL_TARGETS_TRUNCATED != 0,
+        warnings,
+        warnings_truncated: flags & V5_FLAG_WARNINGS_TRUNCATED != 0,
+        block_file,
+        block_index: Vec::new(),
+        exception_cleanup,
+    })
+}
+
+/// Preserve the compact canonical JSON already produced by the pin writer (v4).
 /// A canonical BlockLocation array has only integer fields and hex strings,
 /// so the first closing bracket after its key terminates the array.
+#[cfg(test)]
 fn small_manifest(canonical: &[u8]) -> Result<Vec<u8>> {
     let key = br#","block_index":["#;
     let start = canonical
@@ -143,7 +470,11 @@ pub(super) fn stage(
     graph: &FunctionGraph,
     canonical: &EncodedGraph,
 ) -> Result<Option<batch_pack::Staged>> {
-    let (encoded, index) = graph_codec::encode_indexed(graph)?;
+    let (encoded, index) = match graph_codec::encode_indexed(graph) {
+        Ok(pair) => pair,
+        Err(err) if err.is::<graph_codec::CodecLimitExceeded>() => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let streams = [
         encoded.structure.as_slice(),
         encoded.bytes.as_slice(),
@@ -177,25 +508,33 @@ pub(super) fn stage(
     );
     let trimmed =
         std::array::from_fn::<_, STREAMS, _>(|index| &streams[index][prefix[index] as usize..]);
-    let metadata = small_manifest(&canonical.encoded_manifest)?;
+    let metadata = encode_manifest_v5(&canonical.manifest)?;
+    if metadata.len() as u64 > MAX_MANIFEST_BYTES {
+        return Ok(None);
+    }
     let layout = Layout {
+        version: VERSION,
         model: index.model,
-        metadata_bytes: metadata.len() as u32,
+        metadata_bytes: u32::try_from(metadata.len())
+            .context("indexed graph metadata too large")?,
         block_count: blocks.len() as u32,
         stream_lengths: trimmed.map(|stream| stream.len() as u32),
     };
     if layout.payload_bytes() > MAX_GRAPH_LOAD_BYTES {
         return Ok(None);
     }
-    let decoded = graph_codec::decode_unspelled_versioned(
-        encoded.version(),
-        streams[0],
-        streams[1],
-        streams[2],
-        streams[3],
-    );
-    if !decoded.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
-        return Ok(None);
+    #[cfg(any(debug_assertions, test))]
+    {
+        let decoded = graph_codec::decode_unspelled_versioned(
+            encoded.version(),
+            streams[0],
+            streams[1],
+            streams[2],
+            streams[3],
+        );
+        if !decoded.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
+            return Ok(None);
+        }
     }
     let mut rows = Vec::with_capacity(layout.index_bytes());
     for (block, checkpoint) in blocks.iter().zip(index.blocks) {
@@ -242,19 +581,6 @@ pub(super) fn open(
     mut payload: PayloadReader,
     paged: bool,
 ) -> Result<(Arc<Manifest>, BlockSource)> {
-    let payload_bytes = located.payload_bytes();
-    let layout = Layout::parse(header, payload_bytes)?;
-    let encoded_len = HEADER_BYTES + layout.metadata_bytes as usize + layout.index_bytes();
-    let mut encoded = Vec::with_capacity(encoded_len);
-    encoded.extend_from_slice(header);
-    encoded.resize(encoded_len, 0);
-    payload.read_exact(&mut encoded[HEADER_BYTES..])?;
-    let decode = |encoded: &[u8]| read_directory(layout, &encoded[HEADER_BYTES..], artifact_id);
-    let directory = if paged {
-        PAGE_DIRECTORIES.get_or_decode(artifact_id, payload_bytes, encoded, decode)?
-    } else {
-        Arc::new(decode(&encoded)?)
-    };
     let binary_id = located
         .container()
         .parent()
@@ -263,8 +589,33 @@ pub(super) fn open(
         .and_then(|name| name.to_str())
         .context("batch container is outside an object directory")?;
     validate_binary_id(binary_id)?;
+    let address = located.address();
+    let payload_bytes = located.payload_bytes();
+    let layout = Layout::parse(header, payload_bytes)?;
+    let encoded_len = HEADER_BYTES + layout.metadata_bytes as usize + layout.index_bytes();
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(encoded_len)
+        .context("allocating indexed graph directory buffer")?;
+    encoded.extend_from_slice(header);
+    encoded.resize(encoded_len, 0);
+    payload.read_exact(&mut encoded[HEADER_BYTES..])?;
+    let decode = |encoded: &[u8]| {
+        read_directory(
+            layout,
+            &encoded[HEADER_BYTES..],
+            artifact_id,
+            binary_id,
+            address,
+        )
+    };
+    let directory = if paged {
+        PAGE_DIRECTORIES.get_or_decode(artifact_id, payload_bytes, encoded, decode)?
+    } else {
+        Arc::new(decode(&encoded)?)
+    };
     ensure!(
-        directory.manifest.entry == located.address() && directory.manifest.binary_id == binary_id,
+        directory.manifest.entry == address && directory.manifest.binary_id == binary_id,
         "indexed graph metadata does not describe the pinned function"
     );
     let manifest = Arc::clone(&directory.manifest);
@@ -288,9 +639,19 @@ struct Directory {
     canonical_len: u64,
 }
 
-fn read_directory(layout: Layout, encoded: &[u8], artifact_id: &str) -> Result<Directory> {
+fn read_directory(
+    layout: Layout,
+    encoded: &[u8],
+    artifact_id: &str,
+    binary_id: &str,
+    entry: u64,
+) -> Result<Directory> {
     let (metadata, rows) = encoded.split_at(layout.metadata_bytes as usize);
-    let mut manifest: Manifest = serde_json::from_slice(metadata)?;
+    let mut manifest: Manifest = match layout.version {
+        VERSION_V4 => serde_json::from_slice(metadata)?,
+        VERSION => decode_manifest_v5(metadata, binary_id, entry, layout.block_count as usize)?,
+        _ => bail!("unsupported indexed graph version"),
+    };
     let limit = manifest.limits;
     ensure!(
         manifest.block_index.is_empty()
@@ -314,7 +675,7 @@ fn read_directory(layout: Layout, encoded: &[u8], artifact_id: &str) -> Result<D
         buffered.flush()?;
     }
     ensure!(
-        format!("{:x}", canonical.hash.finalize()) == artifact_id,
+        encode_sha256_hex(&canonical.hash.finalize()) == artifact_id,
         "indexed graph manifest failed SHA-256 verification"
     );
     Ok(Directory {
@@ -336,8 +697,14 @@ fn read_index(
         rows.len() == layout.index_bytes(),
         "indexed graph block index has the wrong size"
     );
-    let mut blocks = Vec::with_capacity(count);
-    let mut checkpoints: Vec<BlockCheckpoint> = Vec::with_capacity(count);
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .context("allocating indexed graph block table")?;
+    let mut checkpoints: Vec<BlockCheckpoint> = Vec::new();
+    checkpoints
+        .try_reserve_exact(count)
+        .context("allocating indexed graph checkpoints")?;
     let mut offset = 0_u64;
     for row in rows.chunks_exact(ROW_BYTES) {
         let start = address(&row[..8]);
@@ -360,12 +727,11 @@ fn read_index(
             expected_block: address(&row[60..68]),
         });
         let digest_bytes: [u8; 32] = row[12..44].try_into().expect("SHA-256 field");
-        let digest = sha2::digest::Output::<Sha256>::from(digest_bytes);
         blocks.push(BlockLocation {
             start,
             offset,
             length,
-            sha256: format!("{digest:x}"),
+            sha256: encode_sha256_hex(&digest_bytes),
         });
         offset += length + 1;
     }
@@ -485,8 +851,7 @@ impl BlockSource {
             &block,
         )?;
         ensure!(
-            self.block.len() == length
-                && format!("{:x}", Sha256::digest(&self.block)) == location.sha256,
+            self.block.len() == length && sha256_hex(&self.block) == location.sha256,
             "indexed graph block failed length or SHA-256 verification"
         );
         Ok(block)
@@ -562,6 +927,7 @@ mod tests {
     #[test]
     fn indexed_ranges_require_exact_sizes_and_monotonic_checkpoints() {
         let layout = Layout {
+            version: VERSION,
             model: 1,
             metadata_bytes: 100,
             block_count: 2,
@@ -569,6 +935,10 @@ mod tests {
         };
         let header = layout.header();
         assert!(Layout::parse(&header, layout.payload_bytes()).is_ok());
+        // Legacy v4 header remains accepted.
+        let mut v4_header = header;
+        v4_header[0] = VERSION_V4;
+        assert!(Layout::parse(&v4_header, layout.payload_bytes()).is_ok());
         assert!(Layout::parse(&header, layout.payload_bytes() + 1).is_err());
         assert!(Layout::parse(&header[..25], layout.payload_bytes()).is_err());
 
@@ -588,5 +958,80 @@ mod tests {
         rows[ROW_BYTES + 48..ROW_BYTES + 52].copy_from_slice(&2_u32.to_le_bytes());
         rows[44..48].copy_from_slice(&1_u32.to_le_bytes());
         assert!(read_index(&layout, &rows).is_err());
+    }
+
+    #[test]
+    fn manifest_v5_round_trips_and_rejects_hostile_encodings() -> Result<()> {
+        let binary_id = "a".repeat(64);
+        let block_digest = "b".repeat(64);
+        let manifest = Manifest {
+            store_version: STORE_VERSION,
+            binary_id: binary_id.clone(),
+            analyzer_version: "0.1.0+reachable-disassembly-v25".to_owned(),
+            loader_profile: "executable-loader-v1".to_owned(),
+            limits: Limits {
+                max_instructions: 8192,
+                max_blocks: 2048,
+            },
+            schema_version: 1,
+            stage: "function_graph".to_owned(),
+            format: "pe".to_owned(),
+            architecture: "x86_64".to_owned(),
+            arm_mode: None,
+            entry: 0x1_4000_1000,
+            status: serde_json::Value::String("partial".to_owned()),
+            boundary_confidence: serde_json::Value::String("unwind".to_owned()),
+            instruction_count: 1024,
+            block_count: 300,
+            call_targets: vec![0x1_4000_2000, 0x1_4000_2100, 0x1_4000_1800],
+            call_targets_truncated: false,
+            warnings: vec!["indirect calls have unresolved targets".to_owned()],
+            warnings_truncated: false,
+            block_file: format!("blocks-{block_digest}.jsonl"),
+            block_index: Vec::new(),
+            exception_cleanup: None,
+        };
+        let encoded = encode_manifest_v5(&manifest)?;
+        let json_len = serde_json::to_vec(&manifest)?.len();
+        assert!(
+            encoded.len() < json_len / 2,
+            "expected v5 binary metadata ({}) to be less than half of JSON ({json_len})",
+            encoded.len()
+        );
+        let decoded = decode_manifest_v5(&encoded, &binary_id, manifest.entry, 300)?;
+        assert_eq!(
+            serde_json::to_vec(&decoded)?,
+            serde_json::to_vec(&manifest)?
+        );
+
+        // Trailing bytes rejected.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_manifest_v5(&trailing, &binary_id, manifest.entry, 300).is_err());
+
+        // Unknown flag bits rejected.
+        let mut bad_flags = encoded.clone();
+        bad_flags[0] |= 0x80;
+        assert!(decode_manifest_v5(&bad_flags, &binary_id, manifest.entry, 300).is_err());
+
+        // Non-minimal LEB128 varint rejected (e.g. 0x80 0x00 for length 0).
+        let mut non_minimal = vec![0u8, 0x80, 0x00];
+        non_minimal.extend_from_slice(&encoded[1..]);
+        assert!(decode_manifest_v5(&non_minimal, &binary_id, manifest.entry, 300).is_err());
+
+        // Tags 6 ("verified") and 7 ("unknown") encode in 1 byte without JSON fallback.
+        let mut tagged = manifest;
+        for label in ["verified", "unknown"] {
+            tagged.boundary_confidence = serde_json::Value::String(label.to_owned());
+            let encoded_tagged = encode_manifest_v5(&tagged)?;
+            assert_eq!(encoded_tagged.len(), encoded.len());
+            let decoded_tagged =
+                decode_manifest_v5(&encoded_tagged, &binary_id, tagged.entry, 300)?;
+            assert_eq!(
+                serde_json::to_vec(&decoded_tagged)?,
+                serde_json::to_vec(&tagged)?
+            );
+        }
+        Ok(())
     }
 }

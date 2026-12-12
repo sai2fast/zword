@@ -717,10 +717,14 @@ fn literals_of_a_stored_sweep() {
 fn use_types_texts(graph: &FunctionGraph, image: &Image) -> (String, String) {
     let before = pipeline::run_with(
         graph,
-        &Context::for_profile(profile::before_use_types()),
+        &Context::for_profile(profile::before_use_types_alone()),
         image,
     );
-    let after = run(graph, image);
+    let after = pipeline::run_with(
+        graph,
+        &Context::for_profile(profile::current_alone()),
+        image,
+    );
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);

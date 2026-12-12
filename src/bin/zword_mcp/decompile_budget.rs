@@ -11,7 +11,7 @@ struct ByteCount(usize);
 
 impl Write for ByteCount {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
+        self.0 = self.0.saturating_add(bytes.len());
         Ok(bytes.len())
     }
 
@@ -184,12 +184,24 @@ fn fitting_prefix(
     Ok(prefix)
 }
 
+#[cfg(test)]
 pub(super) fn fit_decompile_reply(
-    mut value: Value,
+    value: Value,
     offset: usize,
     budget: usize,
     continuation: Value,
 ) -> Result<Value> {
+    fit_decompile_reply_with_overhead(value, offset, budget, 0, continuation)
+}
+
+pub(super) fn fit_decompile_reply_with_overhead(
+    mut value: Value,
+    offset: usize,
+    budget: usize,
+    extra_overhead: usize,
+    continuation: Value,
+) -> Result<Value> {
+    let effective_budget = budget.saturating_sub(extra_overhead);
     let next_offset = ordinal(&value["next_offset"]);
     if let Some(next) = next_offset {
         ensure!(
@@ -201,11 +213,12 @@ pub(super) fn fit_decompile_reply(
     }
 
     let original_bytes = json_bytes(&value)?;
-    if original_bytes <= budget {
+    if original_bytes <= effective_budget {
         return Ok(value);
     }
 
-    let original_required = required_for_retry(original_bytes, budget, next_offset.is_some());
+    let original_required = required_for_retry(original_bytes, budget, next_offset.is_some())
+        .saturating_add(extra_overhead);
     let key = if value["lines"].is_array() {
         "lines"
     } else if value["pseudocode"].is_string() {
@@ -261,7 +274,13 @@ pub(super) fn fit_decompile_reply(
                 .take(row_count - 1)
                 .enumerate()
                 .map(|(index, row)| Ok((json_bytes(row)? + usize::from(index != 0), 0)));
-            let prefix = fitting_prefix(costs, offset, empty_size, has_lines_returned, budget)?;
+            let prefix = fitting_prefix(
+                costs,
+                offset,
+                empty_size,
+                has_lines_returned,
+                effective_budget,
+            )?;
             rows.truncate(prefix.count);
             (prefix, Value::Array(rows))
         }
@@ -273,21 +292,28 @@ pub(super) fn fit_decompile_reply(
                     *end += line.len();
                     Some(json_bytes(line).map(|size| (size - 2, *end)))
                 });
-            let prefix = fitting_prefix(costs, offset, empty_size, has_lines_returned, budget)?;
+            let prefix = fitting_prefix(
+                costs,
+                offset,
+                empty_size,
+                has_lines_returned,
+                effective_budget,
+            )?;
             text.truncate(prefix.text_end);
             (prefix, Value::String(text))
         }
         _ => unreachable!("decompile page must have evidence lines or text"),
     };
     if prefix.count == 0 {
-        let required =
-            original_required.min(required_for_retry(prefix.first_required, budget, true));
+        let required = original_required.min(
+            required_for_retry(prefix.first_required, budget, true).saturating_add(extra_overhead),
+        );
         return retry_reply(&value, continuation, offset, budget, Some(required));
     }
 
     value[key] = body;
     set_clipped(&mut value, offset, prefix.count, budget)?;
-    debug_assert!(json_bytes(&value).is_ok_and(|bytes| bytes <= budget));
+    debug_assert!(json_bytes(&value).is_ok_and(|bytes| bytes <= effective_budget));
     Ok(value)
 }
 

@@ -88,10 +88,10 @@ impl From<bool> for UnwindRule {
 }
 const MAX_SCOPE_ROWS: usize = 256;
 const MAX_OWNER_TARGETS: usize = 128;
-const MAX_IMAGE_TARGETS: usize = 8192;
-const MAX_IMAGE_SCOPE_ROWS: usize = 32 * 1024;
-const MAX_FH4_READ_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_FH4_READS: u32 = 256 * 1024;
+const MAX_IMAGE_TARGETS: usize = 256 * 1024;
+const MAX_IMAGE_SCOPE_ROWS: usize = 512 * 1024;
+const MAX_FH4_READ_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_FH4_READS: u32 = 2 * 1024 * 1024;
 const EXCEPTION_HANDLER: u8 = 1;
 const UNWIND_HANDLER: u8 = 2;
 const CHAIN_INFO: u8 = 4;
@@ -319,22 +319,35 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
     let runtime = file
         .read_bytes_at(runtime_offset, length)
         .map_err(|_| "PE exception directory bytes unavailable")?;
+    let mut valid_rows: Vec<(usize, u64, u64, u64, &[u8])> = Vec::with_capacity(runtime.len() / 12);
+    let mut unsorted = false;
     let mut previous_start = 0;
-    let mut previous_end = 0;
-    let mut unwind_rvas = Vec::new();
-    let mut runtimes = BTreeMap::new();
-    let mut declared_ranges = BTreeMap::new();
-    // The Windows loader sorts the exception directory by BeginAddress
-    // when it maps an image, so a table Go's linker wrote out of order is
-    // still what the process runs. Row order in the file carries no per-row
-    // meaning; keep each row's original displacement for its evidence.
-    let mut rows: Vec<(usize, &[u8])> = runtime.chunks_exact(12).enumerate().collect();
-    rows.sort_unstable_by_key(|(_, row)| dword(row, 0));
-    for (index, row) in rows {
+    for (index, row) in runtime.chunks_exact(12).enumerate() {
         let start = dword(row, 0);
         let end = dword(row, 4);
         let unwind = dword(row, 8);
-        if start <= previous_start || start < previous_end || start >= end {
+        if start == 0 || start >= end {
+            continue;
+        }
+        if start <= previous_start {
+            unsorted = true;
+        }
+        previous_start = start;
+        valid_rows.push((index, start, end, unwind, row));
+    }
+    if valid_rows.is_empty() {
+        return Err("overlapping or empty PE exception owners");
+    }
+    if unsorted {
+        valid_rows.sort_unstable_by_key(|&(_, start, _, _, _)| start);
+    }
+    let mut previous_start = 0;
+    let mut previous_end = 0;
+    let mut unwind_rvas = Vec::with_capacity(valid_rows.len());
+    let mut runtimes = BTreeMap::new();
+    let mut declared_ranges = BTreeMap::new();
+    for (index, start, end, unwind, row) in valid_rows {
+        if start <= previous_start || start < previous_end {
             return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;

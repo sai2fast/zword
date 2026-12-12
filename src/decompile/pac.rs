@@ -38,7 +38,7 @@
 //! overlaps it stores a signed return address of the same key and
 //! modifiers, and such a store dominates every load from it.
 
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use crate::ir::{
     Aarch64PacKey, Aarch64PacOp, BinaryOp, Effect, FunctionIr, Location, Value as IrValue,
@@ -130,7 +130,7 @@ fn known_second_modifier(modifier: Option<&IrValue>) -> Option<Option<u64>> {
 
 /// Every pointer authentication of x30 by an instruction key.
 fn collect(function: &Function, x30: VarId, sp: VarId) -> Vec<Pac> {
-    let mut results: IdMap<ValueId, Vec<(u8, ValueId)>> = IdMap::default();
+    let mut results: HashMap<ValueId, Vec<(u8, ValueId)>> = HashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         if let Op::Result { of, index } = value.op {
             results.entry(of).or_default().push((index, id as ValueId));
@@ -358,9 +358,9 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
     // candidate store to it ran, a phi merges candidates computed before
     // it, and a re-signing signs an authenticated candidate, which under
     // the assumption is the entry address again.
-    let mut signed: IdMap<ValueId, Signature> = IdMap::default();
-    let mut restored: IdSet<ValueId> = IdSet::default();
-    let mut checks: IdMap<ValueId, ()> = IdMap::default();
+    let mut signed: HashMap<ValueId, Signature> = HashMap::default();
+    let mut restored: HashSet<ValueId> = HashSet::default();
+    let mut checks: HashMap<ValueId, ()> = HashMap::default();
     let mut signatures: Vec<Signature> = Vec::new();
     for pac in &pacs {
         if pac.op == Aarch64PacOp::Sign
@@ -407,7 +407,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         })
     };
     for &signature in &signatures {
-        let mut set: IdMap<ValueId, ()> = IdMap::default();
+        let mut set: HashMap<ValueId, ()> = HashMap::default();
         for pac in &pacs {
             if pac.op == Aarch64PacOp::Sign
                 && pac.signature == Some(signature)
@@ -521,8 +521,8 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         return false;
     }
     // What a slot holds, by offset, computed once per slot.
-    let mut slot_signatures: HashMap<i64, Option<Signature>> = HashMap::new();
-    let compute_slot_signature = |signed: &IdMap<ValueId, Signature>, offset: i64| {
+    let mut slot_signatures: HashMap<i64, Option<Signature>> = HashMap::default();
+    let compute_slot_signature = |signed: &HashMap<ValueId, Signature>, offset: i64| {
         if stack_effect || frame.escapes(offset) {
             return None;
         }
@@ -555,7 +555,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
     // and state an exit observes (an authenticated return's target and
     // the link register the caller does not rely on). Anything else keeps
     // the signing in the text.
-    let mut users: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
+    let mut users: HashMap<ValueId, Vec<ValueId>> = HashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         if at[id].is_none() {
             continue;

@@ -33,9 +33,12 @@
 
 use std::collections::BTreeMap;
 
-use super::calls::ObjcArcRegister;
-use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
-use super::id_hash::IdMap;
+use crate::fast_hash::FastHashMap;
+
+use super::calls::{Callee, CalleeSource, NoCallees, ObjcArcRegister, argument_registers};
+use super::hir::{
+    ArgLoc, AssumptionKind, Function, Op, RetLoc, Target, Terminator, ValueId, VarId,
+};
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
 use crate::ir::CallConvention;
@@ -100,18 +103,33 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
 /// Name every read of a further result register after a call as that
 /// call's result. Returns how many unknowns became results.
 pub fn name_extra_results(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    name_extra_results_with_objc_arc(function, side, &BTreeMap::new())
+    name_extra_results_with_objc_arc(function, side, &NoCallees, &BTreeMap::new())
 }
 
 pub(super) fn name_extra_results_with_objc_arc(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
+    callees: &dyn CalleeSource,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
 ) -> u32 {
+    if !function
+        .values
+        .iter()
+        .any(|value| matches!(value.op, Op::Unknown { .. }))
+    {
+        return 0;
+    }
     let outputs: &[(u64, Vec<String>)] = side.map_or(&[], |side| &side.callee_outputs);
-    // By call instruction: the call, its block and the registers it
-    // returns results in after the first.
-    let mut calls: IdMap<InsnIx, (ValueId, usize, Vec<&str>)> = IdMap::default();
+    // By call instruction: the call, its block, its convention's static extra
+    // result registers, and any leaf-callee written outputs (zero per-call heap
+    // allocation).
+    type CallEntry<'a> = (
+        ValueId,
+        usize,
+        &'static [&'static str],
+        Option<&'a [String]>,
+    );
+    let mut calls: FastHashMap<InsnIx, CallEntry<'_>> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let value = function.value(id);
@@ -132,22 +150,24 @@ pub(super) fn name_extra_results_with_objc_arc(
             {
                 continue;
             }
-            let mut registers: Vec<&str> = extra_result_registers(convention).to_vec();
-            if let Target::Direct { address } = site.target
-                && let Some((_, written)) = outputs.iter().find(|(callee, _)| *callee == address)
-            {
-                registers.extend(written.iter().map(String::as_str));
-            }
-            if registers.is_empty() {
+            let abi_registers = extra_result_registers(convention);
+            let callee_written = match site.target {
+                Target::Direct { address } => outputs
+                    .iter()
+                    .find(|(callee, _)| *callee == address)
+                    .map(|(_, written)| written.as_slice()),
+                Target::Indirect { .. } => None,
+            };
+            if abi_registers.is_empty() && callee_written.is_none_or(<[String]>::is_empty) {
                 continue;
             }
-            calls.insert(*instruction, (id, index, registers));
+            calls.insert(*instruction, (id, index, abi_registers, callee_written));
         }
     }
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function);
+    let read = really_read(function, callees);
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {
@@ -159,16 +179,18 @@ pub(super) fn name_extra_results_with_objc_arc(
         if !read[id] || function.origins.members(value.origin) != [cause] {
             continue;
         }
-        let Some((call, block, registers)) = calls.get(&cause) else {
+        let Some((call, block, abi_registers, callee_written)) = calls.get(&cause) else {
             continue;
         };
         let whole = function
             .vars
             .get(usize::from(var))
             .is_some_and(|info| info.bits == value.bits && info.class == value.class);
-        let result = registers
+        let result = abi_registers
             .iter()
-            .any(|register| function.var_is(var, register));
+            .any(|register| function.var_is(var, register))
+            || callee_written
+                .is_some_and(|written| written.iter().any(|item| function.var_is(var, item)));
         if whole && result {
             named.push((id as ValueId, *call, *block, var));
         }
@@ -177,15 +199,64 @@ pub(super) fn name_extra_results_with_objc_arc(
     for (id, call, block, var) in named {
         count += u32::from(make_result(function, block, call, id, var));
     }
-    if count > 0 {
+    // Any extra-result unknown kept in a speculative call argument list that
+    // was not promoted to a result is not a real argument: drop it now.
+    let still_unknown: Vec<bool> = function
+        .values
+        .iter()
+        .map(|value| matches!(value.op, Op::Unknown { .. }))
+        .collect();
+    let mut dropped_args = false;
+    let assumptions = &function.assumptions;
+    for value in &mut function.values {
+        let origin = value.origin;
+        if let Op::Call(site) = &mut value.op {
+            let proved = site
+                .assumption
+                .and_then(|id| assumptions.get(id as usize))
+                .is_some_and(|assumption| {
+                    matches!(assumption.kind, AssumptionKind::DarwinStackCheck { .. })
+                })
+                || !objc_arc_calls.is_empty()
+                    && function
+                        .origins
+                        .members(origin)
+                        .first()
+                        .and_then(|&instruction| function.insns.get(instruction as usize))
+                        .is_some_and(|insn| objc_arc_calls.contains_key(&insn.address));
+            if !proved {
+                let before = site.args.len();
+                site.args.retain(|arg| !still_unknown[arg.value as usize]);
+                dropped_args |= site.args.len() != before;
+            }
+        }
+    }
+    for block in &mut function.blocks {
+        match &mut block.term {
+            Terminator::TailCall { site, .. } => {
+                let before = site.args.len();
+                site.args.retain(|arg| !still_unknown[arg.value as usize]);
+                dropped_args |= site.args.len() != before;
+            }
+            Terminator::IndirectJump { values, .. } | Terminator::Unrecovered { values, .. } => {
+                let before = values.len();
+                values.retain(|(loc, value)| {
+                    !matches!(loc, RetLoc::Live(_)) || !still_unknown[*value as usize]
+                });
+                dropped_args |= values.len() != before;
+            }
+            _ => {}
+        }
+    }
+    if count > 0 || dropped_args {
         function.recount();
     }
     count
 }
 
-/// Which values something other than a call's candidate argument list
-/// reads, directly or through phis.
-fn really_read(function: &Function) -> Vec<bool> {
+/// Which values something other than a call's unconfirmed candidate argument
+/// list reads, directly or through phis.
+fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -195,26 +266,77 @@ fn really_read(function: &Function) -> Vec<bool> {
             *slot = true;
         }
     };
+    let mark_site = |site: &super::hir::CallSite, read: &mut Vec<bool>| {
+        if let Target::Indirect { value } = site.target {
+            mark(value, read);
+        }
+        mark(site.mem, read);
+        // An argument register the function explicitly wrote since the
+        // previous call (e.g. `mov rsi, rdx` forwarding a 2-register
+        // SysV return, `movupd xmm1, xmm0` before a tail call, or `mov x2, x1`
+        // on AArch64) reads its source.
+        let mut has_unwritten_unknown_or_phi = false;
+        for arg in &site.args {
+            if arg.written {
+                mark(arg.value, read);
+            } else if matches!(
+                function.values.get(arg.value as usize).map(|v| &v.op),
+                Some(Op::Unknown { .. } | Op::Phi { .. })
+            ) {
+                has_unwritten_unknown_or_phi = true;
+            }
+        }
+        // A direct call whose known prototype or exact callee arity
+        // consumes argument position `i` (e.g. `bl get_slice; bl use_slice`
+        // forwarding `(x0, x1)` without moving `x1`) genuinely reads that
+        // register.
+        if has_unwritten_unknown_or_phi
+            && let (Target::Direct { address }, Some(convention)) = (site.target, site.convention)
+        {
+            let arg_regs = argument_registers(convention);
+            if !arg_regs.is_empty() {
+                let known_mask = callees
+                    .prototype(&Callee::Address(address))
+                    .and_then(|proto| super::calls::prototype_integer_arg_mask(proto, convention))
+                    .or_else(|| {
+                        callees
+                            .callee_arity(address, convention)
+                            .filter(|arity| arity.exact || arity.exact_extended)
+                            .map(|arity| arity.reads)
+                    });
+                if let Some(mask) = known_mask
+                    && mask != 0
+                {
+                    for arg in &site.args {
+                        if arg.written {
+                            continue;
+                        }
+                        let ArgLoc::Register(var) = arg.loc;
+                        let reg_name = function.var_name(var);
+                        if let Some(pos) = arg_regs.iter().position(|&r| r == reg_name)
+                            && pos < 32
+                            && (mask & (1u32 << pos)) != 0
+                        {
+                            mark(arg.value, read);
+                        }
+                    }
+                }
+            }
+        }
+    };
     for (id, value) in function.values.iter().enumerate() {
         match &value.op {
             Op::Phi { inputs, .. } => {
                 phi_inputs.extend(inputs.iter().map(|&(_, input)| (id as ValueId, input)));
             }
-            Op::Call(site) => {
-                if let Target::Indirect { value } = site.target {
-                    mark(value, &mut read);
-                }
-                mark(site.mem, &mut read);
-            }
+            Op::Call(site) => mark_site(site, &mut read),
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }
     for block in &function.blocks {
         match &block.term {
             Terminator::TailCall { site, values } => {
-                if let Target::Indirect { value } = site.target {
-                    mark(value, &mut read);
-                }
+                mark_site(site, &mut read);
                 for &(_, value) in values {
                     mark(value, &mut read);
                 }

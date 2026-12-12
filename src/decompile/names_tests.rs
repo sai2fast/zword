@@ -527,3 +527,176 @@ fn hex_bytes_decode_and_reject_odd_or_bad_text() {
     assert_eq!(decode_hex("488"), None);
     assert_eq!(decode_hex("zz"), None);
 }
+
+fn pe_slice_call_graph(target: u64, len: u32) -> FunctionGraph {
+    let disp = (target as i64 - 0x1_4000_100b_i64) as i32;
+    let mut lea = String::from("488d0d");
+    for byte in disp.to_le_bytes() {
+        lea.push_str(&format!("{byte:02x}"));
+    }
+    let mut mov = String::from("ba");
+    for byte in len.to_le_bytes() {
+        mov.push_str(&format!("{byte:02x}"));
+    }
+    graph(
+        "pe",
+        "x86_64",
+        0x1_4000_1000,
+        &[
+            ("4883ec28", "next"),   // sub rsp, 0x28
+            (&lea, "next"),         // lea rcx, [rip + disp] -> target
+            (&mov, "next"),         // mov edx, len
+            ("e8eb0f0000", "call"), // call 0x140002000
+            ("4883c428", "next"),   // add rsp, 0x28
+            ("c3", "return"),
+        ],
+        &[0x1_4000_2000],
+    )
+}
+
+#[test]
+fn length_sliced_packed_rodata_strings_print_as_literals() {
+    let rodata = b"xtokenkeypassbearercredential!".to_vec();
+    let image = Image {
+        format: "pe",
+        architecture: "x86_64",
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, rodata)),
+        ..Image::default()
+    };
+    for (offset, len, expected) in [
+        (1_u64, 5_u32, "\"token\""),
+        (6, 3, "\"key\""),
+        (9, 4, "\"pass\""),
+        (13, 6, "\"bearer\""),
+        (19, 10, "\"credential\""),
+    ] {
+        let addr = 0x1_4000_5000 + offset;
+        let g = pe_slice_call_graph(addr, len);
+        let printed = text(&g, &image, profile::current());
+        assert!(
+            printed.contains(&format!("{expected} /* {addr:#x} */, {len:#x}"))
+                || printed.contains(&format!("{expected} /* {addr:#x} */, {len}")),
+            "expected {expected} for {addr:#x} len {len}, got:\n{printed}"
+        );
+        let before = text(&g, &image, profile::before_sliced_strings());
+        assert!(
+            before.contains(&format!("&g_{addr:x}")),
+            "profile before sliced_strings must keep &g_{addr:x}, got:\n{before}"
+        );
+    }
+}
+
+#[test]
+fn length_sliced_string_overrides_truncated_pool_but_keeps_short_c_strings() {
+    // 1. Packed pool starting after NUL that exceeds MAX_SHOWN_CHARS (truncated).
+    let mut pool = vec![0_u8];
+    pool.extend_from_slice(b"token");
+    pool.extend(std::iter::repeat_n(b'A', 240));
+    pool.push(0);
+    let image = Image {
+        format: "pe",
+        architecture: "x86_64",
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, pool)),
+        ..Image::default()
+    };
+    let g = pe_slice_call_graph(0x1_4000_5001, 5);
+    let printed = text(&g, &image, profile::current());
+    assert!(printed.contains("\"token\" /* 0x140005001 */"), "{printed}");
+    assert!(!printed.contains("truncated"), "{printed}");
+
+    // 2. Normal short NUL-terminated C string passed alongside a smaller count
+    //    (e.g. add_item("washer", 5)): must stay "washer", never "washe".
+    let c_rodata = b"\0washer\0".to_vec();
+    let c_image = Image {
+        format: "pe",
+        architecture: "x86_64",
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, c_rodata)),
+        ..Image::default()
+    };
+    let g2 = pe_slice_call_graph(0x1_4000_5001, 5);
+    let printed2 = text(&g2, &c_image, profile::current());
+    assert!(
+        printed2.contains("\"washer\" /* 0x140005001 */"),
+        "{printed2}"
+    );
+}
+
+#[test]
+fn length_sliced_string_rejects_binary_data_and_memchr() {
+    // Binary bytes and embedded NUL stay &g_<addr>.
+    let rodata = b"\x01\x02\x03\x04ab\x00de\xc3\xa9a".to_vec();
+    let image = Image {
+        format: "pe",
+        architecture: "x86_64",
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, rodata)),
+        ..Image::default()
+    };
+    for (offset, len) in [(0_u64, 4_u32), (4, 5), (9, 3)] {
+        let addr = 0x1_4000_5000 + offset;
+        let g = pe_slice_call_graph(addr, len);
+        let printed = text(&g, &image, profile::current());
+        assert!(
+            printed.contains(&format!("&g_{addr:x}")),
+            "expected &g_{addr:x} for binary/non-ASCII short slice, got:\n{printed}"
+        );
+    }
+
+    // memchr(ptr, ch, len) passes a byte value in the second argument, not a length.
+    let packed = Image {
+        format: "pe",
+        architecture: "x86_64",
+        functions: vec![(0x1_4000_2000, "memchr")],
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, b"xtokeny".to_vec())),
+        ..Image::default()
+    };
+    let g = pe_slice_call_graph(0x1_4000_5001, 5);
+    let printed = text(&g, &packed, profile::current());
+    assert!(printed.contains("&g_140005001"), "{printed}");
+}
+
+#[test]
+fn length_sliced_string_rejects_inconsistent_lengths_across_calls() {
+    // Load 0x140005001 into rbx, call helper(rbx, 5), then call helper(rbx, 3).
+    // 0x140001000: 48 83 ec 28          sub rsp, 0x28
+    // 0x140001004: 48 8d 1d f6 3f 00 00 lea rbx, [rip+0x3ff6] -> 0x140005001
+    // 0x14000100b: 48 89 d9             mov rcx, rbx
+    // 0x14000100e: ba 05 00 00 00       mov edx, 5
+    // 0x140001013: e8 e8 0f 00 00       call 0x140002000
+    // 0x140001018: 48 89 d9             mov rcx, rbx
+    // 0x14000101b: ba 03 00 00 00       mov edx, 3
+    // 0x140001020: e8 db 0f 00 00       call 0x140002000
+    // 0x140001025: 48 83 c4 28          add rsp, 0x28
+    // 0x140001029: c3                   ret
+    let g = graph(
+        "pe",
+        "x86_64",
+        0x1_4000_1000,
+        &[
+            ("4883ec28", "next"),
+            ("488d1df63f0000", "next"),
+            ("4889d9", "next"),
+            ("ba05000000", "next"),
+            ("e8e80f0000", "call"),
+            ("4889d9", "next"),
+            ("ba03000000", "next"),
+            ("e8db0f0000", "call"),
+            ("4883c428", "next"),
+            ("c3", "return"),
+        ],
+        &[0x1_4000_2000, 0x1_4000_2000],
+    );
+    let image = Image {
+        format: "pe",
+        architecture: "x86_64",
+        data: vec![(0x1_4000_5000, 0x1_4000_6000)],
+        rodata: Some((0x1_4000_5000, b"xtokeny".to_vec())),
+        ..Image::default()
+    };
+    let printed = text(&g, &image, profile::current());
+    assert!(printed.contains("&g_140005001"), "{printed}");
+}

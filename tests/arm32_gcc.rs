@@ -75,7 +75,9 @@ fn a_t32_pop_of_the_pc_alone_returns() {
     lacks(&text, "__unknown_continuation");
     lacks(&text, "control or predication effect is unsupported");
     has(&text, "sub_8000008(");
-    has(&text, "return *(uint8_t*)");
+    has(&text, "uint8_t field_0;");
+    has(&text, "sub_8000008(&local_c, arm_r0)");
+    has(&text, "return local_c.field_0;");
     assert_eq!(text.matches("return").count(), 2, "{text}");
 }
 

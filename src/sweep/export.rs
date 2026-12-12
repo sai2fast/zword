@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
 
 use super::{
     MAX_SWEEP_PAGE_ENTRIES, SEAL_BYTES, SweepResult, SweepResultStatus, inventory::InventoryIndex,
@@ -512,6 +512,13 @@ impl ExportSink {
         }
     }
 
+    fn write_no_text_row(&mut self, result: &SweepResult) -> Result<()> {
+        match self {
+            Self::File(file) => write_no_text_row(file.writer(), result),
+            Self::Retained(archive) => write_no_text_row(archive, result),
+        }
+    }
+
     fn write_checked(&mut self, source: Option<(&Path, &str)>, result: &SweepResult) -> Result<()> {
         let (root, binary_id) = source.context("oversized export row is not committed")?;
         let Self::File(file) = self else {
@@ -635,7 +642,7 @@ impl PendingSpool {
     }
 
     fn append(&mut self, encoded: &[u8]) -> Result<SpilledRow> {
-        const MAX_SPOOL_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let bytes = encoded.len() as u64;
         let end = self
             .bytes
@@ -746,23 +753,41 @@ impl StagedPseudocodeExport {
         &mut self,
         index: usize,
         result: &SweepResult,
-        text: FreshText,
+        text: Option<FreshText>,
         committed: Option<(&Path, &str)>,
     ) -> Result<()> {
         ensure!(
-            index >= self.next_index
-                && !self.pending.contains_key(&index)
-                && matches!(
-                    result.status,
-                    SweepResultStatus::Complete | SweepResultStatus::Partial
-                )
-                && Some(text.artifact_id.as_str()) == result.decompilation_artifact_id.as_deref()
-                && Some(text.graph_artifact_id.as_str()) == result.graph_artifact_id.as_deref()
-                && Some(text.status) == result.decompilation_status
-                && text.address == result.address,
+            index >= self.next_index && !self.pending.contains_key(&index),
             "fresh export row does not match a new pinned result"
         );
-        let buffered = text.is_buffered();
+        let text = match text {
+            Some(text) => {
+                ensure!(
+                    matches!(
+                        result.status,
+                        SweepResultStatus::Complete | SweepResultStatus::Partial
+                    ) && Some(text.artifact_id.as_str())
+                        == result.decompilation_artifact_id.as_deref()
+                        && Some(text.graph_artifact_id.as_str())
+                            == result.graph_artifact_id.as_deref()
+                        && Some(text.status) == result.decompilation_status
+                        && text.address == result.address,
+                    "fresh export row does not match a new pinned result"
+                );
+                Some(text)
+            }
+            None => {
+                ensure!(
+                    matches!(
+                        result.status,
+                        SweepResultStatus::Failed | SweepResultStatus::Unsupported
+                    ) && result.decompilation_artifact_id.is_none(),
+                    "fresh export row is missing decompilation text"
+                );
+                None
+            }
+        };
+        let buffered = text.as_ref().is_none_or(FreshText::is_buffered);
         ensure!(
             buffered || committed.is_some() && matches!(&self.sink, ExportSink::File(_)),
             "unbuffered row requires a committed file export"
@@ -773,7 +798,8 @@ impl StagedPseudocodeExport {
             // Only a private file export can spill additional bodies.
             const MAX_PENDING_ROWS: usize = 256;
             const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
-            const MAX_SPOOLED_ROWS: usize = 65_536;
+            const MAX_CHECKED_PENDING_ROWS: usize = 4_096;
+            const MAX_SPOOLED_ROWS: usize = 1_048_576;
             let spill = committed.is_some() && matches!(&self.sink, ExportSink::File(_));
             let row_limit = if spill {
                 MAX_SPOOLED_ROWS
@@ -786,7 +812,10 @@ impl StagedPseudocodeExport {
             );
             let pending = if buffered {
                 let mut encoded = Vec::new();
-                write_fresh_row(&mut encoded, result, &text)?;
+                match &text {
+                    Some(text) => write_fresh_row(&mut encoded, result, text)?,
+                    None => write_no_text_row(&mut encoded, result)?,
+                }
                 let bytes = self.pending_bytes + encoded.capacity();
                 if self.pending.len() < MAX_PENDING_ROWS && bytes <= MAX_PENDING_BYTES {
                     self.pending_bytes = bytes;
@@ -806,7 +835,7 @@ impl StagedPseudocodeExport {
                 // The committed pack owns the text. Bound these heap-backed
                 // descriptors separately from the offset-only spool index.
                 ensure!(
-                    self.checked_pending < MAX_PENDING_ROWS,
+                    self.checked_pending < MAX_CHECKED_PENDING_ROWS,
                     "fresh export checked row limit reached"
                 );
                 self.checked_pending += 1;
@@ -815,10 +844,10 @@ impl StagedPseudocodeExport {
             self.pending.insert(index, pending);
             return Ok(());
         }
-        if buffered {
-            self.sink.write_row(result, &text)?;
-        } else {
-            self.sink.write_checked(committed, result)?;
+        match (&text, buffered) {
+            (Some(text), true) => self.sink.write_row(result, text)?,
+            (None, _) => self.sink.write_no_text_row(result)?,
+            (Some(_), false) => self.sink.write_checked(committed, result)?,
         }
         self.next_index += 1;
         while let Some(pending) = self.pending.remove(&self.next_index) {
@@ -863,21 +892,22 @@ impl StagedPseudocodeExport {
                 .iter()
                 .zip(fresh.iter())
                 .enumerate()
-                .all(|(offset, ((index, _), text))| {
+                .all(|(offset, ((index, row), text))| {
                     *index == staged.next_index + offset
-                        && text.as_ref().is_some_and(FreshText::is_buffered)
+                        && (text.as_ref().is_some_and(FreshText::is_buffered)
+                            || (text.is_none()
+                                && matches!(
+                                    row.status,
+                                    SweepResultStatus::Failed | SweepResultStatus::Unsupported
+                                )
+                                && row.decompilation_artifact_id.is_none()))
                 })
         {
             return None;
         }
         let buffered = (|| -> Result<ExportSeal> {
             for ((index, row), text) in rows.iter().zip(fresh) {
-                staged.push(
-                    *index,
-                    row,
-                    text.take().context("missing final export row")?,
-                    None,
-                )?;
+                staged.push(*index, row, text.take(), None)?;
             }
             let ExportSink::File(file) = &mut staged.sink else {
                 unreachable!("early sync requires a private file")
@@ -933,7 +963,7 @@ impl StagedPseudocodeExport {
     }
 
     pub(super) fn record_pack(&mut self, pack: ExportPackDigest) -> Result<()> {
-        const MAX_FRESH_PACKS: usize = 4_096;
+        const MAX_FRESH_PACKS: usize = 131_072;
         ensure!(
             self.evidence.packs.len() < MAX_FRESH_PACKS,
             "fresh export pack limit reached"
@@ -943,7 +973,7 @@ impl StagedPseudocodeExport {
     }
 
     pub(super) fn record_batch(archive: &mut Option<Self>, batch: &sweep_results::StagedBatch) {
-        const MAX_FRESH_BATCHES: usize = 4_096;
+        const MAX_FRESH_BATCHES: usize = 131_072;
         if let Some(staged) = archive {
             if staged.evidence.results.len() < MAX_FRESH_BATCHES {
                 staged.evidence.results.push(batch.name().to_owned());
@@ -1234,6 +1264,16 @@ fn write_verified_row<'a>(
     })
 }
 
+fn write_no_text_row(writer: &mut impl Write, result: &SweepResult) -> Result<()> {
+    ensure!(
+        result.decompilation_artifact_id.is_none(),
+        "no-text export row unexpectedly carries a decompilation pin"
+    );
+    write_row_fields(writer, result, |_, _| {
+        anyhow::bail!("no-text export row unexpectedly invoked text renderer")
+    })
+}
+
 fn write_fresh_row(writer: &mut impl Write, result: &SweepResult, text: &FreshText) -> Result<()> {
     write_row_fields(writer, result, |writer, pin| {
         let mut encoded = EncoderWriter::new(writer, &STANDARD);
@@ -1383,6 +1423,21 @@ mod tests {
         assert!(error.to_string().contains("failed SHA-256 verification"));
         drop(sink);
         assert!(!output.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn write_no_text_row_matches_verified_failed_row() -> Result<()> {
+        let failed = SweepResult::failed(0x401000, "synthetic failure".into());
+        let mut via_no_text = Vec::new();
+        write_no_text_row(&mut via_no_text, &failed)?;
+        let mut via_verified = Vec::new();
+        write_verified_row(&mut via_verified, &failed, |_, _| {
+            unreachable!("failed row has no decompilation pin")
+        })?;
+        assert_eq!(via_no_text, via_verified);
+        let text = String::from_utf8(via_no_text)?;
+        assert!(text.starts_with("0x401000\tfailed\t\t"), "{text}");
         Ok(())
     }
 

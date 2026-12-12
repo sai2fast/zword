@@ -165,6 +165,14 @@ pub enum Aarch64IntrinsicOp {
         bits: u8,
         lane: u8,
     },
+    /// UMAXP, SMAXP, UMINP, SMINP: two `bits` operands concatenated and
+    /// reduced pairwise into `bits / lane` lanes of width `lane` (8, 16 or 32).
+    PairwiseExtreme {
+        maximum: bool,
+        signed: bool,
+        bits: u8,
+        lane: u8,
+    },
     /// ZIP1/2, UZP1/2, TRN1/2: two `bits` operands.
     Permute {
         permute: Aarch64Permute,
@@ -265,7 +273,8 @@ impl Aarch64IntrinsicOp {
             Self::VectorCompare { bits, .. }
             | Self::Extract { bits, .. }
             | Self::Permute { bits, .. }
-            | Self::ShiftByRegister { bits, .. } => vec![b(bits), b(bits)],
+            | Self::ShiftByRegister { bits, .. }
+            | Self::PairwiseExtreme { bits, .. } => vec![b(bits), b(bits)],
             Self::TableLookup {
                 registers,
                 extend,
@@ -331,11 +340,12 @@ impl Aarch64IntrinsicOp {
             | Self::Absolute { bits }
             | Self::CountOnes { bits }
             | Self::CountTrailingZeros { bits } => scalar(bits),
-            Self::VectorCompare { bits, lane, .. }
-            | Self::Permute { bits, lane, .. }
-            | Self::ShiftByRegister { bits, lane, .. }
+            Self::VectorCompare { bits, lane, .. } | Self::Permute { bits, lane, .. } => {
+                vector_shape(bits, lane) && lane < bits
+            }
+            Self::ShiftByRegister { bits, lane, .. }
             | Self::Negate { bits, lane }
-            | Self::LaneAbsolute { bits, lane } => vector_shape(bits, lane) && lane < bits,
+            | Self::LaneAbsolute { bits, lane } => vector_shape(bits, lane) && lane <= bits,
             Self::TableLookup {
                 registers, bits, ..
             } => (1..=4).contains(&registers) && matches!(bits, 64 | 128),
@@ -377,7 +387,7 @@ impl Aarch64IntrinsicOp {
                 lane,
                 container,
             } => vector_shape(bits, lane) && matches!(container, 16 | 32 | 64) && lane < container,
-            Self::PairwiseAddLong { bits, lane, .. } => {
+            Self::PairwiseAddLong { bits, lane, .. } | Self::PairwiseExtreme { bits, lane, .. } => {
                 vector_shape(bits, lane) && lane <= 32 && lane < bits
             }
             Self::PolynomialMultiplyLong { lane, .. } => matches!(lane, 8 | 64),
@@ -524,6 +534,17 @@ impl Aarch64IntrinsicOp {
                 "{}{}_{}",
                 if signed { 's' } else { 'u' },
                 if accumulate { "adalp" } else { "addlp" },
+                arrangement(bits, lane)
+            ),
+            Self::PairwiseExtreme {
+                maximum,
+                signed,
+                bits,
+                lane,
+            } => format!(
+                "{}{}_{}",
+                if signed { 's' } else { 'u' },
+                if maximum { "maxp" } else { "minp" },
                 arrangement(bits, lane)
             ),
             Self::Permute {
@@ -988,6 +1009,35 @@ pub(crate) fn evaluate(op: Aarch64IntrinsicOp, operands: &[u128]) -> Option<u128
             }
             result
         }
+        Aarch64IntrinsicOp::PairwiseExtreme {
+            maximum,
+            signed,
+            bits,
+            lane,
+        } => {
+            let (bits, lane) = (u32::from(bits), u32::from(lane));
+            let (a, b) = (operand(0), operand(1));
+            let count = bits / lane;
+            let half = count / 2;
+            let mut result = 0;
+            for i in 0..count {
+                let (src, idx) = if i < half {
+                    (a, i * 2)
+                } else {
+                    (b, (i - half) * 2)
+                };
+                let x = get(src, idx, lane);
+                let y = get(src, idx + 1, lane);
+                let x_gt = if signed {
+                    sign_extend(x, lane) > sign_extend(y, lane)
+                } else {
+                    x > y
+                };
+                let chosen = if maximum == x_gt { x } else { y };
+                result |= put(chosen, i, lane);
+            }
+            result
+        }
         Aarch64IntrinsicOp::ExclusiveOr3 => operand(0) ^ operand(1) ^ operand(2),
         Aarch64IntrinsicOp::BitClearExclusiveOr => operand(0) ^ (operand(1) & !operand(2)),
         Aarch64IntrinsicOp::RotateExclusiveOr | Aarch64IntrinsicOp::ExclusiveOrRotate { .. } => {
@@ -1125,6 +1175,18 @@ mod tests {
         assert_eq!(
             ushl(&[0x8000_0000_0000_0010, 0xff_0000_0002]),
             0x4000_0000_0000_0040
+        );
+        // Scalar 64-bit AdvSIMD NEG Dd, Dn and USHL Dd, Dn, Dm (1d arrangement).
+        let neg_1d = op(Aarch64IntrinsicOp::Negate { bits: 64, lane: 64 });
+        assert_eq!(neg_1d(&[0x0000_0000_0000_0005]), 0xffff_ffff_ffff_fffb);
+        let ushl_1d = op(Aarch64IntrinsicOp::ShiftByRegister {
+            signed: false,
+            bits: 64,
+            lane: 64,
+        });
+        assert_eq!(
+            ushl_1d(&[0x8000_0000_0000_0000, 0xffff_ffff_ffff_fffc]),
+            0x0800_0000_0000_0000
         );
         // Malformed shapes evaluate to nothing.
         assert!(evaluate(Aarch64IntrinsicOp::Extract { bits: 64, byte: 8 }, &[0, 0]).is_none());

@@ -278,6 +278,146 @@ fn a_jump_to_a_split_off_cold_part_is_followed() {
     assert!(!text(&output).contains("tail call"), "{}", text(&output));
 }
 
+struct GoWrapper {
+    area: Option<u8>,
+    saved: u8,
+}
+
+impl CalleeSource for GoWrapper {
+    fn start(&self, address: u64) -> Option<Start> {
+        matches!(address, 0 | 0x100).then_some(Start::Go)
+    }
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.area.filter(|_| address == 0)
+    }
+    fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+        (address == 0x100).then_some(self.saved)
+    }
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        (address == 0).then(|| crate::go_pclntab::GoGroups::from_mask(0b1001011).unwrap())
+    }
+}
+
+impl GoWrapper {
+    fn render(
+        &self,
+        mut effects: Vec<Effect>,
+        profile: &'static profile::SemanticProfile,
+    ) -> pipeline::Output {
+        effects.push(branch(0x100, None));
+        pipeline::native(
+            function(vec![
+                block(0, &[0x100], effects),
+                block(0x100, &[], vec![ret()]),
+            ]),
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            self,
+        )
+    }
+}
+
+#[test]
+fn go_tail_groups_keep_two_scalars_before_a_pair_and_a_triple() {
+    use crate::decompile::ssa_build::tests::{based, load};
+    let render = |n| {
+        GoWrapper {
+            area: Some(n),
+            saved: n,
+        }
+        .render(
+            vec![write("rax", load(based("rax", 16)))],
+            profile::current(),
+        )
+    };
+    let body = text(&render(7));
+    assert!(
+        body.contains("go_arg3, struct {") && body.contains("go_arg4) {"),
+        "{body}"
+    );
+    assert!(
+        body.contains("rbx, go_arg3.rcx, go_arg3.rdi, go_arg4.rsi, go_arg4.r8, go_arg4.r9)"),
+        "{body}"
+    );
+    assert!(text(&render(6)).contains("r8) {"));
+}
+
+#[test]
+fn go_tail_wrapper_keeps_the_receiver_and_untouched_words() {
+    use crate::decompile::ssa_build::tests::{based, load, store};
+    let render = |area, middle, profile| {
+        GoWrapper { area, saved: 7 }
+            .render(vec![store(based("rsp", 24), read("rcx")), middle], profile)
+    };
+    let receiver = || write("rax", load(based("rax", 16)));
+    let current = profile::current();
+    let output = render(Some(7), receiver(), current);
+    let params = |o: &pipeline::Output| {
+        o.emitted
+            .as_ref()
+            .unwrap()
+            .summary
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .eq(["rax", "rbx", "rcx", "rdi", "rsi", "r8", "r9"])
+    };
+    let body = text(&output);
+    assert!(params(&output), "{body}");
+    assert!(
+        body.contains(
+            "rax->field_10, rbx, go_arg3.rcx, go_arg3.rdi, go_arg4.rsi, go_arg4.r8, go_arg4.r9)"
+        ),
+        "{body}"
+    );
+    for (area, change) in [
+        (None, receiver()),
+        (Some(8), receiver()),
+        (Some(7), write("rbx", constant(1))),
+        (Some(7), write("rax", read("rdx"))),
+    ] {
+        assert!(!params(&render(area, change, current)));
+    }
+}
+
+#[test]
+fn go_tail_wrapper_tracks_receiver_adjustments_and_scratch_loads() {
+    use crate::decompile::ssa_build::tests::{add, based, load, store};
+    let keeps_pair = |effects| {
+        GoWrapper {
+            area: Some(2),
+            saved: 2,
+        }
+        .render(effects, profile::current())
+        .emitted
+        .as_ref()
+        .unwrap()
+        .summary
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .eq(["rax", "rbx"])
+    };
+    assert!(keeps_pair(vec![write(
+        "rax",
+        add(read("rax"), constant(32))
+    )]));
+    assert!(keeps_pair(vec![
+        write("rdx", load(based("rax", 0))),
+        write("rax", load(based("rdx", 8)))
+    ]));
+    assert!(keeps_pair(vec![
+        store(based("rsp", 16), read("rbx")),
+        Effect::Nop
+    ]));
+    assert!(!keeps_pair(vec![write("rax", load(based("rdx", 8)))]));
+    assert!(!keeps_pair(vec![write(
+        "rax",
+        add(read("rax"), read("rbx"))
+    )]));
+}
+
 #[test]
 fn a_jump_to_a_go_function_passes_gos_argument_registers() {
     // Regression: `f` at 0 has no calls of its own, sets R11 to 8 and jumps

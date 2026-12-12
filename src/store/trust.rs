@@ -262,6 +262,7 @@ pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -
 /// whether the store is [`Origin::Local`], which is when the directory was
 /// checked and its files need their checks.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn admit_local_cached_listing(root: &Path, directory: &Path) -> Result<bool> {
     if origin(root) != Origin::Local {
         return Ok(false);
@@ -278,11 +279,27 @@ pub(crate) fn admit_local_cached_listing(root: &Path, directory: &Path) -> Resul
 /// whole listing instead of one more of each per file; every check of the
 /// file itself is made.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn admit_local_cached_listed_file(
     root: &Path,
     path: &Path,
     opened: &File,
 ) -> Result<()> {
+    local_cached_file_is_private(root, path, opened).map_err(|_| UnsafeLocalCache.into())
+}
+
+/// Admit a cached file whose parent directory was already verified with
+/// `admit_local_cached_directory` in the same scan, avoiding repeated
+/// ancestor ACL walks across thousands of sibling batch files.
+#[cfg(windows)]
+pub(crate) fn admit_local_cached_file_in_admitted_directory(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
+    if origin(root) != Origin::Local {
+        return Ok(());
+    }
     local_cached_file_is_private(root, path, opened).map_err(|_| UnsafeLocalCache.into())
 }
 
@@ -320,6 +337,16 @@ fn local_cached_file_is_private(root: &Path, path: &Path, opened: &File) -> Resu
 
 #[cfg(not(windows))]
 pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -> Result<()> {
+    let _ = (root, path, opened);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn admit_local_cached_file_in_admitted_directory(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
     let _ = (root, path, opened);
     Ok(())
 }

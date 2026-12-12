@@ -1,20 +1,41 @@
 use std::fs::File;
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{encode_sha256_hex, sha256_bytes};
 
 use crate::dyld_sparse::SparseSource;
 
 /// Bytes per page of a [`PagedSnapshot`].
 const PAGE_BYTES: usize = 4096;
 
+/// Maximum resident pages kept in one shared [`PagedSnapshot`] cache
+/// (32,768 * 4 KiB = 128 MiB), bounded by the snapshot's own page count.
+pub(crate) const MAX_SHARED_SNAPSHOT_PAGES: usize = 32_768;
+
+/// Shared resident page budget of a [`PagedSnapshot`] of `len` bytes across
+/// `workers` sweep threads: up to 16 MiB (4,096 pages) per worker, capped at
+/// 128 MiB and never more than the snapshot's own page count (at least 64
+/// pages). This eliminates cross-worker thrashing and repeated SHA-256
+/// page re-verification on large binaries while keeping RSS strictly bounded.
+pub(crate) fn shared_page_budget(len: u64, workers: usize) -> usize {
+    let file_pages = usize::try_from(len.div_ceil(PAGE_BYTES as u64)).unwrap_or(usize::MAX);
+    let worker_cap = workers.max(1).saturating_mul(4096);
+    file_pages
+        .min(worker_cap)
+        .min(MAX_SHARED_SNAPSHOT_PAGES)
+        .max(64)
+}
+
 /// Pages of a [`PagedSnapshot`] of `len` bytes kept resident per sweep
 /// worker: an eighth of the snapshot, at least 256 KiB and at most 1 MiB.
 /// A worker reads around the function it analyzes and the callees and data
 /// that function names, so what it needs at once grows with the image far
 /// more slowly than the image does.
+#[cfg(test)]
 pub(crate) fn pages_per_worker(len: u64) -> usize {
     usize::try_from(len / PAGE_BYTES as u64 / 8)
         .unwrap_or(usize::MAX)
@@ -288,6 +309,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|error| error.into_inner())
+}
+
+fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|error| error.into_inner())
+}
+
 fn read_file_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -323,7 +352,10 @@ fn read_file_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> io:
 }
 
 struct Page {
-    bytes: Mutex<Option<Box<[u8]>>>,
+    bytes: RwLock<Option<Box<[u8]>>>,
+    /// True while `bytes` holds a resident page; read in `evict` to skip empty
+    /// slots with a single read-only load instead of atomic RMWs under the lock.
+    present: AtomicBool,
     /// Read since the eviction hand last passed.
     used: AtomicBool,
 }
@@ -404,13 +436,14 @@ impl PagedSnapshot {
             }
             whole.update(&buffer[..filled]);
             for page in buffer[..filled].chunks(PAGE_BYTES) {
-                digests.push(<[u8; 32]>::from(Sha256::digest(page)));
+                digests.push(sha256_bytes(page));
             }
             if filled < buffer.len() {
                 break;
             }
         }
-        if total != len || digests.len() != count || format!("{:x}", whole.finalize()) != sha256_hex
+        let whole_digest: [u8; 32] = whole.finalize().into();
+        if total != len || digests.len() != count || encode_sha256_hex(&whole_digest) != sha256_hex
         {
             return Err(changed());
         }
@@ -420,7 +453,8 @@ impl PagedSnapshot {
             digests: digests.into_boxed_slice(),
             pages: (0..count)
                 .map(|_| Page {
-                    bytes: Mutex::new(None),
+                    bytes: RwLock::new(None),
+                    present: AtomicBool::new(false),
                     used: AtomicBool::new(false),
                 })
                 .collect(),
@@ -479,7 +513,7 @@ impl PagedSnapshot {
             }
         }
         read_file_exact_at(&self.file, start, &mut bytes)?;
-        if Sha256::digest(&bytes).as_slice() != self.digests[index] {
+        if sha256_bytes(&bytes) != self.digests[index] {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "snapshot file changed after its SHA-256 verification",
@@ -519,7 +553,9 @@ impl PagedSnapshot {
     #[cfg(test)]
     pub(crate) fn forget_resident_pages(&self) {
         for page in &self.pages {
-            if lock(&page.bytes).take().is_some() {
+            let mut slot = write_lock(&page.bytes);
+            if slot.take().is_some() {
+                page.present.store(false, Ordering::Relaxed);
                 self.resident.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -538,21 +574,42 @@ impl PagedSnapshot {
             let index = (at / PAGE_BYTES as u64) as usize;
             let within = (at % PAGE_BYTES as u64) as usize;
             let page = &self.pages[index];
-            let mut slot = lock(&page.bytes);
-            let loaded = slot.is_none();
-            let bytes = match &mut *slot {
-                Some(bytes) => bytes,
-                empty => empty.insert(self.load(index)?),
-            };
-            let take = (bytes.len() - within).min(out.len());
-            let (head, tail) = std::mem::take(&mut out).split_at_mut(take);
-            head.copy_from_slice(&bytes[within..within + take]);
-            drop(slot);
-            page.used.store(true, Ordering::Relaxed);
+            let take;
+            let loaded;
+            // Fast path: concurrent read-only hit with no exclusive lock and
+            // no dirty cache-line write when `used` is already set.
+            let guard = read_lock(&page.bytes);
+            if let Some(bytes) = guard.as_ref() {
+                take = (bytes.len() - within).min(out.len());
+                let (head, tail) = std::mem::take(&mut out).split_at_mut(take);
+                head.copy_from_slice(&bytes[within..within + take]);
+                drop(guard);
+                out = tail;
+                loaded = false;
+            } else {
+                drop(guard);
+                let mut slot = write_lock(&page.bytes);
+                loaded = slot.is_none();
+                let bytes = match &mut *slot {
+                    Some(bytes) => bytes,
+                    empty => {
+                        let loaded_bytes = self.load(index)?;
+                        page.present.store(true, Ordering::Release);
+                        empty.insert(loaded_bytes)
+                    }
+                };
+                take = (bytes.len() - within).min(out.len());
+                let (head, tail) = std::mem::take(&mut out).split_at_mut(take);
+                head.copy_from_slice(&bytes[within..within + take]);
+                drop(slot);
+                out = tail;
+            }
+            if !page.used.load(Ordering::Relaxed) {
+                page.used.store(true, Ordering::Relaxed);
+            }
             if loaded && self.resident.fetch_add(1, Ordering::Relaxed) >= self.budget {
                 self.evict(index);
             }
-            out = tail;
             at += take as u64;
         }
         Ok(())
@@ -561,22 +618,37 @@ impl PagedSnapshot {
     /// Drop pages that were not read since the hand last passed them, until
     /// the budget holds. `keep` is the page just read.
     fn evict(&self, keep: usize) {
+        const EVICT_BATCH: usize = 32;
+        if self.resident.load(Ordering::Relaxed) <= self.budget {
+            return;
+        }
         let mut hand = lock(&self.hand);
+        if self.resident.load(Ordering::Relaxed) <= self.budget {
+            return;
+        }
+        let batch = EVICT_BATCH.min(self.budget / 4);
+        let target = self.budget.saturating_sub(batch).max(1);
         // One pass clears the use marks, the next finds every page unused.
+        // Skipping empty slots with a read-only `present` load avoids RMW
+        // cache-line churn under the global hand lock on > 128 MiB binaries.
         for _ in 0..2 * self.pages.len() {
-            if self.resident.load(Ordering::Relaxed) <= self.budget {
+            if self.resident.load(Ordering::Relaxed) <= target {
                 break;
             }
             let index = *hand;
             *hand = (index + 1) % self.pages.len();
             let page = &self.pages[index];
-            if index == keep || page.used.swap(false, Ordering::Relaxed) {
+            if index == keep || !page.present.load(Ordering::Relaxed) {
+                continue;
+            }
+            if page.used.swap(false, Ordering::Relaxed) {
                 continue;
             }
             // A page another reader holds right now is in use.
-            if let Ok(mut slot) = page.bytes.try_lock()
+            if let Ok(mut slot) = page.bytes.try_write()
                 && slot.take().is_some()
             {
+                page.present.store(false, Ordering::Relaxed);
                 self.resident.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -586,7 +658,7 @@ impl PagedSnapshot {
     fn resident_pages(&self) -> usize {
         self.pages
             .iter()
-            .filter(|page| lock(&page.bytes).is_some())
+            .filter(|page| read_lock(&page.bytes).is_some())
             .count()
     }
 }
@@ -643,7 +715,7 @@ mod tests {
             source_role: SourceRole::Main,
             source_uuid: None,
             source_size: 12,
-            source_sha256: format!("{:x}", Sha256::digest(b"HEADERxxxxxx")),
+            source_sha256: crate::fast_hash::sha256_hex(b"HEADERxxxxxx"),
             ranges: vec![RangeRecord {
                 source_offset: 0,
                 length: 6,
@@ -696,7 +768,7 @@ mod tests {
         }
 
         fn capture(&self, bytes: &[u8], budget: usize) -> io::Result<Arc<PagedSnapshot>> {
-            let digest = format!("{:x}", Sha256::digest(bytes));
+            let digest = crate::fast_hash::sha256_hex(bytes);
             PagedSnapshot::capture(File::open(&self.0)?, bytes.len() as u64, &digest, budget)
         }
     }
@@ -765,6 +837,29 @@ mod tests {
     }
 
     #[test]
+    fn sparse_eviction_skips_empty_slots_and_preserves_present_invariant() -> io::Result<()> {
+        let bytes = pattern(128 * PAGE_BYTES);
+        let scratch = Scratch::new("sparse-evict", &bytes);
+        let snapshot = scratch.capture(&bytes, 16)?;
+        let mut reader = ImageInput::from_paged(Arc::clone(&snapshot));
+        let mut buf = [0_u8; 64];
+        for page_idx in (0..128).step_by(3) {
+            let offset = (page_idx * PAGE_BYTES + 17) as u64;
+            reader.read_exact_at(offset, &mut buf)?;
+            assert_eq!(buf, bytes[offset as usize..offset as usize + 64]);
+        }
+        assert!(snapshot.resident_pages() <= 16);
+        for page in &snapshot.pages {
+            let has_bytes = read_lock(&page.bytes).is_some();
+            assert_eq!(page.present.load(Ordering::Relaxed), has_bytes);
+        }
+        // Re-read an evicted page to ensure reload succeeds cleanly.
+        reader.read_exact_at(17, &mut buf)?;
+        assert_eq!(buf, bytes[17..81]);
+        Ok(())
+    }
+
+    #[test]
     fn paged_readers_keep_their_own_positions() -> io::Result<()> {
         let bytes = pattern(2 * PAGE_BYTES + 10);
         let scratch = Scratch::new("positions", &bytes);
@@ -805,14 +900,14 @@ mod tests {
     fn capture_rejects_other_content_and_other_lengths() -> io::Result<()> {
         let bytes = pattern(3 * PAGE_BYTES);
         let scratch = Scratch::new("reject", &bytes);
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = crate::fast_hash::sha256_hex(&bytes);
         let capture = |len: u64, digest: &str| {
             PagedSnapshot::capture(File::open(&scratch.0).unwrap(), len, digest, 4)
                 .map(drop)
                 .map_err(|error| error.kind())
         };
         assert_eq!(capture(bytes.len() as u64, &digest), Ok(()));
-        let other = format!("{:x}", Sha256::digest(b"other"));
+        let other = crate::fast_hash::sha256_hex(b"other");
         assert_eq!(
             capture(bytes.len() as u64, &other),
             Err(ErrorKind::InvalidData)
@@ -946,6 +1041,41 @@ mod tests {
         });
         // Each reader may have loaded one page beyond the budget at the end.
         assert!(snapshot.resident_pages() <= 8 + 4);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_page_budget_scales_with_workers_and_bounds_cache() -> io::Result<()> {
+        assert_eq!(shared_page_budget(0, 1), 64);
+        assert_eq!(shared_page_budget(64 * 1024 * 1024, 1), 4096);
+        assert_eq!(shared_page_budget(64 * 1024 * 1024, 8), 16_384);
+        assert_eq!(
+            shared_page_budget(325 * 1024 * 1024, 8),
+            MAX_SHARED_SNAPSHOT_PAGES
+        );
+        assert_eq!(shared_page_budget(u64::MAX, 64), MAX_SHARED_SNAPSHOT_PAGES);
+        // Concurrent readers hitting a shared cache sized for the file keep all
+        // pages resident after the first read without eviction.
+        let bytes = Arc::new(pattern(32 * PAGE_BYTES + 19));
+        let scratch = Scratch::new("shared-hit", &bytes);
+        let budget = shared_page_budget(bytes.len() as u64, 4);
+        let snapshot = scratch.capture(&bytes, budget)?;
+        std::thread::scope(|scope| {
+            for thread in 0..4_usize {
+                let (snapshot, bytes) = (Arc::clone(&snapshot), Arc::clone(&bytes));
+                scope.spawn(move || {
+                    let mut reader = ImageInput::from_paged(snapshot);
+                    let mut read = vec![0; PAGE_BYTES];
+                    for step in 0..64_usize {
+                        let page = (step + thread * 7) % 32;
+                        let start = page * PAGE_BYTES;
+                        reader.read_exact_at(start as u64, &mut read).unwrap();
+                        assert_eq!(read, bytes[start..start + PAGE_BYTES]);
+                    }
+                });
+            }
+        });
+        assert_eq!(snapshot.resident_pages(), 32);
         Ok(())
     }
 }

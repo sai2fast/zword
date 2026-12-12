@@ -10,6 +10,26 @@ use super::{Effect, LiftStatus, Location, RegisterSlice, Value};
 use crate::ir::{Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare};
 
 pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    lift_with_scalar_shifts(word, false)
+}
+
+/// Schema 60 addition: scalar 64-bit AdvSIMD shift-by-immediate ops
+/// (`SSHR`, `USHR`, `SSRA`, `USRA`, `SRI`, `SLI` on D registers).
+pub(super) fn lift_scalar_shift_immediate(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    if !is_scalar_shift_immediate(word) {
+        return None;
+    }
+    lift_with_scalar_shifts(word, true)
+}
+
+pub(super) fn is_scalar_shift_immediate(word: u32) -> bool {
+    word & 0xdf80_0400 == 0x5f00_0400 && ((word >> 19) & 15) >= 8
+}
+
+fn lift_with_scalar_shifts(
+    word: u32,
+    allow_scalar_shift_imm: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
     if let Some((op, operands)) = sha3(word) {
         return Some((
             LiftStatus::Exact,
@@ -28,9 +48,11 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     }
     let rd = word & 31;
     let (op, operands) = three_same(word)
+        .or_else(|| scalar_three_same(word))
         .or_else(|| two_register(word))
+        .or_else(|| scalar_two_register(word))
         .or_else(|| across(word))
-        .or_else(|| shift_immediate(word))
+        .or_else(|| shift_immediate(word, allow_scalar_shift_imm))
         .or_else(|| permute(word))
         .or_else(|| extract(word))
         .or_else(|| table(word))
@@ -112,6 +134,34 @@ fn three_same(word: u32) -> Option<Lifted> {
         _ => return None,
     };
     Some((op, vec![read_v(rn, bits), read_v(rm, bits)]))
+}
+
+/// Scalar 64-bit AdvSIMD three-same shifts (`SSHL Dd, Dn, Dm`, `USHL Dd, Dn, Dm`).
+fn scalar_three_same(word: u32) -> Option<Lifted> {
+    if word & 0xdfe0_fc00 != 0x5ee0_4400 {
+        return None;
+    }
+    let (unsigned, _, rm, rn, _) = fields(word);
+    let op = Aarch64IntrinsicOp::ShiftByRegister {
+        signed: !unsigned,
+        bits: 64,
+        lane: 64,
+    };
+    Some((op, vec![read_v(rn, 64), read_v(rm, 64)]))
+}
+
+/// Scalar 64-bit AdvSIMD two-register miscellaneous (`NEG Dd, Dn`, `ABS Dd, Dn`).
+fn scalar_two_register(word: u32) -> Option<Lifted> {
+    if word & 0xdfff_fc00 != 0x5ee0_b800 {
+        return None;
+    }
+    let (unsigned, _, _, rn, _) = fields(word);
+    let op = if unsigned {
+        Aarch64IntrinsicOp::Negate { bits: 64, lane: 64 }
+    } else {
+        Aarch64IntrinsicOp::LaneAbsolute { bits: 64, lane: 64 }
+    };
+    Some((op, vec![read_v(rn, 64)]))
 }
 
 fn two_register(word: u32) -> Option<Lifted> {
@@ -245,20 +295,21 @@ fn across(word: u32) -> Option<Lifted> {
     ))
 }
 
-fn shift_immediate(word: u32) -> Option<Lifted> {
-    if word & 0x9f80_0400 != 0x0f00_0400 {
+fn shift_immediate(word: u32, allow_scalar: bool) -> Option<Lifted> {
+    let scalar = allow_scalar && word & 0xdf80_0400 == 0x5f00_0400;
+    if !scalar && word & 0x9f80_0400 != 0x0f00_0400 {
         return None;
     }
     let immh = (word >> 19) & 15;
-    if immh == 0 {
+    if immh == 0 || (scalar && immh < 8) {
         return None;
     }
     let (unsigned, _, _, rn, rd) = fields(word);
-    let bits = width(word);
+    let bits = if scalar { 64 } else { width(word) };
     let element = 8u32 << (31 - immh.leading_zeros());
     let immhb = (word >> 16) & 127;
     let lane = u8::try_from(element).ok()?;
-    if lane == 64 && bits == 64 && !matches!((word >> 11) & 31, 0b10000 | 0b10100) {
+    if !scalar && lane == 64 && bits == 64 && !matches!((word >> 11) & 31, 0b10000 | 0b10100) {
         return None;
     }
     let right = (2 * element)
@@ -646,6 +697,114 @@ mod tests {
         assert_eq!(op(0xce9e_fc39), O::ExclusiveOrRotate { amount: 63 }); // xar #0x3f
         assert_eq!(op(0xce05_2819), O::ExclusiveOr3); // eor3
         assert_eq!(op(0xce7b_8f3e), O::RotateExclusiveOr); // rax1
+        // Scalar 64-bit AdvSIMD NEG/ABS/USHL/SSHL (observed in zstd-arm64).
+        assert_eq!(
+            op(0x7ee0_bbff), // neg d31, d31
+            O::Negate { bits: 64, lane: 64 }
+        );
+        assert_eq!(
+            op(0x5ee0_b800), // abs d0, d0
+            O::LaneAbsolute { bits: 64, lane: 64 }
+        );
+        assert_eq!(
+            op(0x7eff_47df), // ushl d31, d30, d31
+            O::ShiftByRegister {
+                signed: false,
+                bits: 64,
+                lane: 64
+            }
+        );
+        assert_eq!(
+            op(0x5ee1_4400), // sshl d0, d0, d1
+            O::ShiftByRegister {
+                signed: true,
+                bits: 64,
+                lane: 64
+            }
+        );
+        // Scalar 64-bit AdvSIMD shift-by-immediate (SSHR/USHR/SSRA/USRA/SRI/SLI):
+        // gated on schema 60 (`lift_scalar_shift_immediate`), opaque at schema 47 (`lift`).
+        let scalar_op = |word: u32| -> Aarch64IntrinsicOp {
+            assert!(
+                lift(word).is_none(),
+                "schema 47 must leave scalar shift-imm opaque: {word:#x}"
+            );
+            let (_, effects) = lift_scalar_shift_immediate(word).expect("lifts at schema 60");
+            match effects.as_slice() {
+                [
+                    Effect::Write {
+                        value: Value::Aarch64Intrinsic { op, .. },
+                        ..
+                    },
+                ] => *op,
+                other => panic!("unexpected effects: {other:?}"),
+            }
+        };
+        assert_eq!(
+            scalar_op(0x5f41_0420), // sshr d0, d1, #63
+            O::ShiftRight {
+                signed: true,
+                accumulate: false,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 63,
+            }
+        );
+        assert_eq!(
+            scalar_op(0x7f7c_0420), // ushr d0, d1, #4
+            O::ShiftRight {
+                signed: false,
+                accumulate: false,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 4,
+            }
+        );
+        assert_eq!(
+            scalar_op(0x5f78_1420), // ssra d0, d1, #8
+            O::ShiftRight {
+                signed: true,
+                accumulate: true,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            scalar_op(0x7f78_1420), // usra d0, d1, #8
+            O::ShiftRight {
+                signed: false,
+                accumulate: true,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            scalar_op(0x7f78_4420), // sri d0, d1, #8
+            O::ShiftRight {
+                signed: false,
+                accumulate: false,
+                insert: true,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            scalar_op(0x7f44_5420), // sli d0, d1, #4
+            O::ShiftLeftInsert {
+                bits: 64,
+                lane: 64,
+                amount: 4,
+            }
+        );
+        // Scalar shift-by-immediate rejects immh < 8 (not 64-bit D form).
+        assert!(lift_scalar_shift_immediate(0x7f20_0420).is_none());
         // Reserved arrangements stay out: cmhi .1d (Q = 0, size 3), addv .2s.
         assert!(lift(0x2ee4_3425).is_none());
         assert!(lift(0x0eb1_b800).is_none());

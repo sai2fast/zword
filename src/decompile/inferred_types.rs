@@ -42,15 +42,16 @@
 //! metadata lists each with its evidence (`inferred_from_use`). A variable
 //! that a library type already types keeps its type.
 
-use std::collections::HashMap;
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
-use super::id_hash::{IdMap, IdSet};
+use super::id_hash::IdMap;
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use frame::{FrameInputs, Named, Place};
+use globals::MIN_GLOBAL;
 pub use propagated::{
     CODE_POINTER_TYPE, PropagateInputs, STRING_TYPE, function_designator, is_string_constant,
     string_choice,
@@ -120,6 +121,76 @@ pub enum Step {
     Index(ValueId),
 }
 
+/// A fixed-address array of structures recovered by the field-types layer
+/// (`extern struct s_<entry>_<n> <name>[];`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalStructArray {
+    /// Start address of element 0.
+    pub base: u64,
+    /// Symbol name when the image gives one; otherwise `g_<base>`.
+    pub name: Option<String>,
+    /// Index of the element structure in `Inferred::structs`.
+    pub structure: usize,
+}
+
+impl GlobalStructArray {
+    pub fn display_name(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!("g_{:x}", self.base),
+        }
+    }
+}
+
+/// How an address expression indexes a [`GlobalStructArray`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructArrayRef {
+    /// Index in `Inferred::struct_arrays`.
+    pub array: usize,
+    /// Element index expression printed inside `[...]`.
+    pub index: ValueId,
+    /// Byte offset inside the element (`0` for element base or a field offset).
+    pub offset: u64,
+    /// When true, `offset` names a field of the element structure
+    /// (`arr[i].field_k` on deref, `&arr[i].field_k` as an address).
+    /// When false, `offset == 0` and this is the element address (`&arr[i]`).
+    pub field: bool,
+}
+
+/// A recovered local structure in the function's frame (field-types layer,
+/// `struct s_<entry>_<n> local_<hex>;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackStruct {
+    /// Negative byte offset from the entry stack pointer.
+    pub offset: i64,
+    /// Index of the structure definition in `Inferred::structs`.
+    pub structure: usize,
+}
+
+impl StackStruct {
+    pub fn name(&self) -> String {
+        format!("local_{:x}", self.offset.unsigned_abs())
+    }
+}
+
+/// Layer switches and callbacks for [`infer`].
+pub struct InferOptions<'a> {
+    pub pointers: bool,
+    pub frame: Option<FrameInputs<'a>>,
+    pub exact: bool,
+    pub structs: Option<u64>,
+    pub propagate: Option<PropagateInputs<'a>>,
+    pub arrays: bool,
+    pub casts: bool,
+    pub fields: bool,
+    /// The use-types layer: signed parameters, 128-bit elements, data
+    /// names as pointers, frame objects and data symbols as globals.
+    pub uses: bool,
+    /// The recorded-answers layer: an escaped stack region whose inside the
+    /// function compares as an address is no stack structure.
+    pub regions_compared: bool,
+}
+
 /// What the layer infers for one function's tree.
 #[derive(Debug, Clone, Default)]
 pub struct Inferred {
@@ -135,6 +206,9 @@ pub struct Inferred {
     pub pointer_loads: IdMap<ValueId, u16>,
     /// The frame slots and globals the text names (`local_28`, `g_6b094`).
     pub named: Vec<Named>,
+    /// Symbol names for named scalar globals when the image provides one
+    /// (the field-types layer, keyed by index in `named`).
+    pub named_symbols: HashMap<usize, String>,
     /// The address values of their accesses, with the slot.
     pub named_at: IdMap<ValueId, usize>,
     /// The exact-casts layer: accesses of a frame slot reused at several
@@ -151,7 +225,7 @@ pub struct Inferred {
     /// The stores of those slots, which then print nothing.
     pub forwarded_stores: Vec<ValueId>,
     /// Address values of slots passed to a call (`&local_20`).
-    pub taken: IdSet<ValueId>,
+    pub taken: HashSet<ValueId>,
     /// Whether naming the frame rests on the assumption that a callee
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
@@ -159,7 +233,26 @@ pub struct Inferred {
     pub structs: Vec<StructDef>,
     /// The address values of their field accesses: the pointer the field
     /// is relative to, the structure and the field's offset.
-    pub fields: IdMap<ValueId, (ValueId, usize, u64)>,
+    pub fields: HashMap<ValueId, (ValueId, usize, u64)>,
+    /// The field-types layer: values printed as `&base->field_<offset>`,
+    /// either a field-address variable (`uint32_t *v3 = &v2->field_18;`) or
+    /// an inline field address passed to a call (`f(&p->field_18)`).
+    pub field_addrs: HashMap<ValueId, (ValueId, usize, u64)>,
+    /// The field-types layer: fixed-address arrays of structures.
+    pub struct_arrays: Vec<GlobalStructArray>,
+    /// The field-types layer: addresses indexing a [`GlobalStructArray`].
+    pub struct_array_at: HashMap<ValueId, StructArrayRef>,
+    /// The field-types layer: single-definition scaled index variables whose
+    /// RHS (`idx << k` or `idx * S`) prints unscaled (`idx`) because every
+    /// printed use indexes one [`GlobalStructArray`].
+    pub unscaled_vars: HashMap<ValueId, ValueId>,
+    /// The field-types layer: local stack structures whose addresses escape.
+    pub stack_structs: Vec<StackStruct>,
+    /// The field-types layer: frame address values printed as `&local_<hex>`.
+    pub stack_struct_addrs: HashMap<ValueId, usize>,
+    /// The field-types layer: frame address values accessing a field of a
+    /// local stack structure (`(stack_struct_index, relative_byte_offset)`).
+    pub stack_struct_fields: HashMap<ValueId, (usize, u64)>,
     /// The propagated-types layer: the declared types of named slots and
     /// globals that hold only strings or values of one library type, by
     /// slot.
@@ -167,7 +260,7 @@ pub struct Inferred {
     /// The array-types layer: loads of a typed pointer's value from a
     /// named global only ever so loaded, which is declared that pointer
     /// (`extern uint16_t *g_6b094;`) and printed by its name.
-    pub named_pointers: IdSet<ValueId>,
+    pub named_pointers: HashSet<ValueId>,
     /// The array-types layer: arrays at fixed addresses no symbol names,
     /// each with the width of its elements (`extern uint64_t g_78bda0[];`).
     pub global_arrays: Vec<(u64, u16)>,
@@ -231,18 +324,6 @@ impl Inferred {
         self.steps.get(&id).copied()
     }
 
-    /// The name the text gives a named slot or global: its data symbol's
-    /// (the use-types layer), else `local_<hex>` or `g_<hex>`.
-    pub fn named_name(&self, named: &Named) -> String {
-        match named.place {
-            Place::Global(address) => match self.symbols.get(&address) {
-                Some(symbol) => symbol.clone(),
-                None => named.name(),
-            },
-            Place::Frame(_) => named.name(),
-        }
-    }
-
     /// The name of the array at `base`: its data symbol's, else `g_<hex>`.
     pub fn array_name(&self, base: u64) -> String {
         match self.symbols.get(&base) {
@@ -257,6 +338,93 @@ impl Inferred {
             Some(ty) => ty.clone(),
             None => self.named[index].spelling(),
         }
+    }
+
+    /// The printed identifier of a named slot or global: the name of the
+    /// data symbol a global prints as (the use-types layer), else its symbol
+    /// name when the image provides one (the field-types layer), else
+    /// `local_<hex>` or `g_<hex>`.
+    pub fn named_name(&self, index: usize) -> String {
+        let named = &self.named[index];
+        if let Place::Global(address) = named.place
+            && let Some(symbol) = self.symbols.get(&address)
+        {
+            return symbol.clone();
+        }
+        match self.named_symbols.get(&index) {
+            Some(name) => name.clone(),
+            None => named.name(),
+        }
+    }
+
+    /// The global struct-array field accessed at `address` with `bits`.
+    pub fn struct_array_field(
+        &self,
+        address: ValueId,
+        bits: u16,
+    ) -> Option<(StructArrayRef, &GlobalStructArray, StructField)> {
+        let entry = *self.struct_array_at.get(&address)?;
+        if !entry.field {
+            return None;
+        }
+        let array = self.struct_arrays.get(entry.array)?;
+        let structure = self.structs.get(array.structure)?;
+        let field = structure
+            .fields
+            .iter()
+            .copied()
+            .find(|f| f.offset == entry.offset && f.bits == bits)?;
+        Some((entry, array, field))
+    }
+
+    /// The global struct-array element or field whose address `id` computes.
+    pub fn struct_array_addr(
+        &self,
+        id: ValueId,
+    ) -> Option<(StructArrayRef, &GlobalStructArray, Option<StructField>)> {
+        let entry = *self.struct_array_at.get(&id)?;
+        let array = self.struct_arrays.get(entry.array)?;
+        let field = if entry.field {
+            let structure = self.structs.get(array.structure)?;
+            Some(
+                structure
+                    .fields
+                    .iter()
+                    .copied()
+                    .find(|f| f.offset == entry.offset)?,
+            )
+        } else {
+            None
+        };
+        Some((entry, array, field))
+    }
+
+    /// The unscaled index expression of a single-def scaled index variable.
+    pub fn unscaled_var(&self, id: ValueId) -> Option<ValueId> {
+        self.unscaled_vars.get(&id).copied()
+    }
+
+    /// The local stack structure field accessed at `address` with `bits`.
+    pub fn stack_struct_field(
+        &self,
+        address: ValueId,
+        bits: u16,
+    ) -> Option<(usize, StackStruct, StructField)> {
+        let &(ss_idx, rel) = self.stack_struct_fields.get(&address)?;
+        let ss = *self.stack_structs.get(ss_idx)?;
+        let structure = self.structs.get(ss.structure)?;
+        let field = structure
+            .fields
+            .iter()
+            .copied()
+            .find(|f| f.offset == rel && f.bits == bits)?;
+        Some((ss_idx, ss, field))
+    }
+
+    /// The local stack structure whose address `id` computes (`&local_<hex>`).
+    pub fn stack_struct_addr(&self, id: ValueId) -> Option<(usize, StackStruct)> {
+        let &ss_idx = self.stack_struct_addrs.get(&id)?;
+        Some((ss_idx, *self.stack_structs.get(ss_idx)?))
     }
 }
 
@@ -292,6 +460,12 @@ struct Pass<'a> {
     /// The cast-types layer: a signed variable may also be compared for
     /// equality with another value of its width.
     casts: bool,
+    /// The field-types layer: a constant the image names as an address is
+    /// no step, and structure pointers step by their size.
+    fields: bool,
+    /// The constants the text prints as what they point at, and the data
+    /// addresses the names layer found.
+    constants: &'a super::literals::Constants,
     /// The use-types layer: the declaration rules of that layer (signed
     /// parameters, 128-bit elements, data names as pointers, arithmetic
     /// shifts as signed reads).
@@ -309,33 +483,44 @@ enum Owner {
 }
 
 /// Infer the declarations of `tree`. `typed(var)` says whether a library
-/// type already types a variable; `typed_param(register)` whether a
-/// register's entry value cannot take a type: a library type types it, or
-/// the header does not declare it as a parameter (any other entry value is
-/// the register `include/zword.h` declares, whatever the text says).
+/// type already types a variable; `refinable(var)` says whether a variable's
+/// library type is an untyped or byte pointer (`char *`, `void *`) that the
+/// field-types layer may refine into a structure pointer when every field is
+/// wider than a byte; `typed_param(register)` whether a register's entry
+/// value cannot take a type: a library type types it, or the header does not
+/// declare it as a parameter (any other entry value is the register
+/// `include/zword.h` declares, whatever the text says).
 pub fn infer(
     function: &Function,
     calls: &CallTable,
     tree: &Tree,
     typed: impl Fn(VarIx) -> bool,
+    refinable: impl Fn(VarIx) -> bool,
     typed_param: impl Fn(VarId) -> bool,
-    pointers: bool,
-    frame: Option<FrameInputs<'_>>,
-    exact: bool,
-    structs: Option<u64>,
-    propagate: Option<PropagateInputs<'_>>,
-    arrays: bool,
-    casts: bool,
-    uses: bool,
+    options: InferOptions<'_>,
 ) -> Inferred {
+    let InferOptions {
+        pointers,
+        frame,
+        exact,
+        structs,
+        propagate,
+        arrays,
+        casts,
+        fields,
+        uses,
+        regions_compared,
+    } = options;
     let mut pass = Pass {
         function,
         tree,
-        users: Readers::default(),
-        printed: Readers::default(),
+        users: Default::default(),
+        printed: Default::default(),
         exact,
         arrays,
         casts,
+        fields,
+        constants: &calls.constants,
         uses,
         symbols: uses && casts,
     };
@@ -348,6 +533,7 @@ pub fn infer(
             slot.push(id as ValueId);
         }
     }
+    let var_defs: Vec<u32> = members.iter().map(|values| values.len() as u32).collect();
     let mut vars: Vec<Option<Decl>> = members
         .iter()
         .enumerate()
@@ -436,16 +622,24 @@ pub fn infer(
         }
     }
     // Pointers, among the variables and parameters no rule above typed.
+    // Under the field-types layer, generic/byte pointers from library types
+    // (`char *`, `void *`) also enter struct recovery so non-byte field
+    // layouts refine them; any that do not become structures are dropped
+    // before the plain pointer rule so their library type stays untouched.
     let mut nodes: Vec<(Owner, Vec<ValueId>)> = Vec::new();
+    let mut refined: Vec<bool> = Vec::new();
     for (var, values) in members.into_iter().enumerate() {
         let info = tree.vars[var];
-        if info.class == Class::Int
-            && info.bits == 64
-            && vars[var].is_none()
-            && !values.is_empty()
-            && !typed(var as VarIx)
+        if info.class == Class::Int && info.bits == 64 && vars[var].is_none() && !values.is_empty()
         {
-            nodes.push((Owner::Var(var as VarIx), values));
+            let is_typed = typed(var as VarIx);
+            if !is_typed {
+                nodes.push((Owner::Var(var as VarIx), values));
+                refined.push(false);
+            } else if fields && structs.is_some() && refinable(var as VarIx) {
+                nodes.push((Owner::Var(var as VarIx), values));
+                refined.push(true);
+            }
         }
     }
     for (register, values) in entry {
@@ -454,11 +648,16 @@ pub fn infer(
             && values.iter().all(|&id| function.value(id).bits == 64)
         {
             nodes.push((Owner::Param(register), values));
+            refined.push(false);
         }
     }
     if !pointers {
         nodes.clear();
+        refined.clear();
     }
+    let sp = (0..function.vars.len())
+        .filter_map(|index| VarId::try_from(index).ok())
+        .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
     // Pointers to structures (struct-types layer), before the pointer rule,
     // which then skips them. `structs` is the function's entry address,
     // which names them.
@@ -469,9 +668,8 @@ pub fn infer(
         } else {
             globals::GlobalJoins::default()
         };
-        let typed = pass.structs(&nodes, entry, &joins, &mut inferred);
-        for &(owner, index) in &typed {
-            let decl = Decl::Struct(index as u16);
+        let typed = pass.structs(&nodes, &refined, entry, sp, &joins, &mut inferred);
+        for &(owner, decl) in &typed {
             match owner {
                 Owner::Var(var) => vars[var as usize] = Some(decl),
                 Owner::Param(register) => {
@@ -479,7 +677,11 @@ pub fn infer(
                 }
             }
         }
-        nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
+        let mut keep = refined.into_iter();
+        nodes.retain(|(owner, _)| {
+            let is_refined = keep.next().unwrap_or(false);
+            !is_refined && !typed.iter().any(|(typed, _)| typed == owner)
+        });
     }
     for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred) {
         match owner {
@@ -490,6 +692,10 @@ pub fn infer(
         }
     }
     inferred.vars = vars;
+    if fields && let Some(entry) = structs {
+        pass.nested_field_structs(entry, &typed, &mut inferred);
+        pass.typed_pointer_fields(&typed, &mut inferred);
+    }
     if pointers {
         let arm32 = frame.as_ref().is_some_and(|frame| frame.arm32_stack);
         let sp = (0..function.vars.len())
@@ -506,7 +712,8 @@ pub fn infer(
             frame.as_ref(),
             exact,
             uses,
-            structs.filter(|_| uses),
+            regions_compared,
+            structs,
             &mut inferred,
         );
         pass.symbol_names(calls, &mut inferred);
@@ -518,6 +725,12 @@ pub fn infer(
     if arrays {
         pass.pointer_globals(&mut inferred);
         pass.global_arrays(calls, &mut inferred);
+    }
+    if fields
+        && arrays
+        && let Some(entry) = structs
+    {
+        pass.global_struct_arrays(calls, entry, &typed, &var_defs, &mut inferred);
     }
     if casts && pointers {
         pass.pointer_slots(&mut inferred);
@@ -652,6 +865,13 @@ impl Pass<'_> {
         }
     }
 
+    /// The field-types layer: whether `id` is a constant the image names as
+    /// an address (a string, a data object, mapped data). Added to a value,
+    /// it is the base the value indexes, never a step of that value.
+    fn image_address(&self, id: ValueId) -> bool {
+        self.fields && self.constant(id).is_some() && self.constants.image_address(id)
+    }
+
     /// How `reader` steps from `pointer`: a constant number of bytes, or
     /// an integer value added.
     fn step_of(
@@ -660,20 +880,278 @@ impl Pass<'_> {
         pointer: ValueId,
         node_of: &IdMap<ValueId, usize>,
     ) -> Option<Stepped> {
+        self.step_of_with_index(reader, pointer, node_of, &[])
+    }
+
+    /// The field-types layer: whether `value` is an inline addition or
+    /// subtraction anchored on a node already identified as a pointer.
+    fn is_inline_ptr_step(
+        &self,
+        value: ValueId,
+        node_of: &HashMap<ValueId, usize>,
+        has_ptr: &[bool],
+    ) -> bool {
+        if self.tree.var(value).is_some() {
+            return false;
+        }
+        let is_ptr = |id: ValueId| {
+            node_of
+                .get(&id)
+                .is_some_and(|&node| has_ptr.get(node).copied().unwrap_or(false))
+        };
+        match self.function.value(value).op {
+            Op::Bin(BinaryOp::Add, a, b) => (is_ptr(a) && !is_ptr(b)) || (is_ptr(b) && !is_ptr(a)),
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                is_ptr(a) && self.constant(b).is_some() && !self.image_address(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// The field-types layer: classify which pointer-candidate nodes behave as
+    /// pointers (rather than 64-bit integer indexes or counters) so `p + idx`
+    /// can be recognized when both `p` and `idx` are 64-bit variables.
+    fn compute_pointer_nodes(
+        &self,
+        nodes: &[(Owner, Vec<ValueId>)],
+        node_of: &HashMap<ValueId, usize>,
+    ) -> Vec<bool> {
+        if !self.fields {
+            return Vec::new();
+        }
+        let function = self.function;
+        let small_nonzero = |id: ValueId| {
+            self.constant(id)
+                .is_some_and(|c| c >= 1 && (c as u128) < MIN_GLOBAL)
+        };
+        // Pass 1: direct dereferences and constant-offset dereferences.
+        let mut direct_ptr = vec![false; nodes.len()];
+        for (index, (_, values)) in nodes.iter().enumerate() {
+            'node: for &member in values {
+                for &user in self.printed.of(member) {
+                    let User::Value(reader) = user else {
+                        continue;
+                    };
+                    if self.access_width(reader, member).is_some() {
+                        direct_ptr[index] = true;
+                        break 'node;
+                    }
+                    if matches!(
+                        function.value(reader).op,
+                        Op::Bin(BinaryOp::Add | BinaryOp::Subtract, ..)
+                    ) && self.tree.var(reader).is_none()
+                        && matches!(
+                            self.step_of(reader, member, node_of),
+                            Some(Stepped::Bytes(_))
+                        )
+                        && self.printed.of(reader).iter().any(|&next| {
+                            matches!(
+                                next,
+                                User::Value(access) if self.access_width(access, reader).is_some()
+                            )
+                        })
+                    {
+                        direct_ptr[index] = true;
+                        break 'node;
+                    }
+                }
+            }
+        }
+        // Pass 2: nodes with unmistakable integer-counter / index behavior.
+        let mut clearly_int = vec![false; nodes.len()];
+        for (index, (owner, values)) in nodes.iter().enumerate() {
+            if direct_ptr[index] {
+                continue;
+            }
+            let mut is_int = false;
+            for &member in values {
+                if let Owner::Var(_) = owner {
+                    match &function.value(member).op {
+                        Op::Const(c) if c.get() >= 1 && c.get() < MIN_GLOBAL => is_int = true,
+                        Op::Ext { .. } => is_int = true,
+                        Op::Phi { inputs, .. }
+                            if inputs.iter().any(|&(_, input)| small_nonzero(input)) =>
+                        {
+                            is_int = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for &user in self.printed.of(member) {
+                    if let User::Value(reader) = user {
+                        match function.value(reader).op {
+                            Op::Cmp { a, b, .. } => {
+                                let other = if a == member { b } else { a };
+                                if small_nonzero(other) {
+                                    is_int = true;
+                                }
+                            }
+                            Op::Bin(
+                                BinaryOp::Multiply
+                                | BinaryOp::ShiftLeft
+                                | BinaryOp::X86ShiftLeft
+                                | BinaryOp::ShiftRight
+                                | BinaryOp::X86ShiftRight
+                                | BinaryOp::ShiftArithmeticRight
+                                | BinaryOp::X86ShiftArithmeticRight,
+                                ..,
+                            ) => is_int = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            clearly_int[index] = is_int;
+        }
+        // Pass 3: dereferenced `node + non_pointer_expr` / `node + clearly_int`.
+        let mut has_ptr = direct_ptr.clone();
+        for (index, (_, values)) in nodes.iter().enumerate() {
+            if has_ptr[index] || clearly_int[index] {
+                continue;
+            }
+            'seed: for &member in values {
+                for &user in self.printed.of(member) {
+                    let User::Value(reader) = user else {
+                        continue;
+                    };
+                    let Op::Bin(BinaryOp::Add, a, b) = function.value(reader).op else {
+                        continue;
+                    };
+                    if (a == member) == (b == member) || self.tree.var(reader).is_some() {
+                        continue;
+                    }
+                    let derefed = self.printed.of(reader).iter().any(|&next| {
+                        matches!(
+                            next,
+                            User::Value(access) if self.access_width(access, reader).is_some()
+                        )
+                    });
+                    if !derefed {
+                        continue;
+                    }
+                    let other = if a == member { b } else { a };
+                    if self.image_address(other) {
+                        continue;
+                    }
+                    let index_like = match node_of.get(&other) {
+                        Some(&other_node) => clearly_int[other_node],
+                        None => !self.is_inline_ptr_step(other, node_of, &direct_ptr),
+                    };
+                    if index_like {
+                        has_ptr[index] = true;
+                        break 'seed;
+                    }
+                }
+            }
+        }
+        // Pass 4: propagate pointer classification across phis and `ptr + non_ptr`.
+        for _ in 0..8 {
+            let mut changed = false;
+            for (index, (owner, values)) in nodes.iter().enumerate() {
+                if !matches!(owner, Owner::Var(_)) {
+                    continue;
+                }
+                for &member in values {
+                    match &function.value(member).op {
+                        Op::Phi { inputs, .. } => {
+                            if !has_ptr[index] && !clearly_int[index] {
+                                let from_ptr = inputs.iter().any(|&(_, input)| {
+                                    node_of.get(&input).is_some_and(|&other| has_ptr[other])
+                                        || self.is_inline_ptr_step(input, node_of, &has_ptr)
+                                });
+                                if from_ptr {
+                                    has_ptr[index] = true;
+                                    changed = true;
+                                }
+                            }
+                            if has_ptr[index] {
+                                for &(_, input) in inputs.iter() {
+                                    if let Some(&other) = node_of.get(&input)
+                                        && !has_ptr[other]
+                                        && !clearly_int[other]
+                                    {
+                                        has_ptr[other] = true;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        Op::Bin(BinaryOp::Add, a, b) if !has_ptr[index] && !clearly_int[index] => {
+                            let pa = node_of.get(a).is_some_and(|&n| has_ptr[n]);
+                            let pb = node_of.get(b).is_some_and(|&n| has_ptr[n]);
+                            if (pa && !pb && !self.image_address(*b))
+                                || (pb && !pa && !self.image_address(*a))
+                            {
+                                has_ptr[index] = true;
+                                changed = true;
+                            }
+                        }
+                        Op::Bin(BinaryOp::Subtract, a, b)
+                            if !has_ptr[index]
+                                && !clearly_int[index]
+                                && node_of.get(a).is_some_and(|&n| has_ptr[n])
+                                && self.constant(*b).is_some()
+                                && !self.image_address(*b) =>
+                        {
+                            has_ptr[index] = true;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        has_ptr
+    }
+
+    /// How `reader` steps from `pointer`, admitting a 64-bit integer index
+    /// variable under `self.fields` when `has_ptr` distinguishes pointer and
+    /// index.
+    fn step_of_with_index(
+        &self,
+        reader: ValueId,
+        pointer: ValueId,
+        node_of: &HashMap<ValueId, usize>,
+        has_ptr: &[bool],
+    ) -> Option<Stepped> {
         match self.function.value(reader).op {
             Op::Bin(BinaryOp::Add, a, b) if (a == pointer) != (b == pointer) => {
                 let other = if a == pointer { b } else { a };
-                if node_of.contains_key(&other) {
+                if self.image_address(other) {
                     return None;
                 }
-                Some(match self.constant(other) {
-                    Some(bytes) => Stepped::Bytes(bytes),
-                    None => Stepped::Integer(other),
-                })
+                if let Some(bytes) = self.constant(other) {
+                    return Some(Stepped::Bytes(bytes));
+                }
+                if let Some(&other_node) = node_of.get(&other) {
+                    if !self.fields || has_ptr.is_empty() {
+                        return None;
+                    }
+                    let ptr_is_ptr = node_of
+                        .get(&pointer)
+                        .is_some_and(|&node| has_ptr.get(node).copied().unwrap_or(false));
+                    if !ptr_is_ptr || has_ptr.get(other_node).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    return Some(Stepped::Integer(other));
+                }
+                if self.fields
+                    && !has_ptr.is_empty()
+                    && self.is_inline_ptr_step(other, node_of, has_ptr)
+                {
+                    return None;
+                }
+                Some(Stepped::Integer(other))
             }
-            Op::Bin(BinaryOp::Subtract, a, b) if a == pointer && b != pointer => self
-                .constant(b)
-                .map(|bytes| Stepped::Bytes(bytes.wrapping_neg())),
+            Op::Bin(BinaryOp::Subtract, a, b)
+                if a == pointer && b != pointer && !self.image_address(b) =>
+            {
+                self.constant(b)
+                    .map(|bytes| Stepped::Bytes(bytes.wrapping_neg()))
+            }
             _ => None,
         }
     }
@@ -684,7 +1162,7 @@ impl Pass<'_> {
     /// `*(uintN_t **)` they would need otherwise. A global any store
     /// writes, or loaded as pointers of two widths, is left as it is.
     fn pointer_globals(&self, inferred: &mut Inferred) {
-        let mut loads: IdMap<usize, (Option<u16>, Vec<ValueId>)> = IdMap::default();
+        let mut loads: HashMap<usize, (Option<u16>, Vec<ValueId>)> = HashMap::default();
         for (index, value) in self.function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, load) = match value.op {

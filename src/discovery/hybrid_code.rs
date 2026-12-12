@@ -119,6 +119,7 @@ pub(super) fn discover_x64(
         decoded: DecodedSet::new(span.clone()),
         decoded_end: 0,
         pending: VecDeque::new(),
+        pe_zext_in: crate::fast_hash::FastHashMap::default(),
         queued: AddressBits::new(span),
         thumb_it_slots: BTreeSet::new(),
         arm_seeds: BTreeMap::new(),

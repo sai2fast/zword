@@ -41,7 +41,7 @@ impl Pass<'_> {
             _ => None,
         };
         let null = |id: ValueId| self.constant(id) == Some(0);
-        let mut slots: super::IdMap<usize, SlotUse> = Default::default();
+        let mut slots: HashMap<usize, SlotUse> = HashMap::default();
         for (index, value) in function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, stored) = match value.op {

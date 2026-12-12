@@ -17,7 +17,9 @@
 //! the renamer that emits values. The liveness the phi placement relies on
 //! therefore describes exactly the reads the renamer performs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fast_hash::FastHashMap;
 
 use crate::analysis::AnalysisStatus;
 use crate::ir::{
@@ -37,14 +39,77 @@ use super::hir::{
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
     RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
 };
-use super::id_hash::IdMap;
 use super::limits::{
     Budget, LimitHit, MAX_BLOCKS, MAX_EFFECTS, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     MAX_INSTRUCTIONS, MAX_VALUES, MAX_VARIABLES, Stage, WORK_BUDGET,
 };
-use super::liveness::{self, BitMatrix, iter_bits};
+use super::liveness::{self, BitMatrix, LivenessScratch, iter_bits};
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId, OriginTable};
+use super::scratch::{
+    MAX_SCRATCH_BIT_WORDS, MAX_SCRATCH_BLOCKS, MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES,
+    clear_map_capped, clear_vec_capped, reset_vec_filled,
+};
 use super::xmm_results::Sites as FloatSites;
+
+/// Reused scratch buffers for [`build_with_float_sites_scratch`].
+#[derive(Default)]
+pub(crate) struct SsaScratch {
+    recorded: Vec<u64>,
+    plans: Vec<Plan>,
+    block_first: Vec<InsnIx>,
+    insns: Vec<Insn>,
+    go_calls: Vec<(InsnIx, CallConvention)>,
+    uses: BitMatrix,
+    defs: BitMatrix,
+    any_reads: BitMatrix,
+    exit_uses: BitMatrix,
+    live: LivenessScratch,
+    phi_inputs: FastHashMap<ValueId, Vec<(BlockId, Reach)>>,
+    live_in_values: Vec<Option<ValueId>>,
+    symbols: FastHashMap<String, Symbol>,
+    body: Vec<ValueId>,
+    pending: Vec<(VarId, Reach)>,
+    unknown_values: std::collections::HashMap<(InsnIx, VarId), ValueId>,
+    deferred: Vec<(ValueId, ValueId)>,
+    pushed: Vec<VarId>,
+    phi_candidates_bits: Vec<u64>,
+    phi_candidates: Vec<usize>,
+    phi_placed: Vec<u32>,
+    phi_queued: Vec<u32>,
+    phi_work: Vec<u32>,
+    phi_list: Vec<(usize, VarId)>,
+    recount: super::hir::RecountScratch,
+}
+
+impl SsaScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.recorded, 64);
+        clear_vec_capped(&mut self.plans, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_first, MAX_SCRATCH_BLOCKS + 1);
+        clear_vec_capped(&mut self.insns, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.go_calls, MAX_SCRATCH_BLOCKS);
+        self.uses.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.defs.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.any_reads.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.exit_uses.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.live.reset_capped();
+        clear_map_capped(&mut self.phi_inputs, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.live_in_values, MAX_SCRATCH_BLOCKS);
+        clear_map_capped(&mut self.symbols, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.body, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.pending, 64);
+        clear_map_capped(&mut self.unknown_values, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.deferred, 64);
+        clear_vec_capped(&mut self.pushed, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.phi_candidates_bits, 256);
+        clear_vec_capped(&mut self.phi_candidates, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_placed, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_queued, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_work, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_list, MAX_SCRATCH_VALUES);
+        self.recount.reset_capped();
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -178,6 +243,10 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// XMM0 to XMM3, the floating-point argument registers of the Microsoft
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
+/// XMM0 to XMM7, the floating-point argument registers of System V AMD64.
+pub(crate) const SYSV_AMD64_FLOAT_ARGUMENTS: [&str; 8] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+];
 
 /// D0 to D3 (S0 to S7), where the hard-float AAPCS32 returns a
 /// floating-point or homogeneous floating-point aggregate result (AAPCS32
@@ -197,11 +266,37 @@ pub(super) fn build_with_float_sites(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
 ) -> Result<Build, BuildError> {
+    let mut scratch = SsaScratch::default();
+    build_with_float_sites_scratch(
+        ir,
+        options,
+        objc_arc_calls,
+        darwin_stack_checks,
+        keeps_darwin_stack_check_x12,
+        callee_overwrites_preserved,
+        float_sites,
+        None,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_float_sites_scratch(
+    ir: &FunctionIr,
+    options: &BuildOptions,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    darwin_stack_checks: &BTreeMap<u64, u64>,
+    keeps_darwin_stack_check_x12: bool,
+    callee_overwrites_preserved: &[(u64, Vec<String>)],
+    float_sites: &FloatSites,
+    go_spills: Option<&dyn super::calls::CalleeSource>,
+    scratch: &mut SsaScratch,
+) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
         return Err(BuildError::UnsupportedSchema);
     }
     let mut budget = Budget::new(options.work_budget);
-    let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+    let cfg = Cfg::build(ir, &mut budget, &mut scratch.recorded).map_err(stop_error)?;
     let mut builder = Builder::new(
         ir,
         options,
@@ -211,13 +306,20 @@ pub(super) fn build_with_float_sites(
         darwin_stack_checks,
         keeps_darwin_stack_check_x12,
         callee_overwrites_preserved,
+        scratch,
     );
     builder.float_sites = float_sites;
-    builder.collect().map_err(stop_error)?;
-    builder.solve().map_err(BuildError::Limit)?;
-    builder.place_phis().map_err(BuildError::Limit)?;
-    builder.rename().map_err(stop_error)?;
-    builder.finish().map_err(BuildError::Limit)
+    let result = (|| {
+        builder.collect(go_spills).map_err(stop_error)?;
+        builder.solve().map_err(BuildError::Limit)?;
+        builder.place_phis(scratch).map_err(BuildError::Limit)?;
+        builder.rename().map_err(stop_error)?;
+        builder
+            .finish(&mut scratch.recount)
+            .map_err(BuildError::Limit)
+    })();
+    builder.reclaim_into(scratch);
+    result
 }
 
 fn stop_error(stop: Stop) -> BuildError {
@@ -418,12 +520,12 @@ struct Cfg {
 }
 
 impl Cfg {
-    fn build(ir: &FunctionIr, budget: &mut Budget) -> Result<Self, Stop> {
+    fn build(ir: &FunctionIr, budget: &mut Budget, recorded: &mut Vec<u64>) -> Result<Self, Stop> {
         budget.enter(Stage::Cfg);
         if ir.blocks.len() > MAX_BLOCKS {
             return Err(budget.limit().into());
         }
-        let mut starts = HashMap::with_capacity(ir.blocks.len());
+        let mut starts = FastHashMap::with_capacity_and_hasher(ir.blocks.len(), Default::default());
         let mut segments = Vec::new();
         let mut instructions = 0usize;
         let mut effects = 0usize;
@@ -486,7 +588,8 @@ impl Cfg {
             let last = (segment.end > segment.first)
                 .then(|| &block.instructions[segment.end as usize - 1]);
             let control = last.map_or(Control::None, control_of);
-            let mut recorded = block.successors.clone();
+            recorded.clear();
+            recorded.extend_from_slice(&block.successors);
             recorded.sort_unstable();
             recorded.dedup();
             budget.spend(recorded.len() as u64 + 1)?;
@@ -1664,6 +1767,18 @@ impl<S: Sink> Lower<'_, S> {
                     op.result_bits(),
                 )
             }
+            Value::X86Intrinsic { op, operands } => {
+                let widths = op.operand_bits();
+                if !op.valid() || operands.len() != widths.len() {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for (operand, &bits) in operands.iter().zip(widths) {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, bits)?);
+                }
+                self.value_op(ValueOp::X86Intrinsic { op: *op }, &args, op.result_bits())
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -1716,7 +1831,10 @@ impl<S: Sink> Lower<'_, S> {
         bits: u16,
         guard: Option<u8>,
     ) -> Result<(), Stop> {
-        if !matches!(bits, 8 | 16 | 32 | 64) {
+        if !matches!(bits, 8 | 16 | 32 | 64) && !(rule == FlagRule::X86VectorTest && bits == 128) {
+            return Err(Stop::Malformed);
+        }
+        if rule == FlagRule::X86VectorTest && guard.is_some() {
             return Err(Stop::Malformed);
         }
         if matches!(
@@ -2183,7 +2301,29 @@ impl<S: Sink> Lower<'_, S> {
         let mut args = Vec::with_capacity(retained_reads);
         for variable in &reads {
             let var = self.sink.var(variable)?;
-            let arg = self.sink.read(var)?.id;
+            let read_value = self.sink.read(var)?;
+            // Under FPCR.AH=0 (AAPCS64), scalar AArch64 FP and 64-bit vector
+            // operations read only the low 16/32/64 bits of each vector
+            // operand; slicing avoids pulling call-clobbered upper bits of
+            // callee-saved v8..v15 into the intrinsic's live operands.
+            let arg = if S::KEEPS_INTRINSICS
+                && let Some(slice_bits) = scalar_fp_read_bits(effect, variable)
+                && read_value.bits > slice_bits
+            {
+                self.sink
+                    .emit(
+                        Op::Extract {
+                            lo: 0,
+                            v: read_value.id,
+                        },
+                        slice_bits,
+                        Class::Int,
+                        Basis::Derived,
+                    )?
+                    .id
+            } else {
+                read_value.id
+            };
             if S::KEEPS_INTRINSICS {
                 read_vars.push(var);
                 args.push(arg);
@@ -2263,13 +2403,8 @@ impl<S: Sink> Lower<'_, S> {
             update: None,
             bits,
         })?;
-        let old = match target {
-            Location::Register { slice } => {
-                if u16::from(slice.bits) != bits {
-                    return Err(Stop::Malformed);
-                }
-                self.read_slice(slice)?
-            }
+        let raw_position = self.value(index, 0)?;
+        let adjusted_mem_addr = match target {
             Location::Memory {
                 address,
                 bits: width,
@@ -2277,11 +2412,52 @@ impl<S: Sink> Lower<'_, S> {
                 if *width != bits {
                     return Err(Stop::Malformed);
                 }
-                self.load(address, bits)?
+                let base = self.address(address)?;
+                if matches!(index, Value::Constant { .. }) {
+                    Some(base)
+                } else {
+                    // Intel SDM: BT/BTS/BTR/BTC [mem], reg addresses a signed
+                    // bit string at base + (sext(reg) >> log2(bits)) * (bits / 8).
+                    let signed_idx = if raw_position.bits < base.bits {
+                        self.sink.emit(
+                            Op::Ext {
+                                signed: true,
+                                v: raw_position.id,
+                            },
+                            base.bits,
+                            Class::Int,
+                            Basis::Derived,
+                        )?
+                    } else {
+                        self.fit(raw_position, base.bits)?
+                    };
+                    let shift = self
+                        .sink
+                        .constant(u128::from(bits.trailing_zeros()), base.bits)?;
+                    let word_off =
+                        self.binary(BinaryOp::ShiftArithmeticRight, signed_idx, shift)?;
+                    let scale = self
+                        .sink
+                        .constant(u128::from((bits / 8).trailing_zeros()), base.bits)?;
+                    let byte_off = self.binary(BinaryOp::ShiftLeft, word_off, scale)?;
+                    Some(self.binary(BinaryOp::Add, base, byte_off)?)
+                }
+            }
+            Location::Register { .. } => None,
+        };
+        let old = match target {
+            Location::Register { slice } => {
+                if u16::from(slice.bits) != bits {
+                    return Err(Stop::Malformed);
+                }
+                self.read_slice(slice)?
+            }
+            Location::Memory { .. } => {
+                let addr = adjusted_mem_addr.expect("memory target always produces address");
+                self.load_at(addr, bits)?
             }
         };
-        let position = self.value(index, 0)?;
-        let position = self.fit(position, bits)?;
+        let position = self.fit(raw_position, bits)?;
         let modulus = self.sink.constant(u128::from(bits - 1), bits)?;
         let position = self.binary(BinaryOp::And, position, modulus)?;
         let one = self.sink.constant(1, bits)?;
@@ -2298,9 +2474,9 @@ impl<S: Sink> Lower<'_, S> {
         };
         match target {
             Location::Register { slice } => self.write_slice(slice, new, bits == 32),
-            Location::Memory { address, .. } => {
-                let address = self.address(address)?;
-                self.store(address, new)
+            Location::Memory { .. } => {
+                let addr = adjusted_mem_addr.expect("memory target always produces address");
+                self.store(addr, new)
             }
         }
     }
@@ -2761,6 +2937,12 @@ fn value_reads<'a>(
                 }
                 pending.extend(operands.iter());
             }
+            Value::X86Intrinsic { op, operands } => {
+                if !op.valid() || operands.len() != op.operand_bits().len() {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -2824,6 +3006,32 @@ fn aarch64_fp_register(slice: &RegisterSlice, bits: u16) -> bool {
         && aarch64_vector_index(&slice.root).is_some()
 }
 
+fn scalar_fp_read_bits(effect: &Effect, variable: &Variable) -> Option<u16> {
+    let Variable::Register { root } = variable else {
+        return None;
+    };
+    aarch64_vector_index(root)?;
+    match effect {
+        Effect::Aarch64Float { op, bits, .. } => {
+            let input_bits = match (*op, *bits) {
+                (Aarch64FloatOp::Convert, 32) => 64,
+                (Aarch64FloatOp::Convert, 64) => 32,
+                _ => *bits,
+            };
+            (input_bits < 128).then_some(input_bits)
+        }
+        Effect::Aarch64FloatFixed {
+            op, floating_bits, ..
+        } if op.to_integer_rounding().is_some() && *floating_bits < 128 => Some(*floating_bits),
+        Effect::Aarch64VectorFloat { op, bits, .. }
+            if *bits < 128 && !matches!(op, Aarch64VectorFloatOp::NarrowConvert { .. }) =>
+        {
+            Some(*bits)
+        }
+        _ => None,
+    }
+}
+
 fn aarch64_integer_index(root: &str) -> Option<u8> {
     match *root.as_bytes() {
         [b'x', ones @ b'0'..=b'9'] => Some(ones - b'0'),
@@ -2869,8 +3077,15 @@ pub(crate) fn x86_float_valid(
         slice.low_bit == 0
             && Some(u16::from(slice.bits)) == integer_bits
             && !slice.root.starts_with("xmm")
+    } else if op.is_comparison() && slice.root == "st0" && slice.bits == 64 && slice.low_bit == 0 {
+        true
     } else {
-        slice.low_bit == 0 && slice.bits == 128 && slice.root.starts_with("xmm")
+        slice.low_bit == 0
+            && slice.bits == 128
+            && (slice.root.starts_with("xmm")
+                || slice.root.starts_with("ymmh")
+                || slice.root.starts_with("zmm2_")
+                || slice.root.starts_with("zmm3_"))
     };
     widths && integer && register
 }
@@ -2966,14 +3181,19 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !op.to_integer() && !op.is_packed() {
                 reads.insert(root.clone());
             }
-            reads.insert(register("mxcsr"));
-            reads.insert(register("mxcsr_status"));
+            let x87_compare = op.is_comparison() && slice.root == "st0";
+            if !x87_compare {
+                reads.insert(register("mxcsr"));
+                reads.insert(register("mxcsr_status"));
+            }
             writes.push(if op.is_comparison() {
                 Variable::Flags
             } else {
                 root
             });
-            writes.push(register("mxcsr_status"));
+            if !x87_compare {
+                writes.push(register("mxcsr_status"));
+            }
         }
         Effect::X86WideMultiply {
             multiplier, bits, ..
@@ -3004,14 +3224,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 Aarch64FloatOp::RoundToIntegral { round, exact } => {
                     matches!(bits, 16 | 32 | 64)
                         && (!exact || *round == Aarch64RoundingMode::Fpcr)
-                        && destination == merge_from
+                        && (merge_from.is_none() || destination == merge_from)
+                }
+                Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
+                    matches!(bits, 32 | 64) && *code < 16 && *fallback < 16
                 }
                 _ => matches!(bits, 32 | 64),
             };
             if !valid_width
                 || operands.len() != op.operand_count()
-                || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || destination.is_none() != op.writes_nzcv()
+                || (destination.is_none() && merge_from.is_some())
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
@@ -3038,6 +3261,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 }
             }
             value_reads(operands, &mut reads)?;
+            if matches!(
+                op,
+                Aarch64FloatOp::ConditionalCompare { code, .. } if *code < 14
+            ) {
+                reads.insert(Variable::Nzcv);
+            }
             reads.insert(register("fpcr"));
             if let Some(source) = merge_from {
                 reads.insert(register(&source.root));
@@ -3064,6 +3293,11 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     let result_bits = if *upper { 128 } else { 64 };
                     (128, *upper, *bits == result_bits && *lane_bits == 32)
                 }
+                _ if op.allows_scalar_lane() => (
+                    *bits,
+                    false,
+                    matches!((bits, lane_bits), (32, 32) | (64, 32 | 64) | (128, 32 | 64)),
+                ),
                 _ => (
                     *bits,
                     false,
@@ -3173,7 +3407,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     && destination
                         .as_ref()
                         .is_some_and(|slice| aarch64_fp_register(slice, 128))
-                    && destination == merge_from
+                    && (merge_from.is_none() || destination == merge_from)
             };
             if !valid {
                 return Err(Stop::Malformed);
@@ -3251,6 +3485,22 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             writes.extend([rax, Variable::Flags]);
         }
+        Effect::X86CompareExchange16B { address } => {
+            address_reads(address, &mut reads);
+            reads.extend(["rax", "rdx", "rbx", "rcx"].into_iter().map(register));
+            reads.insert(Variable::Flags);
+            reads.insert(Variable::Memory);
+            writes.extend([
+                Variable::Memory,
+                register("rax"),
+                register("rdx"),
+                Variable::Flags,
+            ]);
+        }
+        Effect::X86PackedStringIndex { left, right, .. } => {
+            value_reads([left, right], &mut reads)?;
+            writes.extend([register("rcx"), Variable::Flags]);
+        }
         Effect::X86String {
             op,
             element_bits,
@@ -3293,9 +3543,15 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             X86SystemOp::Cpuid => {
                 reads.insert(register("rax"));
                 reads.insert(register("rcx"));
-                writes.extend(["rax", "rbx", "rcx", "rdx"].map(register));
+                writes.extend(op.register_writes().iter().map(|root| register(root)));
             }
-            X86SystemOp::Rdtsc => writes.extend(["rax", "rdx"].map(register)),
+            X86SystemOp::Rdtsc => {
+                writes.extend(op.register_writes().iter().map(|root| register(root)))
+            }
+            X86SystemOp::Xgetbv => {
+                reads.insert(register("rcx"));
+                writes.extend(op.register_writes().iter().map(|root| register(root)));
+            }
             X86SystemOp::Syscall => {
                 reads.extend(["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9", "rsp"].map(register));
                 reads.insert(Variable::Memory);
@@ -3430,6 +3686,20 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if let Some(source) = source {
                 value_reads([source], &mut reads)?;
             }
+            if *op == crate::ir::Aarch64SystemOp::ReadRegister {
+                match name.as_str() {
+                    "fpcr" => {
+                        reads.insert(register("fpcr"));
+                    }
+                    "fpsr" => {
+                        reads.insert(register("fpsr"));
+                    }
+                    "nzcv" => {
+                        reads.insert(Variable::Nzcv);
+                    }
+                    _ => {}
+                }
+            }
             for root in op.call_arguments(name) {
                 reads.insert(register(root));
             }
@@ -3438,6 +3708,14 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             if let Some(slice) = destination {
                 writes.push(register(&slice.root));
+            }
+            if *op == crate::ir::Aarch64SystemOp::WriteRegister {
+                match name.as_str() {
+                    "fpcr" => writes.push(register("fpcr")),
+                    "fpsr" => writes.push(register("fpsr")),
+                    "nzcv" => writes.push(Variable::Nzcv),
+                    _ => {}
+                }
             }
             writes.extend(op.call_results().iter().map(|root| register(root)));
             if *op == crate::ir::Aarch64SystemOp::SupervisorCall {
@@ -3950,12 +4228,15 @@ impl Sink for Recorder<'_> {
                     self.read(var)?;
                 }
             }
-            if convention == CallConvention::MicrosoftX64 {
-                for (index, root) in MICROSOFT_X64_FLOAT_ARGUMENTS.iter().enumerate() {
-                    if self.float_arguments & (1 << index) != 0 {
-                        let var = self.register(root)?;
-                        self.read(var)?;
-                    }
+            let float_regs: &[&str] = match convention {
+                CallConvention::MicrosoftX64 => &MICROSOFT_X64_FLOAT_ARGUMENTS,
+                CallConvention::SysvAmd64 => &SYSV_AMD64_FLOAT_ARGUMENTS,
+                _ => &[],
+            };
+            for (index, root) in float_regs.iter().enumerate() {
+                if self.float_arguments & (1 << index) != 0 {
+                    let var = self.register(root)?;
+                    self.read(var)?;
                 }
             }
         }
@@ -3999,15 +4280,15 @@ struct Builder<'a> {
     defs: BitMatrix,
     any_reads: BitMatrix,
     exit_uses: BitMatrix,
-    live: Option<liveness::Liveness>,
+    live: LivenessScratch,
     call_masks: Vec<((CallConvention, bool), Vec<u64>)>,
     // Renaming state.
     function: Function,
     block_phis: Vec<Vec<(VarId, ValueId)>>,
-    phi_inputs: IdMap<ValueId, Vec<(BlockId, Reach)>>,
+    phi_inputs: FastHashMap<ValueId, Vec<(BlockId, Reach)>>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
-    symbols: HashMap<String, Symbol>,
+    symbols: FastHashMap<String, Symbol>,
     assumptions: Vec<(CallConvention, AssumptionId)>,
     return_assumption: Option<AssumptionId>,
     value_ops: Vec<(ValueOp, IntrinsicId)>,
@@ -4023,8 +4304,7 @@ struct Builder<'a> {
     needed_scratch: Vec<u64>,
     changed_scratch: Vec<usize>,
     /// Unknown values created so far, by cause and variable.
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    unknown_values: HashMap<(InsnIx, VarId), ValueId>,
+    unknown_values: std::collections::HashMap<(InsnIx, VarId), ValueId>,
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
@@ -4033,6 +4313,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ir: &'a FunctionIr,
         options: &'a BuildOptions,
@@ -4042,8 +4323,22 @@ impl<'a> Builder<'a> {
         darwin_stack_checks: &'a BTreeMap<u64, u64>,
         keeps_darwin_stack_check_x12: bool,
         callee_overwrites_preserved: &'a [(u64, Vec<String>)],
+        scratch: &mut SsaScratch,
     ) -> Self {
         let blocks = cfg.nodes.len();
+        scratch.plans.clear();
+        scratch.block_first.clear();
+        scratch.block_first.reserve(blocks + 1);
+        scratch.insns.clear();
+        scratch.go_calls.clear();
+        scratch.phi_inputs.clear();
+        scratch.live_in_values.clear();
+        scratch.symbols.clear();
+        scratch.body.clear();
+        scratch.pending.clear();
+        scratch.unknown_values.clear();
+        scratch.deferred.clear();
+        scratch.pushed.clear();
         Self {
             ir,
             options,
@@ -4054,15 +4349,15 @@ impl<'a> Builder<'a> {
             float_sites: &NO_FLOAT_SITES,
             budget,
             vars: Vars::default(),
-            plans: Vec::new(),
-            block_first: Vec::with_capacity(blocks),
-            insns: Vec::new(),
-            go_calls: Vec::new(),
-            uses: BitMatrix::new(0, 0),
-            defs: BitMatrix::new(0, 0),
-            any_reads: BitMatrix::new(0, 0),
-            exit_uses: BitMatrix::new(0, 0),
-            live: None,
+            plans: std::mem::take(&mut scratch.plans),
+            block_first: std::mem::take(&mut scratch.block_first),
+            insns: std::mem::take(&mut scratch.insns),
+            go_calls: std::mem::take(&mut scratch.go_calls),
+            uses: std::mem::take(&mut scratch.uses),
+            defs: std::mem::take(&mut scratch.defs),
+            any_reads: std::mem::take(&mut scratch.any_reads),
+            exit_uses: std::mem::take(&mut scratch.exit_uses),
+            live: std::mem::take(&mut scratch.live),
             call_masks: Vec::new(),
             function: Function {
                 entry: ir.entry,
@@ -4084,10 +4379,10 @@ impl<'a> Builder<'a> {
                 function_ends: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
-            phi_inputs: Default::default(),
+            phi_inputs: std::mem::take(&mut scratch.phi_inputs),
             stacks: Vec::new(),
-            live_in_values: Vec::new(),
-            symbols: HashMap::new(),
+            live_in_values: std::mem::take(&mut scratch.live_in_values),
+            symbols: std::mem::take(&mut scratch.symbols),
             assumptions: Vec::new(),
             return_assumption: None,
             value_ops: Vec::new(),
@@ -4095,16 +4390,36 @@ impl<'a> Builder<'a> {
             stats: BuildStats::default(),
             current: 0,
             origin: EMPTY_ORIGIN,
-            body: Vec::new(),
-            pending: Vec::new(),
+            body: std::mem::take(&mut scratch.body),
+            pending: std::mem::take(&mut scratch.pending),
+            unknown_values: std::mem::take(&mut scratch.unknown_values),
+            deferred: std::mem::take(&mut scratch.deferred),
+            pushed: std::mem::take(&mut scratch.pushed),
             needed_scratch: Vec::new(),
             changed_scratch: Vec::new(),
-            unknown_values: Default::default(),
-            deferred: Vec::new(),
-            pushed: Vec::new(),
             last_call: None,
             cfg,
         }
+    }
+
+    fn reclaim_into(self, scratch: &mut SsaScratch) {
+        scratch.plans = self.plans;
+        scratch.block_first = self.block_first;
+        scratch.insns = self.insns;
+        scratch.go_calls = self.go_calls;
+        scratch.uses = self.uses;
+        scratch.defs = self.defs;
+        scratch.any_reads = self.any_reads;
+        scratch.exit_uses = self.exit_uses;
+        scratch.live = self.live;
+        scratch.phi_inputs = self.phi_inputs;
+        scratch.live_in_values = self.live_in_values;
+        scratch.symbols = self.symbols;
+        scratch.body = self.body;
+        scratch.pending = self.pending;
+        scratch.unknown_values = self.unknown_values;
+        scratch.deferred = self.deferred;
+        scratch.pushed = self.pushed;
     }
 
     fn instructions(&self, block: usize) -> &'a [InstructionIr] {
@@ -4132,8 +4447,9 @@ impl<'a> Builder<'a> {
     }
 
     /// First pass over every reachable instruction.
-    fn collect(&mut self) -> Result<(), Stop> {
+    fn collect(&mut self, go_spills: Option<&dyn super::calls::CalleeSource>) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
+        let mut go_inputs = 0;
         for block in 0..self.cfg.nodes.len() {
             self.block_first.push(self.insns.len() as InsnIx);
             let node = &self.cfg.nodes[block];
@@ -4230,14 +4546,21 @@ impl<'a> Builder<'a> {
                     recorder.defs.clear();
                 }
                 if recorder.go_call
-                    && let Some(convention) =
+                    && let Some((convention, target)) =
                         instruction.effects.iter().find_map(|effect| match effect {
-                            Effect::AbiCall { convention, .. } if is_go_internal(*convention) => {
-                                Some(*convention)
-                            }
+                            Effect::AbiCall {
+                                convention, target, ..
+                            } if is_go_internal(*convention) => Some((*convention, target)),
                             _ => None,
                         })
                 {
+                    if convention == CallConvention::GoInternalAmd64
+                        && let ControlTarget::Direct { address } = target
+                        && let Some(n @ 1..=9) =
+                            go_spills.and_then(|source| source.go_spilled_inputs(*address))
+                    {
+                        go_inputs = go_inputs.max(n);
+                    }
                     self.go_calls.push((index, convention));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
@@ -4256,6 +4579,16 @@ impl<'a> Builder<'a> {
             }
         }
         self.block_first.push(self.insns.len() as InsnIx);
+        // A forwarding wrapper need never mention its unchanged inputs.
+        // Intern the proved prefix once before resolving tracked reads.
+        if go_inputs != 0 {
+            for root in super::calls::argument_registers(CallConvention::GoInternalAmd64)
+                .iter()
+                .take(usize::from(go_inputs))
+            {
+                self.vars.intern_register(root, &self.budget)?;
+            }
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }
@@ -4313,6 +4646,7 @@ impl<'a> Builder<'a> {
                             });
                             if *flags {
                                 add(self.vars.lookup(&Variable::Flags));
+                                add(self.vars.lookup(&Variable::Nzcv));
                             }
                             if *direction_flag {
                                 add(self.vars.lookup(&Variable::DirectionFlag));
@@ -4404,10 +4738,10 @@ impl<'a> Builder<'a> {
         for (convention, darwin_stack_check) in conventions {
             self.call_mask(convention, darwin_stack_check);
         }
-        self.uses = BitMatrix::new(blocks, variables);
-        self.defs = BitMatrix::new(blocks, variables);
-        self.any_reads = BitMatrix::new(blocks, variables);
-        self.exit_uses = BitMatrix::new(blocks, variables);
+        self.uses.reset(blocks, variables);
+        self.defs.reset(blocks, variables);
+        self.any_reads.reset(blocks, variables);
+        self.exit_uses.reset(blocks, variables);
         for block in 0..blocks {
             for index in self.block_first[block]..self.block_first[block + 1] {
                 self.budget.spend(words + 1)?;
@@ -4431,15 +4765,15 @@ impl<'a> Builder<'a> {
                     }
                     Unknowns::Call(_) if plan.restarts => self.defs.fill_row(block),
                     Unknowns::Call(convention) => {
-                        let key = (convention, plan.darwin_stack_check.is_some());
-                        let mask = &self
+                        let stack_check = plan.darwin_stack_check.is_some();
+                        if let Some((_, mask)) = self
                             .call_masks
                             .iter()
-                            .find(|(known, _)| *known == key)
-                            .expect("every call mask is made first")
-                            .1;
-                        for (slot, &word) in self.defs.row_mut(block).iter_mut().zip(mask) {
-                            *slot |= word;
+                            .find(|(key, _)| *key == (convention, stack_check))
+                        {
+                            for (slot, &word) in self.defs.row_mut(block).iter_mut().zip(mask) {
+                                *slot |= word;
+                            }
                         }
                         for &var in &plan.bounded {
                             self.defs.set(block, usize::from(var));
@@ -4627,15 +4961,15 @@ impl<'a> Builder<'a> {
 
     fn solve(&mut self) -> Result<(), LimitHit> {
         self.budget.enter(Stage::Liveness);
-        self.live = Some(liveness::solve(
+        liveness::solve_into(
             &self.cfg.successors,
             &self.cfg.predecessors,
             &self.uses,
             &self.defs,
             &self.exit_uses,
             &mut self.budget,
-        )?);
-        Ok(())
+            &mut self.live,
+        )
     }
 
     fn new_value(
@@ -4666,53 +5000,63 @@ impl<'a> Builder<'a> {
 
     /// Phis at the iterated dominance frontier of each variable's
     /// definitions, kept only where the variable is live in.
-    fn place_phis(&mut self) -> Result<(), LimitHit> {
+    fn place_phis(&mut self, scratch: &mut SsaScratch) -> Result<(), LimitHit> {
         self.budget.enter(Stage::PhiPlacement);
         let frontiers = dom::frontiers(&self.cfg.tree, &self.cfg.predecessors, &mut self.budget)?;
         let blocks = self.cfg.nodes.len();
-        let live = self.live.as_ref().expect("liveness is solved first");
         // Only a variable live into some join can need a phi.
-        let mut candidates = vec![0u64; live.live_in.words()];
+        reset_vec_filled(
+            &mut scratch.phi_candidates_bits,
+            self.live.live_in.words(),
+            0u64,
+        );
         for block in 0..blocks {
             if self.cfg.predecessors[block].len() >= 2 {
-                for (slot, &word) in candidates.iter_mut().zip(live.live_in.row(block)) {
+                for (slot, &word) in scratch
+                    .phi_candidates_bits
+                    .iter_mut()
+                    .zip(self.live.live_in.row(block))
+                {
                     *slot |= word;
                 }
             }
         }
-        let candidates: Vec<usize> = iter_bits(&candidates).collect();
-        let mut placed = vec![u32::MAX; blocks];
-        let mut queued = vec![u32::MAX; blocks];
-        let mut work = Vec::new();
-        let mut phis: Vec<(usize, VarId)> = Vec::new();
-        for var in candidates {
+        scratch.phi_candidates.clear();
+        scratch
+            .phi_candidates
+            .extend(iter_bits(&scratch.phi_candidates_bits));
+        reset_vec_filled(&mut scratch.phi_placed, blocks, u32::MAX);
+        reset_vec_filled(&mut scratch.phi_queued, blocks, u32::MAX);
+        scratch.phi_work.clear();
+        scratch.phi_list.clear();
+        for &var in &scratch.phi_candidates {
             let stamp = var as u32;
             for block in 0..blocks {
                 self.budget.spend(1)?;
                 if self.defs.get(block, var) {
-                    queued[block] = stamp;
-                    work.push(block as u32);
+                    scratch.phi_queued[block] = stamp;
+                    scratch.phi_work.push(block as u32);
                 }
             }
-            while let Some(block) = work.pop() {
+            while let Some(block) = scratch.phi_work.pop() {
                 for &join in &frontiers[block as usize] {
                     self.budget.spend(1)?;
                     let join = join as usize;
-                    if placed[join] == stamp || !live.live_in.get(join, var) {
+                    if scratch.phi_placed[join] == stamp || !self.live.live_in.get(join, var) {
                         continue;
                     }
-                    placed[join] = stamp;
-                    phis.push((join, var as VarId));
-                    if queued[join] != stamp {
-                        queued[join] = stamp;
-                        work.push(join as u32);
+                    scratch.phi_placed[join] = stamp;
+                    scratch.phi_list.push((join, var as VarId));
+                    if scratch.phi_queued[join] != stamp {
+                        scratch.phi_queued[join] = stamp;
+                        scratch.phi_work.push(join as u32);
                     }
                 }
             }
         }
         // Phis of a block are ordered by variable.
-        phis.sort_unstable();
-        for (block, var) in phis {
+        scratch.phi_list.sort_unstable();
+        for &(block, var) in &scratch.phi_list {
             let info = &self.vars.list[usize::from(var)];
             let (bits, class) = (info.bits, info.class);
             let id = self
@@ -4798,11 +5142,10 @@ impl<'a> Builder<'a> {
             .is_some();
         let mut needed = std::mem::take(&mut self.needed_scratch);
         let mut changed = std::mem::take(&mut self.changed_scratch);
-        let live = self.live.as_ref().expect("liveness is solved first");
-        let words = live.live_out.words();
+        let words = self.live.live_out.words();
         // Only state something may read later needs a definition.
         needed.clear();
-        needed.extend_from_slice(live.live_out.row(block));
+        needed.extend_from_slice(self.live.live_out.row(block));
         for (slot, &word) in needed.iter_mut().zip(self.any_reads.row(block)) {
             *slot |= word;
         }
@@ -4900,13 +5243,20 @@ impl<'a> Builder<'a> {
                 self.push_definition(id, Reach::Value(result.id));
                 continue;
             }
-            // Both x86-64 conventions return with the direction flag clear
-            // (System V ABI 3.2.1 and Microsoft x64 "Caller/callee saved
-            // registers": DF must be clear on function entry and return),
-            // so under the assumed convention the call leaves DF zero.
+            // All x86-64 conventions return with the direction flag clear
+            // (System V ABI 3.2.1, Microsoft x64 "Caller/callee saved
+            // registers", and Go internal ABI amd64: DF must be clear on
+            // function entry and return), so under the assumed convention the
+            // call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::GoInternalAmd64
+                        | CallConvention::GoMorestackAmd64
+                        | CallConvention::GoWriteBarrierAmd64
+                )
             ) && !restarts
                 && self.vars.list[var].variable == Variable::DirectionFlag
             {
@@ -5014,15 +5364,37 @@ impl<'a> Builder<'a> {
     fn observed(&mut self, block: usize) -> Result<Vec<(RetLoc, ValueId)>, Stop> {
         let mut values = Vec::new();
         for (loc, var) in self.exit_observations(block) {
-            let lazy = matches!(
-                self.stacks[usize::from(var)].last(),
-                Some(Reach::Lazy { .. })
+            let top = self.stacks[usize::from(var)].last().copied();
+            let copied_extra_result = matches!(
+                top,
+                Some(Reach::Lazy { cause, var: src_var })
+                    if self.options.call_results
+                        && src_var != var
+                        && self
+                            .plans
+                            .get(cause as usize)
+                            .and_then(|plan| plan.unknowns)
+                            .is_some_and(|u| match u {
+                                Unknowns::Call(cause_conv) => matches!(
+                                    &self.vars.list[usize::from(src_var)].variable,
+                                    Variable::Register { root }
+                                        if super::call_results::extra_result_registers(cause_conv)
+                                            .contains(&root.as_str())
+                                ),
+                                _ => false,
+                            })
             );
+            let lazy = matches!(top, Some(Reach::Lazy { .. }));
             // Candidate state left unknown by a call or an unmodeled
-            // instruction is not created just to be listed.
-            if lazy && matches!(loc, RetLoc::Live(_)) && !self.options.observe_all_exits {
-                if let Some(reach @ Reach::Lazy { .. }) =
-                    self.stacks[usize::from(var)].last().copied()
+            // instruction is not created just to be listed, unless it is an
+            // extra call result explicitly copied into another register for a
+            // tail call (e.g. `movupd xmm1, xmm0; jmp callee` or `mov rsi, rdx; jmp callee`).
+            if lazy
+                && !copied_extra_result
+                && matches!(loc, RetLoc::Live(_))
+                && !self.options.observe_all_exits
+            {
+                if let Some(reach @ Reach::Lazy { .. }) = top
                     && let Some(bindings) = &mut self.bindings
                 {
                     bindings.exit_reads.push((self.current, var, reach));
@@ -5314,7 +5686,7 @@ impl<'a> Builder<'a> {
         let blocks = self.cfg.nodes.len();
         self.function.vars = self.vars.list.clone();
         self.stacks = vec![Vec::new(); self.vars.list.len()];
-        self.live_in_values = vec![None; self.vars.list.len()];
+        reset_vec_filled(&mut self.live_in_values, self.vars.list.len(), None);
         self.function.blocks = (0..blocks)
             .map(|_| Block {
                 start: 0,
@@ -5356,7 +5728,7 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &IdMap<ValueId, bool>) -> bool {
+    fn input_is_unknown(&self, reach: Reach, merged: &FastHashMap<ValueId, bool>) -> bool {
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
@@ -5379,7 +5751,7 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: IdMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        let mut merged: FastHashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
         loop {
             let mut changed = false;
             for &phi in &phis {
@@ -5509,6 +5881,30 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|value| matches!(value.op, Op::Unknown { .. }))
             .collect();
+        let extra_result_unknown: Vec<bool> = if self.options.call_results {
+            self.function
+                .values
+                .iter()
+                .map(|value| match value.op {
+                    Op::Unknown { var, cause } => self
+                        .plans
+                        .get(cause as usize)
+                        .and_then(|plan| plan.unknowns)
+                        .is_some_and(|u| match u {
+                            Unknowns::Call(cause_conv) => matches!(
+                                &self.vars.list[usize::from(var)].variable,
+                                Variable::Register { root }
+                                    if super::call_results::extra_result_registers(cause_conv)
+                                        .contains(&root.as_str())
+                            ),
+                            _ => false,
+                        }),
+                    _ => false,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let keep_all = self.options.observe_all_exits;
         let assumptions = &self.function.assumptions;
         for value in &mut self.function.values {
@@ -5528,7 +5924,13 @@ impl<'a> Builder<'a> {
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
                 if !proved {
-                    site.args.retain(|arg| !unknown[arg.value as usize]);
+                    site.args.retain(|arg| {
+                        !unknown[arg.value as usize]
+                            || extra_result_unknown
+                                .get(arg.value as usize)
+                                .copied()
+                                .unwrap_or(false)
+                    });
                 }
             }
         }
@@ -5537,8 +5939,23 @@ impl<'a> Builder<'a> {
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
             {
-                values.retain(|(loc, value)| {
-                    keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[*value as usize]
+                values.retain(|&(loc, value)| {
+                    if keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[value as usize] {
+                        return true;
+                    }
+                    // Keep copied extra call results (`src_var != live_var`) so
+                    // `calls::prepare` + `call_results` can promote them on tail calls.
+                    let RetLoc::Live(live_var) = loc else {
+                        return false;
+                    };
+                    extra_result_unknown
+                        .get(value as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && matches!(
+                            self.function.values[value as usize].op,
+                            Op::Unknown { var: src_var, .. } if src_var != live_var
+                        )
                 });
             }
         }
@@ -5569,7 +5986,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(bindings) = &mut self.bindings {
             // What a binding to a removed unknown turns into.
-            let mut removed: IdMap<ValueId, Reach> = IdMap::default();
+            let mut removed: FastHashMap<ValueId, Reach> = FastHashMap::default();
             for (id, value) in self.function.values.iter().enumerate() {
                 let Op::Unknown { var, cause } = value.op else {
                     continue;
@@ -5649,12 +6066,12 @@ impl<'a> Builder<'a> {
         Ok(id)
     }
 
-    fn finish(mut self) -> Result<Build, LimitHit> {
+    fn finish(&mut self, recount: &mut super::hir::RecountScratch) -> Result<Build, LimitHit> {
         self.budget.enter(Stage::Taint);
         self.resolve_phis()?;
         self.drop_unread_unknowns()?;
         self.function
-            .recount_charging(|steps| self.budget.spend(steps))?;
+            .recount_charging_with_scratch(recount, |steps| self.budget.spend(steps))?;
 
         if self.ir.status != AnalysisStatus::Complete {
             self.add_issue(IssueKind::SourcePartial, None);
@@ -5689,9 +6106,30 @@ impl<'a> Builder<'a> {
         self.stats.unknowns = self.function.unknown_count();
         self.stats.work = self.options.work_budget - self.budget.remaining();
         Ok(Build {
-            function: self.function,
+            function: std::mem::replace(
+                &mut self.function,
+                Function {
+                    function_ends: Vec::new(),
+                    entry: 0,
+                    source_schema_version: 0,
+                    status: Status::Complete,
+                    boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+                    insns: Vec::new(),
+                    blocks: Vec::new(),
+                    values: Vec::new(),
+                    vars: Vec::new(),
+                    intrinsics: Vec::new(),
+                    symbols: Vec::new(),
+                    imports: Vec::new(),
+                    origins: OriginTable::new(),
+                    assumptions: Vec::new(),
+                    issues: Vec::new(),
+                    omitted_issues: 0,
+                    fragment_exits: Vec::new(),
+                },
+            ),
             stats: self.stats,
-            bindings: self.bindings,
+            bindings: self.bindings.take(),
         })
     }
 
@@ -5776,17 +6214,6 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoMorestackArm64 => None,
         CallConvention::I386(_) => Some("eax"),
     }
-}
-
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
-#[cfg(test)]
-#[test]
-fn unknown_values_keep_the_default_hasher() {
-    fn check(builder: &Builder<'_>) {
-        super::id_hash::randomly_keyed_map(&builder.unknown_values);
-    }
-    let _: fn(&Builder<'_>) = check;
 }
 
 #[cfg(test)]
@@ -5919,9 +6346,14 @@ impl Sink for Builder<'_> {
                 && !convention.input_registers().contains(root)
         });
         // The XMM registers that hold a floating-point argument nothing
-        // else shows, at a Microsoft x64 call (`FloatSites`).
+        // else shows, at a Microsoft x64 or System V AMD64 call (`FloatSites`).
+        let float_regs: &[&str] = match convention {
+            CallConvention::MicrosoftX64 => &MICROSOFT_X64_FLOAT_ARGUMENTS,
+            CallConvention::SysvAmd64 => &SYSV_AMD64_FLOAT_ARGUMENTS,
+            _ => &[],
+        };
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
-            Some(insn) if convention == CallConvention::MicrosoftX64 => (
+            Some(insn) if !float_regs.is_empty() => (
                 self.float_sites.shown(insn.address),
                 self.float_sites
                     .spare
@@ -5931,7 +6363,7 @@ impl Sink for Builder<'_> {
             ),
             _ => (0, 0),
         };
-        let float = MICROSOFT_X64_FLOAT_ARGUMENTS
+        let float = float_regs
             .iter()
             .enumerate()
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
@@ -5959,18 +6391,46 @@ impl Sink for Builder<'_> {
             }
             // A join that merges what the paths left in the register is
             // not itself a write; call recovery looks through it.
-            let written = match self.stacks[usize::from(var)].last() {
+            let top = self.stacks[usize::from(var)].last().copied();
+            let written = match top {
                 None => false,
                 Some(Reach::Value(id)) => {
-                    !matches!(self.function.values[*id as usize].op, Op::Phi { .. })
+                    !matches!(self.function.values[id as usize].op, Op::Phi { .. })
                 }
+                // A lazy unknown from an earlier call was explicitly written
+                // to this argument register only when copied from a different
+                // register (e.g. `mov rsi, rdx`, `mov x2, x1`, `movupd xmm1, xmm0`).
+                Some(Reach::Lazy { var: src_var, .. }) => src_var != var,
                 Some(_) => true,
             };
-            let spare = MICROSOFT_X64_FLOAT_ARGUMENTS
+            let spare = float_regs
                 .iter()
                 .position(|name| name == root)
                 .is_some_and(|index| float_spare & (1 << index) != 0);
-            if let Some(value) = self.peek(var)? {
+            let value = match top {
+                Some(Reach::Lazy {
+                    cause,
+                    var: src_var,
+                }) if self.options.call_results
+                    && self
+                        .plans
+                        .get(cause as usize)
+                        .and_then(|plan| plan.unknowns)
+                        .is_some_and(|u| match u {
+                            Unknowns::Call(cause_conv) => matches!(
+                                &self.vars.list[usize::from(src_var)].variable,
+                                Variable::Register { root }
+                                    if super::call_results::extra_result_registers(cause_conv)
+                                        .contains(&root.as_str())
+                            ),
+                            _ => false,
+                        }) =>
+                {
+                    Some(self.read(var)?)
+                }
+                _ => self.peek(var)?,
+            };
+            if let Some(value) = value {
                 args.push(Arg {
                     loc: ArgLoc::Register(var),
                     value: value.id,

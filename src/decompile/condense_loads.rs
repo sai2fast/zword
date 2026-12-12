@@ -59,8 +59,6 @@
 //! `mov eax, [r8+4]`). The load keeps its variable and every reader reads
 //! it (`uint32_t v1 = r8->field_4; rdx[1] = v1; return v1;`).
 
-use std::collections::HashSet;
-
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
 use super::emit::{Kind, VarInfo, printed_operands, terminator_operands, writes_memory};
@@ -96,8 +94,8 @@ pub(crate) fn rematerialize(
     let count = function.values.len();
     // Each store's address with each instruction it cites: a load that
     // shares both is the read half of a read-modify-write instruction.
-    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-    let mut stored: HashSet<(ValueId, u32)> = HashSet::new();
+    let mut stored: crate::fast_hash::FastHashSet<(ValueId, u32)> =
+        crate::fast_hash::FastHashSet::default();
     for block in &function.blocks {
         budget.spend(1 + block.body.len() as u64)?;
         for &id in &block.body {
@@ -161,8 +159,8 @@ pub(crate) fn rematerialize(
     let mut state_at = vec![0u64; count];
     // The writer that made each state from the one before it (states a
     // block with several predecessors starts have none).
-    let mut made_by: std::collections::HashMap<u64, (ValueId, u64)> =
-        std::collections::HashMap::new();
+    let mut made_by: crate::fast_hash::FastHashMap<u64, (ValueId, u64)> =
+        crate::fast_hash::FastHashMap::default();
     let mut fresh = 1u64;
     for (index, block) in function.blocks.iter().enumerate() {
         budget.spend(1 + block.body.len() as u64)?;
@@ -462,7 +460,7 @@ impl ReadOnce {
         kind: &[Kind],
         state_at: &[u64],
         state_out: &[u64],
-        made_by: &std::collections::HashMap<u64, (ValueId, u64)>,
+        made_by: &crate::fast_hash::FastHashMap<u64, (ValueId, u64)>,
         aliasing: Option<&Aliasing>,
         reader: ValueId,
         load: ValueId,

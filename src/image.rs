@@ -49,15 +49,12 @@ pub(crate) use pe_eh::{
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
 pub const MAX_MAPPED_BYTE_READ: usize = 4096;
+/// Maximum number of functions accepted from a Go `.gopclntab` table.
+/// Large production Go binaries (such as Caddy) regularly exceed 20,000
+/// functions, so keep the bound generous while preventing hostile OOMs.
+pub(crate) const MAX_GO_FUNCTIONS: usize = 500_000;
 /// Largest static dispatch table read: 512 rows of 8 bytes.
 pub(crate) const MAX_STATIC_TABLE_BYTES: usize = 4096;
-/// The most functions a bounded Go pclntab can describe. The parser's own
-/// row and record checks already bound the count to about
-/// [`go_pclntab::MAX_TABLE_BYTES`] / 48 rows (eight bytes per row plus at
-/// least forty per record), so this limit binds nothing that the table
-/// checks accept. The former fixed 20,000 cap hid real functions from
-/// discovery and naming (H5).
-pub(crate) const MAX_GO_FUNCTIONS: usize = go_pclntab::MAX_TABLE_BYTES / 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedBytes {
@@ -154,6 +151,8 @@ pub struct PeCliDirectory {
 /// table's initializer may read other tables, never one that reads it back.
 #[derive(Default)]
 struct ImageTables {
+    /// See [`Image::code_lea_targets`].
+    code_lea_targets: OnceLock<Box<[u64]>>,
     /// Every function start a table of the image declares, with the
     /// exclusive end when the table declares one.
     extents: OnceLock<BTreeMap<u64, Option<u64>>>,
@@ -188,10 +187,19 @@ struct ImageTables {
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
-    /// The RVA ranges a PE32+ image's loader metadata writes, read once for
-    /// every static dispatch table check (see [`pe_loader_writes`]).
-    pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
+    /// Parsed PE32+ static dispatch-table layout (headers, sections, and
+    /// sorted/merged loader writes), built once per image.
+    pe_dispatch_tables: OnceLock<Result<PeDispatchTableLayout, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
+    /// ELF64 RELRO / read-only slots bound by `R_X86_64_RELATIVE` or
+    /// `R_AARCH64_RELATIVE` to a local executable address.
+    elf_relro_code_slots: OnceLock<BTreeMap<u64, u64>>,
+    /// Defined `.dynsym` code addresses that a dynamic loader may interpose
+    /// (for example `STB_GLOBAL`/`STB_WEAK` `STV_DEFAULT` exports in an
+    /// `ET_DYN` shared library without `DT_SYMBOLIC`).
+    elf_interposable_exports: OnceLock<ElfInterposableExports>,
+    /// [`Image::is_interposable_elf_export_strict`]: computed once on first use.
+    elf_interposable_exports_strict: OnceLock<ElfInterposableExports>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
@@ -208,15 +216,42 @@ struct ImageTables {
     pe_imports: PeImportCache,
     /// Callee summaries computed from this image's bytes, shared by every
     /// handle that reads the same capture.
-    callee_summaries: std::sync::Mutex<crate::callee_effects::Cache>,
+    callee_summaries: std::sync::RwLock<crate::callee_effects::Cache>,
     /// Set once a read of the capture failed: the tables above may then hold
     /// "nothing there" for what could not be read. See
     /// [`Image::capture_failure`]. Never set for a handle on a plain file.
     capture_failure: OnceLock<String>,
 }
 
+type ProofCache =
+    crate::fast_hash::FastHashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>;
+type PeLoaderWriteSplit = (Vec<Range<u64>>, Vec<Range<u64>>);
+
 /// Evidence about function ends and calls that do not return, read from the
 /// image's own tables the first time an analysis asks for it.
+/// Exact constant-argument key for conditional noreturn proofs (up to 6 ABI
+/// integer argument slots, eliminating hash collisions).
+pub(crate) type ConstArgKey = [Option<u64>; 6];
+
+#[derive(Default)]
+struct ElfInterposableExports {
+    /// True for a shared library whose dynamic symbol table could not be
+    /// enumerated safely (for example section-stripped without `DT_HASH`), so
+    /// every address is conservatively treated as interposable.
+    all_interposable: bool,
+    /// Defined executable `.dynsym` addresses that a loader may interpose.
+    addresses: crate::fast_hash::FastHashSet<u64>,
+}
+
+#[derive(Default)]
+struct ArgProofCache {
+    entries: crate::fast_hash::FastHashMap<
+        (u64, u32, ConstArgKey),
+        Option<crate::analysis::NoReturnProof>,
+    >,
+    per_target: crate::fast_hash::FastHashMap<(u64, u32), u16>,
+}
+
 #[derive(Default)]
 struct FunctionEvidence {
     /// The tables every handle on the same verified capture shares.
@@ -227,7 +262,10 @@ struct FunctionEvidence {
     /// shallower examination can fail where a deeper one succeeds: an answer
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
-    proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
+    proofs: Mutex<ProofCache>,
+    /// Conditional constant-argument noreturn proofs keyed by exact
+    /// `(target, depth_key, [Option<u64>; 6])` with a per-target cap.
+    arg_proofs: Mutex<ArgProofCache>,
     strict_preview_stack_failure: bool,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
@@ -296,6 +334,9 @@ pub(crate) struct ImportSlot {
     /// the file offset of the install name. Every slot bound to one dylib
     /// shares the one copy of its name.
     pub library: Option<(Arc<str>, u64)>,
+    /// For an ELF dynamic slot bound to a locally defined executable function
+    /// (`st_shndx != 0`, `STT_FUNC`), the local function's virtual address.
+    pub local_target: Option<u64>,
 }
 
 /// The definition, in the image itself, of the symbol an ELF import slot is
@@ -412,6 +453,11 @@ struct DyldSegmentSource {
 struct ElfMetadata {
     unwind_headers: Vec<ElfMetadataRegion>,
     dynamic_regions: Vec<ElfMetadataRegion>,
+    /// Virtual address ranges covered by `PT_GNU_RELRO` program headers.
+    relro_ranges: Vec<Range<u64>>,
+    /// Merged `SHF_ALLOC | SHF_EXECINSTR` section ranges when the ELF has a
+    /// valid section header table backed by executable `PT_LOAD` segments.
+    executable_section_ranges: Option<Vec<Range<u64>>>,
     linked_sections: bool,
     lifecycle_file_type: Option<elf::FileType>,
     little_endian_elf64: bool,
@@ -664,6 +710,7 @@ pub(crate) struct RuntimeStarts {
     pub source: RuntimeStartSource,
     pub entries: Vec<RuntimeStart>,
     pub truncated: bool,
+    pub skipped_entries: usize,
     /// Rows left out because their end is not after their start: the
     /// system's lookup never returns such a row (`FragmentsAnySize` only).
     pub skipped_empty: usize,
@@ -829,7 +876,7 @@ impl Image {
 
     /// The callee summaries computed from this image's bytes. Handles that
     /// read one verified capture share them.
-    pub(crate) fn callee_summaries(&self) -> &std::sync::Mutex<crate::callee_effects::Cache> {
+    pub(crate) fn callee_summaries(&self) -> &std::sync::RwLock<crate::callee_effects::Cache> {
         &self.function_evidence.tables.callee_summaries
     }
 
@@ -1643,9 +1690,9 @@ impl Image {
             for &(address, size, _) in self.evidence_symbols() {
                 declare(address, size);
             }
-            if let Ok(starts) = self.unwind_function_starts() {
-                for address in starts {
-                    declare(address, None);
+            if let Ok(ranges) = self.unwind_function_ranges() {
+                for (address, size) in ranges {
+                    declare(address, size);
                 }
             }
             if let Some(go) = self.go_call_index() {
@@ -1707,6 +1754,295 @@ impl Image {
                 .filter(|name| crate::analysis::is_noreturn_name(name, false));
         }
         self.noreturn_names().slots.get(&slot).cloned()
+    }
+
+    /// The local executable function address bound to an ELF GOT/PLT slot,
+    /// when the slot's dynamic symbol is locally defined (`-rdynamic` or
+    /// shared-library self-call).
+    pub(crate) fn local_plt_slot_target(&self, slot: u64) -> Option<u64> {
+        self.import_slots()
+            .get(&slot)
+            .and_then(|import| import.local_target)
+    }
+
+    /// Whether an ELF shared library: `ET_DYN` with neither an interpreter
+    /// nor `DF_1_PIE` among the dynamic flags `dt_flags_1`.
+    fn elf_shared_library(&self, dt_flags_1: u64) -> bool {
+        const DF_1_PIE: u64 = 0x0800_0000;
+        self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN)
+            && !self.elf_metadata.has_interpreter
+            && dt_flags_1 & DF_1_PIE == 0
+    }
+
+    /// Whether a module loaded before this ELF may interpose its
+    /// default-visibility exports: it is a shared library
+    /// (`elf_shared_library`), the rule `elf_import_slots` applies to each
+    /// slot it binds to a local definition. An executable comes first in
+    /// the lookup scope, so a PLT entry for a name it defines reaches that
+    /// definition. A dynamic table that cannot be read leaves only the file
+    /// type and the interpreter to decide.
+    pub(crate) fn elf_exports_interposable(&self) -> bool {
+        const DT_FLAGS_1: u64 = 0x6fff_fffb;
+        if self.info.format != "elf" || !self.elf_shared_library(0) {
+            return false;
+        }
+        // Read once per image, by the callee names (at most 64 KiB, the
+        // bound of `elf_dynamic_bytes`); the flags are in no field kept.
+        let flags_1 = self
+            .elf_metadata
+            .little_endian_elf64
+            .then(|| self.elf_dynamic_bytes().ok().flatten())
+            .flatten()
+            .and_then(|(dynamic, endian)| {
+                dynamic
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map_while(|row| {
+                        let tag = u64_at(row, 0, endian).ok()?;
+                        (tag != 0).then_some((tag, row))
+                    })
+                    .find(|&(tag, _)| tag == DT_FLAGS_1)
+                    .and_then(|(_, row)| u64_at(row, 8, endian).ok())
+            })
+            .unwrap_or(0);
+        self.elf_shared_library(flags_1)
+    }
+
+    /// Whether a direct call to `address` in this ELF image may be interposed
+    /// by another module at load time (`ET_DYN` shared library `.dynsym`
+    /// default-visibility global/weak export without `DT_SYMBOLIC`, or a weak
+    /// default-visibility dynamic export in an executable). Always `false` for
+    /// non-ELF images, static executables, `STB_LOCAL`, and `STV_HIDDEN` /
+    /// `STV_PROTECTED` symbols.
+    pub(crate) fn is_interposable_elf_export(&self, address: u64) -> bool {
+        if self.info.format != "elf" {
+            return false;
+        }
+        let exports = self
+            .function_evidence
+            .elf_interposable_exports
+            .get_or_init(|| self.compute_elf_interposable_exports());
+        exports.all_interposable || exports.addresses.contains(&address)
+    }
+
+    /// [`Self::is_interposable_elf_export`] under the rules of the preserved
+    /// registers proof of profile bit 52: every `ET_DYN` image without
+    /// `DF_1_PIE` is a shared library, whether or not it names an
+    /// interpreter (`libc.so.6` does, and the executable or `LD_PRELOAD`
+    /// still interposes its `malloc`); an `ET_DYN` image whose dynamic table
+    /// is not read (not little-endian ELF64) has every address interposable;
+    /// and a `gnu_ifunc` symbol's address, its resolver, is never the code a
+    /// call through it runs. An older PIE without `DF_1_PIE` only loses
+    /// precision.
+    pub(crate) fn is_interposable_elf_export_strict(&self, address: u64) -> bool {
+        if self.info.format != "elf" {
+            return false;
+        }
+        let exports = self
+            .function_evidence
+            .elf_interposable_exports_strict
+            .get_or_init(|| self.compute_elf_interposable_exports_with(true));
+        exports.all_interposable || exports.addresses.contains(&address)
+    }
+
+    fn compute_elf_interposable_exports(&self) -> ElfInterposableExports {
+        self.compute_elf_interposable_exports_with(false)
+    }
+
+    fn compute_elf_interposable_exports_with(&self, strict: bool) -> ElfInterposableExports {
+        const SYMBOL_BYTES: u64 = 24;
+        const MAX_SYMBOLS: u64 = 250_000;
+        const MAX_SECTIONS: usize = 16_384;
+        const DT_HASH: u64 = 4;
+        const DT_SYMTAB: u64 = 6;
+        const DT_SYMENT: u64 = 11;
+        const DT_SYMBOLIC: u64 = 16;
+        const DT_FLAGS: u64 = 30;
+        const DT_FLAGS_1: u64 = 0x6fff_fffb;
+        const DF_SYMBOLIC: u64 = 0x2;
+        const SHT_DYNSYM: u32 = 11;
+
+        let mut out = ElfInterposableExports::default();
+        let dynamic_object = self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN);
+        if !self.elf_metadata.little_endian_elf64 {
+            out.all_interposable = strict && dynamic_object;
+            return out;
+        }
+        let Ok(Some((dynamic, endian))) = self.elf_dynamic_bytes() else {
+            // Shared library without readable PT_DYNAMIC: conservatively block
+            // interposable assumptions.
+            if self.elf_shared_library(0) || (strict && dynamic_object) {
+                out.all_interposable = true;
+            }
+            return out;
+        };
+        let mut dt_flags = 0u64;
+        let mut dt_flags_1 = 0u64;
+        let mut has_symbolic_tag = false;
+        let mut dt_symtab = None;
+        let mut dt_syment = None;
+        let mut dt_hash = None;
+        for row in dynamic.as_chunks::<16>().0 {
+            let Ok(tag) = u64_at(row, 0, endian) else {
+                break;
+            };
+            if tag == 0 {
+                break;
+            }
+            let Ok(val) = u64_at(row, 8, endian) else {
+                break;
+            };
+            match tag {
+                DT_HASH => dt_hash.get_or_insert(val),
+                DT_SYMTAB => dt_symtab.get_or_insert(val),
+                DT_SYMENT => dt_syment.get_or_insert(val),
+                DT_SYMBOLIC => {
+                    has_symbolic_tag = true;
+                    continue;
+                }
+                DT_FLAGS => {
+                    dt_flags = val;
+                    continue;
+                }
+                DT_FLAGS_1 => {
+                    dt_flags_1 = val;
+                    continue;
+                }
+                _ => continue,
+            };
+        }
+        let symbolic = has_symbolic_tag || (dt_flags & DF_SYMBOLIC) != 0;
+        const DF_1_PIE: u64 = 0x0800_0000;
+        let is_shared_library = if strict {
+            dynamic_object && dt_flags_1 & DF_1_PIE == 0
+        } else {
+            self.elf_shared_library(dt_flags_1)
+        };
+        if dt_syment.is_some_and(|size| size != SYMBOL_BYTES) {
+            if is_shared_library {
+                out.all_interposable = true;
+            }
+            return out;
+        }
+
+        let mut record_entries = |bytes: &[u8]| {
+            for sym in bytes.as_chunks::<{ SYMBOL_BYTES as usize }>().0 {
+                let st_info = sym[4];
+                let st_bind = st_info >> 4;
+                let st_type = st_info & 0xf;
+                let st_vis = sym[5] & 0x3;
+                let Ok(st_shndx) = u16_at(sym, 6, endian) else {
+                    continue;
+                };
+                if st_shndx == 0 || st_shndx >= 0xff00 || !matches!(st_type, 0 | 2 | 10) {
+                    continue;
+                }
+                let Ok(st_value) = u64_at(sym, 8, endian) else {
+                    continue;
+                };
+                let non_interposable = if strict && st_type == 10 {
+                    // `STT_GNU_IFUNC`: the address is the resolver's.
+                    false
+                } else if is_shared_library {
+                    st_bind == 0 || st_vis != 0 || (symbolic && st_bind != 2)
+                } else {
+                    st_bind != 2 || st_vis != 0
+                };
+                if !non_interposable && self.is_executable_code_address(st_value) {
+                    out.addresses.insert(st_value);
+                }
+            }
+        };
+
+        // Prefer SHT_DYNSYM when section headers are present.
+        let mut header = [0u8; 64];
+        if self.read_source(0, 0, &mut header).is_ok()
+            && &header[..4] == b"\x7fELF"
+            && header[4] == 2
+        {
+            let shoff = u64_at(&header, 40, endian).unwrap_or(0);
+            let shentsize = u16_at(&header, 58, endian).unwrap_or(0) as u64;
+            let shnum = u16_at(&header, 60, endian).unwrap_or(0) as usize;
+            if shoff != 0 && shentsize == 64 && shnum > 0 && shnum <= MAX_SECTIONS {
+                let table_bytes = shnum as u64 * shentsize;
+                let mut shdrs = vec![0u8; table_bytes as usize];
+                if self.read_source(0, shoff, &mut shdrs).is_ok() {
+                    for shdr in shdrs.as_chunks::<64>().0 {
+                        let sh_type = u32_at(shdr, 4, endian).unwrap_or(0);
+                        if sh_type != SHT_DYNSYM {
+                            continue;
+                        }
+                        let sh_offset = u64_at(shdr, 24, endian).unwrap_or(0);
+                        let sh_size = u64_at(shdr, 32, endian).unwrap_or(0);
+                        let sh_entsize = u64_at(shdr, 56, endian).unwrap_or(0);
+                        if sh_entsize != SYMBOL_BYTES
+                            || !sh_size.is_multiple_of(SYMBOL_BYTES)
+                            || sh_size / SYMBOL_BYTES > MAX_SYMBOLS
+                        {
+                            if is_shared_library {
+                                out.all_interposable = true;
+                            }
+                            return out;
+                        }
+                        let total = sh_size / SYMBOL_BYTES;
+                        let mut index = 1u64;
+                        let mut chunk = Vec::new();
+                        while index < total {
+                            let batch = (total - index).min(2048);
+                            let byte_len = (batch * SYMBOL_BYTES) as usize;
+                            chunk.resize(byte_len, 0);
+                            let Some(offset) = sh_offset.checked_add(index * SYMBOL_BYTES) else {
+                                if is_shared_library {
+                                    out.all_interposable = true;
+                                }
+                                return out;
+                            };
+                            if self.read_source(0, offset, &mut chunk).is_err() {
+                                if is_shared_library {
+                                    out.all_interposable = true;
+                                }
+                                return out;
+                            }
+                            record_entries(&chunk);
+                            index += batch;
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+
+        // Section-stripped fallback: use DT_SYMTAB + DT_HASH nchain when
+        // available; otherwise conservatively block a shared library.
+        if let (Some(symtab), Some(hash_addr)) = (dt_symtab, dt_hash)
+            && let Ok(hash_hdr) = self.read_elf_metadata(hash_addr, 8)
+            && let Ok(nchain) = u32_at(&hash_hdr, 4, endian)
+        {
+            let total = u64::from(nchain);
+            if total <= MAX_SYMBOLS {
+                let mut index = 1u64;
+                while index < total {
+                    let batch = (total - index).min(2048);
+                    let Some(addr) = symtab.checked_add(index * SYMBOL_BYTES) else {
+                        break;
+                    };
+                    let Ok(chunk) = self.read_elf_metadata(addr, batch * SYMBOL_BYTES) else {
+                        if is_shared_library {
+                            out.all_interposable = true;
+                        }
+                        return out;
+                    };
+                    record_entries(&chunk);
+                    index += batch;
+                }
+                return out;
+            }
+        }
+        if is_shared_library && dt_symtab.is_some() {
+            out.all_interposable = true;
+        }
+        out
     }
 
     /// Limit import-specific stack-failure proofs on a fresh local preview.
@@ -1777,22 +2113,76 @@ impl Image {
             .proofs
             .lock()
             .ok()
-            .and_then(|proofs| proofs.get(&(target, depth)).copied())
+            .and_then(|proofs| proofs.get(&(target, depth)).map(|&(proof, _)| proof))
     }
 
-    /// Remember an answer. It must be a function of the image, the target
-    /// and the depth alone, so that forgetting it changes nothing.
-    pub(crate) fn record_noreturn_proof(
+    /// Whether an earlier unconditional traversal of `(target, depth)` failed
+    /// only because of a conditional branch alongside a noreturn/trap exit,
+    /// making `target` a candidate for constant-argument noreturn proving.
+    pub(crate) fn noreturn_conditional_candidate(&self, target: u64, depth: u32) -> bool {
+        self.function_evidence
+            .proofs
+            .lock()
+            .ok()
+            .and_then(|proofs| proofs.get(&(target, depth)).map(|&(_, cand)| cand))
+            .unwrap_or(false)
+    }
+
+    /// Remember an answer and whether `target` is a conditional-noreturn
+    /// candidate. It must be a function of the image, the target and the
+    /// depth alone, so that forgetting it changes nothing.
+    pub(crate) fn record_noreturn_proof_with_candidate(
         &self,
         target: u64,
         depth: u32,
         proof: Option<crate::analysis::NoReturnProof>,
+        conditional_candidate: bool,
     ) {
         const MAX_PROOFS: usize = 1 << 20;
         if let Ok(mut proofs) = self.function_evidence.proofs.lock()
             && (proofs.len() < MAX_PROOFS || proofs.contains_key(&(target, depth)))
         {
-            proofs.insert((target, depth), proof);
+            proofs.insert((target, depth), (proof, conditional_candidate));
+        }
+    }
+
+    pub(crate) fn noreturn_arg_proof(
+        &self,
+        target: u64,
+        depth: u32,
+        arg_key: ConstArgKey,
+    ) -> Option<Option<crate::analysis::NoReturnProof>> {
+        self.function_evidence
+            .arg_proofs
+            .lock()
+            .ok()
+            .and_then(|proofs| proofs.entries.get(&(target, depth, arg_key)).copied())
+    }
+
+    pub(crate) fn record_noreturn_arg_proof(
+        &self,
+        target: u64,
+        depth: u32,
+        arg_key: ConstArgKey,
+        proof: Option<crate::analysis::NoReturnProof>,
+    ) {
+        const MAX_ARG_PROOFS: usize = 16_384;
+        const MAX_ARG_PROOFS_PER_TARGET: u16 = 64;
+        if let Ok(mut cache) = self.function_evidence.arg_proofs.lock() {
+            let key = (target, depth, arg_key);
+            if let Some(slot) = cache.entries.get_mut(&key) {
+                *slot = proof;
+                return;
+            }
+            if cache.entries.len() >= MAX_ARG_PROOFS {
+                return;
+            }
+            let count = cache.per_target.entry((target, depth)).or_insert(0);
+            if *count >= MAX_ARG_PROOFS_PER_TARGET {
+                return;
+            }
+            *count += 1;
+            cache.entries.insert(key, proof);
         }
     }
 
@@ -2011,7 +2401,7 @@ impl Image {
                     break;
                 };
                 let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                for entry in bytes.as_chunks::<24>().0 {
                     let slot = u64_at(entry, 0, endian)?;
                     let info = u64_at(entry, 8, endian)?;
                     let symbol = info >> 32;
@@ -2063,6 +2453,106 @@ impl Image {
                 _ => BTreeMap::new(),
             }
         })
+    }
+
+    /// ELF64 GOT slots inside `PT_GNU_RELRO` or read-only mapped segments
+    /// bound by `R_X86_64_RELATIVE` or `R_AARCH64_RELATIVE` to a local
+    /// executable address (standard `-fno-plt -Wl,-z,relro,-z,now` PIE output).
+    pub(crate) fn elf_relro_code_slots(&self) -> &BTreeMap<u64, u64> {
+        self.function_evidence.elf_relro_code_slots.get_or_init(|| {
+            if self.info.format == "elf" {
+                self.parse_elf_relro_code_slots().unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        })
+    }
+
+    fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
+        let Some(slot_end) = slot.checked_add(8) else {
+            return false;
+        };
+        if self
+            .elf_metadata
+            .relro_ranges
+            .iter()
+            .any(|range| slot >= range.start && slot_end <= range.end)
+        {
+            return true;
+        }
+        self.info.segments.iter().any(|segment| {
+            !segment.writable
+                && slot >= segment.address
+                && segment
+                    .address
+                    .checked_add(segment.memory_size)
+                    .is_some_and(|end| slot_end <= end)
+        })
+    }
+
+    fn parse_elf_relro_code_slots(&self) -> Result<BTreeMap<u64, u64>> {
+        const RELA_BYTES: u64 = 24;
+        const MAX_RELOCATIONS: u64 = 262_144;
+        let mut slots = BTreeMap::new();
+        if !self.elf_metadata.little_endian_elf64 {
+            return Ok(slots);
+        }
+        let relative = match self.info.architecture.as_str() {
+            "x86_64" => 8_u64,     // R_X86_64_RELATIVE
+            "aarch64" => 1027_u64, // R_AARCH64_RELATIVE
+            _ => return Ok(slots),
+        };
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(slots);
+        };
+        let mut tags = BTreeMap::new();
+        for row in dynamic.as_chunks::<16>().0 {
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
+        }
+        if tags.get(&9).is_some_and(|size| *size != RELA_BYTES) {
+            return Ok(slots);
+        }
+        let mut remaining = MAX_RELOCATIONS;
+        let tables = [
+            (tags.get(&7), tags.get(&8), true),
+            (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),
+        ];
+        for (address, size, rela) in tables {
+            let (Some(&address), Some(&size), true) = (address, size, rela) else {
+                continue;
+            };
+            let rows = (size / RELA_BYTES).min(remaining);
+            remaining -= rows;
+            let mut row = 0;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let Some(start) = address.checked_add(row * RELA_BYTES) else {
+                    break;
+                };
+                let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
+                for entry in bytes.as_chunks::<24>().0 {
+                    let info = u64_at(entry, 8, endian)?;
+                    if info != relative {
+                        continue;
+                    }
+                    let slot = u64_at(entry, 0, endian)?;
+                    let target = u64_at(entry, 16, endian)?;
+                    if target != 0
+                        && self.is_elf_relro_or_readonly(slot)
+                        && self.is_executable_code_address(target)
+                        && self.elf_file_offset(slot, 8).is_some()
+                    {
+                        slots.entry(slot).or_insert(target);
+                    }
+                }
+                row += batch;
+            }
+        }
+        Ok(slots)
     }
 
     /// Entries of the Mach-O symbol stub sections (`S_SYMBOL_STUBS`, such
@@ -2272,18 +2762,24 @@ impl Image {
         else {
             return Ok(slots);
         };
-        if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
+        if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES)
+            || tags.get(&9).is_some_and(|size| *size != RELA_BYTES)
+        {
             return Ok(slots);
         }
+        let dt_flags = tags.get(&30).copied().unwrap_or(0);
+        let dt_flags_1 = tags.get(&0x6fff_fffb).copied().unwrap_or(0);
+        let symbolic = tags.contains_key(&16) || (dt_flags & 0x2) != 0;
+        let is_shared_library = self.elf_shared_library(dt_flags_1);
         // x86-64 GLOB_DAT and JUMP_SLOT; AArch64 GLOB_DAT and JUMP_SLOT.
-        let wanted: &[u64] = match self.info.architecture.as_str() {
-            "x86_64" => &[6, 7],
-            "aarch64" => &[1025, 1026],
+        let (wanted, jump_slot_type): (&[u64], u64) = match self.info.architecture.as_str() {
+            "x86_64" => (&[6, 7], 7),
+            "aarch64" => (&[1025, 1026], 1026),
             // RISC-V R_RISCV_64 (GOT data) and R_RISCV_JUMP_SLOT.
-            crate::riscv::RV64_ARCHITECTURE => &[2, 5],
+            crate::riscv::RV64_ARCHITECTURE => (&[2, 5], 5),
             _ => return Ok(slots),
         };
-        type Named = Option<(String, u64, u64)>;
+        type Named = Option<(String, u64, u64, Option<u64>)>;
         let mut names: BTreeMap<u64, Named> = BTreeMap::new();
         let mut remaining = MAX_RELOCATIONS;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
@@ -2307,16 +2803,37 @@ impl Image {
                 for (index, entry) in bytes.chunks_exact(RELA_BYTES as usize).enumerate() {
                     let slot = u64_at(entry, 0, endian)?;
                     let info = u64_at(entry, 8, endian)?;
+                    let rel_type = info & 0xffff_ffff;
                     let symbol = info >> 32;
-                    if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
+                    if symbol == 0 || !wanted.contains(&rel_type) {
                         continue;
                     }
+                    let addend = u64_at(entry, 16, endian)?;
                     let named = names.entry(symbol).or_insert_with(|| {
                         let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
                         let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
-                        let offset = u64::from(
-                            u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
-                        );
+                        let sym = self.read_elf_metadata(row, SYMBOL_BYTES).ok()?;
+                        if sym.len() < SYMBOL_BYTES as usize {
+                            return None;
+                        }
+                        let offset = u64::from(u32_at(&sym, 0, endian).ok()?);
+                        let st_info = sym[4];
+                        let st_bind = st_info >> 4;
+                        let st_type = st_info & 0xf;
+                        let st_vis = sym[5] & 0x3;
+                        let st_shndx = u16_at(&sym, 6, endian).ok()?;
+                        let st_value = u64_at(&sym, 8, endian).ok()?;
+                        let non_interposable = if is_shared_library {
+                            st_bind == 0 || st_vis != 0 || (symbolic && st_bind != 2)
+                        } else {
+                            st_bind != 2 || st_vis != 0
+                        };
+                        let local_target = (st_shndx != 0
+                            && st_shndx < 0xff00
+                            && st_type == 2
+                            && non_interposable
+                            && self.is_executable_code_address(st_value))
+                        .then_some(st_value);
                         let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
                         let name_address = strings.checked_add(offset)?;
                         let bytes = self.read_elf_metadata(name_address, length).ok()?;
@@ -2326,11 +2843,22 @@ impl Image {
                             return None;
                         }
                         let name_file_offset = self.elf_file_offset(name_address, end as u64)?;
-                        Some((name.to_owned(), name_file_offset, symbol_file_offset))
+                        Some((
+                            name.to_owned(),
+                            name_file_offset,
+                            symbol_file_offset,
+                            local_target,
+                        ))
                     });
-                    let Some((name, name_file_offset, symbol_file_offset)) = named.clone() else {
+                    let Some((name, name_file_offset, symbol_file_offset, candidate_local_target)) =
+                        named.clone()
+                    else {
                         continue;
                     };
+                    let slot_protected =
+                        rel_type == jump_slot_type || self.is_elf_relro_or_readonly(slot);
+                    let local_target =
+                        candidate_local_target.filter(|_| addend == 0 && slot_protected);
                     let relocation = start + index as u64 * RELA_BYTES;
                     let (Some(slot_file_offset), Some(binding_file_offset)) = (
                         self.elf_file_offset(slot, 8),
@@ -2344,6 +2872,7 @@ impl Image {
                         binding_file_offset,
                         symbol_file_offset: Some(symbol_file_offset),
                         library: None,
+                        local_target,
                     });
                 }
                 row += batch;
@@ -2366,6 +2895,7 @@ impl Image {
                 binding_file_offset: region.offset + row,
                 symbol_file_offset: None,
                 library: None,
+                local_target: None,
             });
         }
         Ok(slots)
@@ -3439,9 +3969,12 @@ impl Image {
         else {
             return Ok((Vec::new(), false));
         };
-        let bytes = sections
-            .pe_data_at(&bounded, config.virtual_address.get(endian))
+        let (config_offset, available) = sections
+            .pe_file_range_at(config.virtual_address.get(endian))
             .context("PE load configuration outside section data")?;
+        let bytes = bounded
+            .read_bytes_at(u64::from(config_offset), u64::from(available.min(0x400)))
+            .map_err(|_| anyhow!("PE load configuration outside the file"))?;
         let field = |offset: usize, width: usize| -> Option<u64> {
             let declared = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
             if offset + width > declared.min(bytes.len()) {
@@ -3707,7 +4240,9 @@ impl Image {
     /// truncated tables and malformed unwind rows cannot authorize larger
     /// per-function analysis limits.
     pub(crate) fn pe_x64_unwind_owner_extent(&self, address: u64) -> Option<Range<u64>> {
-        const MAX_OWNER_ROWS: usize = 64 * 1024;
+        // One row per function: a large linked image declares far more than
+        // 65,536. The table itself is bounded by MAX_RUNTIME_ROWS of pe_eh.
+        const MAX_OWNER_ROWS: usize = 1 << 20;
         if self.info.format != "pe" || self.info.architecture != "x86_64" {
             return None;
         }
@@ -3962,10 +4497,8 @@ impl Image {
                     limit,
                     read,
                 )?;
-                // The strict owner check spends up to two metadata reads per
-                // row and ignores a refused read as "not an owner". A table
-                // large enough to exhaust the read budget must not be cached
-                // as a complete owner map with later rows silently absent.
+                // A table large enough to exhaust the read budget must not be
+                // cached as a complete owner map with later rows silently absent.
                 if read == RuntimeUnwindRead::VerifiedPeOwners && bounded.budget_refused() {
                     bail!("PE exception owner evidence exceeds the metadata read budget");
                 }
@@ -4042,6 +4575,73 @@ impl Image {
         Ok(Some(collect_macho_starts(starts, limit, |address| {
             self.is_executable_address(address)
         })?))
+    }
+
+    /// Reads `(start, address_range)` pairs declared by an ELF `.eh_frame_hdr`
+    /// / `.eh_frame` unwind index, using a sliding 4 KiB window over mapped
+    /// bytes so large unwind tables require only a handful of reads.
+    pub(crate) fn unwind_function_ranges(&self) -> Result<Vec<(u64, Option<u64>)>> {
+        let rows = self.unwind_index_rows()?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ptr_bytes = if matches!(
+            self.info.architecture.as_str(),
+            "x86_64" | "aarch64" | "riscv64" | "powerpc64" | "mips64" | "sparc64" | "s390x"
+        ) {
+            8
+        } else {
+            4
+        };
+        // Two-slot LRU sliding window so distant CIE lookups never evict the
+        // sequential FDE window during large `.eh_frame` scans.
+        let mut windows: [(u64, Vec<u8>); 2] = [(0, Vec::new()), (0, Vec::new())];
+        let mut mru = 0usize;
+        let mut ranges = crate::unwind_fragments::fde_ranges(&rows, ptr_bytes, |address, dst| {
+            let need = dst.len();
+            let hit = windows.iter().position(|(start, buf)| {
+                !buf.is_empty()
+                    && address >= *start
+                    && address - *start < buf.len() as u64
+                    && ((address - *start) as usize + need <= buf.len()
+                        || buf.len() < MAX_MAPPED_BYTE_READ)
+            });
+            let slot = match hit {
+                Some(idx) => {
+                    mru = idx;
+                    idx
+                }
+                None => {
+                    let mapped = self
+                        .read_mapped_prefix(address, MAX_MAPPED_BYTE_READ)
+                        .ok()?;
+                    let victim = 1 - mru;
+                    windows[victim] = (address, mapped.bytes);
+                    mru = victim;
+                    victim
+                }
+            };
+            let (window_start, window) = &windows[slot];
+            let offset = (address - *window_start) as usize;
+            let slice = window.get(offset..)?;
+            if slice.is_empty() {
+                return None;
+            }
+            let n = slice.len().min(need);
+            dst[..n].copy_from_slice(&slice[..n]);
+            Some(n)
+        });
+        ranges.dedup_by(|later, kept| {
+            if later.0 == kept.0 {
+                if kept.1.is_none() && later.1.is_some() {
+                    kept.1 = later.1;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        Ok(ranges)
     }
 
     /// Reads addresses declared by an ELF unwind index. The index does not
@@ -4172,6 +4772,46 @@ impl Image {
             addresses.push((address, fde));
         }
         Ok(addresses)
+    }
+
+    /// Every address a `lea r64, [rip + disp32]` in the image's executable
+    /// segments computes, ascending and once each, every byte offset tried
+    /// (`decompile::callees::rip_lea_targets`): a superset of the tables and
+    /// data the image's code addresses. Read once per capture, on first use;
+    /// a read the image refuses ends the scan of its segment.
+    pub(crate) fn code_lea_targets(&self) -> &[u64] {
+        /// Bytes read at once; consecutive windows overlap by the six bytes
+        /// a `lea` may start before a window's end.
+        const WINDOW: usize = 64 * 1024;
+        const LEA_BYTES: usize = 7;
+        self.function_evidence.code_lea_targets.get_or_init(|| {
+            let mut targets = Vec::new();
+            for segment in self
+                .info
+                .segments
+                .iter()
+                .filter(|segment| segment.executable)
+            {
+                let backed = segment.file_size.min(segment.memory_size);
+                let mut offset = 0;
+                while offset < backed {
+                    let want =
+                        usize::try_from(backed - offset).map_or(WINDOW, |left| left.min(WINDOW));
+                    let address = segment.address + offset;
+                    let Ok(bytes) = self.read_code(address, want) else {
+                        break;
+                    };
+                    targets.extend(crate::decompile::callees::rip_lea_targets(address, &bytes));
+                    if bytes.len() < WINDOW {
+                        break;
+                    }
+                    offset += (WINDOW - (LEA_BYTES - 1)) as u64;
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            targets.into_boxed_slice()
+        })
     }
 
     /// What the ELF unwind index's frame descriptions say about the code at
@@ -4635,6 +5275,14 @@ impl Image {
     /// image may carry base relocations, imports, TLS and load
     /// configuration, provided none of the locations the loader writes
     /// overlaps the table.
+    /// Validated `SHF_ALLOC | SHF_EXECINSTR` section ranges of an ELF image,
+    /// when present and consistent with executable `PT_LOAD` segments.
+    /// Sectionless ELFs and ELFs with invalid section tables return `None` so
+    /// discovery falls back to executable `PT_LOAD` segments.
+    pub(crate) fn elf_executable_section_ranges(&self) -> Option<&[Range<u64>]> {
+        self.elf_metadata.executable_section_ranges.as_deref()
+    }
+
     pub(crate) fn read_static_dispatch_table(
         &self,
         address: u64,
@@ -4648,38 +5296,77 @@ impl Image {
         if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
             bail!("invalid static PE table size");
         }
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| anyhow!("image file lock poisoned"))?;
-        let cache = object::read::ReadCache::new(file.try_clone()?);
-        let bounded = BoundedObjectRead::new(&cache, None);
-        let object::File::Pe64(image) = object::File::parse(&bounded)? else {
-            bail!("static PE table reads require a PE32+ image");
-        };
-        let size = len as u64;
-        // The loader metadata is the same for every table of the image:
-        // read it once, not once per candidate table.
-        let writes = self
+        let layout = self
             .function_evidence
-            .pe_loader_writes
+            .pe_dispatch_tables
             .get_or_init(|| {
-                let writes =
-                    pe_loader_writes(&image, &bounded).map_err(|error| format!("{error:#}"));
+                let (cloned, file_len) = {
+                    let file = match self.file.lock() {
+                        Ok(file) => file,
+                        Err(_) => return Err("image file lock poisoned".to_owned()),
+                    };
+                    let len = match file.len() {
+                        Ok(len) => len,
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    let cloned = match file.try_clone() {
+                        Ok(cloned) => cloned,
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    (cloned, len)
+                };
+                let cache = object::read::ReadCache::new(cloned);
+                let bounded = BoundedObjectRead::new(&cache, None);
+                let parsed = match object::File::parse(&bounded) {
+                    Ok(object::File::Pe64(image)) => image,
+                    Ok(_) => return Err("static PE table reads require a PE32+ image".to_owned()),
+                    Err(error) => return Err(format!("{error:#}")),
+                };
+                let layout = PeDispatchTableLayout::build(&parsed, &bounded, file_len)
+                    .map_err(|error| format!("{error:#}"));
                 // A refused read may have hidden a loader write from the check.
                 if bounded.budget_refused.get() {
                     Err("PE loader metadata exceeds the static table read budget".to_owned())
                 } else {
-                    writes
+                    layout
                 }
             })
             .as_ref()
             .map_err(|error| anyhow!("{error}"))?;
-        let offset = verify_pe_dispatch_table(&image, writes, address, size, file.len()?)?;
-        let bytes = bounded
-            .read_bytes_at(offset, size)
+        let offset = layout.verify(address, len as u64)?;
+        let mut bytes = vec![0; len];
+        self.read_source(0, offset, &mut bytes)
             .map_err(|_| anyhow!("reading PE table bytes"))?;
-        Ok((offset, bytes.to_vec()))
+        Ok((offset, bytes))
+    }
+
+    /// Read a static 64-bit absolute pointer dispatch table from a read-only
+    /// PE32+ section (such as MinGW `.rdata`), allowing aligned
+    /// `IMAGE_REL_BASED_DIR64` base relocations whose preferred-base delta is 0.
+    pub(crate) fn read_pe_absolute_dispatch_table(
+        &self,
+        address: u64,
+        len: usize,
+    ) -> Result<(u64, Vec<u8>)> {
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            bail!("PE absolute dispatch table read requires a PE32+ x86-64 image");
+        }
+        if !(8..=MAX_STATIC_TABLE_BYTES).contains(&len) || !len.is_multiple_of(8) {
+            bail!("invalid PE absolute dispatch table size");
+        }
+        // Populate the shared layout cache via the same bounded reader.
+        let _ = self.read_static_dispatch_table(address, len);
+        let layout = self
+            .function_evidence
+            .pe_dispatch_tables
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .context("PE static table layout unavailable")?;
+        let offset = layout.verify_absolute_u64(address, len as u64)?;
+        let mut bytes = vec![0; len];
+        self.read_source(0, offset, &mut bytes)
+            .map_err(|_| anyhow!("reading PE absolute table bytes"))?;
+        Ok((offset, bytes))
     }
 
     pub(crate) fn read_static_jump_table(
@@ -5118,6 +5805,22 @@ impl Image {
                         .address
                         .saturating_add(segment.file_size.min(segment.memory_size))
         })
+    }
+
+    /// Like [`Self::is_executable_address`], but when an ELF image has a valid
+    /// `SHF_ALLOC | SHF_EXECINSTR` section table, requires `address` to lie in
+    /// one of those executable sections so `.rodata` pointers inside a merged
+    /// `RX` `PT_LOAD` segment are not treated as code.
+    pub(crate) fn is_executable_code_address(&self, address: u64) -> bool {
+        if !self.is_executable_address(address) {
+            return false;
+        }
+        if let Some(ranges) = self.elf_executable_section_ranges() {
+            return ranges
+                .get(ranges.partition_point(|range| range.end <= address))
+                .is_some_and(|range| range.contains(&address));
+        }
+        true
     }
 
     pub fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {
@@ -5571,11 +6274,12 @@ fn verify_pe_static_table<'data, R: ReadRef<'data>>(
 /// module handle slots, the TLS index slot, and every in-image pointer slot
 /// of the load configuration (the security cookie and the control-flow
 /// guard function pointers among them). Bounded by `MAX_PE_LOADER_WRITES`.
+#[cfg(test)]
 fn pe_loader_writes<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
 ) -> Result<Vec<Range<u64>>> {
-    pe_loader_write_ranges(image, data, true, MAX_PE_LOADER_WRITES)
+    pe_loader_write_ranges(image, data, true, 4 << 20)
 }
 
 /// Loader writes every reader up to sweep v124 collects before it gives up
@@ -5588,6 +6292,16 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     reserve_exception_directory: bool,
     max_writes: usize,
 ) -> Result<Vec<Range<u64>>> {
+    pe_loader_write_ranges_split(image, data, reserve_exception_directory, max_writes)
+        .map(|(all, _)| all)
+}
+
+fn pe_loader_write_ranges_split<'data, R: ReadRef<'data>>(
+    image: &object::read::pe::PeFile64<'data, R>,
+    data: R,
+    reserve_exception_directory: bool,
+    max_writes: usize,
+) -> Result<PeLoaderWriteSplit> {
     const MAX_THUNKS: usize = 1 << 16;
     let endian = object::LittleEndian;
     let optional = &image.nt_headers().optional_header;
@@ -5605,12 +6319,27 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             .flatten()
     };
     let mut writes = Vec::new();
+    let mut non_dir64_writes = Vec::new();
     let push = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
         if writes.len() >= max_writes {
             bail!("PE loader metadata exceeds static table limits");
         }
         writes.push(start..start.saturating_add(len));
         Ok(())
+    };
+    let push_coalesced = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
+        let end = start.saturating_add(len);
+        // Relocation blocks arrive in page and offset order; coalescing
+        // adjacent or overlapping ranges on the fly collapses dense pointer
+        // tables (vtables, IL2CPP metadata) and keeps peak memory small.
+        if let Some(last) = writes.last_mut()
+            && start >= last.start
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+            return Ok(());
+        }
+        push(writes, start, len)
     };
     for (index, directory) in directories.iter().enumerate() {
         let rva = u64::from(directory.virtual_address.get(endian));
@@ -5620,6 +6349,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             && (rva != 0 || size != 0)
         {
             push(&mut writes, rva, size.max(1))?;
+            push(&mut non_dir64_writes, rva, size.max(1))?;
         }
     }
     if let Some(mut blocks) = directories.relocation_blocks(data, &sections)? {
@@ -5632,7 +6362,11 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     // DIR64 and every type this check does not size.
                     _ => 8,
                 };
-                push(&mut writes, u64::from(relocation.virtual_address), width)?;
+                let rel_rva = u64::from(relocation.virtual_address);
+                push_coalesced(&mut writes, rel_rva, width)?;
+                if !(relocation.typ == pe::IMAGE_REL_BASED_DIR64 && rel_rva.is_multiple_of(8)) {
+                    push_coalesced(&mut non_dir64_writes, rel_rva, width)?;
+                }
             }
         }
     }
@@ -5688,6 +6422,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                 if first != 0 {
                     for slot in pointer_slots(first)? {
                         push(&mut writes, slot, 8)?;
+                        push(&mut non_dir64_writes, slot, 8)?;
                     }
                 }
             }
@@ -5702,6 +6437,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             if first != 0 {
                 for slot in pointer_slots(first)? {
                     push(&mut writes, slot, 8)?;
+                    push(&mut non_dir64_writes, slot, 8)?;
                 }
             }
         }
@@ -5736,10 +6472,13 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     value
                 }
             };
-            push(&mut writes, rva(field(8)), 8)?;
+            let delay_mod = rva(field(8));
+            push(&mut writes, delay_mod, 8)?;
+            push(&mut non_dir64_writes, delay_mod, 8)?;
             if field(12) != 0 {
                 for slot in pointer_slots(rva(field(12)))? {
                     push(&mut writes, slot, 8)?;
+                    push(&mut non_dir64_writes, slot, 8)?;
                 }
             }
         }
@@ -5755,6 +6494,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
         let index = u64::from_le_bytes(fields[16..24].try_into().expect("eight bytes"));
         if let Some(rva) = in_image(index) {
             push(&mut writes, rva, 4)?;
+            push(&mut non_dir64_writes, rva, 4)?;
         }
     }
     let config = directories.get(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
@@ -5773,79 +6513,158 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             let value = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight"));
             if let Some(rva) = in_image(value) {
                 push(&mut writes, rva, 8)?;
+                push(&mut non_dir64_writes, rva, 8)?;
             }
         }
     }
-    Ok(writes)
+    Ok((writes, non_dir64_writes))
 }
 
-/// The file offset of a static dispatch table in a PE32+ image whose loader
-/// metadata does not write it. See [`Image::read_static_dispatch_table`].
-fn verify_pe_dispatch_table<'data, R: ReadRef<'data>>(
-    image: &object::read::pe::PeFile64<'data, R>,
-    loader_writes: &[Range<u64>],
-    address: u64,
-    size: u64,
-    file_len: u64,
-) -> Result<u64> {
-    let endian = object::LittleEndian;
-    let optional = &image.nt_headers().optional_header;
-    let coff = &image.nt_headers().file_header;
-    if !matches!(
-        coff.machine.get(endian),
-        pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
-    ) || !coff
-        .characteristics
-        .get(endian)
-        .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
-    {
-        bail!("static PE tables require a linked x86-64 or ARM64 image");
-    }
-    let image_base = optional.image_base.get(endian);
-    let image_size = u64::from(optional.size_of_image.get(endian));
-    let header_size = u64::from(optional.size_of_headers.get(endian));
-    let start = address
-        .checked_sub(image_base)
-        .context("table precedes PE image base")?;
-    let end = start.checked_add(size).context("PE table RVA overflow")?;
-    if start < header_size || end > image_size {
-        bail!("table is outside PE section data");
-    }
-    if loader_writes
-        .iter()
-        .any(|write| write.start < end && start < write.end)
-    {
-        bail!("the PE loader writes bytes of the table");
-    }
-    let mut mapping = None;
-    for section in image.section_table().iter() {
-        let vm = u64::from(section.virtual_address.get(endian));
-        let vm_size = u64::from(section.virtual_size.get(endian));
-        let raw = u64::from(section.pointer_to_raw_data.get(endian));
-        let raw_size = u64::from(section.size_of_raw_data.get(endian));
-        if !ranges_overlap(start..end, vm, vm_size.max(raw_size)) {
+fn coalesce_rva_ranges(mut writes: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    writes.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(writes.len());
+    for range in writes {
+        if range.start >= range.end {
             continue;
         }
-        let flags = section.characteristics.get(endian);
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+#[derive(Debug)]
+struct PeDispatchSection {
+    vm: u64,
+    overlap_size: u64,
+    mapped_end: u64,
+    raw: u64,
+    readable_static: bool,
+}
+
+#[derive(Debug)]
+struct PeDispatchTableLayout {
+    image_base: u64,
+    image_size: u64,
+    header_size: u64,
+    /// Disjoint, sorted RVA ranges written by the PE loader.
+    loader_writes: Vec<Range<u64>>,
+    /// Disjoint, sorted RVA ranges written by the PE loader excluding aligned
+    /// 8-byte `IMAGE_REL_BASED_DIR64` base relocations (whose preferred-base
+    /// delta is zero).
+    non_dir64_writes: Vec<Range<u64>>,
+    sections: Vec<PeDispatchSection>,
+}
+
+impl PeDispatchTableLayout {
+    fn build<'data, R: ReadRef<'data>>(
+        image: &object::read::pe::PeFile64<'data, R>,
+        data: R,
+        file_len: u64,
+    ) -> Result<Self> {
+        let endian = object::LittleEndian;
+        let optional = &image.nt_headers().optional_header;
+        let coff = &image.nt_headers().file_header;
+        if !matches!(
+            coff.machine.get(endian),
+            pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
+        ) || !coff
+            .characteristics
+            .get(endian)
+            .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
+        {
+            bail!("static PE tables require a linked x86-64 or ARM64 image");
+        }
+        let (writes, non_dir64) = pe_loader_write_ranges_split(image, data, true, 4 << 20)?;
+        let loader_writes = coalesce_rva_ranges(writes);
+        let non_dir64_writes = coalesce_rva_ranges(non_dir64);
         let excluded = pe::IMAGE_SCN_MEM_WRITE
             | pe::IMAGE_SCN_MEM_DISCARDABLE
             | pe::IMAGE_SCN_MEM_SHARED
             | pe::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
-        if mapping.is_some()
-            || !flags.contains(pe::IMAGE_SCN_MEM_READ)
-            || (flags & excluded).0 != 0
-            || section.number_of_relocations.get(endian) != 0
-            || start < vm
-            || end > vm + vm_size.min(raw_size)
-            || raw
-                .checked_add(raw_size)
-                .is_none_or(|raw_end| raw_end > file_len)
-        {
-            bail!("table lacks a unique complete read-only PE section mapping");
-        }
-        mapping = Some(raw + (start - vm));
+        let sections = image
+            .section_table()
+            .iter()
+            .map(|section| {
+                let vm = u64::from(section.virtual_address.get(endian));
+                let vm_size = u64::from(section.virtual_size.get(endian));
+                let raw = u64::from(section.pointer_to_raw_data.get(endian));
+                let raw_size = u64::from(section.size_of_raw_data.get(endian));
+                let flags = section.characteristics.get(endian);
+                let readable_static = flags.contains(pe::IMAGE_SCN_MEM_READ)
+                    && (flags & excluded).0 == 0
+                    && section.number_of_relocations.get(endian) == 0
+                    && raw
+                        .checked_add(raw_size)
+                        .is_some_and(|raw_end| raw_end <= file_len);
+                PeDispatchSection {
+                    vm,
+                    overlap_size: vm_size.max(raw_size),
+                    mapped_end: vm.saturating_add(vm_size.min(raw_size)),
+                    raw,
+                    readable_static,
+                }
+            })
+            .collect();
+        Ok(Self {
+            image_base: optional.image_base.get(endian),
+            image_size: u64::from(optional.size_of_image.get(endian)),
+            header_size: u64::from(optional.size_of_headers.get(endian)),
+            loader_writes,
+            non_dir64_writes,
+            sections,
+        })
     }
-    mapping.context("table lacks a PE section mapping")
+
+    fn verify_with_writes(&self, address: u64, size: u64, writes: &[Range<u64>]) -> Result<u64> {
+        let start = address
+            .checked_sub(self.image_base)
+            .context("table precedes PE image base")?;
+        let end = start.checked_add(size).context("PE table RVA overflow")?;
+        if start < self.header_size || end > self.image_size {
+            bail!("table is outside PE section data");
+        }
+        let pos = writes.partition_point(|write| write.end <= start);
+        if writes.get(pos).is_some_and(|write| write.start < end) {
+            bail!("the PE loader writes bytes of the table");
+        }
+        let mut mapping = None;
+        for section in &self.sections {
+            if !ranges_overlap(start..end, section.vm, section.overlap_size) {
+                continue;
+            }
+            if mapping.is_some()
+                || !section.readable_static
+                || start < section.vm
+                || end > section.mapped_end
+            {
+                bail!("table lacks a unique complete read-only PE section mapping");
+            }
+            mapping = Some(section.raw + (start - section.vm));
+        }
+        mapping.context("table lacks a PE section mapping")
+    }
+
+    /// The file offset of a static dispatch table in a PE32+ image whose loader
+    /// metadata does not write it. See [`Image::read_static_dispatch_table`].
+    fn verify(&self, address: u64, size: u64) -> Result<u64> {
+        self.verify_with_writes(address, size, &self.loader_writes)
+    }
+
+    /// The file offset of an aligned 64-bit absolute pointer dispatch table in
+    /// a read-only PE32+ section, allowing aligned `IMAGE_REL_BASED_DIR64`
+    /// base relocations whose preferred-base delta is zero.
+    fn verify_absolute_u64(&self, address: u64, size: u64) -> Result<u64> {
+        if !address.is_multiple_of(8) || !size.is_multiple_of(8) || size < 8 {
+            bail!("PE absolute u64 dispatch table must be 8-byte aligned");
+        }
+        self.verify_with_writes(address, size, &self.non_dir64_writes)
+    }
 }
 
 fn verify_macho_static_table(
@@ -6431,7 +7250,33 @@ fn elf_go_call_index<Header: object::read::elf::FileHeader<Endian = object::Litt
     let mut go = GoSections::default();
     let mut text_index = None;
     for (index, section) in sections.enumerate() {
-        let Some(kind) = GoSectionKind::elf(sections.section_name(endian, section).ok()) else {
+        let name = sections.section_name(endian, section).ok();
+        if matches!(name, Some(b".rodata" | b".itablink")) && header.is_type_64() {
+            let flags = section.sh_flags(endian);
+            let slot = if name == Some(b".rodata") {
+                &mut go.arg_rodata
+            } else {
+                &mut go.itabs
+            };
+            *slot = Some(
+                if slot.is_some()
+                    || flags.contains(elf::SHF_WRITE)
+                    || flags.contains(elf::SHF_EXECINSTR)
+                {
+                    None
+                } else {
+                    checked_elf_go_section(
+                        GoSectionKind::ReadOnly,
+                        flags,
+                        segments,
+                        section.sh_addr(endian).into(),
+                        section.sh_size(endian).into(),
+                        section.file_range(endian),
+                    )
+                },
+            );
+        }
+        let Some(kind) = GoSectionKind::elf(name) else {
             continue;
         };
         let mapped = checked_elf_go_section(
@@ -6578,6 +7423,7 @@ struct GoNamedSection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GoSectionKind {
     Text,
+    ReadOnly,
     Table,
     BuildInfo,
     Module,
@@ -6609,6 +7455,8 @@ impl GoSectionKind {
 
 #[derive(Default)]
 struct GoSections {
+    itabs: Option<Option<GoNamedSection>>,
+    arg_rodata: Option<Option<GoNamedSection>>,
     text: Option<Option<GoNamedSection>>,
     table: Option<Option<GoNamedSection>>,
     build_info: Option<Option<GoNamedSection>>,
@@ -6620,6 +7468,7 @@ impl GoSections {
     fn record(&mut self, kind: GoSectionKind, section: Option<GoNamedSection>) {
         let slot = match kind {
             GoSectionKind::Text => &mut self.text,
+            GoSectionKind::ReadOnly => &mut self.arg_rodata,
             GoSectionKind::Table => &mut self.table,
             GoSectionKind::BuildInfo => &mut self.build_info,
             GoSectionKind::Module => &mut self.module,
@@ -6678,13 +7527,21 @@ impl GoSections {
             }
             let mut code = text.vm.clone();
             let text_base = 8 + 2 * pointer_bytes..8 + 3 * pointer_bytes;
-            if matches!(
+            let needs_text = matches!(
                 bytes.get(..4),
                 Some(b"\xf0\xff\xff\xff" | b"\xf1\xff\xff\xff")
             ) && bytes
-                .get(text_base)
-                .is_some_and(|base| base.iter().all(|&byte| byte == 0))
-            {
+                .get(text_base.clone())
+                .is_some_and(|base| base.iter().all(|&byte| byte == 0));
+            let ro = self.arg_rodata.flatten().filter(|ro| {
+                bytes.starts_with(b"\xf1\xff\xff\xff\0\0\x01\x08")
+                    && ro.file.end <= length
+                    && ro.vm.end <= table.vm.start
+                    && text.vm.end <= ro.vm.start
+            });
+            let mut func_data = None;
+            let mut method_sections = None;
+            if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
                 let module = self.module.or(self.legacy_module).flatten();
                 let module = module.filter(|section| section.file.end <= length);
@@ -6695,7 +7552,7 @@ impl GoSections {
                         let contents = data
                             .read_bytes_at(module.file.start, size)
                             .map_err(|_| anyhow!("reading Go moduledata section"))?;
-                        crate::go_moduledata::find_text(
+                        crate::go_moduledata::find_module(
                             contents,
                             table.vm.start,
                             bytes,
@@ -6705,7 +7562,40 @@ impl GoSections {
                     .transpose()
                     .map(Option::flatten);
                 code = match module_text {
-                    Ok(Some(text)) => text,
+                    Ok(Some(module)) => {
+                        if let Some(ro) = ro
+                            && (needs_text
+                                || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
+                            && let Some(range) = module.func_data(&table.vm, &ro.vm)
+                        {
+                            if let Some(links) = self.itabs.flatten()
+                                && links.file.end <= length
+                                && links.vm.end - links.vm.start <= 65536 * 8
+                                && ro.vm.end - ro.vm.start <= 32 * 1024 * 1024
+                                && module.matches_itabs(&ro.vm, &links.vm)
+                            {
+                                method_sections = Some((
+                                    ro.vm.start,
+                                    ro.file.clone(),
+                                    links.file,
+                                    module.text.start,
+                                ));
+                            }
+                            func_data = if table.vm.contains(&range.start) {
+                                usize::try_from(range.start - table.vm.start)
+                                    .ok()
+                                    .and_then(|at| bytes.get(at..))
+                            } else {
+                                data.read_bytes_at(
+                                    ro.file.start + (range.start - ro.vm.start),
+                                    range.end - range.start,
+                                )
+                                .ok()
+                            };
+                        }
+                        if needs_text { module.text } else { code }
+                    }
+                    _ if !needs_text => code,
                     failure => {
                         let start = runtime_text(&code).with_context(|| match failure {
                             Err(error) => format!("Go PCLN zero text base is unverified: {error:#}"),
@@ -6715,22 +7605,53 @@ impl GoSections {
                     }
                 };
             }
-            let parsed = go_pclntab::parse(bytes, code, limit)?;
+            let mut parsed = go_pclntab::parse(bytes, code, limit)?;
+            let build_info = self.build_info.flatten().filter(|section| {
+                section.vm.start.is_multiple_of(16)
+                    && section.file.end <= length
+                    && [&text, &table].into_iter().all(|other| {
+                        (section.file.end <= other.file.start
+                            || section.file.start >= other.file.end)
+                            && (section.vm.end <= other.vm.start
+                                || section.vm.start >= other.vm.end)
+                    })
+            });
+            if let Some(trace) = func_data {
+                // The inline release is at most 64 bytes after a 33-byte header.
+                let wrapper =
+                    build_info
+                        .as_ref()
+                        .filter(|_| pointer_bytes == 8)
+                        .and_then(|section| {
+                            let size = (section.file.end - section.file.start).min(97);
+                            go_pclntab::wrapper_id(
+                                data.read_bytes_at(section.file.start, size).ok()?,
+                            )
+                        });
+                if let Some(data_bounds) = parsed.resolve_traces(bytes, trace, wrapper)
+                    && let Some((base, ro, links, text)) = method_sections
+                    && parsed.entries.iter().any(|entry| {
+                        entry
+                            .stack_candidate(bytes, &data_bounds.legacy())
+                            .is_some()
+                    })
+                    && let Ok(itabs) = data.read_bytes_at(links.start, links.end - links.start)
+                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                {
+                    go_pclntab::methods::resolve(
+                        &mut parsed.entries,
+                        bytes,
+                        &data_bounds,
+                        base,
+                        types,
+                        text,
+                        itabs,
+                    );
+                }
+            }
             let build_id_range = go_build_id_range(data, &text, &parsed);
-            let stack_abi_version = self
-                .build_info
-                .flatten()
-                .filter(|section| {
-                    pointer_bytes == 4
-                        && section.vm.start.is_multiple_of(16)
-                        && section.file.end <= length
-                        && [&text, &table].into_iter().all(|other| {
-                            (section.file.end <= other.file.start
-                                || section.file.start >= other.file.end)
-                                && (section.vm.end <= other.vm.start
-                                    || section.vm.start >= other.vm.end)
-                        })
-                })
+            let stack_abi_version = build_info
+                .filter(|_| pointer_bytes == 4)
                 .and_then(|section| {
                     const MAX_BUILD_INFO_BYTES: u64 = 64 * 1024;
                     let size = (section.file.end - section.file.start).min(MAX_BUILD_INFO_BYTES);
@@ -8163,6 +9084,7 @@ fn macho_import_slots(
                 binding_file_offset: base + table_offset + at as u64,
                 symbol_file_offset: Some(base + symbol_offset + u64::from(symbol) * row_bytes),
                 library,
+                local_target: None,
             });
         }
     }
@@ -8301,6 +9223,7 @@ fn collect_macho_starts(
         source: RuntimeStartSource::MachOFunctionStarts,
         entries: Vec::new(),
         truncated: false,
+        skipped_entries: 0,
         skipped_empty: 0,
         skipped_shared_start: 0,
     };
@@ -8375,19 +9298,25 @@ fn pe_function_starts<'data>(
         source: RuntimeStartSource::PeExceptionDirectory,
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
+        skipped_entries: 0,
         skipped_empty: 0,
         skipped_shared_start: 0,
     };
-    // The Windows loader sorts the exception directory by BeginAddress when
-    // it maps an image, so a table Go's linker wrote out of order is still
-    // what the process runs. Row order in the file carries no per-row
-    // meaning: restore the sorted order instead of refusing the table (H5).
-    let mut rows: Vec<&[u8]> = rows.chunks_exact(stride as usize).collect();
-    rows.sort_unstable_by_key(|row| u32::from_le_bytes(row[..4].try_into().unwrap()));
-    // A record is four bytes, but one metadata read per row exhausted the
-    // 65,536-operation budget on a table with more rows (H5). Read the
-    // containing file page once and answer every record in it from that
-    // page, so the budget counts bytes rather than rows.
+    // One small read per row spends the reader's operation budget on a large
+    // image (one row per function), so the fragment check and the owner check
+    // read the span that holds every unwind header once, in reads no larger
+    // than one metadata read.
+    let unwind_span = if stride == 12 && read != RuntimeUnwindRead::Ranges {
+        pe_unwind_header_span(data, segments, image_base, rows)
+    } else {
+        None
+    };
+    let mut previous = None;
+    let mut unsorted = false;
+    let mut strict_ranges: Vec<(u64, u64)> = Vec::new();
+    // Fallback page cache when `unwind_span` is absent (for example ARM64 or
+    // scattered unwind records): reading each 4 KiB file page once avoids
+    // exhausting the 65,536-operation metadata read budget on large tables.
     let mut unwind_pages: BTreeMap<u64, &'data [u8]> = BTreeMap::new();
     let mut read_unwind = |rva: u64| -> Result<&'data [u8]> {
         let address = address(rva)?;
@@ -8420,7 +9349,7 @@ fn pe_function_starts<'data>(
     // starts where such a row does, which it may not find
     // (`pe_eh::kinds::build`). Neither is an owner.
     let empty_starts: std::collections::HashSet<u32> = if any_size && stride == 12 {
-        rows.iter()
+        rows.chunks_exact(12)
             .filter_map(|row| {
                 let begin = u32::from_le_bytes(row[..4].try_into().ok()?);
                 let end = u32::from_le_bytes(row[4..8].try_into().ok()?);
@@ -8430,9 +9359,7 @@ fn pe_function_starts<'data>(
     } else {
         std::collections::HashSet::new()
     };
-    let mut previous = None;
-    let mut previous_end = 0;
-    for row in rows {
+    for row in rows.chunks_exact(stride as usize) {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
         if any_size && empty_starts.contains(&(begin_rva as u32)) {
             if u64::from(u32_at(row, 4, 1)?) <= begin_rva {
@@ -8443,18 +9370,23 @@ fn pe_function_starts<'data>(
             continue;
         }
         if begin_rva == 0 {
-            bail!("invalid PE exception function address");
+            result.skipped_entries += 1;
+            continue;
         }
         if previous.is_some_and(|old| begin_rva <= old) {
-            bail!("duplicate PE exception function address");
+            unsorted = true;
         }
         previous = Some(begin_rva);
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);
-            let length = end_rva
-                .checked_sub(begin_rva)
-                .context("PE exception function range is reversed")?;
+            if matches!(read, RuntimeUnwindRead::Fragments) && end_rva < begin_rva {
+                bail!("PE exception function range is reversed");
+            }
+            let Some(length) = end_rva.checked_sub(begin_rva).filter(|&len| len > 0) else {
+                result.skipped_entries += 1;
+                continue;
+            };
             let fragment = match read {
                 RuntimeUnwindRead::Ranges
                 | RuntimeUnwindRead::VerifiedPeOwners
@@ -8467,19 +9399,30 @@ fn pe_function_starts<'data>(
                 RuntimeUnwindRead::Fragments | RuntimeUnwindRead::FragmentsAnySize => {
                     // CHAININFO describes a secondary portion of an unwind range.
                     if unwind_rva == 0 {
-                        bail!("invalid PE unwind record RVA");
+                        result.skipped_entries += 1;
+                        continue;
                     }
-                    read_unwind(unwind_rva)?[0] & (4 << 3) != 0
+                    let flags = match unwind_span.as_ref().and_then(|s| s.first_byte(unwind_rva)) {
+                        Some(flags) => flags,
+                        None => match read_unwind(unwind_rva) {
+                            Ok(bytes) => bytes[0],
+                            Err(_) => {
+                                result.skipped_entries += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    flags & (4 << 3) != 0
                 }
             };
             if strict {
-                if begin_rva < previous_end || length == 0 {
-                    bail!("overlapping or empty AMD64 PE exception function range");
-                }
-                previous_end = end_rva;
+                strict_ranges.push((begin_rva, end_rva));
                 let read = |rva: u64, length: u64| {
                     if ranges_overlap(rva..rva.checked_add(length)?, directory_rva, size) {
                         return None;
+                    }
+                    if let Some(bytes) = unwind_span.as_ref().and_then(|s| s.bytes(rva, length)) {
+                        return Some(bytes);
                     }
                     let offset = mapped_file_offset(segments, address(rva).ok()?, length, false)?;
                     data.read_bytes_at(offset, length).ok()
@@ -8499,20 +9442,29 @@ fn pe_function_starts<'data>(
             match unwind & 3 {
                 0 => {
                     if unwind == 0 {
-                        bail!("invalid ARM64 unwind record RVA");
+                        result.skipped_entries += 1;
+                        continue;
                     }
-                    let header = u32_at(read_unwind(u64::from(unwind))?, 0, 1)?;
+                    let Ok(bytes) = read_unwind(u64::from(unwind)) else {
+                        result.skipped_entries += 1;
+                        continue;
+                    };
+                    let header = u32_at(bytes, 0, 1)?;
                     (Some(u64::from(header & 0x3ffff) * 4), false)
                 }
                 flag @ (1 | 2) => (Some(u64::from((unwind >> 2) & 0x7ff) * 4), flag == 2),
                 _ => (None, true), // Jump-island link to another .pdata row.
             }
         };
-        let address = address(begin_rva)?;
+        let Ok(address) = address(begin_rva) else {
+            result.skipped_entries += 1;
+            continue;
+        };
         if size == Some(0)
             || mapped_file_offset(segments, address, size.unwrap_or(1), true).is_none()
         {
-            bail!("PE exception function range is outside executable file-backed memory");
+            result.skipped_entries += 1;
+            continue;
         }
         result.entries.push(RuntimeStart {
             address,
@@ -8520,7 +9472,103 @@ fn pe_function_starts<'data>(
             fragment,
         });
     }
+    if row_count > 0 && result.entries.is_empty() && result.skipped_entries > 0 {
+        bail!(
+            "PE exception directory has no valid executable entries ({} skipped)",
+            result.skipped_entries
+        );
+    }
+    if strict {
+        if unsorted {
+            strict_ranges.sort_unstable_by_key(|&(start, _)| start);
+        }
+        let mut previous_end = 0;
+        let mut previous_start = None;
+        for (start, end) in strict_ranges {
+            if previous_start.is_some_and(|old| start <= old) || start < previous_end {
+                bail!("overlapping or empty AMD64 PE exception function range");
+            }
+            previous_start = Some(start);
+            previous_end = end;
+        }
+    }
+    if unsorted {
+        result.entries.sort_unstable_by_key(|entry| entry.address);
+        result.entries.dedup_by_key(|entry| entry.address);
+    }
     Ok(Some(result))
+}
+
+/// Size of each read of [`pe_unwind_header_span`]: one metadata read.
+const PE_UNWIND_SPAN_CHUNK: u64 = BoundedObjectRead::MAX_SINGLE_READ;
+/// Largest unwind header span read at once; a larger one falls back to a read
+/// per row, which the operation budget bounds.
+const PE_UNWIND_SPAN_MAX: u64 = 32 * 1024 * 1024;
+
+/// The file bytes from the lowest to the highest unwind header that the rows
+/// of an AMD64 exception directory name, as borrowed chunks of the read cache.
+struct PeUnwindSpan<'data> {
+    start_rva: u64,
+    chunks: Vec<&'data [u8]>,
+}
+
+impl<'data> PeUnwindSpan<'data> {
+    /// `None` outside the span or across a chunk boundary: the caller reads
+    /// those bytes on its own.
+    fn bytes(&self, rva: u64, length: u64) -> Option<&'data [u8]> {
+        let at = rva.checked_sub(self.start_rva)?;
+        let chunk = self
+            .chunks
+            .get(usize::try_from(at / PE_UNWIND_SPAN_CHUNK).ok()?)?;
+        let from = usize::try_from(at % PE_UNWIND_SPAN_CHUNK).ok()?;
+        chunk.get(from..from.checked_add(usize::try_from(length).ok()?)?)
+    }
+
+    fn first_byte(&self, rva: u64) -> Option<u8> {
+        self.bytes(rva, 1).map(|bytes| bytes[0])
+    }
+}
+
+/// `None` when no row names an unwind header, when the span is larger than
+/// [`PE_UNWIND_SPAN_MAX`], when it is not one file-backed mapping, or when the
+/// reader refuses it; the caller then reads each header on its own.
+fn pe_unwind_header_span<'data>(
+    data: impl ReadRef<'data>,
+    segments: &[Segment],
+    image_base: u64,
+    rows: &[u8],
+) -> Option<PeUnwindSpan<'data>> {
+    let (mut low, mut high) = (u64::MAX, 0);
+    for row in rows.as_chunks::<12>().0 {
+        let rva = u64::from(u32::from_le_bytes([row[8], row[9], row[10], row[11]]));
+        // An odd RVA is an indirect row and names no header.
+        if rva != 0 && rva & 1 == 0 {
+            low = low.min(rva);
+            high = high.max(rva);
+        }
+    }
+    if low > high {
+        return None;
+    }
+    // The four bytes of the last header; longer reads past it go one by one.
+    let length = high - low + 4;
+    if length > PE_UNWIND_SPAN_MAX {
+        return None;
+    }
+    let offset = mapped_file_offset(segments, image_base.checked_add(low)?, length, false)?;
+    // Allocated once per table: at most four chunk references.
+    let mut chunks =
+        Vec::with_capacity(usize::try_from(length.div_ceil(PE_UNWIND_SPAN_CHUNK)).ok()?);
+    let mut done = 0;
+    while done < length {
+        let size = (length - done).min(PE_UNWIND_SPAN_CHUNK);
+        chunks.push(data.read_bytes_at(offset + done, size).ok()?);
+        done += size;
+    }
+    Some(PeUnwindSpan {
+        start_rva: low,
+        chunks,
+    })
 }
 
 /// The stricter budget policy deliberately ignores synthetic or aliased raw
@@ -9760,6 +10808,13 @@ impl<'a> BoundedObjectRead<'a> {
         self.budget_refused.get()
     }
 
+    /// Clear the sticky refusal flag before a read whose own refusals are
+    /// inspected separately. Refusals from earlier reads of the same image
+    /// must not be attributed to it.
+    fn clear_budget_refused(&self) {
+        self.budget_refused.set(false);
+    }
+
     /// Describe a failed parse. When this reader refused a read that lies
     /// inside the file, the image is not at fault: its headers, symbol table
     /// or string table are larger than the budget, and that is said plainly.
@@ -9785,14 +10840,6 @@ impl<'a> BoundedObjectRead<'a> {
         if inside {
             self.budget_refused.set(true);
         }
-    }
-
-    /// Clear the sticky refusal flag before a read whose own refusals are
-    /// inspected separately. Refusals from earlier reads of the same image
-    /// (for example a symbol table the object parser opened without) must
-    /// not be attributed to it.
-    fn clear_budget_refused(&self) {
-        self.budget_refused.set(false);
     }
 
     fn file_base(&self) -> u64 {
@@ -9821,7 +10868,7 @@ impl<'a> BoundedObjectRead<'a> {
     }
 
     fn charge_with_limit(&self, bytes: u64, max_single_read: u64) -> Result<(), ()> {
-        const MAX_TOTAL_READS: u64 = 64 * 1024 * 1024;
+        const MAX_TOTAL_READS: u64 = 256 * 1024 * 1024;
         const MAX_OPERATIONS: u32 = 65_536;
         if bytes > max_single_read {
             return Err(());
@@ -9986,6 +11033,12 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
+        if type_ == 0x6474_e552
+            && memory_size > 0
+            && let Some(end) = address.checked_add(memory_size)
+        {
+            elf_metadata.relro_ranges.push(address..end);
+        }
         if let Some(regions) = regions {
             regions.push(ElfMetadataRegion {
                 address,
@@ -10052,6 +11105,32 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
     }
     segments.sort_by_key(|s| s.address);
     validate_elf_overlaps(&segments)?;
+    if section_offset != 0 && matches!(file_type, elf::ET_EXEC | elf::ET_DYN) {
+        let (sh_entsize, sh_count, expected_sh) = if class == 2 {
+            (
+                u16_at(&header, 58, endian)? as u64,
+                u16_at(&header, 60, endian)? as u64,
+                64_u64,
+            )
+        } else {
+            (
+                u16_at(&header, 46, endian)? as u64,
+                u16_at(&header, 48, endian)? as u64,
+                40_u64,
+            )
+        };
+        elf_metadata.executable_section_ranges = parse_elf_exec_section_ranges(
+            file,
+            length,
+            class,
+            endian,
+            section_offset,
+            sh_entsize,
+            sh_count,
+            expected_sh,
+            &segments,
+        );
+    }
     if elf_metadata
         .r5900_elf_flags
         .is_some_and(|flags| flags & crate::mips::R5900_ABI2 != 0)
@@ -10242,6 +11321,91 @@ fn merge_instruction_ranges(
 fn add_encoded_offset(base: u64, bytes: &[u8], offset: usize, endian: u8) -> Result<u64> {
     base.checked_add_signed(i64::from(u32_at(bytes, offset, endian)? as i32))
         .context("ELF unwind index offset overflow")
+}
+
+/// Extract validated `SHF_ALLOC | SHF_EXECINSTR` section address ranges from an
+/// ELF section header table. Returns `None` for sectionless ELFs or any
+/// malformed/inconsistent section table so discovery falls back safely to
+/// executable `PT_LOAD` segments.
+#[allow(clippy::too_many_arguments)]
+fn parse_elf_exec_section_ranges(
+    file: &mut ImageInput,
+    length: u64,
+    class: u8,
+    endian: u8,
+    section_offset: u64,
+    sh_entsize: u64,
+    sh_count: u64,
+    expected_sh: u64,
+    segments: &[Segment],
+) -> Option<Vec<Range<u64>>> {
+    const MAX_SECTIONS: u64 = 4096;
+    const SHT_NOBITS: u32 = 8;
+    const SHF_ALLOC_EXEC: u64 = 0x2 | 0x4;
+    const SHF_COMPRESSED: u64 = 0x800;
+    if section_offset == 0
+        || sh_count == 0
+        || sh_count == 0xffff
+        || sh_count > MAX_SECTIONS
+        || sh_entsize != expected_sh
+    {
+        return None;
+    }
+    let table_bytes = sh_count.checked_mul(sh_entsize)?;
+    if section_offset.checked_add(table_bytes)? > length {
+        return None;
+    }
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut sh = [0_u8; 64];
+    let entry_len = expected_sh as usize;
+    for index in 0..sh_count {
+        let pos = section_offset.checked_add(index.checked_mul(sh_entsize)?)?;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut sh[..entry_len]).ok()?;
+        let (sh_type, sh_flags, sh_addr, sh_offset, sh_size) = if class == 2 {
+            (
+                u32_at(&sh, 4, endian).ok()?,
+                u64_at(&sh, 8, endian).ok()?,
+                u64_at(&sh, 16, endian).ok()?,
+                u64_at(&sh, 24, endian).ok()?,
+                u64_at(&sh, 32, endian).ok()?,
+            )
+        } else {
+            (
+                u32_at(&sh, 4, endian).ok()?,
+                u64::from(u32_at(&sh, 8, endian).ok()?),
+                u64::from(u32_at(&sh, 12, endian).ok()?),
+                u64::from(u32_at(&sh, 16, endian).ok()?),
+                u64::from(u32_at(&sh, 20, endian).ok()?),
+            )
+        };
+        if sh_type == SHT_NOBITS || sh_size == 0 || (sh_flags & SHF_ALLOC_EXEC) != SHF_ALLOC_EXEC {
+            continue;
+        }
+        if (sh_flags & SHF_COMPRESSED) != 0 || sh_offset.checked_add(sh_size)? > length {
+            return None;
+        }
+        let end = sh_addr.checked_add(sh_size)?;
+        if mapped_file_offset(segments, sh_addr, sh_size, true) != Some(sh_offset) {
+            return None;
+        }
+        ranges.push(sh_addr..end);
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    Some(merged)
 }
 
 fn validate_elf_overlaps(segments: &[Segment]) -> Result<()> {
@@ -10815,131 +11979,6 @@ mod tests {
         Ok(())
     }
 
-    /// H5: Go's linker has emitted `.pdata` rows out of BeginAddress order.
-    /// The Windows loader repairs the order when it maps the image, so the
-    /// order in the file carries no per-row meaning; the table is sorted
-    /// rather than refused.
-    #[test]
-    fn pe_exception_rows_out_of_address_order_are_sorted_not_refused() -> Result<()> {
-        let code = Segment {
-            name: None,
-            address: 0x1000,
-            memory_size: 0x100,
-            file_offset: 0x1000,
-            file_size: 0x100,
-            readable: true,
-            writable: false,
-            executable: true,
-        };
-        let data = Segment {
-            name: None,
-            address: 0x2000,
-            memory_size: 0x100,
-            file_offset: 0,
-            file_size: 0x100,
-            readable: true,
-            writable: false,
-            executable: false,
-        };
-        let segments = [code, data];
-        let mut bytes = [0u8; 0x100];
-        // Four 0x10-byte functions at 0x1000, 0x1010, 0x1020 and 0x1030,
-        // written in the order a linker might have emitted them.
-        for (index, begin) in [0x1000u32, 0x1030, 0x1010, 0x1020].into_iter().enumerate() {
-            let at = index * 12;
-            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
-            bytes[at + 4..at + 8].copy_from_slice(&(begin + 0x10).to_le_bytes());
-            bytes[at + 8..at + 12].copy_from_slice(&0x2040u32.to_le_bytes());
-        }
-        bytes[0x40] = 1; // V1 UNWIND_INFO without flags: a complete owner record.
-        for read in [
-            RuntimeUnwindRead::Fragments,
-            RuntimeUnwindRead::VerifiedPeOwners,
-        ] {
-            let starts =
-                pe_function_starts(&bytes[..], &segments, 0, 0x2000, 48, "x86_64", 4, read)?
-                    .context("missing x86-64 entries")?;
-            assert!(!starts.truncated);
-            let rows: Vec<_> = starts
-                .entries
-                .iter()
-                .map(|row| (row.address, row.size, row.fragment))
-                .collect();
-            assert_eq!(
-                rows,
-                [
-                    (0x1000, Some(0x10), false),
-                    (0x1010, Some(0x10), false),
-                    (0x1020, Some(0x10), false),
-                    (0x1030, Some(0x10), false),
-                ]
-            );
-        }
-        Ok(())
-    }
-
-    /// H5: one unwind-record read per `.pdata` row exhausted the 65,536-read
-    /// metadata budget at 65,536 rows, which dropped every row of the table.
-    #[test]
-    fn pe_exception_rows_beyond_the_unwind_read_budget_keep_the_table() -> Result<()> {
-        const ROWS: u64 = 65_537;
-        let directory_bytes = ROWS * 12;
-        let unwind_rva = 0x5_0000 + directory_bytes;
-        let mut bytes = vec![0u8; (directory_bytes + 4) as usize];
-        for row in 0..ROWS {
-            let begin = 0x1000 + (row as u32) * 4;
-            let at = (row * 12) as usize;
-            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
-            bytes[at + 4..at + 8].copy_from_slice(&(begin + 4).to_le_bytes());
-            bytes[at + 8..at + 12].copy_from_slice(&(unwind_rva as u32).to_le_bytes());
-        }
-        bytes[directory_bytes as usize] = 1;
-        let code = Segment {
-            name: None,
-            address: 0x1000,
-            memory_size: 0x4_0004,
-            file_offset: 0x80_0000,
-            file_size: 0x4_0004,
-            readable: true,
-            writable: false,
-            executable: true,
-        };
-        let data = Segment {
-            name: None,
-            address: 0x5_0000,
-            memory_size: directory_bytes + 4,
-            file_offset: 0,
-            file_size: directory_bytes + 4,
-            readable: true,
-            writable: false,
-            executable: false,
-        };
-        let cache =
-            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
-        let bounded = BoundedObjectRead::new(&cache, None);
-        let starts = pe_function_starts(
-            &bounded,
-            &[code, data],
-            0,
-            0x5_0000,
-            directory_bytes,
-            "x86_64",
-            ROWS as usize,
-            RuntimeUnwindRead::Fragments,
-        )?
-        .context("missing x86-64 entries")?;
-        assert!(!starts.truncated);
-        assert_eq!(starts.entries.len(), ROWS as usize);
-        assert_eq!(starts.entries[0].address, 0x1000);
-        assert_eq!(starts.entries[0].size, Some(4));
-        assert_eq!(
-            starts.entries.last().unwrap().address,
-            0x1000 + 4 * (ROWS - 1)
-        );
-        assert!(starts.entries.iter().all(|row| !row.fragment));
-        Ok(())
-    }
-
     #[test]
     fn pe_x64_owner_extent_requires_an_exact_verified_unwind_record() -> Result<()> {
         const OPTIONAL: usize = 0x98;
@@ -11034,39 +12073,21 @@ mod tests {
         result
     }
 
-    /// A metadata refusal observed by one read must not be attributed to a
-    /// later, independent read of the same image.
+    /// A table with more rows than the reader allows reads (65,536) is read
+    /// whole, chained fragments told apart, instead of being skipped.
     #[test]
-    fn budget_refused_flag_is_sticky_and_can_be_scoped() -> Result<()> {
-        let length = BoundedObjectRead::MAX_SINGLE_READ + 1;
-        let bytes = vec![0_u8; length as usize];
-        let cache =
-            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
-        let bounded = BoundedObjectRead::new(&cache, None);
-        assert!(!bounded.budget_refused());
-        assert!((&bounded).read_bytes_at(0, length).is_err());
-        assert!(bounded.budget_refused());
-        bounded.clear_budget_refused();
-        assert!(!bounded.budget_refused());
-        assert!((&bounded).read_bytes_at(0, 4).is_ok());
-        assert!(!bounded.budget_refused());
-        Ok(())
-    }
-
-    /// H5: the strict owner check spends two metadata reads per row. Past
-    /// the operation budget the remaining rows cannot be verified, so no
-    /// owner extent may be reported: a partial map cached as complete would
-    /// silently extend per-function analysis limits from unverified rows.
-    #[test]
-    fn pe_owner_evidence_is_all_or_nothing_at_the_read_budget() -> Result<()> {
+    fn pe_exception_table_larger_than_the_read_budget_is_read_whole() -> Result<()> {
+        const ROWS: u32 = 70_000;
         const OPTIONAL: usize = 0x98;
         const DIRECTORIES: usize = OPTIONAL + 112;
         const SECTIONS: usize = DIRECTORIES + 16 * 8;
-        const IMAGE_BASE: u64 = 0x140000000;
-        const ENTRY: u64 = IMAGE_BASE + 0x1000;
-        const ROWS: u32 = 33_000;
-        const UNWIND_RVA: u32 = 0xA2F00;
-        let mut bytes = vec![0_u8; 0xA2200];
+        let align = |value: u32, to: u32| value.div_ceil(to) * to;
+        let text_size = align(ROWS * 2, 0x200);
+        let rdata_rva = align(0x1000 + text_size, 0x1000);
+        let unwind = ROWS * 12;
+        let rdata_size = align(unwind + 8, 0x200);
+        let rdata_raw = 0x400 + text_size;
+        let mut bytes = vec![0_u8; (rdata_raw + rdata_size) as usize];
         let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
             buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         };
@@ -11081,20 +12102,24 @@ mod tests {
         put16(&mut bytes, 0x94, 240);
         put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
         put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
-        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
         put32(&mut bytes, OPTIONAL + 32, 0x1000);
         put32(&mut bytes, OPTIONAL + 36, 0x200);
-        put32(&mut bytes, OPTIONAL + 56, 0xA3000);
-        put32(&mut bytes, OPTIONAL + 60, 0x200);
+        put32(
+            &mut bytes,
+            OPTIONAL + 56,
+            rdata_rva + align(rdata_size, 0x1000),
+        );
+        put32(&mut bytes, OPTIONAL + 60, 0x400);
         put32(&mut bytes, OPTIONAL + 108, 16);
         let exception = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
-        put32(&mut bytes, exception, 0x42000);
+        put32(&mut bytes, exception, rdata_rva);
         put32(&mut bytes, exception + 4, ROWS * 12);
         let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
         let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
-        for (header, rva, raw, size, flags) in [
-            (SECTIONS, 0x1000, 0x200, 0x41000, code),
-            (SECTIONS + 40, 0x42000, 0x41200, 0x61000, data),
+        for (header, rva, size, raw, flags) in [
+            (SECTIONS, 0x1000, text_size, 0x400, code),
+            (SECTIONS + 40, rdata_rva, rdata_size, rdata_raw, data),
         ] {
             put32(&mut bytes, header + 8, size);
             put32(&mut bytes, header + 12, rva);
@@ -11102,28 +12127,100 @@ mod tests {
             put32(&mut bytes, header + 20, raw);
             put32(&mut bytes, header + 36, flags.0);
         }
-        // Every row names the same valid V1 owner record at the end of
-        // .pdata, outside the exception directory itself.
-        for index in 0..ROWS {
-            let begin = 0x1000 + 8 * index;
-            let at = 0x41200 + index as usize * 12;
+        // Each function is `ret; int3`. Every seventh row names the chained
+        // unwind header (V1 CHAININFO), the others a plain V1 header.
+        for row in 0..ROWS {
+            let begin = 0x1000 + row * 2;
+            bytes[(0x400 + row * 2) as usize] = 0xc3;
+            bytes[(0x401 + row * 2) as usize] = 0xcc;
+            let at = (rdata_raw + row * 12) as usize;
             put32(&mut bytes, at, begin);
-            put32(&mut bytes, at + 4, begin + 8);
-            put32(&mut bytes, at + 8, UNWIND_RVA);
+            put32(&mut bytes, at + 4, begin + 1);
+            put32(
+                &mut bytes,
+                at + 8,
+                rdata_rva + unwind + 4 * u32::from(row % 7 == 0),
+            );
         }
-        bytes[0x41200 + (UNWIND_RVA as usize - 0x42000)] = 1;
+        bytes[(rdata_raw + unwind) as usize] = 0x01;
+        bytes[(rdata_raw + unwind + 4) as usize] = 0x21;
         let path =
-            std::env::temp_dir().join(format!("zword-pe-owner-budget-{}", std::process::id()));
+            std::env::temp_dir().join(format!("zword-pe-large-pdata-{}", std::process::id()));
         std::fs::write(&path, &bytes)?;
         let result = (|| -> Result<()> {
             let image = Image::open(&path)?;
-            // Two charged reads per row exceed the 65,536-operation budget
-            // before the last rows, so no owner extent is reported at all.
-            assert_eq!(image.pe_x64_unwind_owner_extent(ENTRY), None);
+            let starts = image
+                .runtime_function_starts(1 << 20)?
+                .context("missing exception directory")?;
+            assert!(!starts.truncated);
+            assert_eq!(starts.entries.len(), ROWS as usize);
+            let fragments = starts.entries.iter().filter(|entry| entry.fragment).count();
+            assert_eq!(fragments, ROWS.div_ceil(7) as usize);
+            assert_eq!(starts.entries[1].address, 0x1_4000_1002);
+            assert!(!starts.entries[1].fragment && starts.entries[7].fragment);
             Ok(())
         })();
         std::fs::remove_file(&path)?;
         result
+    }
+
+    /// The import descriptors sit at the start of a section larger than one
+    /// metadata read: the loader writes are still read, not refused.
+    #[test]
+    fn pe_loader_writes_read_imports_in_a_section_larger_than_one_read() -> Result<()> {
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTIONS: usize = DIRECTORIES + 16 * 8;
+        const RDATA: u32 = 0x90_0000;
+        let mut bytes = vec![0_u8; 0x600 + RDATA as usize];
+        let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
+            buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |buffer: &mut [u8], offset: usize, value: u32| {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 2);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(&mut bytes, OPTIONAL + 56, 0x2000 + RDATA);
+        put32(&mut bytes, OPTIONAL + 60, 0x400);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let imports = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_IMPORT;
+        put32(&mut bytes, imports, 0x2000);
+        put32(&mut bytes, imports + 4, 40);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (header, rva, size, raw, flags) in [
+            (SECTIONS, 0x1000, 0x200, 0x400, code),
+            (SECTIONS + 40, 0x2000, RDATA, 0x600, data),
+        ] {
+            put32(&mut bytes, header + 8, size);
+            put32(&mut bytes, header + 12, rva);
+            put32(&mut bytes, header + 16, size);
+            put32(&mut bytes, header + 20, raw);
+            put32(&mut bytes, header + 36, flags.0);
+        }
+        // One descriptor (name at 0x2100, address table at 0x2080), then the
+        // null descriptor; the table holds one by-name slot and its end.
+        put32(&mut bytes, 0x600 + 12, 0x2100);
+        put32(&mut bytes, 0x600 + 16, 0x2080);
+        put32(&mut bytes, 0x680, 0x2200);
+        let cache = object::read::ReadCache::new(ImageInput::from_bytes(bytes.into()));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::read::pe::PeFile64::parse(&bounded)?;
+        let writes = pe_loader_writes(&parsed, &bounded)?;
+        assert!(writes.contains(&(0x2080..0x2088)));
+        assert!(writes.contains(&(0x2088..0x2090)));
+        assert!(!bounded.budget_refused());
+        Ok(())
     }
 
     #[test]
@@ -11925,6 +13022,260 @@ mod tests {
                 .to_string()
                 .contains("file size exceeds its memory size")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pe_function_starts_skips_invalid_rows_and_sorts_disjoint_entries() -> Result<()> {
+        let code = Segment {
+            name: Some(".text".to_owned()),
+            address: 0x1000,
+            memory_size: 0x40,
+            file_offset: 0,
+            file_size: 0x40,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: Some(".pdata".to_owned()),
+            address: 0x2000,
+            memory_size: 0x80,
+            file_offset: 0x40,
+            file_size: 0x80,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let segments = [code, data];
+        let mut bytes = [0u8; 0xc0];
+        // Unwind header at RVA 0x2060 (file offset 0xa0): version 1, flags 0.
+        bytes[0xa0] = 1;
+        let mut put_row = |idx: usize, begin: u32, end: u32, unwind: u32| {
+            let at = 0x40 + idx * 12;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&unwind.to_le_bytes());
+        };
+        // Row 0: valid function at 0x1020..0x1030 (placed before 0x1000 to test sorting).
+        put_row(0, 0x1020, 0x1030, 0x2060);
+        // Row 1: zero padding entry.
+        put_row(1, 0, 0, 0);
+        // Row 2: reversed range (end < begin).
+        put_row(2, 0x1018, 0x1010, 0x2060);
+        // Row 3: out-of-section non-executable entry (like INITDATA).
+        put_row(3, 0x2000, 0x2010, 0x2060);
+        // Row 4: valid function at 0x1000..0x1010 (out of order relative to row 0).
+        put_row(4, 0x1000, 0x1010, 0x2060);
+
+        let starts = pe_function_starts(
+            &bytes[..],
+            &segments,
+            0,
+            0x2000,
+            5 * 12,
+            "x86_64",
+            16,
+            RuntimeUnwindRead::FragmentsAnySize,
+        )?
+        .context("missing x86-64 entries")?;
+        assert_eq!(starts.skipped_entries, 1);
+        assert_eq!(starts.skipped_empty, 2);
+        let addrs: Vec<(u64, Option<u64>)> = starts
+            .entries
+            .iter()
+            .map(|entry| (entry.address, entry.size))
+            .collect();
+        assert_eq!(addrs, vec![(0x1000, Some(0x10)), (0x1020, Some(0x10))]);
+        Ok(())
+    }
+
+    #[test]
+    fn pe_exception_rows_out_of_address_order_are_sorted_not_refused() -> Result<()> {
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x100,
+            file_offset: 0x1000,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x2000,
+            memory_size: 0x100,
+            file_offset: 0,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let segments = [code, data];
+        let mut bytes = [0u8; 0x100];
+        for (index, begin) in [0x1000u32, 0x1030, 0x1010, 0x1020].into_iter().enumerate() {
+            let at = index * 12;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 0x10).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&0x2040u32.to_le_bytes());
+        }
+        bytes[0x40] = 1;
+        for read in [
+            RuntimeUnwindRead::Fragments,
+            RuntimeUnwindRead::VerifiedPeOwners,
+        ] {
+            let starts =
+                pe_function_starts(&bytes[..], &segments, 0, 0x2000, 48, "x86_64", 4, read)?
+                    .context("missing x86-64 entries")?;
+            assert!(!starts.truncated);
+            let rows: Vec<_> = starts
+                .entries
+                .iter()
+                .map(|row| (row.address, row.size, row.fragment))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0x1000, Some(0x10), false),
+                    (0x1010, Some(0x10), false),
+                    (0x1020, Some(0x10), false),
+                    (0x1030, Some(0x10), false),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_exception_rows_beyond_the_unwind_read_budget_keep_the_table() -> Result<()> {
+        const ROWS: u64 = 65_537;
+        let directory_bytes = ROWS * 12;
+        let unwind_rva = 0x5_0000 + directory_bytes;
+        let mut bytes = vec![0u8; (directory_bytes + 4) as usize];
+        for row in 0..ROWS {
+            let begin = 0x1000 + (row as u32) * 4;
+            let at = (row * 12) as usize;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 4).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(unwind_rva as u32).to_le_bytes());
+        }
+        bytes[directory_bytes as usize] = 1;
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x4_0004,
+            file_offset: 0x80_0000,
+            file_size: 0x4_0004,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x5_0000,
+            memory_size: directory_bytes + 4,
+            file_offset: 0,
+            file_size: directory_bytes + 4,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let starts = pe_function_starts(
+            &bounded,
+            &[code, data],
+            0,
+            0x5_0000,
+            directory_bytes,
+            "x86_64",
+            ROWS as usize,
+            RuntimeUnwindRead::Fragments,
+        )?
+        .context("missing x86-64 entries")?;
+        assert!(!starts.truncated);
+        assert_eq!(starts.entries.len(), ROWS as usize);
+        assert_eq!(starts.entries[0].address, 0x1000);
+        assert_eq!(starts.entries[0].size, Some(4));
+        assert_eq!(
+            starts.entries.last().unwrap().address,
+            0x1000 + 4 * (ROWS - 1)
+        );
+        assert!(starts.entries.iter().all(|row| !row.fragment));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_refused_flag_is_sticky_and_can_be_scoped() -> Result<()> {
+        let length = BoundedObjectRead::MAX_SINGLE_READ + 1;
+        let bytes = vec![0_u8; length as usize];
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, length).is_err());
+        assert!(bounded.budget_refused());
+        bounded.clear_budget_refused();
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, 4).is_ok());
+        assert!(!bounded.budget_refused());
+        Ok(())
+    }
+
+    #[test]
+    fn go_call_index_limit_accepts_large_go_pclntab_above_20k_functions() -> Result<()> {
+        let count = 25_000usize;
+        assert!(MAX_GO_FUNCTIONS >= count);
+        let pointer_size = 8usize;
+        let header_bytes = 8 + 8 * pointer_size;
+        let names_offset = header_bytes;
+        let names = b"main.f\0";
+        let functab_offset = (names_offset + names.len()).next_multiple_of(8);
+        // functab has `count` (entryoff, funcoff) pairs + 1 sentinel entryoff,
+        // followed by `count` distinct 48-byte aligned Go 1.20 _func records (>= 44 bytes).
+        let functab_pairs_bytes = count * 8 + 4;
+        let records_rel = functab_pairs_bytes.next_multiple_of(8);
+        let func_record_bytes = 48usize;
+        let total = functab_offset + records_rel + count * func_record_bytes;
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(&0xffff_fff1u32.to_le_bytes()); // Go 1.20+
+        bytes[6] = 1; // minLC (amd64)
+        bytes[7] = pointer_size as u8;
+        let text_base = 0x40_1000u64;
+        let words = [
+            count as u64,
+            0u64,
+            text_base,
+            names_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+        ];
+        for (idx, word) in words.into_iter().enumerate() {
+            let start = 8 + idx * pointer_size;
+            bytes[start..start + pointer_size].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes[names_offset..names_offset + names.len()].copy_from_slice(names);
+        for i in 0..count {
+            let off = functab_offset + i * 8;
+            let entry_off = (i as u32) * 16;
+            let rec_rel = (records_rel + i * func_record_bytes) as u32;
+            bytes[off..off + 4].copy_from_slice(&entry_off.to_le_bytes());
+            bytes[off + 4..off + 8].copy_from_slice(&rec_rel.to_le_bytes());
+            let rec_abs = functab_offset + rec_rel as usize;
+            bytes[rec_abs..rec_abs + 4].copy_from_slice(&entry_off.to_le_bytes());
+        }
+        let sentinel_off = functab_offset + count * 8;
+        let end_off = (count as u32) * 16;
+        bytes[sentinel_off..sentinel_off + 4].copy_from_slice(&end_off.to_le_bytes());
+        let code_range = text_base..(text_base + u64::from(end_off));
+        let table = crate::go_pclntab::parse(&bytes, code_range, MAX_GO_FUNCTIONS)?;
+        assert_eq!(table.total, count);
+        assert_eq!(table.entries.len(), count);
+        assert!(!table.truncated);
         Ok(())
     }
 }

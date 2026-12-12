@@ -258,31 +258,18 @@ fn a_scaled_index_step_is_not_scaled() {
 
 #[test]
 fn an_unresolved_step_leaves_the_answer_and_the_signature_partial() {
-    // `mov eax, [rsi + rdi*4]; ret`: the stored body reads
-    // `*(uint32_t *)(rsi + rdi * 4)`. Under the prototype `out + rdi * 4`
-    // would be sixteen bytes a step in C, and the step cannot be printed in
-    // elements: neither the type nor the answer is complete.
+    // `mov eax, [rsi + rdi*4]; ret`. The stored body already indexes a `uint32_t *rsi` (`rsi[rdi]`), so
+    // under the prototype it is the element `out[n]`, which C scales
+    // exactly as the machine does: the type and the answer are complete.
     let scratch = fixtures::Scratch::new("typed-step-unresolved");
     let path = write_image(&scratch, "typed-step-unresolved", &[0x8b, 0x04, 0xbe, 0xc3]);
     let applied = apply_signature(&scratch, &path, "uint32_t *f(uint64_t n, uint32_t *out)");
     let answer = typed(&scratch, &path);
-    assert!(step_unresolved(&answer), "{answer}");
-    assert_eq!(answer["status"], "partial", "{answer}");
-    assert!(
-        answer["partial_reasons"]
-            .as_array()
-            .is_some_and(|reasons| reasons.iter().any(|reason| reason
-                .as_str()
-                .is_some_and(|text| text.contains("types false")))),
-        "{answer}"
-    );
-    assert_eq!(applied["status"], "partial", "{applied}");
-    assert!(
-        applied["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("could not be scaled")),
-        "{applied}"
-    );
+    let text = answer["pseudocode"].as_str().expect("pseudocode");
+    assert!(text.contains("return out[n];"), "{text}");
+    assert!(!step_unresolved(&answer), "{answer}");
+    assert_eq!(answer["status"], "complete", "{answer}");
+    assert_eq!(applied["status"], "applied", "{applied}");
 }
 
 /// The reporter's structure (issue 2): `x` at 0x195f8, `y` at 0x53158.
@@ -290,8 +277,8 @@ const BIG: &str = "struct P { uint8_t a[0x195f8]; uint64_t x; uint8_t b[0x39b58]
 
 /// `push rbx; mov rbx, rdi; mov rdi, [rdi + 0x195f8]; call 0x1040;
 /// lea rdi, [rbx + 0x53158]; call 0x1050;` then, when `unmapped`,
-/// `mov rdi, [rbx + 8]; call 0x1040;`, then `pop rbx; ret`, with a `ret`
-/// at 0x1040 and at 0x1050. The stored text reads `rdi[0x32bf]` and
+/// `mov rdi, [rbx + 8]; call 0x1040;`, then `pop rbx; ret`, with a
+/// one-argument callee at 0x1040 and at 0x1050. The stored text reads `rdi[0x32bf]` and
 /// `rdi + 0xa62b /* 0x53158 bytes */` (and `rdi[1]`) of a `uint64_t *rdi`.
 fn indexed_struct_reads(unmapped: bool) -> Vec<u8> {
     let mut code = vec![
@@ -302,10 +289,13 @@ fn indexed_struct_reads(unmapped: bool) -> Vec<u8> {
         code.extend([0x48, 0x8b, 0x7b, 0x08, 0xe8, 0x1b, 0x00, 0x00, 0x00]);
     }
     code.extend([0x5b, 0xc3]);
+    // Each callee reads its argument (`mov rax, [rdi]; ret`): a callee that
+    // is a lone `ret` takes no argument (the callee-arity layer), and the
+    // reads would then print as no argument of the calls.
     code.resize(0x40, 0x90);
-    code.push(0xc3);
+    code.extend([0x48, 0x8b, 0x07, 0xc3]);
     code.resize(0x50, 0x90);
-    code.push(0xc3);
+    code.extend([0x48, 0x8b, 0x07, 0xc3]);
     code
 }
 

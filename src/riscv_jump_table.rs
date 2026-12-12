@@ -480,6 +480,7 @@ fn infer_guarded(
             selector: riscv::register_name(selector).to_owned(),
             guard_address: branch_record.address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),

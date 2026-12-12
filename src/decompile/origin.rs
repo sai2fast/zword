@@ -11,7 +11,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use super::id_hash::IdMap;
+use crate::fast_hash::{FastHashMap, FxHasher};
 
 /// Index into `hir::Function::insns`.
 pub type InsnIx = u32;
@@ -43,7 +43,7 @@ pub struct OriginTable {
     #[serde(skip)]
     memo: HashMap<(OriginId, OriginId), OriginId>,
     #[serde(skip)]
-    singles: IdMap<InsnIx, OriginId>,
+    singles: FastHashMap<InsnIx, OriginId>,
     /// The interned sets of several instructions, by a hash of their
     /// members and truncation flag: the first set that hashed there. The
     /// members themselves are read from the pool, so no set is held twice.
@@ -75,7 +75,7 @@ impl Hasher for SetHashKey {
 }
 
 fn set_hash(members: &[InsnIx], truncated: bool) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     members.hash(&mut hasher);
     truncated.hash(&mut hasher);
     hasher.finish()
@@ -96,8 +96,8 @@ impl OriginTable {
                 truncated: false,
             }],
             pool: Vec::new(),
-            memo: HashMap::new(),
-            singles: IdMap::default(),
+            memo: HashMap::default(),
+            singles: FastHashMap::default(),
             interned: HashMap::default(),
             collided: Vec::new(),
         }
@@ -341,17 +341,6 @@ impl Basis {
             self
         }
     }
-}
-
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
-#[cfg(test)]
-#[test]
-fn union_memo_keeps_the_default_hasher() {
-    fn check(table: &OriginTable) {
-        super::id_hash::randomly_keyed_map(&table.memo);
-    }
-    let _: fn(&OriginTable) = check;
 }
 
 #[cfg(test)]

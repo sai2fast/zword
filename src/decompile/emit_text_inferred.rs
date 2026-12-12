@@ -267,7 +267,11 @@ impl Printer<'_> {
                     promoted(bits)
                 }
             }
-            _ if self.decls.step(id).is_some() => CTy::Other,
+            _ if self.decls.step(id).is_some()
+                || (self.field_types && self.decls.stack_struct_addr(id).is_some()) =>
+            {
+                CTy::Other
+            }
             _ if self.readable_idiom(id) => {
                 if self.types.and_then(|types| types.buffer(id)).is_some() {
                     CTy::Other
@@ -350,7 +354,11 @@ impl Printer<'_> {
                     .types
                     .and_then(|types| types.field(addr, bits))
                     .is_some();
+                let ptr_field = self.field_types
+                    && (self.pointer_field_load(id).is_some()
+                        || self.typed_pointer_field_load(id).is_some());
                 if field
+                    || ptr_field
                     || !is_standard(bits)
                     || (bits > 8 && emit::big_endian_memory(self.summary.convention))
                 {
@@ -419,9 +427,16 @@ impl Printer<'_> {
             return plain;
         }
         // The exact-casts layer: the address of a named frame slot and a
-        // step of a typed pointer print as themselves.
+        // step of a typed pointer print as themselves; under the field-types
+        // layer, field addresses, global struct-array addresses and unscaled
+        // index variables do too.
         if self.exact_casts
-            && (self.decls.taken_slot(id).is_some() || self.decls.step(id).is_some())
+            && (self.decls.taken_slot(id).is_some()
+                || self.decls.step(id).is_some()
+                || self.decls.field_addr(id).is_some()
+                || self.decls.struct_array_at.contains_key(&id)
+                || self.decls.unscaled_var(id).is_some()
+                || (self.field_types && self.decls.stack_struct_addr(id).is_some()))
         {
             return plain;
         }
@@ -762,7 +777,16 @@ impl Printer<'_> {
             None => match self.function.value(id).op {
                 Op::LiveIn(register) => self.decls.param(register),
                 // The cast-types layer: a load of a slot declared a pointer.
-                Op::Load { .. } => self.named_slot_load(id),
+                // The field-types layer: an inline load of a pointer field.
+                Op::Load { .. } => self.named_slot_load(id).or_else(|| {
+                    self.field_types
+                        .then(|| {
+                            self.pointer_field_load(id)
+                                .map(Decl::Struct)
+                                .or_else(|| self.typed_pointer_field_load(id).map(Decl::Pointer))
+                        })
+                        .flatten()
+                }),
                 _ => None,
             },
         }
@@ -786,6 +810,28 @@ impl Printer<'_> {
         let value = self.function.value(id);
         match value.op {
             Op::Load { addr, .. } => self.pointer_field(addr, value.bits),
+            _ => None,
+        }
+    }
+
+    /// The element width a field access of `bits` at `address` points to,
+    /// when it prints as a field (`p->field_48`) declared `uintN_t *`.
+    pub(super) fn typed_pointer_field(&self, address: ValueId, bits: u16) -> Option<u16> {
+        if !self.field_types {
+            return None;
+        }
+        let (base, index, field) = self.decls.struct_field(address, bits)?;
+        (self.struct_pointer(base) == Some(index as u16))
+            .then_some(field.typed_pointee)
+            .flatten()
+    }
+
+    /// The element width a load prints as a typed pointer to, when it is a
+    /// load of a field declared `uintN_t *`.
+    pub(super) fn typed_pointer_field_load(&self, id: ValueId) -> Option<u16> {
+        let value = self.function.value(id);
+        match value.op {
+            Op::Load { addr, .. } => self.typed_pointer_field(addr, value.bits),
             _ => None,
         }
     }
@@ -933,6 +979,43 @@ impl Printer<'_> {
             .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    /// The field-types layer: the pointer declaration (`Pointer(w)` or
+    /// `Struct(idx)`) `id` prints with, either directly or via an inline
+    /// step of one.
+    pub(super) fn expr_pointer_decl(&self, id: ValueId) -> Option<Decl> {
+        if let Some(decl @ (Decl::Pointer(_) | Decl::Struct(_))) = self.pointer_decl(id) {
+            return Some(decl);
+        }
+        if self.tree.var(id).is_none()
+            && let Some((base, _)) = self.decls.step(id)
+        {
+            return match self.pointer_decl(base) {
+                Some(decl @ Decl::Pointer(_)) => Some(decl),
+                Some(decl @ Decl::Struct(index))
+                    if self
+                        .decls
+                        .structs
+                        .get(usize::from(index))
+                        .and_then(|structure| structure.size)
+                        .is_some() =>
+                {
+                    Some(decl)
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// The field-types layer: whether `a` and `b` print with the same
+    /// pointer declaration, so an unsigned comparison needs no casts.
+    pub(super) fn same_pointer_decl(&self, a: ValueId, b: ValueId) -> bool {
+        matches!(
+            (self.expr_pointer_decl(a), self.expr_pointer_decl(b)),
+            (Some(x), Some(y)) if x == y
+        )
+    }
+
     /// Whether `id` prints as a typed pointer: a variable or parameter the
     /// layer declares a pointer, or a step of one printed in its elements.
     /// Whether `id` is read from a variable the propagated-types layer
@@ -986,15 +1069,19 @@ impl Printer<'_> {
         if self.typed_pointer(id).is_some()
             || self.struct_pointer(id).is_some()
             || self.decls.taken_slot(id).is_some()
+            || (self.field_types && self.decls.stack_struct_addr(id).is_some())
             || self.string_var(id)
         {
             return true;
         }
         self.tree.var(id).is_none()
-            && self
+            && (self.decls.step(id).is_some_and(|(base, _)| {
+                self.typed_pointer(base).is_some() || self.struct_pointer(base).is_some()
+            }) || self
                 .decls
-                .step(id)
-                .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
+                .field_addr(id)
+                .is_some_and(|(base, index, _)| self.struct_pointer(base) == Some(index as u16))
+                || self.decls.struct_array_at.contains_key(&id))
     }
 
     /// An access of `bits` at `address` through a typed pointer: `*p` at
@@ -1030,12 +1117,25 @@ impl Printer<'_> {
         match step {
             Step::Elements(elements) => {
                 let shown = self.function.value(address);
-                let text = if elements < 0 {
-                    format!("-{}", literal(u128::from(elements.unsigned_abs())))
+                if elements < 0 {
+                    let abs = literal(u128::from(elements.unsigned_abs()));
+                    let mut buf = [0u8; 40];
+                    buf[0] = b'-';
+                    let n = abs.as_str().len();
+                    buf[1..1 + n].copy_from_slice(abs.as_str().as_bytes());
+                    // INVARIANT: '-' and LiteralBuf are ASCII.
+                    let text = std::str::from_utf8(&buf[..1 + n]).expect("ASCII literal");
+                    self.token(line, text, TokenKind::Literal, shown.origin, shown.basis);
                 } else {
-                    literal(elements as u128)
-                };
-                self.token(line, &text, TokenKind::Literal, shown.origin, shown.basis);
+                    let text = literal(elements as u128);
+                    self.token(
+                        line,
+                        text.as_str(),
+                        TokenKind::Literal,
+                        shown.origin,
+                        shown.basis,
+                    );
+                }
             }
             Step::Bytes(index) => self.operand(line, index, TOP),
             Step::Index(index) => {
@@ -1061,7 +1161,12 @@ impl Printer<'_> {
         let Some((base, step)) = self.decls.step(id) else {
             return false;
         };
-        if self.typed_pointer(base).is_none() {
+        // The field-types layer: a structure pointer steps by its size.
+        let structure = self
+            .struct_pointer(base)
+            .and_then(|index| self.decls.structs.get(usize::from(index)))
+            .and_then(|structure| structure.size);
+        if self.typed_pointer(base).is_none() && structure.is_none() {
             return false;
         }
         let value = self.function.value(id);
@@ -1090,8 +1195,12 @@ impl Printer<'_> {
                     value.basis,
                 );
                 // The bytes the elements make, which the instructions show.
-                if let Some(width) = self.typed_pointer(base).filter(|&width| width > 8) {
-                    let bytes = elements.unsigned_abs() * u64::from(width / 8);
+                let size = match self.typed_pointer(base) {
+                    Some(width) => u64::from(width / 8),
+                    None => structure.unwrap_or(1),
+                };
+                if size > 1 {
+                    let bytes = elements.unsigned_abs().wrapping_mul(size);
                     let _ = write!(line.text, " /* {} bytes */", literal(u128::from(bytes)));
                 }
                 if parens {

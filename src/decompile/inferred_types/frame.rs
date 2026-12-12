@@ -3,8 +3,12 @@
 
 use super::super::calls::{self, CallTable};
 use super::super::hir::{Class, Op, ValueId, VarId};
-use super::structs::StructField;
-use super::{Inferred, Pass, User};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::FastHashSet as HashSet;
+
+use super::structs::{self, StructDef, StructField};
+use super::{Inferred, Pass, StackStruct, User};
 
 /// A frame slot or a fixed-address global the text names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +25,7 @@ pub struct Named {
     pub split: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Frame(i64),
     Global(u64),
@@ -322,6 +326,7 @@ fn frame_object(
                 offset: at,
                 bits: access.bits,
                 pointee: None,
+                typed_pointee: None,
             }),
         }
     }
@@ -419,6 +424,7 @@ impl Pass<'_> {
     /// is `g_<address>`, declared `extern`: the name stands for the object
     /// at that address, so other code's accesses to it are still the same
     /// memory.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn named_memory(
         &self,
         calls: &CallTable,
@@ -426,12 +432,17 @@ impl Pass<'_> {
         frame: Option<&FrameInputs<'_>>,
         exact: bool,
         use_types: bool,
+        regions_compared: bool,
         structs: Option<u64>,
         inferred: &mut Inferred,
     ) {
         let function = self.function;
         // (place, width, address value) of each access.
         let mut accesses: Vec<(Place, u16, ValueId)> = Vec::new();
+        // Frame accesses with their access ValueId (for stack struct recovery).
+        let mut frame_records: Vec<(i64, u16, ValueId, ValueId)> = Vec::new();
+        // Frame offsets loaded at 128 bits (for read-and-written uint128_t locals).
+        let mut loaded_128: HashSet<i64> = HashSet::default();
         // The use-types layer: every load and store of the frame, for the
         // objects of several fields (`frame_object`), and the frame
         // addresses the text compares.
@@ -491,6 +502,12 @@ impl Pass<'_> {
                     match user {
                         User::Value(reader) => {
                             if let Some(bits) = self.access_width(reader, id) {
+                                if bits == 128
+                                    && matches!(function.value(reader).op, Op::Load { .. })
+                                {
+                                    loaded_128.insert(offset);
+                                }
+                                frame_records.push((offset, bits, id, reader));
                                 let store = matches!(function.value(reader).op, Op::Store { .. });
                                 let kind = self.tree.kind.get(reader as usize).copied();
                                 if !store
@@ -537,7 +554,9 @@ impl Pass<'_> {
                                 if matches!(bits, 8 | 16 | 32 | 64) {
                                     accesses.push((Place::Frame(offset), bits, id));
                                 } else {
-                                    // A vector access: the slot stays memory.
+                                    // A vector access: the slot stays memory
+                                    // unless admitted as a read-and-written
+                                    // uint128_t local under the field-types layer.
                                     accesses.push((Place::Frame(offset), bits, id));
                                 }
                                 continue;
@@ -598,6 +617,8 @@ impl Pass<'_> {
         }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
+            frame_records.clear();
+            loaded_128.clear();
             escapes.clear();
             touches.clear();
         }
@@ -649,6 +670,7 @@ impl Pass<'_> {
                     outer_of(offset).map(|(outer, _)| (outer, offset, address))
                 })
                 .collect();
+            let mut struct_regions: Vec<(i64, i64)> = Vec::new();
             let object_end = |offset: i64| {
                 // The use-types layer: a pointer to a character (`char *`,
                 // `WCHAR *`) is the start of a string buffer the callee may
@@ -766,6 +788,16 @@ impl Pass<'_> {
                         let whole = (i128::from(offset), i128::from(end.max(offset + 1)));
                         if !use_types || structs.is_none() {
                             refused.push(whole);
+                            // The field-types layer, where the use-types
+                            // layer's frame objects do not apply.
+                            if self.fields
+                                && frame.and_then(|frame| (frame.typed_slot)(offset)).is_none()
+                                && offset < 0
+                                && end > offset
+                                && end - offset <= structs::MAX_OFFSET
+                            {
+                                struct_regions.push((offset, end));
+                            }
                             continue;
                         }
                         if let Some(known) = objects.iter_mut().find(|known| known.offset == offset)
@@ -824,8 +856,147 @@ impl Pass<'_> {
                             None => {
                                 refused.push(whole);
                                 no_object.push(offset);
+                                // No frame object of several fields here:
+                                // the field-types layer's structure, as
+                                // before the use-types layer, when the
+                                // region lays out as one (checked below,
+                                // apart from every frame object).
+                                if self.fields
+                                    && frame.and_then(|frame| (frame.typed_slot)(offset)).is_none()
+                                    && offset < 0
+                                    && end > offset
+                                    && end - offset <= structs::MAX_OFFSET
+                                {
+                                    struct_regions.push((offset, end));
+                                }
                             }
                         }
+                    }
+                }
+            }
+            // The field-types layer: recover an escaped frame region as a
+            // local structure (`struct s_<entry>_<n> local_<hex>;`) when every
+            // access intersecting it lays out cleanly as aligned scalar fields.
+            if self.fields
+                && let Some(entry) = structs
+                && !struct_regions.is_empty()
+            {
+                struct_regions.sort_unstable();
+                struct_regions.dedup();
+                for (cand_offset, end) in struct_regions {
+                    if inferred.structs.len() >= structs::MAX_STRUCTS {
+                        break;
+                    }
+                    let size = (end - cand_offset) as u64;
+                    let escapes_inline = escapes
+                        .iter()
+                        .filter(|&&(eo, _)| eo == cand_offset)
+                        .all(|&(_, eid)| self.tree.var(eid).is_none());
+                    if !escapes_inline {
+                        continue;
+                    }
+                    let hits_buffer = frame.is_some_and(|f| {
+                        f.buffers.iter().any(|&(boff, bsize)| {
+                            let bend = boff.saturating_add(bsize as i64);
+                            cand_offset < bend && boff < end
+                        })
+                    });
+                    let hits_taken = taken.iter().any(|&(toff, tbits, _)| {
+                        let tend = toff + i64::from(tbits / 8);
+                        cand_offset < tend && toff < end
+                    });
+                    // Never the bytes of a frame object of the use-types
+                    // layer: one object is declared once.
+                    let hits_object = objects
+                        .iter()
+                        .any(|object| cand_offset < object.end && object.offset < end);
+                    // Nor, under the recorded-answers layer, a region whose
+                    // inside the function compares as an address (as
+                    // `frame_object` refuses): a comparison of `rsp - 0x10`
+                    // with a field's address would not be one.
+                    let hits_compared = regions_compared
+                        && compared.iter().any(|&(at, _)| at > cand_offset && at < end);
+                    if hits_buffer || hits_taken || hits_object || hits_compared {
+                        continue;
+                    }
+                    let mut layout: BTreeMap<u64, u16> = BTreeMap::new();
+                    let mut region_records: Vec<(i64, ValueId, ValueId)> = Vec::new();
+                    let mut ok = true;
+                    for &(at, bits, addr_id, access_id) in &frame_records {
+                        let bytes = i64::from(bits / 8);
+                        let last = at + bytes;
+                        if at >= end || last <= cand_offset {
+                            continue;
+                        }
+                        let val_class = match function.value(access_id).op {
+                            Op::Load { .. } => function.value(access_id).class,
+                            Op::Store { v, .. } => function.value(v).class,
+                            _ => Class::Flags,
+                        };
+                        if at < cand_offset
+                            || last > end
+                            || !matches!(bits, 8 | 16 | 32 | 64)
+                            || val_class != Class::Int
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let rel = (at - cand_offset) as u64;
+                        let ubytes = u64::from(bits / 8);
+                        if !rel.is_multiple_of(ubytes)
+                            || layout.insert(rel, bits).is_some_and(|known| known != bits)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        region_records.push((at, addr_id, access_id));
+                    }
+                    if !ok || layout.len() < 2 || layout.len() > structs::MAX_FIELDS {
+                        continue;
+                    }
+                    let mut fields = Vec::with_capacity(layout.len());
+                    let mut field_end = 0u64;
+                    let mut max_align = 1u64;
+                    for (&rel, &bits) in &layout {
+                        if rel < field_end {
+                            ok = false;
+                            break;
+                        }
+                        let ubytes = u64::from(bits / 8);
+                        field_end = rel + ubytes;
+                        max_align = max_align.max(ubytes);
+                        fields.push(StructField {
+                            offset: rel,
+                            bits,
+                            pointee: None,
+                            typed_pointee: None,
+                        });
+                    }
+                    if !ok || field_end > size || !size.is_multiple_of(max_align) {
+                        continue;
+                    }
+                    let sidx = inferred.structs.len();
+                    inferred.structs.push(StructDef {
+                        name: format!("s_{entry:x}_{}", sidx + 1),
+                        fields,
+                        accesses: region_records.len(),
+                        size: Some(size),
+                    });
+                    let ss_idx = inferred.stack_structs.len();
+                    inferred.stack_structs.push(StackStruct {
+                        offset: cand_offset,
+                        structure: sidx,
+                    });
+                    for &(eo, eid) in &escapes {
+                        if eo == cand_offset {
+                            inferred.stack_struct_addrs.insert(eid, ss_idx);
+                        }
+                    }
+                    for (at, addr_id, access_id) in region_records {
+                        inferred
+                            .stack_struct_fields
+                            .insert(addr_id, (ss_idx, (at - cand_offset) as u64));
+                        inferred.pointer_loads.remove(&access_id);
                     }
                 }
             }
@@ -940,6 +1111,27 @@ impl Pass<'_> {
                 refused.push((i128::from(offset), i128::from(offset) + i128::from(size)));
             }
         }
+        // The field-types layer: a data symbol addressed at an interior
+        // offset or used as an arithmetic base is an aggregate or array,
+        // never a scalar global.
+        if self.fields {
+            for (index, value) in function.values.iter().enumerate() {
+                let id = index as ValueId;
+                let Some((start, _)) = calls.constants.symbol(id) else {
+                    continue;
+                };
+                let interior = matches!(value.op, Op::Const(c) if c.get() != u128::from(start));
+                let stepped = self.printed.of(id).iter().any(|&user| {
+                    matches!(
+                        user,
+                        User::Value(reader) if matches!(function.value(reader).op, Op::Bin(..))
+                    )
+                });
+                if interior || stepped {
+                    refused.push((i128::from(start), i128::from(start) + 1));
+                }
+            }
+        }
         let overlaps = |a: (i128, i128), b: (i128, i128)| a.0 < b.1 && b.0 < a.1;
         let frame_part = |named: &Named| matches!(named.place, Place::Frame(_));
         let all = named.clone();
@@ -958,11 +1150,13 @@ impl Pass<'_> {
                 }
                 Place::Global(_) => true,
             };
-            // The use-types layer: a slot of 128 bits (a spilled vector
-            // register) is a `uint128_t` local by the same rules.
+            let width_ok = matches!(candidate.bits, 8 | 16 | 32 | 64)
+                || (self.fields
+                    && candidate.bits == 128
+                    && !candidate.taken
+                    && matches!(candidate.place, Place::Frame(offset) if loaded_128.contains(&offset)));
             below
-                && (matches!(candidate.bits, 8 | 16 | 32 | 64)
-                    || (use_types && candidate.bits == 128))
+                && (width_ok || (use_types && candidate.bits == 128))
                 && !refused.iter().any(|&other| overlaps(bytes, other))
                 && !all.iter().any(|other| {
                     other.place != candidate.place
@@ -1017,18 +1211,32 @@ impl Pass<'_> {
             });
             objects.retain(|object| !written(object.offset, object.end));
         }
+        // The accesses of each place, in their order (a stable sort): each
+        // candidate reads only those of its own place, not every access.
+        let mut by_place: Vec<usize> = (0..accesses.len()).collect();
+        by_place.sort_by_key(|&at| accesses[at].0);
         for (index, candidate) in named.iter().enumerate() {
-            for &(place, bits, address) in &accesses {
-                if place == candidate.place && bits == candidate.bits {
+            let first = by_place.partition_point(|&at| accesses[at].0 < candidate.place);
+            for &at in by_place[first..]
+                .iter()
+                .take_while(|&&at| accesses[at].0 == candidate.place)
+            {
+                let (place, bits, address) = accesses[at];
+                if bits == candidate.bits {
                     if candidate.split {
                         inferred.split_at.insert((address, bits), index);
                     } else {
                         inferred.named_at.insert(address, index);
                     }
-                } else if place == candidate.place
-                    && bits < candidate.bits
-                    && narrowed.contains(&place)
-                {
+                    if self.fields
+                        && let Place::Global(global) = place
+                        && !inferred.named_symbols.contains_key(&index)
+                        && let Some((start, name)) = calls.constants.symbol(address)
+                        && start == global
+                    {
+                        inferred.named_symbols.insert(index, name.to_owned());
+                    }
+                } else if bits < candidate.bits && narrowed.contains(&place) {
                     inferred.narrow_at.insert((address, bits), index);
                 }
             }
@@ -1196,7 +1404,7 @@ impl Pass<'_> {
                 name,
                 fields: object.fields,
                 accesses: printed,
-                size: (object.end - object.offset) as u64,
+                size: Some((object.end - object.offset) as u64),
             });
         }
     }
@@ -1211,45 +1419,68 @@ impl Pass<'_> {
     /// Only an entry value that prints as a plain integer of the slot's
     /// width is used, so the readers see the type they saw.
     fn forward_spills(&self, frame: &FrameInputs<'_>, narrowed: &[Place], inferred: &mut Inferred) {
+        /// The accesses of one frame place: its one store (and the value
+        /// stored) and its loads, or refused at a second store or another
+        /// width.
+        #[derive(Default)]
+        struct Accesses {
+            store: Option<(ValueId, ValueId)>,
+            loads: Vec<ValueId>,
+            refused: bool,
+        }
         let function = self.function;
-        for (index, named) in inferred.named.iter().enumerate() {
-            if !matches!(named.place, Place::Frame(_))
-                || named.taken
-                || named.bits > 64
-                || named.split
-                || narrowed.contains(&named.place)
-                || inferred.named_types.contains_key(&index)
-                || inferred.named_decls.contains_key(&index)
-            {
+        let mut accesses: Vec<Option<Accesses>> = inferred
+            .named
+            .iter()
+            .enumerate()
+            .map(|(index, named)| {
+                (matches!(named.place, Place::Frame(_))
+                    && !named.taken
+                    && named.bits <= 64
+                    && !named.split
+                    && !narrowed.contains(&named.place)
+                    && !inferred.named_types.contains_key(&index)
+                    && !inferred.named_decls.contains_key(&index))
+                .then(Accesses::default)
+            })
+            .collect();
+        if accesses.iter().all(Option::is_none) {
+            return;
+        }
+        // One walk of the values for every place (the place a load or a
+        // store addresses is `named_at`'s), rather than one per place.
+        for (id, value) in function.values.iter().enumerate() {
+            let (address, bits) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+                _ => continue,
+            };
+            let Some(&index) = inferred.named_at.get(&address) else {
+                continue;
+            };
+            let Some(Some(place)) = accesses.get_mut(index) else {
+                continue;
+            };
+            if place.refused {
                 continue;
             }
-            let mut store: Option<(ValueId, ValueId)> = None;
-            let mut loads: Vec<ValueId> = Vec::new();
-            let mut refused = false;
-            for (id, value) in function.values.iter().enumerate() {
-                let id = id as ValueId;
-                let (address, bits) = match value.op {
-                    Op::Load { addr, .. } => (addr, value.bits),
-                    Op::Store { addr, v, .. } => (addr, function.value(v).bits),
-                    _ => continue,
-                };
-                if inferred.named_at.get(&address) != Some(&index) {
-                    continue;
-                }
-                if bits != named.bits {
-                    refused = true;
-                    break;
-                }
-                match value.op {
-                    Op::Load { .. } => loads.push(id),
-                    Op::Store { v, .. } if store.is_none() => store = Some((id, v)),
-                    _ => {
-                        refused = true;
-                        break;
-                    }
-                }
+            if bits != inferred.named[index].bits {
+                place.refused = true;
+                continue;
             }
-            let Some((store, entry)) = store.filter(|_| !refused && !loads.is_empty()) else {
+            match value.op {
+                Op::Load { .. } => place.loads.push(id as ValueId),
+                Op::Store { v, .. } if place.store.is_none() => {
+                    place.store = Some((id as ValueId, v))
+                }
+                _ => place.refused = true,
+            }
+        }
+        for place in accesses.into_iter().flatten() {
+            let Some((store, entry)) = place
+                .store
+                .filter(|_| !place.refused && !place.loads.is_empty())
+            else {
                 continue;
             };
             let Op::LiveIn(register) = function.value(entry).op else {
@@ -1261,7 +1492,7 @@ impl Pass<'_> {
             {
                 continue;
             }
-            for load in loads {
+            for load in place.loads {
                 inferred.forwarded.insert(load, entry);
             }
             inferred.forwarded_stores.push(store);

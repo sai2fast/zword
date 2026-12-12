@@ -16,7 +16,9 @@
 //! An effect this evaluator does not model is reported as `Unmodeled`, so a
 //! caller can skip the function and count it. It is never treated as a no-op.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+
+use std::collections::HashMap;
 
 use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
@@ -276,7 +278,7 @@ pub fn flags(
     bits: u16,
     previous: Option<&FlagsValue>,
 ) -> Result<FlagsValue, Unmodeled> {
-    if !matches!(bits, 8 | 16 | 32 | 64) {
+    if !matches!(bits, 8 | 16 | 32 | 64) && !(rule == FlagRule::X86VectorTest && bits == 128) {
         return unmodeled(format!("flag rule at {bits} bits"));
     }
     let previous = previous.copied().unwrap_or_default();
@@ -432,6 +434,15 @@ pub fn flags(
             zf: Some(left & 0x40 != 0),
             sf: Some(left & 0x80 != 0),
             of: previous.of,
+            ..FlagsValue::default()
+        },
+        FlagRule::X86VectorTest => FlagsValue {
+            zf: Some(left == 0),
+            cf: Some(right & all == 0),
+            sf: Some(false),
+            of: Some(false),
+            pf: Some(false),
+            af: Some(false),
             ..FlagsValue::default()
         },
         FlagRule::Aarch64Add | FlagRule::Arm32Add => nzcv_add(left, right & all, false, bits),
@@ -821,7 +832,7 @@ impl Machine {
             flags: initial_flags(seed),
             nzcv: initial_nzcv(seed),
             direction: Some(initial_direction(seed)),
-            memory: HashMap::new(),
+            memory: HashMap::default(),
             memory_clobbered: false,
             memory_version: 0,
             writes: VecDeque::new(),
@@ -1057,6 +1068,7 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::X86Intrinsic { op, .. } => op.result_bits(),
             Value::PackedBinary {
                 op: PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs,
                 bits,
@@ -1247,6 +1259,17 @@ impl Machine {
                 }
                 aarch64_intrinsic(*op, &values)?
             }
+            Value::X86Intrinsic { op, operands } => {
+                let widths = op.operand_bits();
+                if operands.len() != widths.len() {
+                    return unmodeled("x86 intrinsic operands");
+                }
+                let mut values = Vec::with_capacity(operands.len());
+                for (operand, &width) in operands.iter().zip(widths) {
+                    values.push((self.value_at(operand, depth + 1)?, width));
+                }
+                x86_intrinsic(*op, &values)?
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -1419,6 +1442,28 @@ impl Machine {
                 self.stage_store(staged, index, base, *element_bits, first)?;
                 let next = base.map(|base| base.wrapping_add(step) & wrap);
                 self.stage_store(staged, index, next, *element_bits, second)?;
+            }
+            Effect::StoreMemoryLanes {
+                address,
+                register_bits,
+                lane_bits,
+                values,
+            } => {
+                if !(1..=4).contains(&values.len())
+                    || !matches!(register_bits, 64 | 128)
+                    || !matches!(lane_bits, 8 | 16 | 32 | 64)
+                    || *lane_bits > *register_bits
+                {
+                    return unmodeled("store memory lanes width");
+                }
+                let mut at = self.address(address)?;
+                let wrap = mask(u16::from(address.address_bits));
+                let step = u128::from(*register_bits / 8);
+                for value in values {
+                    let val = self.value(value)?;
+                    self.stage_store(staged, index, at, *register_bits, val)?;
+                    at = at.map(|addr| addr.wrapping_add(step) & wrap);
+                }
             }
             Effect::SpuLocalStoreQuadword {
                 address,
@@ -1850,6 +1895,7 @@ impl Machine {
                     .extend(segment_bases.iter().cloned().map(Key::Segment));
                 if *flags {
                     staged.bounded.push(Key::Flags);
+                    staged.bounded.push(Key::Nzcv);
                 }
                 if *direction_flag {
                     staged.bounded.push(Key::Direction);
@@ -1894,7 +1940,7 @@ impl Machine {
                 }
                 // Processor identification data and the time-stamp counter
                 // are not determined by the IR.
-                X86SystemOp::Cpuid | X86SystemOp::Rdtsc => {
+                X86SystemOp::Cpuid | X86SystemOp::Rdtsc | X86SystemOp::Xgetbv => {
                     let roots: &[&str] = if *op == X86SystemOp::Cpuid {
                         &["rax", "rbx", "rcx", "rdx"]
                     } else {
@@ -1927,6 +1973,16 @@ impl Machine {
                 source,
                 bits,
             } => self.stage_x86_compare_exchange(staged, index, destination, source, *bits)?,
+            Effect::X86CompareExchange16B { address } => {
+                self.stage_x86_compare_exchange_16b(staged, index, address)?;
+            }
+            Effect::X86PackedStringIndex {
+                left,
+                right,
+                immediate,
+            } => {
+                self.stage_x86_packed_string_index(staged, index, left, right, *immediate)?;
+            }
             Effect::X86RotateCarry {
                 destination,
                 count,
@@ -2104,6 +2160,18 @@ impl Machine {
                 if let Some(destination) = destination {
                     self.stage_register(staged, index, destination, None, false)?;
                 }
+                if *op == crate::ir::Aarch64SystemOp::WriteRegister {
+                    match name.as_str() {
+                        "fpcr" | "fpsr" => {
+                            staged.mark(Key::Register(name.clone()), index);
+                            staged.registers.push((name.clone(), None));
+                        }
+                        "nzcv" => {
+                            staged.bounded.push(Key::Nzcv);
+                        }
+                        _ => {}
+                    }
+                }
                 for root in op.call_results() {
                     staged.mark(Key::Register((*root).to_owned()), index);
                     staged.registers.push(((*root).to_owned(), None));
@@ -2268,6 +2336,7 @@ impl Machine {
                             self.segments.insert(segment, None);
                         }
                         Key::Flags => self.flags = FlagsValue::default(),
+                        Key::Nzcv => self.nzcv = FlagsValue::default(),
                         Key::Memory => self.clobber_memory(),
                         _ => {}
                     }
@@ -2293,11 +2362,15 @@ impl Machine {
                     .retain(|segment, _| convention.preserves_segment_base(segment));
                 self.flags = FlagsValue::default();
                 self.nzcv = FlagsValue::default();
-                // Both x86-64 conventions return with DF clear (System V
-                // ABI 3.2.1; Microsoft x64 calling convention).
+                // x86-64 conventions return with DF clear (System V ABI 3.2.1,
+                // Microsoft x64 calling convention, and Go ABIInternal amd64).
                 self.direction = matches!(
                     convention,
-                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::GoInternalAmd64
+                        | CallConvention::GoMorestackAmd64
+                        | CallConvention::GoWriteBarrierAmd64
                 )
                 .then_some(0);
                 self.clobber_memory();
@@ -2493,6 +2566,27 @@ fn aarch64_intrinsic(
     }
 }
 
+/// An x86 SIMD intrinsic (IR schema 50) on operands given with their widths:
+/// the shared definition, undetermined when any operand is or when the
+/// operation's result depends on state the IR does not determine.
+fn x86_intrinsic(
+    op: crate::ir::X86IntrinsicOp,
+    operands: &[(Scalar, u16)],
+) -> Result<Scalar, Unmodeled> {
+    let widths = op.operand_bits();
+    if !op.valid() || operands.len() != widths.len() {
+        return unmodeled("x86 intrinsic operands");
+    }
+    let mut values = Vec::with_capacity(operands.len());
+    for (&(value, _), &width) in operands.iter().zip(widths) {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        values.push(value & mask(width));
+    }
+    Ok(crate::ir::x86_intrinsic::evaluate(op, &values))
+}
+
 /// A HIR value intrinsic on operands given with their widths.
 fn value_op(
     op: &super::hir::ValueOp,
@@ -2540,6 +2634,7 @@ fn value_op(
         },
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
+        ValueOp::X86Intrinsic { op } => x86_intrinsic(*op, operands)?,
         ValueOp::PackedBinary {
             op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
             lane_bits,
@@ -2801,8 +2896,32 @@ impl Machine {
         if !matches!(bits, 16 | 32 | 64) {
             return unmodeled("bit test width");
         }
-        let (at, value) = self.location_value(target)?;
-        let position = self.value(bit)?.map(|position| position % u128::from(bits));
+        let raw_bit = self.value(bit)?;
+        let position = raw_bit.map(|position| position % u128::from(bits));
+        let (at, value) = match target {
+            Location::Memory {
+                address,
+                bits: width,
+            } if !matches!(bit, Value::Constant { .. }) => {
+                let base = self.address(address)?;
+                let adjusted = match (base, raw_bit) {
+                    (Some(base), Some(raw)) => {
+                        let shift = bits.trailing_zeros();
+                        let sign_shift = 128 - u32::from(bits);
+                        let signed_idx = ((raw << sign_shift) as i128) >> sign_shift;
+                        let word_off = signed_idx >> shift;
+                        let byte_off = word_off.wrapping_mul(i128::from(bits / 8));
+                        Some(u128::from((base as u64).wrapping_add(byte_off as u64)))
+                    }
+                    _ => None,
+                };
+                (
+                    adjusted,
+                    adjusted.and_then(|addr| self.load(addr as u64, *width)),
+                )
+            }
+            _ => self.location_value(target)?,
+        };
         let old = match (value, position) {
             (Some(value), Some(position)) => Some((value >> position) & 1 == 1),
             _ => None,
@@ -2943,6 +3062,120 @@ impl Machine {
                     self.stage_register(staged, effect, &rax, None, bits == 32)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn stage_x86_compare_exchange_16b(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        address: &EffectiveAddress,
+    ) -> Result<(), Unmodeled> {
+        let at = self.address(address)?;
+        let old_lo = at.and_then(|addr| self.load(addr as u64, 64));
+        let old_hi = at.and_then(|addr| self.load((addr as u64).wrapping_add(8), 64));
+        let exp_lo = self.register("rax").map(|v| v & mask(64));
+        let exp_hi = self.register("rdx").map(|v| v & mask(64));
+        let new_lo = self.register("rbx").map(|v| v & mask(64));
+        let new_hi = self.register("rcx").map(|v| v & mask(64));
+        let rax = RegisterSlice {
+            root: "rax".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        let rdx = RegisterSlice {
+            root: "rdx".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        let at_hi = at.map(|addr| u128::from((addr as u64).wrapping_add(8)));
+        match (exp_lo, exp_hi, old_lo, old_hi) {
+            (Some(el), Some(eh), Some(ol), Some(oh)) if el == ol && eh == oh => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: Some(true),
+                        ..self.flags
+                    },
+                );
+                self.stage_store(staged, effect, at, 64, new_lo)?;
+                self.stage_store(staged, effect, at_hi, 64, new_hi)?;
+            }
+            (Some(_), Some(_), Some(ol), Some(oh)) => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: Some(false),
+                        ..self.flags
+                    },
+                );
+                self.stage_register(staged, effect, &rax, Some(ol), false)?;
+                self.stage_register(staged, effect, &rdx, Some(oh), false)?;
+            }
+            _ => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: None,
+                        ..self.flags
+                    },
+                );
+                self.stage_store(staged, effect, at, 64, None)?;
+                self.stage_store(staged, effect, at_hi, 64, None)?;
+                self.stage_register(staged, effect, &rax, None, false)?;
+                self.stage_register(staged, effect, &rdx, None, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_x86_packed_string_index(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        left: &Value,
+        right: &Value,
+        immediate: u8,
+    ) -> Result<(), Unmodeled> {
+        let a = self.value(left)?;
+        let b = self.value(right)?;
+        let rcx = RegisterSlice {
+            root: "rcx".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        if let (Some(a), Some(b)) = (a, b) {
+            let (ecx, cf, zf, sf, of) =
+                crate::ir::x86_intrinsic::evaluate_pcmpistri(a, b, immediate);
+            self.stage_register(staged, effect, &rcx, Some(u128::from(ecx)), false)?;
+            self.stage_flags(
+                staged,
+                effect,
+                FlagsValue {
+                    cf: Some(cf),
+                    zf: Some(zf),
+                    sf: Some(sf),
+                    of: Some(of),
+                    af: Some(false),
+                    pf: Some(false),
+                    ..FlagsValue::default()
+                },
+            );
+        } else {
+            self.stage_register(staged, effect, &rcx, None, false)?;
+            self.stage_flags(
+                staged,
+                effect,
+                FlagsValue {
+                    af: Some(false),
+                    pf: Some(false),
+                    ..FlagsValue::default()
+                },
+            );
         }
         Ok(())
     }
@@ -3088,7 +3321,7 @@ impl Machine {
         let mut rcx = self.register("rcx");
         let mut rax = self.register("rax");
         let mut flags = self.flags;
-        let mut written: HashMap<u64, Option<u8>> = HashMap::new();
+        let mut written: HashMap<u64, Option<u8>> = HashMap::default();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
         let load = |written: &HashMap<u64, Option<u8>>, address: Scalar| -> Scalar {
             let address = address? as u64;
@@ -3780,6 +4013,13 @@ impl HirRun<'_> {
                         let variable = &function.vars[usize::from(var)].variable;
                         if *variable == Variable::Memory {
                             result = result.and(self.memory_of(&machine, arg));
+                        } else if matches!(
+                            variable,
+                            Variable::Register { root }
+                                if root == "fpsr" || root == "mxcsr_status"
+                        ) && self.values[arg as usize].is_none()
+                        {
+                            // Cumulative FP status skipped by printed_operands when unused.
                         } else {
                             let value = self.get(arg)?;
                             machine.set_variable(variable, &value)?;
@@ -4039,17 +4279,6 @@ fn compare_predicate(predicate: crate::ir::MipsPredicate, a: u128, b: u128) -> b
         MipsPredicate::Ltu => a < b,
         MipsPredicate::Geu => a >= b,
     }
-}
-
-/// Pairs of identifiers are paired by the analysed binary, so a map keyed
-/// by them keeps the randomly keyed default hasher (`id_hash`).
-#[cfg(test)]
-#[test]
-fn landings_keep_the_default_hasher() {
-    fn check(compiled: &Compiled<'_>) {
-        super::id_hash::randomly_keyed_map(&compiled.landings);
-    }
-    let _: fn(&Compiled<'_>) = check;
 }
 
 #[cfg(test)]
@@ -4724,7 +4953,7 @@ pub fn run_tree(
     let mut compiled = Compiled {
         steps: Vec::new(),
         labels: Default::default(),
-        landings: Default::default(),
+        landings: HashMap::default(),
     };
     compile(&tree.nodes, &mut compiled, &mut Vec::new())?;
     let mut state = TreeRun {

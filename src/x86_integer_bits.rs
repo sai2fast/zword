@@ -7,25 +7,31 @@ use super::{
     effective_address_with_absolute, location_bits, read, register_slice,
 };
 
-pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+pub(super) fn lift(
+    instruction: &Instruction,
+    allow_mem_reg: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
     if instruction.has_lock_prefix() {
         return None;
     }
-    lift_with_any_prefix(instruction)
+    lift_with_any_prefix(instruction, allow_mem_reg)
 }
 
 /// Lift the successful execution of the instruction, including a form
 /// whose LOCK prefix the caller records separately.
-pub(super) fn lift_with_any_prefix(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+pub(super) fn lift_with_any_prefix(
+    instruction: &Instruction,
+    allow_mem_reg: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
     use Mnemonic::*;
     if instruction.op_count() != 2 {
         return None;
     }
     let effect = match instruction.mnemonic() {
-        Bt => bit_test(instruction, None)?,
-        Bts => bit_test(instruction, Some(X86BitUpdate::Set))?,
-        Btr => bit_test(instruction, Some(X86BitUpdate::Reset))?,
-        Btc => bit_test(instruction, Some(X86BitUpdate::Complement))?,
+        Bt => bit_test(instruction, None, allow_mem_reg)?,
+        Bts => bit_test(instruction, Some(X86BitUpdate::Set), allow_mem_reg)?,
+        Btr => bit_test(instruction, Some(X86BitUpdate::Reset), allow_mem_reg)?,
+        Btc => bit_test(instruction, Some(X86BitUpdate::Complement), allow_mem_reg)?,
         Bsf => bit_count(instruction, X86BitCountOp::ForwardScan)?,
         Bsr => bit_count(instruction, X86BitCountOp::ReverseScan)?,
         Popcnt => bit_count(instruction, X86BitCountOp::Population)?,
@@ -36,7 +42,11 @@ pub(super) fn lift_with_any_prefix(instruction: &Instruction) -> Option<(LiftSta
     Some((LiftStatus::Exact, vec![effect]))
 }
 
-fn bit_test(instruction: &Instruction, update: Option<X86BitUpdate>) -> Option<Effect> {
+fn bit_test(
+    instruction: &Instruction,
+    update: Option<X86BitUpdate>,
+    allow_mem_reg: bool,
+) -> Option<Effect> {
     let target = rm(instruction, 0)?;
     let bits = location_bits(&target);
     if !matches!(bits, 16 | 32 | 64) {
@@ -47,15 +57,13 @@ fn bit_test(instruction: &Instruction, update: Option<X86BitUpdate>) -> Option<E
             value: u64::from(instruction.immediate8()),
             bits: 8,
         },
-        OpKind::Register if matches!(target, Location::Register { .. }) => {
+        OpKind::Register if allow_mem_reg || matches!(target, Location::Register { .. }) => {
             let slice = register_slice(instruction.op1_register())?;
             if u16::from(slice.bits) != bits {
                 return None;
             }
             read(Location::Register { slice })
         }
-        // A register index with a memory base addresses a signed bit string,
-        // which can move the effective address outside the encoded operand.
         _ => return None,
     };
     Some(Effect::X86BitTest {
@@ -111,7 +119,7 @@ mod tests {
     }
 
     fn effect(bytes: &[u8]) -> Effect {
-        let (status, mut effects) = lift(&decode(bytes)).expect("supported bit instruction");
+        let (status, mut effects) = lift(&decode(bytes), true).expect("supported bit instruction");
         assert_eq!(status, LiftStatus::Exact);
         assert_eq!(effects.len(), 1);
         effects.remove(0)
@@ -152,12 +160,17 @@ mod tests {
                 ..
             }
         ));
-        for bytes in [
-            &[0x48, 0x0f, 0xbb, 0x08][..],         // btc [rax],rcx
-            &[0xf0, 0x48, 0x0f, 0xba, 0x28, 0x23], // lock bts qword ptr [rax],35
-        ] {
-            assert!(lift(&decode(bytes)).is_none());
-        }
+        assert!(matches!(
+            effect(&[0x48, 0x0f, 0xbb, 0x08]), // btc [rax],rcx
+            Effect::X86BitTest {
+                target: Location::Memory { bits: 64, .. },
+                index: Value::Read { .. },
+                update: Some(X86BitUpdate::Complement),
+                bits: 64,
+            }
+        ));
+        assert!(lift(&decode(&[0x48, 0x0f, 0xbb, 0x08]), false).is_none());
+        assert!(lift(&decode(&[0xf0, 0x48, 0x0f, 0xba, 0x28, 0x23]), true).is_none());
     }
 
     #[test]

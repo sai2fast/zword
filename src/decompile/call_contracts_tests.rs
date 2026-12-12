@@ -121,8 +121,8 @@ fn run_with(
 
 /// The text before the layer and with it.
 fn texts(graph: &FunctionGraph, callees: &dyn CalleeSource) -> (String, String) {
-    let before = run_with(graph, profile::before_use_types(), callees);
-    let after = run_with(graph, profile::current(), callees);
+    let before = run_with(graph, profile::before_use_types_alone(), callees);
+    let after = run_with(graph, profile::current_alone(), callees);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);

@@ -177,7 +177,12 @@ def declares_u64_pointer_x0(lines, guard_index):
     if re.fullmatch(r"\s*uint64_t\s*\*\s*x0\s*", first) is None:
         return False
     # A later declaration or assignment of x0 would change what `*x0` writes.
-    return not any(re.search(r"\bx0\b", line["text"]) for line in lines[index + 1:guard_index])
+    # A trailing storage comment (`// x0 | x1`) names where a
+    # variable lives, not an assignment of x0.
+    return not any(
+        re.search(r"\bx0\b", line["text"].split("//", 1)[0])
+        for line in lines[index + 1:guard_index]
+    )
 
 
 def guarded_result_store(lines, ssa, register="x21"):
@@ -191,9 +196,11 @@ def guarded_result_store(lines, ssa, register="x21"):
     if len(calls) != 1 or len(lines) <= calls[0] + 2:
         return False
     result_line = lines[calls[0] + 1]
+    # The variable-storage layer may end the line with a comment
+    # naming the registers the variable lives in (`// x21 | x1`).
     result = re.fullmatch(
         rf"\s*(?:uint64_t\s+)?(?P<binding>[A-Za-z_]\w*)\s*=\s*"
-        rf"(?P<result>__result_{re.escape(register)}\(\))\s*;\s*",
+        rf"(?P<result>__result_{re.escape(register)}\(\))\s*;\s*(?://.*)?",
         result_line["text"],
     )
     if result is None or not cites(result_line, ssa, CALL, *result.span("result")):

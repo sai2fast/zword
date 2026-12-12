@@ -30,7 +30,7 @@
 //! preserves, and a table whose recovery relies on such a register records
 //! that assumption in its evidence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
@@ -41,6 +41,7 @@ use super::{
     SelectorProof, decode_any,
 };
 use crate::analysis::{FunctionGraph, InstructionRecord};
+use crate::fast_hash::FastHashMap;
 use crate::image::Image;
 
 /// Largest table this recovery reads. The guard's bound gives the count.
@@ -68,6 +69,9 @@ enum Fact {
     Address {
         address: u64,
         assumed: bool,
+        // Set only in the discharge pass. It follows address copies and
+        // joins, even when a different call also requires an assumption.
+        imported: bool,
     },
 }
 
@@ -92,14 +96,17 @@ impl Fact {
                 Self::Address {
                     address: a,
                     assumed: x,
+                    imported: from_import,
                 },
                 Self::Address {
                     address: b,
                     assumed: y,
+                    imported: other_import,
                 },
             ) if a == b => Self::Address {
                 address: a,
                 assumed: x || y,
+                imported: from_import || other_import,
             },
             (Self::SignExtended32 { assumed: a }, Self::SignExtended32 { assumed: b }) => {
                 Self::SignExtended32 { assumed: a || b }
@@ -114,8 +121,11 @@ impl Fact {
                 bits,
                 assumed: true,
             },
-            Self::Address { address, .. } => Self::Address {
+            Self::Address {
+                address, imported, ..
+            } => Self::Address {
                 address,
+                imported,
                 assumed: true,
             },
             Self::SignExtended32 { .. } => Self::SignExtended32 { assumed: true },
@@ -218,9 +228,14 @@ pub(super) struct Facts {
     index: BlockIndex,
     entry: EntryStates,
     tracks_address_copies: bool,
+    reject_interior_calls: bool,
     pe_profile: PeSwitchProfile,
     interior_call_paths: BTreeSet<u64>,
     unknown_interior_call_path: bool,
+    /// The registers (bit `n` for register `n`) each direct call, by its
+    /// address, is proved to keep: across it they keep their facts as
+    /// they are, not as the convention has them.
+    kept: FastHashMap<u64, super::CallPreservation>,
 }
 
 impl Facts {
@@ -231,14 +246,40 @@ impl Facts {
         pe_profile: PeSwitchProfile,
     ) -> Self {
         let format = image.info.format.as_str();
-        Self::compute_for(format, graph, prospero, pe_profile)
+        Self::compute_with_policy(
+            format,
+            graph,
+            true,
+            prospero,
+            pe_profile,
+            FastHashMap::default(),
+        )
     }
 
+    #[cfg(test)]
     fn compute_for(
         format: &str,
         graph: &FunctionGraph,
         tracks_address_copies: bool,
         pe_profile: PeSwitchProfile,
+    ) -> Self {
+        Self::compute_with_policy(
+            format,
+            graph,
+            tracks_address_copies,
+            tracks_address_copies,
+            pe_profile,
+            FastHashMap::default(),
+        )
+    }
+
+    fn compute_with_policy(
+        format: &str,
+        graph: &FunctionGraph,
+        tracks_address_copies: bool,
+        reject_interior_calls: bool,
+        pe_profile: PeSwitchProfile,
+        kept: FastHashMap<u64, super::CallPreservation>,
     ) -> Self {
         let index = BlockIndex::new(&graph.blocks);
         // Only block starts are ever read; an entry that starts no block
@@ -267,12 +308,13 @@ impl Facts {
             let block = &graph.blocks[position];
             let mut state = *entry.get(slot).expect("a queued block has an entry state");
             for record in &block.instructions {
-                transfer(
+                transfer_kept(
                     format,
                     record,
                     &mut state,
                     tracks_address_copies,
                     pe_profile,
+                    kept.get(&record.address).copied(),
                 );
             }
             for successor in &block.successors {
@@ -349,9 +391,11 @@ impl Facts {
             index,
             entry,
             tracks_address_copies,
+            reject_interior_calls,
             pe_profile,
             interior_call_paths,
             unknown_interior_call_path,
+            kept,
         }
     }
 
@@ -360,22 +404,85 @@ impl Facts {
     }
 
     fn at(&self, format: &str, block: &crate::analysis::Block, end: usize) -> Option<State> {
-        if self.tracks_address_copies
+        if self.reject_interior_calls
             && (self.unknown_interior_call_path || self.interior_call_paths.contains(&block.start))
         {
             return None;
         }
         let mut state = self.entry_at(block.start)?;
+        if !self.reject_interior_calls && self.interior_call_paths.contains(&block.start) {
+            for fact in &mut state {
+                if matches!(fact, Fact::Address { .. }) {
+                    *fact = Fact::Unknown;
+                }
+            }
+        }
         for record in block.instructions.get(..end)? {
-            transfer(
+            transfer_kept(
                 format,
                 record,
                 &mut state,
                 self.tracks_address_copies,
                 self.pe_profile,
+                self.kept.get(&record.address).copied(),
             );
         }
         Some(state)
+    }
+
+    /// The RIP-relative address `register` holds right before
+    /// `block.instructions[end]`, together with whether that address survived
+    /// a call under the image's calling convention.
+    pub(super) fn address_at(
+        &self,
+        format: &str,
+        block: &crate::analysis::Block,
+        end: usize,
+        register: Register,
+    ) -> Option<(u64, bool)> {
+        let slot = gpr(register)?;
+        let state = self.at(format, block, end)?;
+        match state[slot] {
+            Fact::Address {
+                address, assumed, ..
+            } => Some((address, assumed)),
+            _ => None,
+        }
+    }
+}
+
+/// [`transfer`], with the registers in `kept` (bit `n` for register `n`)
+/// proved kept by the call `record` is: those the convention has a callee
+/// preserve keep their facts across it as they were, with no assumption.
+fn transfer_kept(
+    format: &str,
+    record: &InstructionRecord,
+    state: &mut State,
+    tracks_address_copies: bool,
+    pe_profile: PeSwitchProfile,
+    kept: Option<super::CallPreservation>,
+) {
+    let before = *state;
+    transfer(format, record, state, tracks_address_copies, pe_profile);
+    if record.flow != "call" || record.go_call.is_some() {
+        return;
+    }
+    match kept {
+        Some(super::CallPreservation::Proven(mask)) => {
+            for (index, fact) in state.iter_mut().enumerate() {
+                if mask & (1 << index) != 0 && preserved(format, index) {
+                    *fact = before[index];
+                }
+            }
+        }
+        Some(super::CallPreservation::Import) => {
+            for fact in state {
+                if let Fact::Address { imported, .. } = fact {
+                    *imported = true;
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -405,8 +512,8 @@ fn transfer(
         *state = [Fact::Unknown; 16];
         return;
     };
-    // A full-width register move can carry a RIP-relative table base
-    // through a temporary register on a path that returns to the guard.
+    // A full-width register move or base+disp LEA can carry a RIP-relative
+    // table base through a loop or temporary register on a path to the guard.
     let copy = if tracks_address_copies
         && matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
         && instruction.op0_kind() == OpKind::Register
@@ -415,6 +522,24 @@ fn transfer(
         gpr(instruction.op1_register())
             .map(|index| state[index])
             .filter(|fact| matches!(fact, Fact::Address { .. }))
+    } else if tracks_address_copies
+        && instruction.code() == Code::Lea_r64_m
+        && !instruction.is_ip_rel_memory_operand()
+        && instruction.memory_base() != Register::None
+        && instruction.memory_index() == Register::None
+    {
+        gpr(instruction.memory_base()).and_then(|index| match state[index] {
+            Fact::Address {
+                address,
+                assumed,
+                imported,
+            } => Some(Fact::Address {
+                imported,
+                address: address.wrapping_add(instruction.memory_displacement64()),
+                assumed,
+            }),
+            _ => None,
+        })
     } else {
         None
     };
@@ -468,6 +593,7 @@ fn written_fact(
         }
         Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => Fact::Address {
             address: instruction.ip_rel_memory_address(),
+            imported: false,
             assumed: false,
         },
         Code::Movzx_r32_rm8 => Fact::Narrow {
@@ -557,7 +683,15 @@ pub(super) fn infer(
                 | Code::Sub_RAX_imm32
         )
         && compare.op0_kind() == OpKind::Register;
-    if !matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+    let is_ja = matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64);
+    let is_jae = !prospero && matches!(branch.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
+    let is_jbe = !prospero && matches!(branch.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64);
+    let is_jb = !prospero && matches!(branch.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64);
+    let is_fallthrough_guard = is_ja || is_jae;
+    let is_taken_guard = is_jbe || is_jb;
+    let strict_lt = is_jae || is_jb;
+    if (!is_fallthrough_guard && !is_taken_guard)
+        || (subtracted && !is_ja)
         || compare.next_ip() != branch.ip()
         || (compare.mnemonic() != iced_x86::Mnemonic::Cmp && !subtracted)
         || !plain(compare_record)
@@ -570,60 +704,56 @@ pub(super) fn infer(
     } else {
         None
     };
-    let immediate_count = guarded_count(&compare);
+    let immediate_count = guarded_count_for(&compare, strict_lt);
     if immediate_count.is_none()
-        && (pe_profile != PeSwitchProfile::Bounds
+        && (!is_fallthrough_guard
+            || pe_profile != PeSwitchProfile::Bounds
             || !matches!(compare.code(), Code::Cmp_rm32_r32 | Code::Cmp_r32_rm32)
             || compare.op0_kind() != OpKind::Register
             || compare.op1_kind() != OpKind::Register)
     {
         return None;
     }
-    let (selector, selector_name) = match compare.op0_kind() {
-        // The value the subtraction tested is the slot's.
-        _ if spill.is_some() => (Selector::Memory, "memory".to_owned()),
-        OpKind::Register => {
-            let register = compare.op0_register();
-            let index = gpr(register)?;
-            let bits = (register.size() * 8) as u8;
-            if register_is_high_byte(register) {
-                return None;
-            }
-            (
-                Selector::Register { index, bits },
-                format!("{register:?}").to_ascii_lowercase(),
-            )
-        }
-        OpKind::Memory => (Selector::Memory, "memory".to_owned()),
-        _ => return None,
+    let (selector, selector_name) = if spill.is_some() {
+        (Selector::Memory, "memory".to_owned())
+    } else {
+        compare_selector(&compare)?
     };
-    let default_address = branch.near_branch_target();
-    let fallthrough = branch.next_ip();
+    let (default_address, dispatch_start) = if is_fallthrough_guard {
+        (branch.near_branch_target(), branch.next_ip())
+    } else {
+        (branch.next_ip(), branch.near_branch_target())
+    };
     let dispatch = graph
         .blocks
         .iter()
-        .find(|candidate| candidate.start == fallthrough)?;
+        .find(|candidate| candidate.start == dispatch_start)?;
     let max_instructions = if prospero {
         MAX_PROSPERO_DISPATCH_INSTRUCTIONS
     } else {
         MAX_DISPATCH_INSTRUCTIONS
     };
     if dispatch.instructions.len() > max_instructions
-        || (facts.tracks_address_copies && facts.interior_call_paths.contains(&dispatch.start))
+        || (prospero && facts.interior_call_paths.contains(&dispatch.start))
     {
         return None;
     }
     let (count, selector_proof) = match immediate_count {
         Some(count) => (count, None),
-        None if pe_profile == PeSwitchProfile::Bounds
+        None if is_fallthrough_guard
+            && pe_profile == PeSwitchProfile::Bounds
             && !facts.unknown_interior_call_path
             && !facts.interior_call_paths.contains(&block.start)
             && !facts.interior_call_paths.contains(&dispatch.start)
             && dispatch.instructions.last()?.flow == "indirect_branch" =>
         {
             let proof = super::constant::prove(graph, block, &compare)?;
-            let count = u64::from(proof.value) + 1;
-            if count > MAX_ENTRIES {
+            let count = if strict_lt {
+                u64::from(proof.value)
+            } else {
+                u64::from(proof.value) + 1
+            };
+            if !(2..=MAX_ENTRIES).contains(&count) {
                 return None;
             }
             (
@@ -631,7 +761,11 @@ pub(super) fn infer(
                 Some(SelectorProof::RegisterBound {
                     compare_address: compare.ip(),
                     bound_register: format!("{:?}", compare.op1_register()).to_ascii_lowercase(),
-                    upper_bound: proof.value,
+                    upper_bound: if strict_lt {
+                        proof.value.checked_sub(1)?
+                    } else {
+                        proof.value
+                    },
                     definition_addresses: proof.definition_addresses,
                 }),
             )
@@ -641,39 +775,93 @@ pub(super) fn infer(
     let mut state = facts.at(format, block, block.instructions.len() - 2)?;
     let mut assumptions = Vec::new();
     let mut alternate_guard_address = None;
-    if prospero {
-        // Clang can duplicate the compare, with JA leaving the dispatch and
-        // JBE entering it. The two admitted paths must agree on the incoming
-        // register facts used to evaluate the same table.
-        for predecessor in graph.blocks.iter().filter(|candidate| {
-            candidate.start != block.start && candidate.successors.contains(&fallthrough)
-        }) {
-            let [.., other_compare, other_branch] = predecessor.instructions.as_slice() else {
-                return None;
-            };
-            let other_jump = decode_any(other_branch)?;
+    let mut extra_guard_addresses = Vec::new();
+    // Verify every other predecessor entering `dispatch_start` (GCC/Clang can
+    // duplicate a bounds check across multiple predecessors with JA/JAE/JBE/JB).
+    // The admitted paths must all bound the same selector <= `count` and agree
+    // on the incoming register facts used to evaluate the table.
+    for predecessor in graph.blocks.iter().filter(|candidate| {
+        candidate.start != block.start && candidate.successors.contains(&dispatch_start)
+    }) {
+        let [.., other_compare, other_branch] = predecessor.instructions.as_slice() else {
+            return None;
+        };
+        let other_cmp = decode_any(other_compare)?;
+        let other_jump = decode_any(other_branch)?;
+        let other_ja = matches!(other_jump.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+            && other_jump.next_ip() == dispatch_start;
+        let other_jae = !prospero
+            && matches!(other_jump.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
+            && other_jump.next_ip() == dispatch_start;
+        let other_jbe = matches!(other_jump.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
+            && other_jump.near_branch_target() == dispatch_start;
+        let other_jb = !prospero
+            && matches!(other_jump.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
+            && other_jump.near_branch_target() == dispatch_start;
+        let other_fallthrough = other_ja || other_jae;
+        let other_taken = other_jbe || other_jb;
+        let other_strict_lt = other_jae || other_jb;
+        if prospero {
             if alternate_guard_address.is_some()
                 || other_compare.bytes != compare_record.bytes
-                || other_compare
-                    .address
-                    .checked_add(u64::from(other_compare.size))
-                    != Some(other_jump.ip())
-                || !matches!(other_jump.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
-                || other_jump.near_branch_target() != fallthrough
+                || other_cmp.next_ip() != other_jump.ip()
+                || !other_jbe
                 || other_jump.next_ip() != default_address
             {
                 return None;
             }
-            let other = facts.at(format, predecessor, predecessor.instructions.len() - 2)?;
-            for (fact, incoming) in state.iter_mut().zip(other) {
-                *fact = fact.meet(incoming);
+        } else {
+            if is_fallthrough_guard
+                && pe_profile >= PeSwitchProfile::Reentry
+                && matches!(other_jump.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
+            {
+                // Leave unconditional PE/ELF reentry bridges to
+                // `jump_table_reentry::prove` in `analysis.rs`.
+                continue;
             }
+            if (!other_fallthrough && !other_taken)
+                || other_cmp.next_ip() != other_jump.ip()
+                || other_cmp.mnemonic() != iced_x86::Mnemonic::Cmp
+                || !plain(other_compare)
+            {
+                return None;
+            }
+            let (other_selector, _) = compare_selector(&other_cmp)?;
+            if other_selector != selector
+                || (selector == Selector::Memory && other_compare.bytes != compare_record.bytes)
+            {
+                return None;
+            }
+            let other_count = guarded_count_for(&other_cmp, other_strict_lt)?;
+            if other_count > count {
+                return None;
+            }
+            // Keep canonical primary selection deterministic when multiple
+            // guards enter `dispatch_start`: prefer a fallthrough guard over
+            // a taken guard, then higher bound, then lower guard address.
+            if is_taken_guard
+                && (other_fallthrough || (other_count == count && other_jump.ip() < branch.ip()))
+            {
+                return None;
+            }
+        }
+        let other = facts.at(format, predecessor, predecessor.instructions.len() - 2)?;
+        for (fact, incoming) in state.iter_mut().zip(other) {
+            *fact = fact.meet(incoming);
+        }
+        if alternate_guard_address.is_none() {
             alternate_guard_address = Some(other_jump.ip());
+        } else {
+            extra_guard_addresses.push(other_jump.ip());
         }
     }
+    extra_guard_addresses.sort_unstable();
     let mut registers = [Abstract::Unknown; 16];
     for (index, fact) in state.iter().enumerate() {
-        if let Fact::Address { address, assumed } = fact {
+        if let Fact::Address {
+            address, assumed, ..
+        } = fact
+        {
             registers[index] = Abstract::Constant(*address);
             if *assumed {
                 assumptions.push(index);
@@ -737,8 +925,20 @@ pub(super) fn infer(
     };
     let dispatch_end = jump.next_ip();
     let guarded_start = compare.ip();
+    let protected_start = if is_taken_guard {
+        dispatch.start
+    } else {
+        guarded_start.checked_add(1)?
+    };
     let valid_destination = |address: u64| {
-        !(guarded_start..dispatch_end).contains(&address) && image.is_executable_address(address)
+        let forbidden = if is_taken_guard {
+            (dispatch.start..dispatch_end).contains(&address)
+                || address == compare.ip()
+                || address == branch.ip()
+        } else {
+            (guarded_start..dispatch_end).contains(&address)
+        };
+        !forbidden && image.is_executable_code_address(address)
     };
     if !valid_destination(default_address) || table_address % u64::from(row_bytes) != 0 {
         return None;
@@ -794,6 +994,11 @@ pub(super) fn infer(
         image
             .read_prospero_dispatch_table(table_address, len)
             .ok()?
+    } else if row_bytes == 8 && base.is_none() && image.info.format == "pe" {
+        image
+            .read_static_dispatch_table(table_address, len)
+            .or_else(|_| image.read_pe_absolute_dispatch_table(table_address, len))
+            .ok()?
     } else {
         image.read_static_dispatch_table(table_address, len).ok()?
     };
@@ -847,15 +1052,7 @@ pub(super) fn infer(
     assumptions.sort_unstable();
     assumptions.dedup();
     for index in assumptions {
-        notes.push(format!(
-            "{} keeps its value across a call, as the {} calling convention requires",
-            REGISTER_NAMES[index],
-            if format == "pe" {
-                "Microsoft x64"
-            } else {
-                "System V AMD64"
-            }
-        ));
+        notes.push(kept_register_note(format, index));
     }
     if prospero {
         notes.push(
@@ -876,13 +1073,14 @@ pub(super) fn infer(
     }
     Some(Dispatch {
         jump_address: jump.ip(),
-        protected_start: guarded_start.checked_add(1)?,
+        protected_start,
         compare_address: guarded_start,
         evidence: JumpTableEvidence {
             encoding: encoding.to_owned(),
             selector: selector_name,
             guard_address: branch.ip(),
             alternate_guard_address,
+            extra_guard_addresses,
             reentry_guards: Vec::new(),
             default_address: Some(default_address),
             table_address,
@@ -997,7 +1195,26 @@ fn spilled_selector(before: &[InstructionRecord], register: Register) -> Option<
     None
 }
 
-fn guarded_count(compare: &Instruction) -> Option<u64> {
+fn compare_selector(compare: &Instruction) -> Option<(Selector, String)> {
+    match compare.op0_kind() {
+        OpKind::Register => {
+            let register = compare.op0_register();
+            let index = gpr(register)?;
+            let bits = (register.size() * 8) as u8;
+            if register_is_high_byte(register) {
+                return None;
+            }
+            Some((
+                Selector::Register { index, bits },
+                format!("{register:?}").to_ascii_lowercase(),
+            ))
+        }
+        OpKind::Memory => Some((Selector::Memory, "memory".to_owned())),
+        _ => None,
+    }
+}
+
+fn guarded_count_for(compare: &Instruction, strict_lt: bool) -> Option<u64> {
     let limit = match compare.op1_kind() {
         OpKind::Immediate8 => u64::from(compare.immediate8()),
         OpKind::Immediate16 => u64::from(compare.immediate16()),
@@ -1008,7 +1225,11 @@ fn guarded_count(compare: &Instruction) -> Option<u64> {
         OpKind::Immediate32to64 => compare.immediate32to64() as u64,
         _ => return None,
     };
-    limit.checked_add(1).filter(|count| *count <= MAX_ENTRIES)
+    if strict_lt {
+        (2..=MAX_ENTRIES).contains(&limit).then_some(limit)
+    } else {
+        limit.checked_add(1).filter(|count| *count <= MAX_ENTRIES)
+    }
 }
 
 struct EvaluatedDispatch {
@@ -1122,6 +1343,224 @@ fn table_encoding(
 /// A secondary guard bounds only the selector. Prove that the dispatch
 /// still reaches the same immutable table without relying on any other
 /// register values or unguarded high bits from its primary predecessor.
+/// The note a table records for a register whose value across a call it
+/// takes for granted, as the image's calling convention has it.
+fn kept_register_note(format: &str, index: usize) -> String {
+    format!(
+        "{} {KEPT_NOTE_MIDDLE}{}{KEPT_NOTE_END}",
+        REGISTER_NAMES[index],
+        kept_note_convention(format)
+    )
+}
+
+/// The parts of [`kept_register_note`] around the register and the
+/// convention, read back by [`kept_register_of`] without building the note.
+const KEPT_NOTE_MIDDLE: &str = "keeps its value across a call, as the ";
+const KEPT_NOTE_END: &str = " calling convention requires";
+
+fn kept_note_convention(format: &str) -> &'static str {
+    if format == "pe" {
+        "Microsoft x64"
+    } else {
+        "System V AMD64"
+    }
+}
+
+/// The register whose [`kept_register_note`] under `format` is `note`.
+fn kept_register_of(format: &str, note: &str) -> Option<usize> {
+    let (name, rest) = note.split_once(' ')?;
+    let convention = rest
+        .strip_prefix(KEPT_NOTE_MIDDLE)?
+        .strip_suffix(KEPT_NOTE_END)?;
+    if convention != kept_note_convention(format) {
+        return None;
+    }
+    (0..REGISTER_NAMES.len())
+        .find(|&index| preserved(format, index) && REGISTER_NAMES[index] == name)
+}
+
+/// The registers (bit `n` for register `n`) whose value across a call the
+/// evidence takes for granted, when that is all it takes for granted.
+pub(super) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Option<u16> {
+    if evidence.assumptions.is_empty() {
+        return None;
+    }
+    let mut registers = 0u16;
+    for assumption in &evidence.assumptions {
+        registers |= 1 << kept_register_of(format, assumption)?;
+    }
+    Some(registers)
+}
+
+/// The block that ends in the indirect jump at `jump`, and the blocks
+/// that enter it.
+fn dispatch_and_entries(
+    graph: &FunctionGraph,
+    jump: u64,
+) -> Option<(&crate::analysis::Block, Vec<&crate::analysis::Block>)> {
+    let dispatch = graph.blocks.iter().find(|block| {
+        block
+            .instructions
+            .last()
+            .is_some_and(|last| last.address == jump && last.flow == "indirect_branch")
+    })?;
+    let entries: Vec<_> = graph
+        .blocks
+        .iter()
+        .filter(|block| block.successors.contains(&dispatch.start))
+        .collect();
+    (!entries.is_empty()).then_some((dispatch, entries))
+}
+
+/// The direct calls (address, raw target) of the blocks from which control
+/// can reach one of the dispatches that end at `jumps`: the only calls whose
+/// effect can reach the facts their guards see. Sorted, each once; one walk
+/// over the function for all its tables.
+pub(super) fn calls_reaching(
+    graph: &FunctionGraph,
+    jumps: impl Iterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    let mut entries = Vec::new();
+    for jump in jumps {
+        if let Some((_, more)) = dispatch_and_entries(graph, jump) {
+            entries.extend(more);
+        }
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); graph.blocks.len()];
+    for (position, block) in graph.blocks.iter().enumerate() {
+        for successor in &block.successors {
+            if let Some(&to) = index.get(successor) {
+                predecessors[to].push(position);
+            }
+        }
+    }
+    let mut seen = vec![false; graph.blocks.len()];
+    let mut work: Vec<usize> = entries
+        .iter()
+        .filter_map(|block| index.get(&block.start).copied())
+        .collect();
+    let mut calls = Vec::new();
+    while let Some(position) = work.pop() {
+        if std::mem::replace(&mut seen[position], true) {
+            continue;
+        }
+        for record in &graph.blocks[position].instructions {
+            if record.flow == "call"
+                && let Some(target) = crate::analysis::direct_record_target(
+                    crate::analysis::InstructionSet::X86,
+                    record,
+                )
+            {
+                calls.push((record.address, target));
+            }
+        }
+        work.extend(predecessors[position].iter().copied());
+    }
+    // Each block is walked once, so each call is listed once.
+    calls.sort_unstable();
+    calls
+}
+
+/// For each table, by the address of its jump with the registers it takes as
+/// kept across calls (from [`kept_registers`]), whether those registers are
+/// kept without that assumption when each direct call in `kept` keeps the
+/// registers it names: the facts every guard sees for them are the ones the
+/// convention gives, and none of them rests on a call that is not proved to
+/// keep it. The facts are computed once for all the tables.
+pub(super) fn proves_kept(
+    format: &str,
+    graph: &FunctionGraph,
+    tables: &[(u64, u16, u64)],
+    kept: FastHashMap<u64, super::CallPreservation>,
+    guarded_entries: bool,
+) -> Vec<super::TableBasis> {
+    use super::TableBasis;
+    if kept.is_empty() {
+        return vec![TableBasis::Unknown; tables.len()];
+    }
+    let facts = |calls| {
+        Facts::compute_with_policy(format, graph, true, false, PeSwitchProfile::Bounds, calls)
+    };
+    let assumed = facts(FastHashMap::default());
+    let checked = facts(kept);
+    // One result per dispatch, independent of the lifetime of the two states.
+    tables
+        .iter()
+        .map(|&(jump, registers, table)| {
+            let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
+                return TableBasis::Unknown;
+            };
+            if registers == 0 || (guarded_entries && !entries.iter().all(|entry| is_guard(entry))) {
+                return TableBasis::Unknown;
+            }
+            entries_keep(format, &assumed, &checked, &entries, registers, table)
+        })
+        .collect()
+}
+
+/// Whether a block ends in a guard: a `cmp` and the conditional jump right
+/// after it, the only entries `infer` reads facts at (a bridging `jmp` it
+/// skips is none).
+fn is_guard(block: &crate::analysis::Block) -> bool {
+    let [.., compare, branch] = block.instructions.as_slice() else {
+        return false;
+    };
+    branch.flow == "conditional_branch"
+        && decode_any(compare).is_some_and(|instruction| {
+            instruction.mnemonic() == iced_x86::Mnemonic::Cmp
+                && instruction.next_ip() == branch.address
+        })
+}
+
+fn entries_keep(
+    format: &str,
+    assumed: &Facts,
+    proved: &Facts,
+    entries: &[&crate::analysis::Block],
+    registers: u16,
+    table: u64,
+) -> super::TableBasis {
+    use super::TableBasis;
+    let mut basis = TableBasis::Proven;
+    for entry in entries {
+        let Some(end) = entry.instructions.len().checked_sub(2) else {
+            return TableBasis::Unknown;
+        };
+        let (Some(conventional), Some(shown)) = (
+            assumed.at(format, entry, end),
+            proved.at(format, entry, end),
+        ) else {
+            return TableBasis::Unknown;
+        };
+        for index in (0..conventional.len()).filter(|&i| registers & (1 << i) != 0) {
+            let (under, without) = (conventional[index], shown[index]);
+            // An import crossing a selector or an unrelated live address
+            // says nothing about this base. A mixed path is still partial.
+            if matches!(without, Fact::Address { address, imported: true, .. } if address == table)
+            {
+                return TableBasis::ImportAbi;
+            }
+            if under == Fact::Unknown
+                || under.assume() != under
+                || without.assume() != under
+                || without == under
+            {
+                basis = TableBasis::Unknown;
+            }
+        }
+    }
+    basis
+}
+
 pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Option<()> {
     let primary = graph.blocks.iter().find(|block| {
         block
@@ -1134,17 +1573,18 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
     };
     let compare = decode_any(cmp)?;
     let guard = decode_any(branch)?;
+    let is_jae = matches!(guard.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
     if compare.ip() != table.compare_address
         || compare.next_ip() != guard.ip()
         || !plain(cmp)
         || compare.mnemonic() != iced_x86::Mnemonic::Cmp
         || compare.op0_kind() != OpKind::Register
-        || !matches!(guard.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+        || (!is_jae && !matches!(guard.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64))
         || Some(guard.near_branch_target()) != table.evidence.default_address
     {
         return None;
     }
-    let count = guarded_count(&compare)?;
+    let count = guarded_count_for(&compare, is_jae)?;
     if count as usize != table.evidence.entries.len() {
         return None;
     }
@@ -1409,8 +1849,24 @@ fn step(
         Code::Cdqe => {
             (count <= 1 << 31 && index_of(Some(registers[0]), 32)).then_some(Abstract::Index)
         }
+        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if instruction.op1_kind() == OpKind::Register => {
+            source(registers).filter(|value| !matches!(value, Abstract::Unknown))
+        }
         Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => {
             Some(Abstract::Constant(instruction.ip_rel_memory_address()))
+        }
+        Code::Lea_r64_m
+            if !instruction.is_ip_rel_memory_operand()
+                && instruction.memory_index() == Register::None
+                && matches!(instruction.segment_prefix(), Register::None | Register::DS)
+                && instruction.memory_base().size() == 8 =>
+        {
+            match gpr(instruction.memory_base()).map(|index| registers[index]) {
+                Some(Abstract::Constant(base)) => Some(Abstract::Constant(
+                    base.wrapping_add(instruction.memory_displacement64()),
+                )),
+                _ => None,
+            }
         }
         // The guarded selector scaled to a row offset: `lea r, [idx*s]`
         // with no base and no displacement. The guard keeps the selector
@@ -1593,6 +2049,29 @@ mod tests {
     /// table) keeps no general-purpose register a table base could live in,
     /// so a call the Go tables describe keeps nothing but RSP.
     #[test]
+    fn only_a_compare_and_its_conditional_jump_is_a_guard() {
+        let mut ja = record(0x1003, &[0x77, 0x10]);
+        ja.flow = "conditional_branch".into();
+        let mut bridge = record(0x1002, &[0xeb, 0x10]);
+        bridge.flow = "branch".into();
+        let block = |instructions| crate::analysis::Block {
+            start: 0x1000,
+            instructions,
+            successors: smallvec::smallvec![],
+        };
+        // cmp ebx, 3; ja
+        assert!(is_guard(&block(vec![
+            record(0x1000, &[0x83, 0xfb, 0x03]),
+            ja
+        ])));
+        // mov eax, ebx; jmp: a bridge `infer` skips, whose facts it never read.
+        assert!(!is_guard(&block(vec![
+            record(0x1000, &[0x89, 0xd8]),
+            bridge
+        ])));
+    }
+
+    #[test]
     fn calls_keep_only_what_their_convention_preserves() {
         let mut call = record(0x1000, &[0xe8, 0, 0, 0, 0]);
         call.flow = "call".into();
@@ -1601,6 +2080,7 @@ mod tests {
             for (index, fact) in state.iter_mut().enumerate() {
                 *fact = Fact::Address {
                     address: 0x5000 + index as u64,
+                    imported: false,
                     assumed: false,
                 };
             }
@@ -1614,6 +2094,7 @@ mod tests {
                     state[index]
                         == Fact::Address {
                             address: 0x5000 + index as u64,
+                            imported: false,
                             assumed: true,
                         }
                 })
@@ -1660,6 +2141,7 @@ mod tests {
         let truncated = record(0x1006, &[0x45, 0x89, 0xec]); // mov r12d, r13d
         let base = Fact::Address {
             address: 0x1_0000_4320,
+            imported: false,
             assumed: true,
         };
         let mut state = [Fact::Unknown; 16];
@@ -2071,5 +2553,287 @@ mod tests {
                 Fact::Unknown
             );
         }
+    }
+
+    #[test]
+    fn loop_carried_pic_base_with_mov_and_lea_offset_survives_loop() {
+        // 0x1000: 4c 8d 25 f9 2f 00 00   lea r12, [rip + 0x2ff9] -> 0x4000
+        // 0x2000: 4d 89 e5               mov r13, r12
+        // 0x2003: 49 8d 55 20            lea rdx, [r13 + 0x20]   -> 0x4020
+        // 0x2007: 90                     nop (loops back to 0x2000)
+        let graph = FunctionGraph {
+            schema_version: 2,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "x86_64".to_owned(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: 4,
+            blocks: vec![
+                Block {
+                    start: 0x1000,
+                    instructions: vec![record(0x1000, &[0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00, 0x00])],
+                    successors: smallvec::smallvec![0x2000],
+                },
+                Block {
+                    start: 0x2000,
+                    instructions: vec![
+                        record(0x2000, &[0x4d, 0x89, 0xe5]),
+                        record(0x2003, &[0x49, 0x8d, 0x55, 0x20]),
+                        record(0x2007, &[0x90]),
+                    ],
+                    successors: smallvec::smallvec![0x2000],
+                },
+            ],
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let facts = Facts::compute_for("elf", &graph, true, PeSwitchProfile::Original);
+        let at_end = facts.at("elf", &graph.blocks[1], 3).expect("loop state");
+        assert_eq!(
+            at_end[12],
+            Fact::Address {
+                address: 0x4000,
+                imported: false,
+                assumed: false
+            }
+        );
+        assert_eq!(
+            at_end[13],
+            Fact::Address {
+                address: 0x4000,
+                imported: false,
+                assumed: false
+            }
+        );
+        assert_eq!(
+            at_end[2],
+            Fact::Address {
+                address: 0x4020,
+                imported: false,
+                assumed: false
+            }
+        );
+    }
+
+    fn elf_with_code_and_rodata(code: &[u8], rodata: &[u8]) -> Image {
+        // Two PT_LOAD segments: RX at 0x1000 (file off 0x1000), R at 0x4000 (file off 0x2000).
+        let mut bytes = vec![0_u8; 0x3000];
+        let put = |buf: &mut [u8], at: usize, src: &[u8]| {
+            buf[at..at + src.len()].copy_from_slice(src);
+        };
+        put(&mut bytes, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut bytes, 16, &2_u16.to_le_bytes()); // ET_EXEC
+        put(&mut bytes, 18, &62_u16.to_le_bytes()); // EM_X86_64
+        put(&mut bytes, 20, &1_u32.to_le_bytes());
+        put(&mut bytes, 24, &0x1000_u64.to_le_bytes());
+        put(&mut bytes, 32, &64_u64.to_le_bytes());
+        put(&mut bytes, 52, &64_u16.to_le_bytes());
+        put(&mut bytes, 54, &56_u16.to_le_bytes());
+        put(&mut bytes, 56, &2_u16.to_le_bytes());
+        for (idx, (flags, foff, vaddr, sz)) in [
+            (5_u32, 0x1000_u64, 0x1000_u64, 0x1000_u64),
+            (4_u32, 0x2000_u64, 0x4000_u64, 0x1000_u64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 64 + idx * 56;
+            put(&mut bytes, at, &1_u32.to_le_bytes());
+            put(&mut bytes, at + 4, &flags.to_le_bytes());
+            for (field, val) in [foff, vaddr, vaddr, sz, sz, 0x1000].into_iter().enumerate() {
+                put(&mut bytes, at + 8 + field * 8, &val.to_le_bytes());
+            }
+        }
+        put(&mut bytes, 0x1000, code);
+        put(&mut bytes, 0x2000, rodata);
+        let path = std::env::temp_dir().join(format!(
+            "zword-jt-general-{}-{}.elf",
+            std::process::id(),
+            code.len()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let image = Image::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        image
+    }
+
+    #[test]
+    fn multi_predecessor_guards_and_jbe_primary_recover_standard_elf_switches() {
+        // Four-entry RIP-relative i32 jump table at 0x4000 targeting 0x1080..0x1083 (ret).
+        let mut rodata = Vec::new();
+        for target in [0x1080_i64, 0x1081, 0x1082, 0x1083] {
+            let rel = (target - 0x4000_i64) as i32;
+            rodata.extend_from_slice(&rel.to_le_bytes());
+        }
+        // Build code at 0x1000:
+        let mut code = vec![0x90_u8; 0x90];
+        // Exact offsets:
+        // 0x1000 (7): lea r12, [rip+0x2ff9] (address 0x4000)
+        // 0x1007 (2): test edi, edi
+        // 0x1009 (2): je 0x1014 (disp = 0x1014 - 0x100b = 9)
+        // 0x100b (2): mov eax, esi
+        // 0x100d (3): cmp eax, 3
+        // 0x1010 (2): jbe 0x1028 (disp = 0x1028 - 0x1012 = 0x16)
+        // 0x1012 (2): jmp 0x1080 (disp = 0x1080 - 0x1014 = 0x6c)
+        // 0x1014 (2): test edx, edx
+        // 0x1016 (2): je 0x1021 (disp = 0x1021 - 0x1018 = 9)
+        // 0x1018 (2): mov eax, ecx
+        // 0x101a (3): cmp eax, 2
+        // 0x101d (2): jbe 0x1028 (disp = 0x1028 - 0x101f = 9)
+        // 0x101f (2): jmp 0x1080 (disp = 0x1080 - 0x1021 = 0x5f)
+        // 0x1021 (2): mov eax, edi
+        // 0x1023 (3): cmp eax, 3
+        // 0x1026 (2): ja 0x1080 (disp = 0x1080 - 0x1028 = 0x58)
+        // 0x1028 (3): 4c 89 e2       mov rdx, r12 (copied PIC base)
+        // 0x102b (4): 48 63 04 82    movsxd rax, [rdx + rax*4]
+        // 0x102f (3): 48 01 d0       add rax, rdx
+        // 0x1032 (2): ff e0          jmp rax
+        let multi_code: &[u8] = &[
+            0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00, 0x00, // 0x1000
+            0x85, 0xff, // 0x1007
+            0x74, 0x09, // 0x1009 to 0x1014
+            0x89, 0xf0, // 0x100b
+            0x83, 0xf8, 0x03, // 0x100d
+            0x76, 0x16, // 0x1010 to 0x1028
+            0xeb, 0x6c, // 0x1012 to 0x1080
+            0x85, 0xd2, // 0x1014
+            0x74, 0x09, // 0x1016 to 0x1021
+            0x89, 0xc8, // 0x1018
+            0x83, 0xf8, 0x02, // 0x101a
+            0x76, 0x09, // 0x101d to 0x1028
+            0xeb, 0x5f, // 0x101f to 0x1080
+            0x89, 0xf8, // 0x1021
+            0x83, 0xf8, 0x03, // 0x1023
+            0x77, 0x58, // 0x1026 to 0x1080
+            0x4c, 0x89, 0xe2, // 0x1028: mov rdx, r12
+            0x48, 0x63, 0x04, 0x82, // 0x102b: movsxd rax, [rdx + rax*4]
+            0x48, 0x01, 0xd0, // 0x102f: add rax, rdx
+            0xff, 0xe0, // 0x1032: jmp rax
+        ];
+        code[..multi_code.len()].copy_from_slice(multi_code);
+        code[0x80..0x84].copy_from_slice(&[0xc3, 0xc3, 0xc3, 0xc3]);
+        let limits = Limits {
+            max_instructions: 4096,
+            max_blocks: 256,
+        };
+        let image = elf_with_code_and_rodata(&code, &rodata);
+        let graph = crate::analysis::analyze_function(&image, 0x1000, limits)
+            .expect("multi-predecessor switch analyzes");
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        let jt = graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jump table recovered across 3 guarded predecessors + copied PIC base");
+        assert_eq!(jt.entries.len(), 4);
+        assert_eq!(jt.guard_address, 0x1026);
+        assert_eq!(jt.alternate_guard_address, Some(0x1010));
+        assert_eq!(jt.extra_guard_addresses, vec![0x101d]);
+
+        // Case B: out-of-bounds alternate guard (cmp eax, 4 > primary 3) must be rejected.
+        let mut bad_code = code.clone();
+        bad_code[0x1c] = 0x04; // cmp eax, 4 at 0x101a
+        let bad_image = elf_with_code_and_rodata(&bad_code, &rodata);
+        let bad_graph = crate::analysis::analyze_function(&bad_image, 0x1000, limits)
+            .expect("analyzes partial");
+        assert!(
+            bad_graph
+                .blocks
+                .iter()
+                .filter_map(|b| b.instructions.last())
+                .all(|i| i.jump_table.is_none()),
+            "out-of-bounds alternate guard must not recover table"
+        );
+
+        // Case C: primary JBE guard jumping to dispatch (fallthrough is default).
+        // 0x1000 (7): lea r12, [rip+0x2ff9] (address 0x4000)
+        // 0x1007 (2): mov eax, edi
+        // 0x1009 (3): cmp eax, 3
+        // 0x100c (2): jbe 0x1010 (disp = 2)
+        // 0x100e (2): jmp 0x1080 (disp = 0x70)
+        // 0x1010 (3): mov rdx, r12
+        // 0x1013 (4): movsxd rax, [rdx + rax*4]
+        // 0x1017 (3): add rax, rdx
+        // 0x101a (2): jmp rax
+        let mut jbe_code = vec![0x90_u8; 0x90];
+        let jbe_prog: &[u8] = &[
+            0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00, 0x00, // 0x1000
+            0x89, 0xf8, // 0x1007
+            0x83, 0xf8, 0x03, // 0x1009
+            0x76, 0x02, // 0x100c to 0x1010
+            0xeb, 0x70, // 0x100e to 0x1080
+            0x4c, 0x89, 0xe2, // 0x1010
+            0x48, 0x63, 0x04, 0x82, // 0x1013
+            0x48, 0x01, 0xd0, // 0x1017
+            0xff, 0xe0, // 0x101a
+        ];
+        jbe_code[..jbe_prog.len()].copy_from_slice(jbe_prog);
+        jbe_code[0x80..0x84].copy_from_slice(&[0xc3, 0xc3, 0xc3, 0xc3]);
+        let jbe_image = elf_with_code_and_rodata(&jbe_code, &rodata);
+        let jbe_graph = crate::analysis::analyze_function(&jbe_image, 0x1000, limits)
+            .expect("jbe primary switch analyzes");
+        assert_eq!(jbe_graph.status, AnalysisStatus::Complete);
+        let jbe_jt = jbe_graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jbe primary jump table recovered");
+        assert_eq!(jbe_jt.entries.len(), 4);
+        assert_eq!(jbe_jt.guard_address, 0x100c);
+
+        // Case D: JAE guard (`cmp eax, 4; jae 0x1080`) admits 0..4 (4 entries).
+        let mut jae_code = vec![0x90_u8; 0x90];
+        let jae_prog: &[u8] = &[
+            0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00,
+            0x00, // 0x1000: lea r12, [rip+0x2ff9] (0x4000)
+            0x89, 0xf8, // 0x1007: mov eax, edi
+            0x83, 0xf8, 0x04, // 0x1009: cmp eax, 4
+            0x73, 0x72, // 0x100c: jae 0x1080
+            0x4c, 0x89, 0xe2, // 0x100e: mov rdx, r12
+            0x48, 0x63, 0x04, 0x82, // 0x1011: movsxd rax, [rdx + rax*4]
+            0x48, 0x01, 0xd0, // 0x1015: add rax, rdx
+            0xff, 0xe0, // 0x1018: jmp rax
+        ];
+        jae_code[..jae_prog.len()].copy_from_slice(jae_prog);
+        jae_code[0x80..0x84].copy_from_slice(&[0xc3, 0xc3, 0xc3, 0xc3]);
+        let jae_image = elf_with_code_and_rodata(&jae_code, &rodata);
+        let jae_graph = crate::analysis::analyze_function(&jae_image, 0x1000, limits)
+            .expect("jae switch analyzes");
+        assert_eq!(jae_graph.status, AnalysisStatus::Complete);
+        let jae_jt = jae_graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jae jump table recovered");
+        assert_eq!(jae_jt.entries.len(), 4);
+        assert_eq!(jae_jt.guard_address, 0x100c);
+
+        // Case E: JB guard (`cmp eax, 4; jb 0x1010`) admits 0..4 (4 entries).
+        let mut jb_code = jbe_code.clone();
+        jb_code[0x0b] = 0x04; // cmp eax, 4
+        jb_code[0x0c] = 0x72; // jb 0x1010
+        let jb_image = elf_with_code_and_rodata(&jb_code, &rodata);
+        let jb_graph = crate::analysis::analyze_function(&jb_image, 0x1000, limits)
+            .expect("jb switch analyzes");
+        assert_eq!(jb_graph.status, AnalysisStatus::Complete);
+        let jb_jt = jb_graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jb jump table recovered");
+        assert_eq!(jb_jt.entries.len(), 4);
+        assert_eq!(jb_jt.guard_address, 0x100c);
     }
 }

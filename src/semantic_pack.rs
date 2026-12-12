@@ -157,6 +157,35 @@ pub(crate) fn read_manifest(file: &mut File, max_manifest_bytes: u64) -> Result<
     read_pack_manifest(file, max_manifest_bytes, SEMANTIC_MAGIC, "semantic pack")
 }
 
+/// Read and verify the trailing semantic-pack manifest directly from an
+/// in-memory byte slice without copying the manifest bytes.
+pub(crate) fn read_manifest_slice(bytes: &[u8], max_manifest_bytes: u64) -> Result<(u64, &[u8])> {
+    let pack_bytes = bytes.len() as u64;
+    ensure!(
+        pack_bytes <= MAX_PACK_BYTES,
+        "semantic pack exceeds size limit"
+    );
+    let footer_offset = pack_bytes
+        .checked_sub(FOOTER_BYTES)
+        .context("semantic pack footer is truncated")?;
+    let footer = &bytes[footer_offset as usize..];
+    let (magic, encoded_length) = footer.split_at(8);
+    ensure!(
+        magic == SEMANTIC_MAGIC,
+        "invalid semantic pack footer magic"
+    );
+    let manifest_bytes = u64::from_le_bytes(encoded_length.try_into()?);
+    ensure!(
+        (1..=max_manifest_bytes).contains(&manifest_bytes),
+        "semantic pack manifest length is outside the allowed range"
+    );
+    let payload_bytes = footer_offset
+        .checked_sub(manifest_bytes)
+        .context("semantic pack manifest is truncated")?;
+    let manifest = &bytes[payload_bytes as usize..footer_offset as usize];
+    Ok((payload_bytes, manifest))
+}
+
 pub(crate) fn read_graph_manifest(
     file: &mut File,
     max_manifest_bytes: u64,

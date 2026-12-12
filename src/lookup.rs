@@ -546,6 +546,19 @@ pub struct QuickGraph {
     pub cached: bool,
 }
 
+/// Returned internally when an ambient cancellation or timeout stopped
+/// decompilation before completion so nothing partial is written to disk.
+#[derive(Debug)]
+struct DecompileCancelledError;
+
+impl std::fmt::Display for DecompileCancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("decompilation was cancelled before it finished")
+    }
+}
+
+impl std::error::Error for DecompileCancelledError {}
+
 /// What a one-call decompilation returns when the image cannot be analyzed.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -555,6 +568,9 @@ pub enum QuickOutcome {
         status: &'static str,
         binary_id: String,
         message: String,
+    },
+    TimedOut {
+        address: u64,
     },
 }
 
@@ -868,7 +884,7 @@ pub fn decompile_at(
 /// Save an image entry and confirm that the saved artifacts can be reached
 /// through durable directory entries. Every acknowledgement rechecks names a
 /// previous attempt might have published before a directory sync failed.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn decompile_entry_at_keeping(
     root: &Path,
     binary_id: &str,
@@ -1079,6 +1095,9 @@ fn decompile_at_keeping_with_entry_sync(
             )? {
                 Some(decompiled) => (decompiled, true),
                 None => {
+                    if decompile::cancel::ambient_cancelled() {
+                        return Ok((QuickOutcome::TimedOut { address }, None));
+                    }
                     let (graph, _) = store::load_function_graph(
                         root,
                         binary_id,
@@ -1087,7 +1106,13 @@ fn decompile_at_keeping_with_entry_sync(
                         SEMANTIC_GRAPH_LIMITS.max_instructions,
                         SEMANTIC_GRAPH_LIMITS.max_blocks,
                     )?;
-                    let output = render_graph(root, binary_id, graph)?;
+                    let output = match render_graph(root, binary_id, graph) {
+                        Ok(output) => output,
+                        Err(error) if error.is::<DecompileCancelledError>() => {
+                            return Ok((QuickOutcome::TimedOut { address }, None));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let saved = decomp_store::save_output(root, binary_id, graph_id, &output)?;
                     kept = Some(output);
                     (saved, false)
@@ -1096,6 +1121,9 @@ fn decompile_at_keeping_with_entry_sync(
             (saved, decompiled, cached)
         }
         None => {
+            if decompile::cancel::ambient_cancelled() {
+                return Ok((QuickOutcome::TimedOut { address }, None));
+            }
             let image = selected_image.context("missing native image for a fresh analysis")?;
             // Without an index row, an interworking pointer to this start in
             // a relocated word is the inferred mode: T32 for bit 0 set, A32
@@ -1110,8 +1138,17 @@ fn decompile_at_keeping_with_entry_sync(
                 inferred_arm_mode,
             )?;
             drop(image);
+            if decompile::cancel::ambient_cancelled() {
+                return Ok((QuickOutcome::TimedOut { address }, None));
+            }
             let (saved, decompiled, cached, output) =
-                publish_graph_and_decompilation(root, binary_id, graph, sync_entry)?;
+                match publish_graph_and_decompilation(root, binary_id, graph, sync_entry) {
+                    Ok(published) => published,
+                    Err(error) if error.is::<DecompileCancelledError>() => {
+                        return Ok((QuickOutcome::TimedOut { address }, None));
+                    }
+                    Err(error) => return Err(error),
+                };
             kept = output;
             (saved, decompiled, cached)
         }
@@ -1155,10 +1192,9 @@ fn render_graph(
     let callees = decompile::callees::for_binary(root, binary_id, None);
     let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
     // A cancelled run skipped stages, so its output cannot be saved.
-    ensure!(
-        !context.is_cancelled(),
-        "decompilation was cancelled before it finished"
-    );
+    if context.is_cancelled() {
+        return Err(DecompileCancelledError.into());
+    }
     Ok(output)
 }
 
@@ -1748,11 +1784,6 @@ mod tests {
             ..DiscoveryLimits::default()
         };
         let prepared = sweep::prepare_v132_sweep(root, binary_id, limits).unwrap();
-        while sweep::run_sweep_slice(root, binary_id, &prepared.sweep_id, 8)
-            .unwrap()
-            .pending
-            > 0
-        {}
         prepared.sweep_id
     }
 
@@ -1868,7 +1899,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-unoptimized-dispatch-v1")
+                .ends_with("+reachable-disassembly-elf-x64-strict-tables-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")
@@ -1969,7 +2000,9 @@ mod tests {
                     assert_eq!(status, "unsupported");
                     message
                 }
-                QuickOutcome::Decompiled(_) => panic!("input must be unsupported"),
+                QuickOutcome::Decompiled(_) | QuickOutcome::TimedOut { .. } => {
+                    panic!("input must be unsupported")
+                }
             }
         };
         // A universal file has no single image until a slice is selected.

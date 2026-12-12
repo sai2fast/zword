@@ -2,7 +2,7 @@
 
 use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
 use crate::decompile::ssa_build::tests::{
-    absolute, add, block, call, constant, function, read, write,
+    absolute, add, block, branch, call, compare, constant, function, read, write,
 };
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, Location, Value};
 
@@ -54,8 +54,9 @@ fn a_jump_through_a_fixed_slot_with_the_entry_stack_is_a_tail_call() {
 }
 
 #[test]
-fn a_jump_to_what_a_call_returned_stays_an_indirect_jump() {
-    // A delay-load thunk: the resolver's result is the function to run.
+fn a_jump_to_what_a_call_returned_with_entry_stack_is_a_tail_call() {
+    // A resolver / interface dispatch thunk (`call RhpResolveInterfaceMethod;
+    // jmp rax`) at entry stack tail-calls the returned function pointer.
     let ir = function(vec![block(
         0,
         &[],
@@ -63,8 +64,57 @@ fn a_jump_to_what_a_call_returned_stays_an_indirect_jump() {
     )]);
     let output = run(&ir, Some(side("pe", "x86_64")));
     let text = text(&output);
-    assert!(text.contains("__jump_indirect"), "{text}");
-    assert!(!text.contains("tail call"), "{text}");
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
+}
+
+#[test]
+fn a_jump_through_a_dynamic_vtable_slot_is_a_tail_call() {
+    // `mov rax, [rdi]; jmp [rax + rcx * 8]`: dynamic vtable / method-table
+    // dispatch (not a static switch table) tail-calls cleanly.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write(
+                "rax",
+                Value::Read {
+                    location: Box::new(Location::Memory {
+                        address: crate::decompile::ssa_build::tests::based("rdi", 0),
+                        bits: 64,
+                    }),
+                },
+            ),
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: Value::Read {
+                        location: Box::new(Location::Memory {
+                            address: crate::ir::EffectiveAddress::from(
+                                crate::ir::EffectiveAddressParts {
+                                    base: Some(crate::decompile::ssa_build::tests::slice(
+                                        "rax", 0, 64,
+                                    )),
+                                    index: Some(crate::decompile::ssa_build::tests::slice(
+                                        "rcx", 0, 64,
+                                    )),
+                                    scale: 8,
+                                    displacement: 0x18,
+                                    absolute: None,
+                                    ..absolute(0).into_parts()
+                                },
+                            ),
+                            bits: 64,
+                        }),
+                    },
+                },
+                condition: None,
+            },
+        ],
+    )]);
+    let output = run(&ir, Some(side("elf", "x86_64")));
+    let text = text(&output);
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
 }
 #[test]
 fn a_jump_with_a_frame_of_its_own_stays_an_indirect_jump() {
@@ -299,18 +349,49 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
         "{text}"
     );
     assert!(check_traces("resolver_thunk", &ir, &output) > 0);
-    // Before the use-types layer the jump stays as it is.
+    // Both texts are exact; each is printed where it says the most. Under
+    // the use-types layer the reloads are proved to hold the entry values
+    // again (`resolver_arguments`): the target takes all the thunk was
+    // given (the integer and vector argument registers and the stack
+    // arguments), which `(?)` says without claiming an argument count, and
+    // the spills are saves. Before the layer the callee-arity layers
+    // already make the jump a tail call passing the four reloaded
+    // home-space slots: the slots are the entry stack pointer's `rsp + 8`
+    // to `rsp + 0x20`, the stores of rcx, rdx, r8 and r9 to them are
+    // printed, and each argument is the load it is, whatever the call did
+    // to the slots. That text reads as a call with four integer arguments
+    // where the thunk forwards whatever it was given, so the layer prints
+    // it only where the reloads are not proved
+    // (`a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold`);
+    // archived profiles below the layer keep it.
     let before = crate::decompile::emit::tests::run_profile(
         &ir,
         Some(side("pe", "x86_64")),
         crate::decompile::profile::without_use_types(crate::decompile::profile::current()),
     );
     let before = crate::decompile::emit::tests::text(&before);
-    assert!(before.contains("__jump_indirect"), "{before}");
+    assert!(!before.contains("__jump_indirect"), "{before}");
+    for (offset, register) in [
+        ("8", "rcx"),
+        ("0x10", "rdx"),
+        ("0x18", "r8"),
+        ("0x20", "r9"),
+    ] {
+        assert!(
+            before.contains(&format!("*(uint64_t*)(rsp + {offset}) = {register};")),
+            "{before}"
+        );
+    }
+    assert!(
+        before.contains(
+            "((uint64_t (*)())v1)(*(uint64_t*)(rsp + 8), *(uint64_t*)(rsp + 0x10), *(uint64_t*)(rsp + 0x18), *(uint64_t*)(rsp + 0x20))"
+        ),
+        "{before}"
+    );
 }
 
 #[test]
-fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
+fn a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold() {
     use crate::decompile::ssa_build::tests::{based, store};
     let current = crate::decompile::profile::current();
     // The resolver is given an address of the frame: it may write the slots.
@@ -320,11 +401,188 @@ fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
         constant(0x5000),
         vec![store(based("rsp", 0x38), constant(7))],
     );
-    for ir in [given, written] {
+    for (name, ir, arguments) in [
+        // The home space is a frame object the resolver is given: the
+        // target takes its four fields as the resolver left them.
+        (
+            "given",
+            given,
+            "((uint64_t (*)())v1)(local_res8.field_0, local_res8.field_8, local_res8.field_10, local_res8.field_18)",
+        ),
+        // Only the second slot is written after the call.
+        (
+            "written",
+            written,
+            "((uint64_t (*)())v1)(rcx, local_res10, r8, r9)",
+        ),
+    ] {
         let output =
             crate::decompile::emit::tests::run_profile(&ir, Some(side("pe", "x86_64")), current);
         let text = text(&output);
-        assert!(text.contains("__jump_indirect"), "{text}");
-        assert!(!text.contains("tail call"), "{text}");
+        // The reloads are not proved to hold the entry values, so they are
+        // not passed as the caller's own; the jump to what the call
+        // returned stays a tail call (the stack pointer is the caller's),
+        // with the registers it jumps with.
+        assert!(text.contains("/* tail call */"), "{name}: {text}");
+        assert!(!text.contains("__jump_indirect"), "{name}: {text}");
+        assert!(text.contains(arguments), "{name}: {text}");
     }
+}
+
+/// Run `ir` as an ELF x86-64 function under `profile` with `callees`.
+fn run_under(
+    ir: &FunctionIr,
+    profile: &'static crate::decompile::profile::SemanticProfile,
+    callees: &dyn crate::decompile::calls::CalleeSource,
+) -> String {
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir.clone(),
+        Some(side("elf", "x86_64")),
+        profile,
+        &options,
+        callees,
+    );
+    text(&output)
+}
+
+/// `jmp [rax + 8]` right after `rax = f(rcx << 3)`: the pointer read from
+/// what a call returned is no entry of a table this function indexes, even
+/// though the call was given a scaled index (profile bit 60).
+#[test]
+fn a_jump_through_what_a_call_returned_is_a_tail_call_whatever_the_call_was_given() {
+    use crate::decompile::profile::{before_indirect_tail_targets, current};
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write(
+                "rdi",
+                Value::Binary {
+                    op: crate::ir::BinaryOp::ShiftLeft,
+                    left: Box::new(read("rcx")),
+                    right: Box::new(constant(3)),
+                    bits: 64,
+                },
+            ),
+            call(CallConvention::SysvAmd64, Some(1)),
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: crate::decompile::ssa_build::tests::load(
+                        crate::decompile::ssa_build::tests::based("rax", 8),
+                    ),
+                },
+                condition: None,
+            },
+        ],
+    )]);
+    let callees = crate::decompile::calls::NoCallees;
+    let now = run_under(&ir, current(), &callees);
+    assert!(now.contains("/* tail call */"), "{now}");
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    let before = run_under(&ir, before_indirect_tail_targets(), &callees);
+    assert!(before.contains("__jump_indirect"), "{before}");
+}
+
+/// A dispatcher that picks one of two declared functions and jumps there
+/// (`memchr`'s CPU feature detection) leaves the function: its target can
+/// only be a start the tables declare (profile bit 60). A target that may
+/// be an undeclared address stays the indirect jump it is.
+#[test]
+fn a_jump_to_one_of_several_declared_functions_is_a_tail_call() {
+    use crate::decompile::calls::{CalleeSource, Start};
+    use crate::decompile::profile::{before_indirect_tail_targets, current};
+    struct Declared;
+    impl CalleeSource for Declared {
+        fn start(&self, address: u64) -> Option<Start> {
+            matches!(address, 0x5000 | 0x6000).then_some(Start::Function)
+        }
+    }
+    let dispatcher = |other: u64| {
+        function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(
+                2,
+                &[0x30],
+                vec![write("rax", constant(0x5000)), branch(0x30, None)],
+            ),
+            block(
+                0x20,
+                &[0x30],
+                vec![write("rax", constant(other)), branch(0x30, None)],
+            ),
+            // The choice is kept in a static for the next call.
+            block(
+                0x30,
+                &[],
+                vec![
+                    crate::decompile::ssa_build::tests::store(absolute(0x8000), read("rax")),
+                    jump_to("rax"),
+                ],
+            ),
+        ])
+    };
+    let now = run_under(&dispatcher(0x6000), current(), &Declared);
+    assert!(now.contains("/* tail call */"), "{now}");
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    let before = run_under(
+        &dispatcher(0x6000),
+        before_indirect_tail_targets(),
+        &Declared,
+    );
+    assert!(before.contains("__jump_indirect"), "{before}");
+    let undeclared = run_under(&dispatcher(0x7000), current(), &Declared);
+    assert!(undeclared.contains("__jump_indirect"), "{undeclared}");
+}
+
+/// In a stripped image the only evidence of the two implementations is the
+/// image's function table (`CalleeSource::declared_start`): the
+/// static-jump-targets layer (profile bit 61) counts such starts, the
+/// layer below does not.
+#[test]
+fn a_dispatcher_over_starts_only_the_function_table_declares_is_a_tail_call() {
+    use crate::decompile::calls::CalleeSource;
+    use crate::decompile::profile::{before_static_jump_targets, current};
+    struct Unnamed;
+    impl CalleeSource for Unnamed {
+        fn declared_start(&self, address: u64) -> bool {
+            matches!(address, 0x5000 | 0x6000)
+        }
+    }
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 0x20],
+            vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(
+            2,
+            &[0x30],
+            vec![write("rax", constant(0x5000)), branch(0x30, None)],
+        ),
+        block(
+            0x20,
+            &[0x30],
+            vec![write("rax", constant(0x6000)), branch(0x30, None)],
+        ),
+        block(
+            0x30,
+            &[],
+            vec![
+                crate::decompile::ssa_build::tests::store(absolute(0x8000), read("rax")),
+                jump_to("rax"),
+            ],
+        ),
+    ]);
+    let now = run_under(&ir, current(), &Unnamed);
+    assert!(now.contains("/* tail call */"), "{now}");
+    let before = run_under(&ir, before_static_jump_targets(), &Unnamed);
+    assert!(before.contains("__jump_indirect"), "{before}");
 }

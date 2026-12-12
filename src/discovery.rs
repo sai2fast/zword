@@ -42,7 +42,7 @@ const MIN_DECODE_READ_BYTES: usize = 128 * 1024 * 1024;
 /// functions, so one window is reread for most branch targets.
 const CODE_CHUNK_BYTES: usize = 32 * 1024;
 const CODE_CHUNK_OVERLAP: usize = 32;
-const MAX_CACHED_CODE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_CODE_BYTES: usize = 128 * 1024 * 1024;
 /// Addresses per bitmap page of the decoded-instruction sets.
 const BITS_PAGE_SHIFT: u32 = 15;
 const BITS_PAGE_WORDS: usize = 1 << (BITS_PAGE_SHIFT - 6);
@@ -474,7 +474,9 @@ pub(crate) fn native_entry_candidate(image: &Image) -> Result<Option<FunctionCan
         return Ok(None);
     };
     let Some(address) = image.native_entry().filter(|&address| {
-        address != 0 && address < isa.address_space_end() && image.is_executable_address(address)
+        address != 0
+            && address < isa.address_space_end()
+            && image.is_executable_code_address(address)
     }) else {
         return Ok(None);
     };
@@ -886,6 +888,7 @@ fn discover_core(
         decoded: DecodedSet::new(span.clone()),
         decoded_end: 0,
         pending: VecDeque::new(),
+        pe_zext_in: crate::fast_hash::FastHashMap::default(),
         queued: AddressBits::new(span),
         thumb_it_slots: BTreeSet::new(),
         arm_seeds: BTreeMap::new(),
@@ -897,7 +900,7 @@ fn discover_core(
                 total.saturating_add(
                     usize::try_from(range.end - range.start)
                         .unwrap_or(usize::MAX)
-                        .saturating_mul(8),
+                        .saturating_mul(32),
                 )
             }),
         warnings: BTreeSet::new(),
@@ -1041,6 +1044,12 @@ fn discover_core(
                 state
                     .warnings
                     .insert("runtime function discovery limit reached");
+            }
+            if starts.skipped_entries > 0 {
+                discovery.warnings.push(format!(
+                    "PE exception directory skipped {} invalid or out-of-section entries",
+                    starts.skipped_entries
+                ));
             }
             if starts.skipped_empty + starts.skipped_shared_start != 0 {
                 discovery.warnings.push(format!(
@@ -1374,6 +1383,13 @@ fn discover_core(
             state.seed_code_references();
             state.traverse();
         }
+    } else if limits.max_scan_bytes > 0
+        && image.info.format == "elf"
+        && matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64)
+        && !overlaps
+    {
+        state.seed_elf_relro_code_pointers();
+        state.traverse();
     }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
@@ -1712,6 +1728,9 @@ struct Traversal<'a> {
     decoded: DecodedSet,
     decoded_end: u64,
     pending: VecDeque<(u64, CandidateConfidence, InstructionSet)>,
+    /// Per-address bitmask of x86-64 GPRs (`RAX..R15`) proven zero-extended
+    /// from 32-bit writes along every incoming PE discovery edge (Rank 2).
+    pe_zext_in: crate::fast_hash::FastHashMap<u64, u16>,
     queued: AddressBits,
     thumb_it_slots: BTreeSet<u64>,
     arm_seeds: BTreeMap<u64, FunctionCandidate>,
@@ -1810,13 +1829,32 @@ impl Traversal<'_> {
             Some(ranges) => ranges
                 .get(ranges.partition_point(|range| range.end <= address))
                 .is_some_and(|range| range.start <= address),
-            None => self.image.is_executable_address(address),
+            None => self.image.is_executable_code_address(address),
         }
     }
 
     fn enqueue(&mut self, address: u64, confidence: CandidateConfidence, isa: InstructionSet) {
+        self.enqueue_with_zext(address, confidence, isa, 0);
+    }
+
+    fn enqueue_with_zext(
+        &mut self,
+        address: u64,
+        confidence: CandidateConfidence,
+        isa: InstructionSet,
+        zext_mask: u16,
+    ) {
         if self.queued.insert(address) {
+            if zext_mask != 0 && self.image.info.format == "pe" && isa == InstructionSet::X86 {
+                self.pe_zext_in.insert(address, zext_mask);
+            }
             self.pending.push_back((address, confidence, isa));
+        } else if self.image.info.format == "pe" && isa == InstructionSet::X86 {
+            if zext_mask == 0 {
+                self.pe_zext_in.remove(&address);
+            } else if let Some(prev) = self.pe_zext_in.get_mut(&address) {
+                *prev &= zext_mask;
+            }
         }
     }
 
@@ -1948,11 +1986,23 @@ impl Traversal<'_> {
     }
 
     fn traverse_pending(&mut self) -> Option<u64> {
+        let mut x86_info_factory = (self.image.info.format == "pe"
+            && self.isa == InstructionSet::X86)
+            .then(iced_x86::InstructionInfoFactory::new);
         while let Some((mut cursor, confidence, isa)) = self.pending.pop_front() {
             let code_end = self.code_range_end(cursor);
             let mut lifecycle_landing_pad: Option<u64> = None;
             let mut thumb_it = ThumbItState::default();
             let mut previous = None;
+            let pe_x64_switch = self.image.info.format == "pe" && isa == InstructionSet::X86;
+            let mut recent_x86 = [iced_x86::Instruction::default(); 24];
+            let mut recent_zext = [0u16; 24];
+            let mut recent_len = 0usize;
+            let mut zext_mask = if pe_x64_switch {
+                self.pe_zext_in.get(&cursor).copied().unwrap_or(0)
+            } else {
+                0
+            };
             // The previous instruction of this run popped LR (and not the
             // PC) from the stack outside an IT block: v134 ARM32 ELF
             // discovery reads a direct branch after it as a tail call.
@@ -2129,6 +2179,21 @@ impl Traversal<'_> {
                     }
                     next = slot_instruction.next_ip(slot);
                 }
+                if pe_x64_switch && let DecodedInstruction::X86(x86) = &instruction {
+                    if recent_len == recent_x86.len() {
+                        recent_x86.copy_within(1.., 0);
+                        recent_zext.copy_within(1.., 0);
+                        recent_x86[recent_len - 1] = *x86;
+                        recent_zext[recent_len - 1] = zext_mask;
+                    } else {
+                        recent_x86[recent_len] = *x86;
+                        recent_zext[recent_len] = zext_mask;
+                        recent_len += 1;
+                    }
+                    let factory =
+                        x86_info_factory.get_or_insert_with(iced_x86::InstructionInfoFactory::new);
+                    zext_mask = step_x86_zext_mask(zext_mask, x86, factory);
+                }
                 if let DecodedInstruction::X86(x86) = &instruction
                     && x86.code() == iced_x86::Code::Lea_r64_m
                     && x86.is_ip_rel_memory_operand()
@@ -2231,7 +2296,7 @@ impl Traversal<'_> {
                                     .checked_sub(target)
                                     .is_some_and(|distance| (16..=256).contains(&distance))
                                 && target.is_multiple_of(16)
-                                && self.image.is_executable_address(target)
+                                && self.is_code_address(target)
                                 && !self.decoded.is_interior(target)
                             {
                                 self.candidate(
@@ -2278,7 +2343,11 @@ impl Traversal<'_> {
                             {
                                 self.observe_objc_tail_stub(cursor, target);
                             }
-                            self.enqueue(target, confidence, isa);
+                            if pe_x64_switch {
+                                self.enqueue_with_zext(target, confidence, isa, zext_mask);
+                            } else {
+                                self.enqueue(target, confidence, isa);
+                            }
                         } else {
                             self.warnings.insert(if direct_target.is_some() {
                                 if isa == InstructionSet::R5900 {
@@ -2296,8 +2365,18 @@ impl Traversal<'_> {
                             break;
                         }
                     }
-                    FlowControl::IndirectBranch | FlowControl::XbeginXabortXend => {
-                        if let Some((target, mode, slot)) = self.arm32_literal_branch(cursor, isa) {
+                    FlowControl::IndirectBranch => {
+                        let initial_zext = if recent_len > 0 { recent_zext[0] } else { 0 };
+                        if pe_x64_switch
+                            && let Some(targets) =
+                                self.pe_switch_targets(&recent_x86[..recent_len], initial_zext)
+                        {
+                            for target in targets {
+                                self.enqueue_with_zext(target, confidence, isa, zext_mask);
+                            }
+                        } else if let Some((target, mode, slot)) =
+                            self.arm32_literal_branch(cursor, isa)
+                        {
                             self.inferred_arm_candidate(
                                 target,
                                 mode,
@@ -2310,6 +2389,11 @@ impl Traversal<'_> {
                             self.warnings
                                 .insert("control flow has unresolved successors");
                         }
+                        break;
+                    }
+                    FlowControl::XbeginXabortXend => {
+                        self.warnings
+                            .insert("control flow has unresolved successors");
                         break;
                     }
                     FlowControl::Interrupt | FlowControl::Exception
@@ -3041,9 +3125,14 @@ impl Traversal<'_> {
         }
     }
 
-    /// `[start, end)` of every exception-directory row with a declared size.
+    /// Sorted `[start, end)` ranges of declared functions (PE exception
+    /// directory, ELF symbols with non-zero size, ELF `.eh_frame` FDEs, Go
+    /// pclntab functions, and R5900 frames), merging strictly overlapping ranges
+    /// while preserving exact adjacent boundaries so `range.0 < addr < range.1`
+    /// binary search is exact.
     fn declared_ranges(&self) -> Vec<(u64, u64)> {
-        self.candidates
+        let mut ranges: Vec<(u64, u64)> = self
+            .candidates
             .values()
             .filter_map(|candidate| {
                 candidate
@@ -3053,11 +3142,108 @@ impl Traversal<'_> {
                         CandidateEvidence::PeExceptionDirectory {
                             declared_size: Some(size),
                             ..
-                        } => Some((candidate.address, candidate.address.checked_add(*size)?)),
+                        }
+                        | CandidateEvidence::ElfSymbol {
+                            declared_size: Some(size),
+                            ..
+                        } if *size > 0 => {
+                            Some((candidate.address, candidate.address.checked_add(*size)?))
+                        }
+                        CandidateEvidence::GoRuntimeFunction { declared_size, .. }
+                        | CandidateEvidence::R5900Frame { declared_size, .. }
+                            if *declared_size > 0 =>
+                        {
+                            Some((
+                                candidate.address,
+                                candidate.address.checked_add(*declared_size)?,
+                            ))
+                        }
                         _ => None,
                     })
             })
-            .collect()
+            .collect();
+        if self.image.info.format == "elf" {
+            for (&start, end) in self.image.function_extents() {
+                if let Some(end) = *end
+                    && end > start
+                {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+            } else {
+                merged.push((start, end));
+            }
+        }
+        merged
+    }
+
+    /// Follow a guarded static `.rdata` jump table at a PE x86-64 indirect
+    /// branch during discovery traversal so switch cases (e.g. MinGW GCC
+    /// switches without `endbr64`) are explored without creating false function
+    /// candidates.
+    fn pe_switch_targets(
+        &self,
+        recent: &[iced_x86::Instruction],
+        initial_zext: u16,
+    ) -> Option<Vec<u64>> {
+        pe_switch_targets_for_with_zext(
+            self.image,
+            |addr| self.is_code_address(addr),
+            recent,
+            initial_zext,
+        )
+    }
+
+    /// Seed functions referenced by ELF64 `R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE`
+    /// pointers in `PT_GNU_RELRO` or read-only data (e.g. method tables, vtables,
+    /// NativeAOT unboxing thunks) that are not interior to any declared function.
+    fn seed_elf_relro_code_pointers(&mut self) {
+        let declared = self.declared_ranges();
+        let slots: Vec<(u64, u64)> = self
+            .image
+            .elf_relro_code_slots()
+            .iter()
+            .map(|(&slot, &target)| (slot, target))
+            .collect();
+        for (slot, target) in slots {
+            if !self.is_code_address(target)
+                || !self.isa.is_aligned(target)
+                || self.decoded.is_interior(target)
+                || self.decoded.is_start(target)
+                || self.candidates.contains_key(&target)
+            {
+                continue;
+            }
+            let inside = declared
+                .get(
+                    declared
+                        .partition_point(|range| range.0 < target)
+                        .wrapping_sub(1),
+                )
+                .is_some_and(|range| range.0 < target && target < range.1);
+            if inside {
+                continue;
+            }
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::DataPointer { slot },
+            );
+        }
     }
 
     /// Seed functions from code pointers stored in the data of a PE image.
@@ -3214,8 +3400,8 @@ impl Traversal<'_> {
 
     fn scan(&mut self, gaps: &[ExecutableRange], plt_got: Option<u64>) -> usize {
         let lookahead = match self.isa {
-            InstructionSet::X86 if plt_got.is_some() => 11,
-            InstructionSet::X86 | InstructionSet::X86_32 => 3,
+            InstructionSet::X86 => 11,
+            InstructionSet::X86_32 => 3,
             InstructionSet::Aarch64 => 15,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI
@@ -3229,13 +3415,20 @@ impl Traversal<'_> {
             InstructionSet::Mips(_) => return 0,
         };
         let mut scanned = 0;
+        let declared_ranges = self.declared_ranges();
+        let inside_declared = |address: u64| -> bool {
+            declared_ranges
+                .get(
+                    declared_ranges
+                        .partition_point(|range| range.0 < address)
+                        .wrapping_sub(1),
+                )
+                .is_some_and(|range| range.0 < address && address < range.1)
+        };
         // Where exception-directory ranges end: a gap that opens there
         // follows the end of a function, whatever its last instruction.
         let declared_ends: BTreeSet<u64> = if self.image.info.format == "pe" {
-            self.declared_ranges()
-                .into_iter()
-                .map(|range| range.1)
-                .collect()
+            declared_ranges.iter().map(|range| range.1).collect()
         } else {
             BTreeSet::new()
         };
@@ -3243,8 +3436,9 @@ impl Traversal<'_> {
             let mut cursor = gap.start;
             let mut last_endbr = None;
             let mut last_frame = None;
-            // Consecutive INT3 padding bytes seen just before the cursor.
+            // Consecutive INT3 (`0xcc`) and NOP (`0x90`) padding bytes just before cursor.
             let mut padding = 0_usize;
+            let mut nop_padding = 0_usize;
             let pe_padding = self.isa == InstructionSet::X86 && self.image.info.format == "pe";
             while cursor < gap.end {
                 let remaining_budget = self.limits.max_scan_bytes - scanned;
@@ -3290,29 +3484,17 @@ impl Traversal<'_> {
                     if pe_padding {
                         if suffix.first() == Some(&0xcc) {
                             padding += 1;
+                            nop_padding = 0;
+                        } else if suffix.first() == Some(&0x90) {
+                            nop_padding += 1;
+                            padding = 0;
                         } else {
                             // MSVC pads between functions with INT3 up to the
                             // next 16-byte boundary, or the next 4-byte one
                             // between small leaves, thunks and unwind
-                            // funclets. The first byte after a run of padding
-                            // at such a boundary starts code that nothing
-                            // decoded reaches: a function whose address is
-                            // taken, or one no caller remains for.
-                            // A gap that opens with padding directly follows
-                            // decoded code, whose last instruction ended a
-                            // function: the padding ends at the next one,
-                            // whatever its alignment.
+                            // funclets. MinGW pads 8-byte IAT stubs with NOPs
+                            // (`ff 25 <disp32> 90 90` or `48 ff 25 <disp32>`).
                             let leading = address == gap.start + padding as u64;
-                            // A NOP after padding aligns a loop inside a
-                            // function, and code behind a register jump is
-                            // a case of a dispatch the traversal did not
-                            // resolve. Neither starts a function.
-                            // A hot-patchable function opens with the two-byte
-                            // `xchg ax, ax` and then an instruction that is
-                            // not alignment padding. Such a function starts
-                            // at a 4-byte boundary at least; a two-byte NOP
-                            // two bytes before one aligns what follows it,
-                            // such as the rows of a jump table in code.
                             let hotpatch = address.is_multiple_of(4)
                                 && suffix.starts_with(&[0x66, 0x90])
                                 && suffix
@@ -3323,16 +3505,41 @@ impl Traversal<'_> {
                                 || (suffix.starts_with(&[0x66, 0x90]) && !hotpatch)
                                 || suffix.starts_with(&[0x66, 0x0f, 0x1f])
                                 || suffix.starts_with(&[0x66, 0x66]);
-                            // An import thunk: one jump through an import
-                            // address table row, after padding.
-                            if padding >= 1
-                                && suffix.len() >= 6
+                            // An import thunk: one jump through a verified PE
+                            // import address table row (`ff 25 <disp32>` or
+                            // `48 ff 25 <disp32>`), after INT3/NOP padding, at
+                            // gap start, or as an 8-byte MinGW `ff 25 ... 90 90` stub.
+                            let (iat_stub, iat_8byte_nop) = if suffix.len() >= 6
                                 && suffix.starts_with(&[0xff, 0x25])
-                                && let Some(slot) = address.checked_add(6).and_then(|next| {
+                            {
+                                let target = address.checked_add(6).and_then(|next| {
                                     next.checked_add_signed(i64::from(i32::from_le_bytes([
                                         suffix[2], suffix[3], suffix[4], suffix[5],
                                     ])))
-                                })
+                                });
+                                let padded = address.is_multiple_of(8)
+                                    && suffix.len() >= 8
+                                    && suffix[6..8] == [0x90, 0x90];
+                                (target, padded)
+                            } else if suffix.len() >= 7 && suffix.starts_with(&[0x48, 0xff, 0x25]) {
+                                let target = address.checked_add(7).and_then(|next| {
+                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                        suffix[3], suffix[4], suffix[5], suffix[6],
+                                    ])))
+                                });
+                                let padded = address.is_multiple_of(8)
+                                    && suffix.len() >= 8
+                                    && suffix[7] == 0x90;
+                                (target, padded)
+                            } else {
+                                (None, false)
+                            };
+                            let iat_boundary = padding >= 1
+                                || nop_padding >= 1
+                                || address == gap.start
+                                || iat_8byte_nop;
+                            if iat_boundary
+                                && let Some(slot) = iat_stub
                                 && matches!(self.image.pe_import_index(),
                                     Ok(Some(imports)) if imports.contains_key(&slot))
                             {
@@ -3342,21 +3549,12 @@ impl Traversal<'_> {
                                     CandidateEvidence::PeImportThunk { slot },
                                 );
                                 padding = 0;
+                                nop_padding = 0;
                                 continue;
                             }
-                            // Padding that opens a gap must follow a
-                            // decoded RET or direct JMP: MSVC also pads
-                            // after a call that does not return, inside the
-                            // calling function, and after a dispatch jump.
                             let ends_function = leading
                                 && (self.ends_with_exit(gap.start)
                                     || declared_ends.contains(&gap.start));
-                            // An MSVC x64 unwind funclet opens with
-                            // `lea rcx, [rdx+disp]` or `mov rcx, [rdx+disp]`:
-                            // the object at an offset of the establisher
-                            // frame its caller passes in RDX, or a pointer
-                            // stored there. Funclets are packed without
-                            // alignment.
                             let funclet = [[0x48, 0x8d, 0x8a], [0x48, 0x8d, 0x4a]]
                                 .iter()
                                 .chain(&[[0x48, 0x8b, 0x8a], [0x48, 0x8b, 0x4a]])
@@ -3375,6 +3573,69 @@ impl Traversal<'_> {
                                 );
                             }
                             padding = 0;
+                            nop_padding = 0;
+                        }
+                    } else if self.isa == InstructionSet::X86 {
+                        if suffix.first() == Some(&0x90) {
+                            nop_padding += 1;
+                            padding = 0;
+                        } else if suffix.first() == Some(&0xcc) {
+                            padding += 1;
+                            nop_padding = 0;
+                        } else {
+                            // General x86-64 adjustment / unboxing thunk:
+                            // `add/sub rdi|rcx, imm8; jmp rel32` to a known
+                            // function candidate (e.g. NativeAOT `__unbox`
+                            // and C++ multiple-inheritance `this`-adjusters).
+                            let thunk_hit = if address.is_multiple_of(4)
+                                && (address == gap.start || nop_padding >= 1 || padding >= 1)
+                                && suffix.len() >= 9
+                                && matches!(&suffix[0..3], [0x48, 0x83, 0xc7 | 0xef | 0xc1 | 0xe9])
+                                && suffix[4] == 0xe9
+                                && !inside_declared(address)
+                            {
+                                address
+                                    .checked_add(9)
+                                    .and_then(|next| {
+                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                            suffix[5], suffix[6], suffix[7], suffix[8],
+                                        ])))
+                                    })
+                                    .is_some_and(|target| {
+                                        target != address && self.candidates.contains_key(&target)
+                                    })
+                            } else if suffix.len() >= 5
+                                && suffix[0] == 0xe9
+                                && (address == gap.start
+                                    || nop_padding >= 1
+                                    || padding >= 1
+                                    || address.is_multiple_of(16))
+                                && (address + 5 == gap.end
+                                    || matches!(suffix.get(5), Some(0x90 | 0xcc | 0xe9) | None))
+                                && !inside_declared(address)
+                            {
+                                address
+                                    .checked_add(5)
+                                    .and_then(|next| {
+                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                            suffix[1], suffix[2], suffix[3], suffix[4],
+                                        ])))
+                                    })
+                                    .is_some_and(|target| {
+                                        target != address && self.candidates.contains_key(&target)
+                                    })
+                            } else {
+                                false
+                            };
+                            if thunk_hit {
+                                self.candidate(
+                                    address,
+                                    CandidateConfidence::Inferred,
+                                    CandidateEvidence::ProloguePattern,
+                                );
+                            }
+                            padding = 0;
+                            nop_padding = 0;
                         }
                     }
                     if let Some(got) =
@@ -3479,6 +3740,34 @@ fn executable_ranges(image: &Image) -> Vec<ExecutableRange> {
         })
         .collect();
     ranges.sort_unstable_by_key(|range| range.start);
+    if image.info.format == "elf"
+        && let Some(sections) = image.elf_executable_section_ranges()
+    {
+        let mut intersected = Vec::with_capacity(sections.len());
+        for range in &ranges {
+            for section in sections {
+                let start = range.start.max(section.start).min(address_space_end);
+                let end = range.end.min(section.end).min(address_space_end);
+                if start < end {
+                    intersected.push(ExecutableRange { start, end });
+                }
+            }
+        }
+        // Only narrow executable PT_LOAD segments to SHF_EXECINSTR sections when
+        // the section table covers the image entry point (if the entry falls in
+        // PT_LOAD). Partial section tables (for example only .plt without .text)
+        // fall back to PT_LOAD so entry code is never dropped.
+        let entry_covered = image.native_entry().is_none_or(|entry| {
+            !ranges.iter().any(|r| r.start <= entry && entry < r.end)
+                || intersected
+                    .iter()
+                    .any(|r| r.start <= entry && entry < r.end)
+        });
+        if !intersected.is_empty() && entry_covered {
+            intersected.sort_unstable_by_key(|range| range.start);
+            return intersected;
+        }
+    }
     ranges
 }
 
@@ -3849,6 +4138,704 @@ impl CodeChunks {
 #[path = "discovery/padding_tests.rs"]
 mod padding_tests;
 
+fn x86_gpr_bit(reg: iced_x86::Register) -> Option<u16> {
+    use iced_x86::Register;
+    let idx = match reg.full_register() {
+        Register::RAX => 0,
+        Register::RCX => 1,
+        Register::RDX => 2,
+        Register::RBX => 3,
+        Register::RSP => 4,
+        Register::RBP => 5,
+        Register::RSI => 6,
+        Register::RDI => 7,
+        Register::R8 => 8,
+        Register::R9 => 9,
+        Register::R10 => 10,
+        Register::R11 => 11,
+        Register::R12 => 12,
+        Register::R13 => 13,
+        Register::R14 => 14,
+        Register::R15 => 15,
+        _ => return None,
+    };
+    Some(1u16 << idx)
+}
+
+const WIN64_VOLATILE_GPR_MASK: u16 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+
+fn step_x86_zext_mask(
+    mut mask: u16,
+    insn: &iced_x86::Instruction,
+    factory: &mut iced_x86::InstructionInfoFactory,
+) -> u16 {
+    use iced_x86::{Code, FlowControl, OpAccess, OpKind};
+    match insn.flow_control() {
+        FlowControl::Call | FlowControl::IndirectCall => {
+            return mask & !WIN64_VOLATILE_GPR_MASK;
+        }
+        FlowControl::Return | FlowControl::Exception => return 0,
+        _ => {}
+    }
+    if matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+        && insn.op0_kind() == OpKind::Register
+        && insn.op1_kind() == OpKind::Register
+    {
+        if let Some(dst_bit) = x86_gpr_bit(insn.op0_register()) {
+            let src_zext = x86_gpr_bit(insn.op1_register()).is_some_and(|b| mask & b != 0);
+            if src_zext {
+                mask |= dst_bit;
+            } else {
+                mask &= !dst_bit;
+            }
+        }
+        return mask;
+    }
+    let info = factory.info(insn);
+    // In 64-bit mode `iced_x86::InstructionInfo::used_registers()` widens
+    // 32-bit GPR writes to the full 64-bit register (because the hardware
+    // zeroes bits 32..63), so detect 32-bit zero-extending writes from the
+    // instruction operands themselves while clearing all other written GPRs.
+    let mut zext_written = 0u16;
+    for op_idx in 0..insn.op_count() {
+        if insn.op_kind(op_idx) == OpKind::Register
+            && matches!(
+                info.op_access(op_idx),
+                OpAccess::Write | OpAccess::ReadWrite
+            )
+        {
+            let raw = insn.op_register(op_idx);
+            if raw.size() == 4
+                && let Some(bit) = x86_gpr_bit(raw)
+            {
+                zext_written |= bit;
+            }
+        }
+    }
+    for used in info.used_registers() {
+        if matches!(
+            used.access(),
+            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        ) && let Some(bit) = x86_gpr_bit(used.register())
+        {
+            mask &= !bit;
+        }
+    }
+    mask |= zext_written;
+    mask
+}
+
+#[cfg(test)]
+fn pe_switch_targets_for(
+    image: &Image,
+    is_code: impl Fn(u64) -> bool,
+    recent: &[iced_x86::Instruction],
+) -> Option<Vec<u64>> {
+    pe_switch_targets_for_with_zext(image, is_code, recent, 0)
+}
+
+fn pe_switch_targets_for_with_zext(
+    image: &Image,
+    is_code: impl Fn(u64) -> bool,
+    recent: &[iced_x86::Instruction],
+    initial_zext: u16,
+) -> Option<Vec<u64>> {
+    use iced_x86::{
+        Code, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    };
+    const MAX_DISCOVERY_SWITCH_ENTRIES: usize = 512;
+    let jump = *recent.last()?;
+    if jump.code() != Code::Jmp_rm64 {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GuardSource {
+        Register {
+            reg: Register,
+            bits: u8,
+        },
+        Memory {
+            base: Register,
+            index: Register,
+            scale: u32,
+            disp: u64,
+            bytes: usize,
+            segment: Register,
+        },
+    }
+    // Find the most recent `cmp reg/[mem], imm` immediately followed by `ja` or `jae` in `recent`.
+    let mut guard: Option<(usize, GuardSource, usize)> = None;
+    for i in (0..recent.len().saturating_sub(2)).rev() {
+        let cmp = recent[i];
+        let br = recent[i + 1];
+        let is_ja = matches!(br.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64);
+        let is_jae = matches!(br.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
+        if cmp.mnemonic() == Mnemonic::Cmp
+            && (is_ja || is_jae)
+            && cmp.next_ip() == br.ip()
+            && matches!(
+                cmp.op1_kind(),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            )
+        {
+            let upper = match cmp.code() {
+                Code::Cmp_rm8_imm8 | Code::Cmp_AL_imm8 => u64::from(cmp.immediate(1) as u8),
+                Code::Cmp_rm16_imm8 | Code::Cmp_rm16_imm16 | Code::Cmp_AX_imm16 => {
+                    u64::from(cmp.immediate(1) as u16)
+                }
+                _ => u64::from(cmp.immediate(1) as u32),
+            };
+            let c = if is_ja {
+                usize::try_from(upper.checked_add(1)?).ok()?
+            } else {
+                usize::try_from(upper).ok()?
+            };
+            if !(2..=MAX_DISCOVERY_SWITCH_ENTRIES).contains(&c) {
+                continue;
+            }
+            match cmp.op0_kind() {
+                OpKind::Register => {
+                    let op_reg = cmp.op0_register();
+                    let cmp_reg = op_reg.full_register();
+                    let bits = (op_reg.size() * 8) as u8;
+                    if cmp_reg != Register::None
+                        && matches!(bits, 8 | 16 | 32 | 64)
+                        && !matches!(
+                            op_reg,
+                            Register::AH | Register::BH | Register::CH | Register::DH
+                        )
+                    {
+                        guard = Some((c, GuardSource::Register { reg: cmp_reg, bits }, i + 2));
+                        break;
+                    }
+                }
+                OpKind::Memory => {
+                    let bytes = cmp.memory_size().size();
+                    if matches!(bytes, 1 | 2 | 4 | 8) {
+                        guard = Some((
+                            c,
+                            GuardSource::Memory {
+                                base: cmp.memory_base().full_register(),
+                                index: cmp.memory_index().full_register(),
+                                scale: cmp.memory_index_scale(),
+                                disp: cmp.memory_displacement64(),
+                                bytes,
+                                segment: cmp.memory_segment(),
+                            },
+                            i + 2,
+                        ));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (count, guard_source, guard_end) = guard?;
+    let dispatch = &recent[guard_end..];
+
+    // Track live RIP-relative LEA base registers (including ones hoisted
+    // before `cmp; ja/jae` within `recent` and `mov` copies of them) and registers
+    // known to hold the guarded index `0..count` along with their bounded bit
+    // width across `dispatch`, invalidating overwritten registers, memory
+    // stores, and calls (I15).
+    type GuardMem = (Register, Register, u32, u64, usize, Register);
+    let eval_prefix =
+        |slice: &[iced_x86::Instruction]| -> ([(Register, u64); 4], [(Register, u8); 4]) {
+            let mut factory = InstructionInfoFactory::new();
+            let mut lea_bases = [(Register::None, 0u64); 4];
+            let mut index_regs = [(Register::None, 0u8); 4];
+            let mut zext64_mask: u16 = initial_zext;
+            let mut live_guard_mem: Option<GuardMem> = None;
+            let clear_reg = |reg: Register,
+                             bases: &mut [(Register, u64); 4],
+                             idxs: &mut [(Register, u8); 4]| {
+                for slot in bases.iter_mut() {
+                    if slot.0 == reg {
+                        *slot = (Register::None, 0);
+                    }
+                }
+                for slot in idxs.iter_mut() {
+                    if slot.0 == reg {
+                        *slot = (Register::None, 0);
+                    }
+                }
+            };
+            let lookup_base_inner = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
+                bases
+                    .iter()
+                    .find_map(|&(r, addr)| (r != Register::None && r == reg).then_some(addr))
+            };
+            let lookup_idx_bits = |idxs: &[(Register, u8); 4], reg: Register| -> u8 {
+                idxs.iter()
+                    .find_map(|&(r, bits)| (r != Register::None && r == reg).then_some(bits))
+                    .unwrap_or(0)
+            };
+            let step_insn = |insn: &iced_x86::Instruction,
+                             track_index: bool,
+                             factory: &mut InstructionInfoFactory,
+                             lea_bases: &mut [(Register, u64); 4],
+                             index_regs: &mut [(Register, u8); 4],
+                             zext64_mask: &mut u16,
+                             live_guard_mem: &mut Option<GuardMem>| {
+                if !track_index {
+                    *zext64_mask = step_x86_zext_mask(*zext64_mask, insn, factory);
+                }
+                match insn.flow_control() {
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        for vol in [
+                            Register::RAX,
+                            Register::RCX,
+                            Register::RDX,
+                            Register::R8,
+                            Register::R9,
+                            Register::R10,
+                            Register::R11,
+                        ] {
+                            clear_reg(vol, lea_bases, index_regs);
+                        }
+                        *live_guard_mem = None;
+                        return;
+                    }
+                    FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Return
+                    | FlowControl::Exception => {
+                        *lea_bases = [(Register::None, 0); 4];
+                        *index_regs = [(Register::None, 0); 4];
+                        *live_guard_mem = None;
+                        return;
+                    }
+                    _ => {}
+                }
+                if insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand() {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, insn.ip_rel_memory_address());
+                    }
+                    return;
+                }
+                if track_index
+                    && insn.code() == Code::Cdqe
+                    && lookup_idx_bits(index_regs, Register::RAX) >= 32
+                {
+                    // `count <= MAX_DISCOVERY_SWITCH_ENTRIES < 0x8000_0000`, so
+                    // sign-extending a guarded 32-bit index in EAX keeps `0..count`
+                    // across all 64 bits of RAX.
+                    for slot in lea_bases.iter_mut() {
+                        if slot.0 == Register::RAX {
+                            *slot = (Register::None, 0);
+                        }
+                    }
+                    for slot in index_regs.iter_mut() {
+                        if slot.0 == Register::RAX {
+                            slot.1 = 64;
+                        }
+                    }
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (Register::RAX == b || Register::RAX == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    return;
+                }
+                let reg_copy_out_bits = if track_index
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && !matches!(
+                        insn.op1_register(),
+                        Register::AH | Register::BH | Register::CH | Register::DH
+                    ) {
+                    let src_bits = lookup_idx_bits(index_regs, insn.op1_register().full_register());
+                    match insn.code() {
+                        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if src_bits >= 32 => Some(src_bits),
+                        Code::Mov_r32_rm32 | Code::Mov_rm32_r32 | Code::Movsxd_r64_rm32
+                            if src_bits >= 32 =>
+                        {
+                            Some(64u8)
+                        }
+                        Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 if src_bits >= 16 => Some(64u8),
+                        Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 if src_bits >= 8 => Some(64u8),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(out_bits) = reg_copy_out_bits {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, out_bits);
+                    }
+                    return;
+                }
+                let is_mem_index_reload = track_index
+                    && live_guard_mem.is_some_and(
+                        |(b, idx, scale, disp, guard_bytes, guard_seg)| {
+                            let width_ok = match insn.code() {
+                                Code::Mov_r64_rm64 => guard_bytes == 8,
+                                Code::Mov_r32_rm32 | Code::Movsxd_r64_rm32 => guard_bytes == 4,
+                                Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 => guard_bytes == 2,
+                                Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 => guard_bytes == 1,
+                                _ => false,
+                            };
+                            width_ok
+                                && insn.op0_kind() == OpKind::Register
+                                && insn.op1_kind() == OpKind::Memory
+                                && insn.memory_segment() == guard_seg
+                                && insn.memory_base().full_register() == b
+                                && insn.memory_index().full_register() == idx
+                                && insn.memory_index_scale() == scale
+                                && insn.memory_displacement64() == disp
+                        },
+                    );
+                if is_mem_index_reload {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, 64);
+                    }
+                    return;
+                }
+                if matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && let Some(addr) =
+                        lookup_base_inner(lea_bases, insn.op1_register().full_register())
+                {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, addr);
+                    }
+                    return;
+                }
+                let info = factory.info(insn);
+                if live_guard_mem.is_some()
+                    && info.used_memory().iter().any(|mem| {
+                        matches!(
+                            mem.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        )
+                    })
+                {
+                    *live_guard_mem = None;
+                }
+                for used in info.used_registers() {
+                    if matches!(
+                        used.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    ) {
+                        let written = used.register().full_register();
+                        if written != Register::None {
+                            clear_reg(written, lea_bases, index_regs);
+                            if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                                && (written == b || written == idx)
+                            {
+                                *live_guard_mem = None;
+                            }
+                        }
+                    }
+                }
+            };
+            for insn in &recent[..guard_end] {
+                step_insn(
+                    insn,
+                    false,
+                    &mut factory,
+                    &mut lea_bases,
+                    &mut index_regs,
+                    &mut zext64_mask,
+                    &mut live_guard_mem,
+                );
+            }
+            match guard_source {
+                GuardSource::Register { reg, bits } => {
+                    let effective_bits = if bits == 32
+                        && x86_gpr_bit(reg).is_some_and(|bit| zext64_mask & bit != 0)
+                    {
+                        64
+                    } else {
+                        bits
+                    };
+                    index_regs[0] = (reg, effective_bits);
+                }
+                GuardSource::Memory {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    bytes,
+                    segment,
+                } => {
+                    live_guard_mem = Some((base, index, scale, disp, bytes, segment));
+                }
+            }
+            for insn in slice {
+                step_insn(
+                    insn,
+                    true,
+                    &mut factory,
+                    &mut lea_bases,
+                    &mut index_regs,
+                    &mut zext64_mask,
+                    &mut live_guard_mem,
+                );
+            }
+            (lea_bases, index_regs)
+        };
+    let lookup_base = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
+        let full = reg.full_register();
+        bases
+            .iter()
+            .find_map(|&(r, addr)| (r != Register::None && r == full).then_some(addr))
+    };
+    // Returns `Some(false)` when the index width is proven >= `needed_bits`,
+    // `Some(true)` when a 32-bit guarded index is used in a 64-bit addressing
+    // mode (allowed only with a read-only table whose targets all stay inside
+    // the current function's `.pdata` extent), and `None` otherwise.
+    let match_index = |idxs: &[(Register, u8); 4], reg: Register| -> Option<bool> {
+        let full = reg.full_register();
+        let needed_bits = (reg.size() * 8) as u8;
+        if full == Register::None || needed_bits < 32 {
+            return None;
+        }
+        let bounded = idxs.iter().find_map(|&(r, b)| (r == full).then_some(b))?;
+        if bounded >= needed_bits {
+            Some(false)
+        } else if needed_bits == 64 && bounded == 32 && count <= MAX_DISCOVERY_SWITCH_ENTRIES {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    let targets_in_pdata_extent = |targets: &[u64]| -> bool {
+        let extents = image.function_extents();
+        let Some((&func_start, &Some(raw_end))) = extents.range(..=jump.ip()).next_back() else {
+            return false;
+        };
+        let mut func_end = raw_end;
+        if let Some((&next_start, _)) = extents
+            .range((
+                std::ops::Bound::Excluded(func_start),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            func_end = func_end.min(next_start);
+        }
+        jump.ip() >= func_start
+            && jump.ip() < func_end
+            && targets.iter().all(|&t| t >= func_start && t < func_end)
+    };
+
+    // Case 1: `jmp qword ptr [idx*8 + disp]` or `jmp qword ptr [base + idx*8 + disp]`
+    if jump.op0_kind() == OpKind::Memory && jump.memory_index_scale() == 8 {
+        let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 1]);
+        let needs_pdata = match_index(&index_regs, jump.memory_index())?;
+        let base = if jump.memory_base() == Register::None {
+            0
+        } else {
+            lookup_base(&lea_bases, jump.memory_base())?
+        };
+        let table = base.wrapping_add(jump.memory_displacement64());
+        let (_, bytes) = if needs_pdata {
+            image.read_static_dispatch_table(table, count * 8).ok()?
+        } else {
+            image
+                .read_static_dispatch_table(table, count * 8)
+                .or_else(|_| image.read_pe_absolute_dispatch_table(table, count * 8))
+                .ok()?
+        };
+        let mut targets = Vec::with_capacity(count);
+        for row in bytes.as_chunks::<8>().0 {
+            let target = u64::from_le_bytes(*row);
+            if !is_code(target) {
+                return None;
+            }
+            targets.push(target);
+        }
+        if needs_pdata && !targets_in_pdata_extent(&targets) {
+            return None;
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        return Some(targets);
+    }
+
+    if jump.op0_kind() != OpKind::Register || dispatch.len() < 2 {
+        return None;
+    }
+    let target_reg = jump.op0_register();
+    let prev = dispatch[dispatch.len() - 2];
+
+    // Case 2: `mov target, qword ptr [idx*8 + disp]` (or `[base + idx*8]`); `jmp target`
+    if prev.code() == Code::Mov_r64_rm64
+        && prev.op0_register() == target_reg
+        && prev.op1_kind() == OpKind::Memory
+        && prev.memory_index_scale() == 8
+    {
+        let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 2]);
+        let needs_pdata = match_index(&index_regs, prev.memory_index())?;
+        let base = if prev.memory_base() == Register::None {
+            0
+        } else {
+            lookup_base(&lea_bases, prev.memory_base())?
+        };
+        let table = base.wrapping_add(prev.memory_displacement64());
+        let (_, bytes) = if needs_pdata {
+            image.read_static_dispatch_table(table, count * 8).ok()?
+        } else {
+            image
+                .read_static_dispatch_table(table, count * 8)
+                .or_else(|_| image.read_pe_absolute_dispatch_table(table, count * 8))
+                .ok()?
+        };
+        let mut targets = Vec::with_capacity(count);
+        for row in bytes.as_chunks::<8>().0 {
+            let target = u64::from_le_bytes(*row);
+            if !is_code(target) {
+                return None;
+            }
+            targets.push(target);
+        }
+        if needs_pdata && !targets_in_pdata_extent(&targets) {
+            return None;
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        return Some(targets);
+    }
+
+    // Case 3: `movsxd offset, dword ptr [base + idx*4]` (signed 32-bit relative)
+    // or `mov offset32, dword ptr [base + idx*4 + disp]` (unsigned 32-bit RVA),
+    // combined with `add target, base`, `add base, offset`, or
+    // `lea target, [base + offset]`, followed by `jmp target`.
+    if dispatch.len() >= 3 {
+        let mut candidate_pairs: [(Register, Register); 2] = [(Register::None, Register::None); 2];
+        let mut pair_count = 0usize;
+        if matches!(prev.code(), Code::Add_r64_rm64 | Code::Add_rm64_r64)
+            && prev.op0_kind() == OpKind::Register
+            && prev.op1_kind() == OpKind::Register
+            && prev.op0_register() == target_reg
+            && prev.op1_register().full_register() != target_reg.full_register()
+        {
+            let other = prev.op1_register();
+            // Form 3a: `add target, base` (load wrote `target`)
+            candidate_pairs[0] = (other, target_reg);
+            // Form 3b: `add base, offset; jmp base` (load wrote `other`)
+            candidate_pairs[1] = (target_reg, other);
+            pair_count = 2;
+        } else if prev.code() == Code::Lea_r64_m
+            && prev.op0_register() == target_reg
+            && prev.memory_displacement64() == 0
+            && prev.memory_index_scale() == 1
+            && prev.memory_base() != Register::None
+            && prev.memory_index() != Register::None
+            && prev.memory_base().full_register() != prev.memory_index().full_register()
+        {
+            // Form 3c: `lea target, [base + offset]; jmp target`
+            candidate_pairs[0] = (prev.memory_base(), prev.memory_index());
+            candidate_pairs[1] = (prev.memory_index(), prev.memory_base());
+            pair_count = 2;
+        }
+        if pair_count > 0 {
+            let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 3]);
+            let load = dispatch[dispatch.len() - 3];
+            for &(base_reg, offset_reg) in &candidate_pairs[..pair_count] {
+                let Some(base_addr) = lookup_base(&lea_bases, base_reg) else {
+                    continue;
+                };
+                let signed = match load.code() {
+                    Code::Movsxd_r64_rm32
+                        if load.op0_register().full_register() == offset_reg.full_register() =>
+                    {
+                        true
+                    }
+                    Code::Mov_r32_rm32
+                        if load.op0_register().full_register() == offset_reg.full_register() =>
+                    {
+                        false
+                    }
+                    _ => continue,
+                };
+                if load.op1_kind() != OpKind::Memory
+                    || load.memory_base().full_register() != base_reg.full_register()
+                    || load.memory_index_scale() != 4
+                {
+                    continue;
+                }
+                let Some(needs_pdata) = match_index(&index_regs, load.memory_index()) else {
+                    continue;
+                };
+                let table = base_addr.wrapping_add(load.memory_displacement64());
+                let Ok((_, bytes)) = image.read_static_dispatch_table(table, count * 4) else {
+                    continue;
+                };
+                let mut targets = Vec::with_capacity(count);
+                let mut valid = true;
+                for row in bytes.as_chunks::<4>().0 {
+                    let word = u32::from_le_bytes(*row);
+                    let target = if signed {
+                        base_addr.checked_add_signed(i64::from(word as i32))
+                    } else {
+                        base_addr.checked_add(u64::from(word))
+                    };
+                    let Some(target) = target.filter(|&t| is_code(t)) else {
+                        valid = false;
+                        break;
+                    };
+                    targets.push(target);
+                }
+                if !valid {
+                    continue;
+                }
+                if needs_pdata && !targets_in_pdata_extent(&targets) {
+                    continue;
+                }
+                targets.sort_unstable();
+                targets.dedup();
+                return Some(targets);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "discovery/pe_any_size_tests.rs"]
 mod pe_any_size_tests;
@@ -4123,6 +5110,10 @@ mod tests {
                                 args_size_offset: 0,
                                 defer_return: None,
                                 arg_liveness: None,
+                                input_groups: None,
+                                stack_pair: None,
+                                legacy_groups: None,
+                                legacy_stack_pair: None,
                             })
                             .collect(),
                         total: 3,
@@ -4929,5 +5920,405 @@ mod tests {
         // Four passes over the gap, each of 17 windows and the run behind
         // the padding.
         assert!(reads <= 4 * 32, "{reads} reads");
+    }
+
+    #[test]
+    fn decode_read_budget_scales_for_large_executable_spans() {
+        let exec_span: usize = 64 * 1024 * 1024;
+        let ranges = [0x14000_1000u64..(0x14000_1000u64 + exec_span as u64)];
+        let budget = ranges.iter().fold(MIN_DECODE_READ_BYTES, |total, range| {
+            total.saturating_add(
+                usize::try_from(range.end - range.start)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(32),
+            )
+        });
+        assert!(budget >= MIN_DECODE_READ_BYTES + exec_span * 32);
+        assert!(MAX_CACHED_CODE_BYTES >= 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn elf_shf_execinstr_excludes_rodata_and_sectionless_falls_back_to_pt_load() {
+        // Minimal ELF64 AArch64 with ONE PT_LOAD (PF_R | PF_X) spanning 0x1000..0x1400,
+        // holding .text (0x1100..0x1140, SHF_ALLOC|SHF_EXECINSTR) and .rodata
+        // (0x1140..0x1400, SHF_ALLOC only).
+        let mut elf = vec![0_u8; 0x600];
+        // ELF64 header
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELF64
+        elf[5] = 1; // little endian
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&183_u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1100_u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff
+        elf[40..48].copy_from_slice(&0x400_u64.to_le_bytes()); // e_shoff
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes()); // e_phnum
+        elf[58..60].copy_from_slice(&64_u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&3_u16.to_le_bytes()); // e_shnum
+        // PT_LOAD R E at file offset 0..0x400 -> VA 0x1000..0x1400
+        let ph = 64;
+        elf[ph..ph + 4].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+        elf[ph + 4..ph + 8].copy_from_slice(&5_u32.to_le_bytes()); // PF_R | PF_X
+        elf[ph + 8..ph + 16].copy_from_slice(&0_u64.to_le_bytes()); // p_offset
+        elf[ph + 16..ph + 24].copy_from_slice(&0x1000_u64.to_le_bytes()); // p_vaddr
+        elf[ph + 24..ph + 32].copy_from_slice(&0x1000_u64.to_le_bytes()); // p_paddr
+        elf[ph + 32..ph + 40].copy_from_slice(&0x400_u64.to_le_bytes()); // p_filesz
+        elf[ph + 40..ph + 48].copy_from_slice(&0x400_u64.to_le_bytes()); // p_memsz
+        // AArch64 `ret` (0xd65f03c0) at 0x1100 (file 0x100)
+        elf[0x100..0x104].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes());
+        // Section 1 (.text): SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR (0x6), VA 0x1100, off 0x100, size 0x40
+        let sh1 = 0x400 + 64;
+        elf[sh1 + 4..sh1 + 8].copy_from_slice(&1_u32.to_le_bytes());
+        elf[sh1 + 8..sh1 + 16].copy_from_slice(&0x6_u64.to_le_bytes());
+        elf[sh1 + 16..sh1 + 24].copy_from_slice(&0x1100_u64.to_le_bytes());
+        elf[sh1 + 24..sh1 + 32].copy_from_slice(&0x100_u64.to_le_bytes());
+        elf[sh1 + 32..sh1 + 40].copy_from_slice(&0x40_u64.to_le_bytes());
+        // Section 2 (.rodata): SHT_PROGBITS, SHF_ALLOC (0x2), VA 0x1140, off 0x140, size 0x2c0
+        let sh2 = 0x400 + 128;
+        elf[sh2 + 4..sh2 + 8].copy_from_slice(&1_u32.to_le_bytes());
+        elf[sh2 + 8..sh2 + 16].copy_from_slice(&0x2_u64.to_le_bytes());
+        elf[sh2 + 16..sh2 + 24].copy_from_slice(&0x1140_u64.to_le_bytes());
+        elf[sh2 + 24..sh2 + 32].copy_from_slice(&0x140_u64.to_le_bytes());
+        elf[sh2 + 32..sh2 + 40].copy_from_slice(&0x2c0_u64.to_le_bytes());
+
+        let dir = crate::store::trust::tests::scratch("elf-execinstr-scope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sectioned_path = dir.join("sectioned.elf");
+        std::fs::write(&sectioned_path, &elf).unwrap();
+        let sectioned = Image::open(&sectioned_path).unwrap();
+        let ranges = executable_code_ranges(&sectioned);
+        assert_eq!(
+            ranges,
+            vec![ExecutableRange {
+                start: 0x1100,
+                end: 0x1140
+            }],
+            "SHF_EXECINSTR must exclude .rodata and ELF headers in the same PT_LOAD R E"
+        );
+
+        // Zero e_shoff/e_shnum -> sectionless ELF falls back to full PT_LOAD R E.
+        let mut sectionless_bytes = elf;
+        sectionless_bytes[40..48].fill(0);
+        sectionless_bytes[58..62].fill(0);
+        let sectionless_path = dir.join("sectionless.elf");
+        std::fs::write(&sectionless_path, &sectionless_bytes).unwrap();
+        let sectionless = Image::open(&sectionless_path).unwrap();
+        let fallback_ranges = executable_code_ranges(&sectionless);
+        assert_eq!(
+            fallback_ranges,
+            vec![ExecutableRange {
+                start: 0x1000,
+                end: 0x1400
+            }],
+            "sectionless ELF must retain PT_LOAD PF_X fallback"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_unbox_adjustment_thunks_in_x64_gaps() {
+        // Entry at 0x1000 calls target at 0x1020 and returns.
+        // Unreached __unbox-style adjustment thunks at 0x1040 and 0x104c:
+        //   add rdi, 8; jmp 0x1020; nop; nop; nop
+        let mut code = vec![0x90_u8; 0x80];
+        // 0x1000: call +0x1b (-> 0x1020); ret
+        code[0x00..0x06].copy_from_slice(&[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+        // 0x1020: xor eax, eax; ret
+        code[0x20..0x23].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        // 0x1040: add rdi, 8 (48 83 c7 08); jmp 0x1020 (e9 d7 ff ff ff)
+        let rel1 = (0x1020_i64 - 0x1049_i64) as i32;
+        code[0x40..0x44].copy_from_slice(&[0x48, 0x83, 0xc7, 0x08]);
+        code[0x44] = 0xe9;
+        code[0x45..0x49].copy_from_slice(&rel1.to_le_bytes());
+        // 0x104c: add rdi, 8; jmp 0x1020
+        let rel2 = (0x1020_i64 - 0x1055_i64) as i32;
+        code[0x4c..0x50].copy_from_slice(&[0x48, 0x83, 0xc7, 0x08]);
+        code[0x50] = 0xe9;
+        code[0x51..0x55].copy_from_slice(&rel2.to_le_bytes());
+
+        let image = sectionless_image(0x1000, 62, &code);
+        let found = discover(&image, DiscoveryLimits::default());
+        let addrs: BTreeSet<u64> = found.candidates.iter().map(|c| c.address).collect();
+        assert!(addrs.contains(&0x1000), "entry missing");
+        assert!(addrs.contains(&0x1020), "callee target missing");
+        assert!(
+            addrs.contains(&0x1040),
+            "first __unbox adjustment thunk missing: {addrs:?}"
+        );
+        assert!(
+            addrs.contains(&0x104c),
+            "second __unbox adjustment thunk missing: {addrs:?}"
+        );
+    }
+
+    #[test]
+    fn unpadded_unbox_sequence_inside_gap_is_not_promoted() {
+        // Regression for I15: an unpadded `add rdi, 8; jmp target` in the middle
+        // of non-padding code must NOT be promoted to a function candidate.
+        let mut code = vec![0x90_u8; 0x80];
+        // 0x1000: call 0x1020; ret
+        code[0x00..0x06].copy_from_slice(&[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+        // 0x1020: xor eax, eax; ret
+        code[0x20..0x23].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        // 0x103c: non-padding instruction (`mov eax, 1`) directly preceding
+        // 0x1040: `add rdi, 8; jmp 0x1020` (no NOP/INT3 before 0x1040).
+        code[0x3b..0x40].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
+        let rel = (0x1020_i64 - 0x1049_i64) as i32;
+        code[0x40..0x44].copy_from_slice(&[0x48, 0x83, 0xc7, 0x08]);
+        code[0x44] = 0xe9;
+        code[0x45..0x49].copy_from_slice(&rel.to_le_bytes());
+
+        let image = sectionless_image(0x1000, 62, &code);
+        let found = discover(&image, DiscoveryLimits::default());
+        let addrs: BTreeSet<u64> = found.candidates.iter().map(|c| c.address).collect();
+        assert!(
+            !addrs.contains(&0x1040),
+            "unpadded add+jmp must not be promoted: {addrs:?}"
+        );
+    }
+
+    #[test]
+    fn pe_switch_targets_rejects_overwritten_index_or_base() {
+        use iced_x86::{Decoder, DecoderOptions};
+        // Build a synthetic image with a 2-entry table at 0x2000 pointing to 0x1020, 0x1024.
+        let mut code = vec![0x90_u8; 0x100];
+        code[0x20] = 0xc3;
+        code[0x24] = 0xc3;
+        let image = sectionless_image(0x1000, 62, &code);
+        let is_code = |addr: u64| image.is_executable_code_address(addr);
+
+        let decode_seq = |bytes: &[u8], start_ip: u64| -> Vec<iced_x86::Instruction> {
+            let mut dec = Decoder::with_ip(64, bytes, start_ip, DecoderOptions::NONE);
+            let mut out = Vec::new();
+            while dec.can_decode() {
+                out.push(dec.decode());
+            }
+            out
+        };
+
+        // Case A: cmp eax, 1; ja +0x10; xor eax, eax (overwrites index!); jmp [rax*8 + 0x1000]
+        // `cmp eax, 1` (83 f8 01); `ja +0x10` (77 10); `xor eax, eax` (31 c0); `jmp [rax*8+0x1000]` (ff 24 c5 00 10 00 00)
+        let overwritten_idx = decode_seq(
+            &[
+                0x83, 0xf8, 0x01, 0x77, 0x10, 0x31, 0xc0, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00,
+            ],
+            0x1000,
+        );
+        assert!(
+            pe_switch_targets_for(&image, is_code, &overwritten_idx).is_none(),
+            "overwritten index register must be rejected"
+        );
+
+        // Case B: cmp ecx, 1; ja +0x10; jmp [rax*8 + 0x1000] (mismatched index register!)
+        let mismatched_idx = decode_seq(
+            &[
+                0x83, 0xf9, 0x01, 0x77, 0x10, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00,
+            ],
+            0x1000,
+        );
+        assert!(
+            pe_switch_targets_for(&image, is_code, &mismatched_idx).is_none(),
+            "mismatched index register must be rejected"
+        );
+    }
+
+    #[test]
+    fn pe_switch_targets_recovers_spilled_guard_hoisted_lea_and_cdqe() {
+        use iced_x86::{Decoder, DecoderOptions};
+        // Build a minimal 2-segment ELF (.text R+X at 0x1000, .rodata R at 0x2000)
+        // holding a 2-entry i32 relative jump table pointing to 0x1028 and 0x102c.
+        const TEXT_VA: u64 = 0x1000;
+        const RODATA_VA: u64 = 0x2000;
+        let mut code = vec![0x90_u8; 0x80];
+        code[0x28] = 0xc3;
+        code[0x2c] = 0xc3;
+        let mut rodata = Vec::new();
+        rodata.extend_from_slice(&((0x1028_i64 - RODATA_VA as i64) as i32).to_le_bytes());
+        rodata.extend_from_slice(&((0x102c_i64 - RODATA_VA as i64) as i32).to_le_bytes());
+        let text_off = 0x100usize;
+        let rodata_off = 0x200usize;
+        let mut elf = vec![0u8; 0x240];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let write_ph = |buf: &mut [u8], idx: usize, flags: u32, off: usize, va: u64, sz: usize| {
+            let p = &mut buf[64 + idx * 56..64 + (idx + 1) * 56];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&flags.to_le_bytes());
+            p[8..16].copy_from_slice(&(off as u64).to_le_bytes());
+            p[16..24].copy_from_slice(&va.to_le_bytes());
+            p[24..32].copy_from_slice(&va.to_le_bytes());
+            p[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[40..48].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_ph(&mut elf, 0, 5, text_off, TEXT_VA, code.len());
+        write_ph(&mut elf, 1, 4, rodata_off, RODATA_VA, rodata.len());
+        elf[text_off..text_off + code.len()].copy_from_slice(&code);
+        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(&rodata);
+        let path = std::env::temp_dir().join(format!(
+            "zword-discovery-spilled-switch-{}",
+            std::process::id()
+        ));
+        fs::write(&path, &elf).expect("write test elf");
+        let image = Image::open(&path).expect("open test elf");
+        let _ = fs::remove_file(&path);
+        let is_code = |addr: u64| image.is_executable_code_address(addr);
+        let decode_seq = |bytes: &[u8], start_ip: u64| -> Vec<iced_x86::Instruction> {
+            let mut dec = Decoder::with_ip(64, bytes, start_ip, DecoderOptions::NONE);
+            let mut out = Vec::new();
+            while dec.can_decode() {
+                out.push(dec.decode());
+            }
+            out
+        };
+
+        // Hoisted `lea rdx, [rip + (0x2000 - 0x1007)]` BEFORE `cmp dword ptr [rsp+0x10], 1; ja +0x20`,
+        // followed by reload `mov eax, [rsp+0x10]; cdqe; movsxd rax, dword ptr [rdx+rax*4]; add rax, rdx; jmp rax`.
+        let disp = (RODATA_VA as i64 - (TEXT_VA + 7) as i64) as i32;
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + disp] (7 bytes)
+        seq.extend_from_slice(&disp.to_le_bytes());
+        seq.extend_from_slice(&[0x83, 0x7c, 0x24, 0x10, 0x01]); // cmp dword ptr [rsp+0x10], 1
+        seq.extend_from_slice(&[0x77, 0x20]); // ja +0x20
+        seq.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]); // mov eax, dword ptr [rsp+0x10]
+        seq.extend_from_slice(&[0x48, 0x98]); // cdqe
+        seq.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, dword ptr [rdx+rax*4]
+        seq.extend_from_slice(&[0x48, 0x01, 0xd0]); // add rax, rdx
+        seq.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+
+        let targets = pe_switch_targets_for(&image, is_code, &decode_seq(&seq, TEXT_VA))
+            .expect("spilled guard + hoisted lea + cdqe switch should recover");
+        assert_eq!(targets, vec![0x1028, 0x102c]);
+
+        // Negative control: intervening store invalidates the spilled memory guard.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        bad.extend_from_slice(&disp.to_le_bytes());
+        bad.extend_from_slice(&[0x83, 0x7c, 0x24, 0x10, 0x01]);
+        bad.extend_from_slice(&[0x77, 0x20]);
+        bad.extend_from_slice(&[0xc7, 0x44, 0x24, 0x10, 0x09, 0x00, 0x00, 0x00]); // mov dword ptr [rsp+0x10], 9
+        bad.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]);
+        bad.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]);
+        bad.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        bad.extend_from_slice(&[0xff, 0xe0]);
+        assert!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&bad, TEXT_VA)).is_none(),
+            "store before reload must invalidate spilled memory guard"
+        );
+
+        // I15 negative 1: 8-bit memory guard (`cmp byte ptr [rsp+0x10], 1`)
+        // followed by 32-bit reload (`mov eax, dword ptr [rsp+0x10]`) must be rejected.
+        let mut bad_width = Vec::new();
+        bad_width.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        bad_width.extend_from_slice(&disp.to_le_bytes());
+        bad_width.extend_from_slice(&[0x80, 0x7c, 0x24, 0x10, 0x01]); // cmp byte ptr [rsp+0x10], 1
+        bad_width.extend_from_slice(&[0x77, 0x20]);
+        bad_width.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]); // mov eax, dword ptr [rsp+0x10]
+        bad_width.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]);
+        bad_width.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        bad_width.extend_from_slice(&[0xff, 0xe0]);
+        assert!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&bad_width, TEXT_VA)).is_none(),
+            "8-bit memory guard reloaded as 32-bit dword must be rejected"
+        );
+
+        // I15 negative 2: `gs:` segment guard followed by default-segment reload
+        // must be rejected.
+        let mut bad_seg = Vec::new();
+        bad_seg.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        bad_seg.extend_from_slice(&disp.to_le_bytes());
+        bad_seg.extend_from_slice(&[0x65, 0x83, 0x7c, 0x24, 0x10, 0x01]); // cmp dword ptr gs:[rsp+0x10], 1
+        bad_seg.extend_from_slice(&[0x77, 0x20]);
+        bad_seg.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]); // mov eax, dword ptr [rsp+0x10]
+        bad_seg.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]);
+        bad_seg.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        bad_seg.extend_from_slice(&[0xff, 0xe0]);
+        assert!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&bad_seg, TEXT_VA)).is_none(),
+            "segment-mismatched memory guard reload must be rejected"
+        );
+
+        // I15 negative 3 & positive: 8-bit register guard `cmp al, 1; ja`
+        // indexed via 64-bit `rax` without `movzx` must be rejected; with
+        // `movzx eax, al` it recovers cleanly.
+        let mut bad_al = Vec::new();
+        bad_al.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        bad_al.extend_from_slice(&disp.to_le_bytes());
+        bad_al.extend_from_slice(&[0x3c, 0x01]); // cmp al, 1
+        bad_al.extend_from_slice(&[0x77, 0x20]);
+        bad_al.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, dword ptr [rdx + rax*4]
+        bad_al.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        bad_al.extend_from_slice(&[0xff, 0xe0]);
+        assert!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&bad_al, TEXT_VA)).is_none(),
+            "8-bit register guard indexed by 64-bit rax without movzx must be rejected"
+        );
+
+        let mut good_al = Vec::new();
+        good_al.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        good_al.extend_from_slice(&disp.to_le_bytes());
+        good_al.extend_from_slice(&[0x3c, 0x01]); // cmp al, 1
+        good_al.extend_from_slice(&[0x77, 0x20]);
+        good_al.extend_from_slice(&[0x0f, 0xb6, 0xc0]); // movzx eax, al
+        good_al.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]);
+        good_al.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        good_al.extend_from_slice(&[0xff, 0xe0]);
+        assert_eq!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&good_al, TEXT_VA)),
+            Some(vec![0x1028, 0x102c])
+        );
+
+        // Rank 2 PE LLVM patterns:
+        // 1. 32-bit write 12 instructions before `cmp; jae`, plus `add base, offset; jmp base`.
+        let mut llvm_wide_window = Vec::new();
+        llvm_wide_window.extend_from_slice(&[0x8b, 0x01]); // mov eax, dword ptr [rcx] (32-bit zext!)
+        llvm_wide_window.extend_from_slice(&[0x90; 12]); // 12 NOPs (> old 8-insn window)
+        let lea_ip = TEXT_VA + llvm_wide_window.len() as u64 + 7;
+        let lea_disp = (RODATA_VA as i64 - lea_ip as i64) as i32;
+        llvm_wide_window.extend_from_slice(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + disp]
+        llvm_wide_window.extend_from_slice(&lea_disp.to_le_bytes());
+        llvm_wide_window.extend_from_slice(&[0x83, 0xf8, 0x02]); // cmp eax, 2
+        llvm_wide_window.extend_from_slice(&[0x73, 0x20]); // jae +0x20 (count = 2)
+        llvm_wide_window.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, dword ptr [rdx+rax*4]
+        llvm_wide_window.extend_from_slice(&[0x48, 0x01, 0xc2]); // add rdx, rax
+        llvm_wide_window.extend_from_slice(&[0xff, 0xe2]); // jmp rdx
+        assert_eq!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&llvm_wide_window, TEXT_VA)),
+            Some(vec![0x1028, 0x102c])
+        );
+
+        // 2. Predecessor-block zero-extension propagated via `initial_zext`
+        //    combined with `lea target, [base + offset]; jmp target`.
+        let mut llvm_pred_lea = Vec::new();
+        llvm_pred_lea.extend_from_slice(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + disp]
+        llvm_pred_lea.extend_from_slice(&disp.to_le_bytes());
+        llvm_pred_lea.extend_from_slice(&[0x83, 0xf8, 0x02]); // cmp eax, 2
+        llvm_pred_lea.extend_from_slice(&[0x73, 0x20]); // jae +0x20
+        llvm_pred_lea.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, dword ptr [rdx+rax*4]
+        llvm_pred_lea.extend_from_slice(&[0x48, 0x8d, 0x0c, 0x02]); // lea rcx, [rdx + rax]
+        llvm_pred_lea.extend_from_slice(&[0xff, 0xe1]); // jmp rcx
+        let seq_pred = decode_seq(&llvm_pred_lea, TEXT_VA);
+        assert!(
+            pe_switch_targets_for_with_zext(&image, is_code, &seq_pred, 0).is_none(),
+            "without predecessor zext mask or .pdata extent, 32-bit guard on 64-bit index stays rejected"
+        );
+        let rax_bit = x86_gpr_bit(iced_x86::Register::RAX).unwrap();
+        assert_eq!(
+            pe_switch_targets_for_with_zext(&image, is_code, &seq_pred, rax_bit),
+            Some(vec![0x1028, 0x102c])
+        );
     }
 }

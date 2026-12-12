@@ -13,7 +13,30 @@
 
 use super::hir::{Elimination, Fate, Function, Op, ValueId};
 use super::origin::InsnIx;
+use super::scratch::{MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled};
 use super::simplify::Records;
+
+/// Reused scratch buffers for [`run_with_scratch`].
+#[derive(Default)]
+pub(crate) struct DceScratch {
+    live: Vec<bool>,
+    pending: Vec<ValueId>,
+    remap: Vec<ValueId>,
+    used: Vec<bool>,
+    last_instructions: Vec<InsnIx>,
+    cited: Vec<bool>,
+}
+
+impl DceScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.live, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.pending, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.remap, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.used, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.last_instructions, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.cited, MAX_SCRATCH_VALUES);
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -27,9 +50,21 @@ pub struct Outcome {
 /// Remove what nothing observable depends on. `records` describes the
 /// instructions before simplification.
 pub fn run(function: &mut Function, records: &Records) -> Outcome {
+    let mut scratch = DceScratch::default();
+    run_with_scratch(function, records, &mut scratch)
+}
+
+/// As [`run`], reusing scratch buffers across functions.
+pub(crate) fn run_with_scratch(
+    function: &mut Function,
+    records: &Records,
+    scratch: &mut DceScratch,
+) -> Outcome {
     let count = function.values.len();
-    let mut live = vec![false; count];
-    let mut pending: Vec<ValueId> = Vec::new();
+    reset_vec_filled(&mut scratch.live, count, false);
+    scratch.pending.clear();
+    let live = &mut scratch.live;
+    let pending = &mut scratch.pending;
     fn mark(id: ValueId, live: &mut [bool], pending: &mut Vec<ValueId>) {
         if let Some(seen) = live.get_mut(id as usize)
             && !std::mem::replace(seen, true)
@@ -40,21 +75,22 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             if function.is_root(id) {
-                mark(id, &mut live, &mut pending);
+                mark(id, live, pending);
             }
         }
         block
             .term
-            .for_each_operand(|operand| mark(operand, &mut live, &mut pending));
+            .for_each_operand(|operand| mark(operand, live, pending));
     }
     while let Some(id) = pending.pop() {
         function.values[id as usize]
             .op
-            .for_each_operand(|operand| mark(operand, &mut live, &mut pending));
+            .for_each_operand(|operand| mark(operand, live, pending));
     }
 
     // Renumber the survivors densely, keeping their order.
-    let mut remap = vec![ValueId::MAX; count];
+    reset_vec_filled(&mut scratch.remap, count, ValueId::MAX);
+    let remap = &mut scratch.remap;
     let mut kept = 0;
     for id in 0..count {
         if live[id] {
@@ -92,19 +128,22 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
 
     // Keep only the origin sets a surviving value names, and the set of
     // each block's last instruction, which its terminator line cites.
-    let mut used = vec![false; function.origins.len()];
+    reset_vec_filled(&mut scratch.used, function.origins.len(), false);
+    let used = &mut scratch.used;
     for value in &function.values {
         if let Some(used) = used.get_mut(value.origin as usize) {
             *used = true;
         }
     }
-    let last_instructions: Vec<InsnIx> = function
-        .blocks
-        .iter()
-        .filter(|block| block.insn_count > 0)
-        .map(|block| block.first_insn + block.insn_count - 1)
-        .collect();
-    let (origins, renamed) = function.origins.rebuild(&used, &last_instructions);
+    scratch.last_instructions.clear();
+    scratch.last_instructions.extend(
+        function
+            .blocks
+            .iter()
+            .filter(|block| block.insn_count > 0)
+            .map(|block| block.first_insn + block.insn_count - 1),
+    );
+    let (origins, renamed) = function.origins.rebuild(used, &scratch.last_instructions);
     for value in &mut function.values {
         value.origin = renamed.get(value.origin as usize).copied().unwrap_or(0);
     }
@@ -112,7 +151,8 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
 
     // Fates. A phi cites the first instruction of its block only to have a
     // position, so phis do not count as citing.
-    let mut cited = vec![false; function.insns.len()];
+    reset_vec_filled(&mut scratch.cited, function.insns.len(), false);
+    let cited = &mut scratch.cited;
     for value in &function.values {
         if matches!(value.op, Op::Phi { .. }) {
             continue;

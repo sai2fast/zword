@@ -216,10 +216,33 @@ pub static DARWIN: [FnSig; 2] = [
     ),
 ];
 
+// Itanium C++ ABI exception handling and GCC libstdc++ (cxxabi.h,
+// bits/functexcept.h and exception). These free functions have neither
+// a receiver nor a hidden return buffer. A mangled suffix alone cannot
+// establish that for an arbitrary C++ function.
+static ELF_EXCEPTIONS: &[FnSig] = &[
+    sig("__cxa_bad_cast", None, &[]),
+    sig("__cxa_bad_typeid", None, &[]),
+    sig("__cxa_deleted_virtual", None, &[]),
+    sig("__cxa_end_catch", None, &[]),
+    sig("__cxa_pure_virtual", None, &[]),
+    sig("__cxa_rethrow", None, &[]),
+    sig("__cxa_throw_bad_array_new_length", None, &[]),
+    sig("_ZSt9terminatev", None, &[]),
+    sig("_ZSt10unexpectedv", None, &[]),
+    sig("_ZSt16__throw_bad_castv", None, &[]),
+    sig("_ZSt17__throw_bad_allocv", None, &[]),
+    sig("_ZSt18__throw_bad_typeidv", None, &[]),
+    sig("_ZSt21__throw_bad_exceptionv", None, &[]),
+    sig("_ZSt25__throw_bad_function_callv", None, &[]),
+    sig("_ZSt28__throw_bad_array_new_lengthv", None, &[]),
+];
+
 /// The row declaring `name` for an image of `format` on a 64-bit target.
 pub fn row(format: &str, name: &str) -> Option<&'static FnSig> {
     let table: &'static [FnSig] = match format {
         "pe" => &NTDLL,
+        "elf" if name.starts_with("__cxa_") || name.starts_with("_ZSt") => ELF_EXCEPTIONS,
         "macho" => {
             return DARWIN
                 .iter()
@@ -257,4 +280,5 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .iter()
         .chain(DARWIN.iter())
         .chain(DARWIN_FRAMEWORKS.iter())
+        .chain(ELF_EXCEPTIONS)
 }

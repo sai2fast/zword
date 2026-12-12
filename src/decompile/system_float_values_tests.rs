@@ -645,6 +645,42 @@ fn two_paths(then: &[&[u8]]) -> FunctionGraph {
 }
 
 #[test]
+fn sysv_join_of_entry_and_unused_call_result_keeps_integer_arguments() {
+    // Both arms reach the second call. One still has the entry XMM0,
+    // the other has an unused result. Neither set a float argument.
+    let units: &[(&[&[u8]], &[usize])] = &[
+        (&[&[0x85, 0xff], &[0x74, 5]], &[1, 2]),
+        (&[CALL], &[2]),
+        (
+            &[
+                &[0xbf, 7, 0, 0, 0],
+                CALL,
+                &[0xbf, 3, 0, 0, 0],
+                &[0xe9, 0x00, 0x20, 0x00, 0x00],
+            ],
+            &[],
+        ),
+    ];
+    let graph = graph("elf", "x86_64", ENTRY, units);
+    let run = run_with(&graph, profile::for_graph(profile::current(), &graph));
+    assert!(run.text().contains("sub_140002013(7)"), "{}", run.text());
+    assert!(!run.signature().contains("xmm0"), "{}", run.text());
+    assert!(run.float_issues().is_empty(), "{}", run.text());
+    // The IR analysis must distinguish a possible forwarded value from an
+    // argument set by the caller, even before callee evidence is available.
+    use super::xmm_results::{FloatConvention, Observed, Sites, hidden, sites_from};
+    let findings = hidden(
+        &run.output.ir,
+        &Sites::NONE,
+        FloatConvention::SysVAmd64,
+        Observed::EntryAndResults,
+    );
+    let second = ENTRY + 14;
+    assert!(findings.iter().any(|e| e.site == second && e.register == 0));
+    assert_eq!(sites_from(&findings).shown(second), 0, "{}", run.text());
+}
+
+#[test]
 fn an_integer_return_set_on_every_path_is_the_return() {
     // Both paths set EAX before the join: int f(int c, void *p) { memset(p,
     // 0, 16); return c ? 1 : 2; }. The return shows an integer value, so

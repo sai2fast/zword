@@ -5,7 +5,8 @@ use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
 
-const MAX_ENTRIES: u32 = 128;
+const MAX_ENTRIES: u32 = 512;
+const MAX_BOUNDED_ABSOLUTE_ENTRIES: u32 = 128;
 const ABSOLUTE_ROW_BYTES: usize = 8;
 const NOP: u32 = 0xd503_201f;
 
@@ -175,6 +176,7 @@ pub(crate) fn infer_bounded_absolute(
                     selector: format!("x{}", proof.selector),
                     guard_address: proof.bounds_address,
                     alternate_guard_address: None,
+                    extra_guard_addresses: Vec::new(),
                     index_remap: None,
                     selector_proof: None,
                     reentry_guards: Vec::new(),
@@ -248,7 +250,7 @@ fn bounded_absolute_suffix(
         _ => return None,
     };
     let count = 1u32.checked_shl(bits)?;
-    if count > MAX_ENTRIES {
+    if count > MAX_BOUNDED_ABSOLUTE_ENTRIES {
         return None;
     }
     let selector = register(bound)?;
@@ -301,6 +303,10 @@ fn single_destination(word: u32) -> Option<bool> {
     if data_processing {
         return Some(word >> 31 == 0);
     }
+    // ADR / ADRP write a 64-bit address to Xd.
+    if word & 0x1f00_0000 == 0x1000_0000 {
+        return Some(false);
+    }
     // LDRB, LDRH, LDR (32-bit) zero-extend; LDR (64-bit) does not.
     match word & 0xffc0_0000 {
         0x3940_0000 | 0x7940_0000 | 0xb940_0000 => Some(true),
@@ -340,12 +346,99 @@ fn is_plain_store(word: u32) -> bool {
         || word & 0x7fc0_0000 == 0x2900_0000
 }
 
-/// The dispatch forms of Go and of Clang with speculative load hardening,
-/// which [`infer_guarded`] does not accept: a 64-bit bounds comparison, a
-/// 32-bit comparison whose register the guard block zero-extends, the
-/// re-clamp `cmp xN, #max; csel xN, xN, xzr, ls` inside the dispatch,
-/// stores to the stack interleaved with the setup, and rows that hold
-/// absolute 8-byte addresses (`ldr xT, [xB, xN, lsl #3]; br xT`).
+/// Track hoisted `ADRP` / `ADRP+ADD` / `ADR` definitions in the straight-line
+/// instructions of the guard block ahead of `CMP + B.cond`, conservatively
+/// clearing any register overwritten by intervening instructions.
+fn seed_pre_guard_addresses(before: &[InstructionRecord], registers: &mut [Value; 31]) {
+    let start = before.len().saturating_sub(24);
+    for record in &before[start..] {
+        let Some(instruction) = word(record, record.address) else {
+            registers.fill(Value::Unknown);
+            continue;
+        };
+        if instruction == NOP || is_plain_store(instruction) {
+            continue;
+        }
+        // ADRP Xd, #page.
+        if instruction & 0x9f00_0000 == 0x9000_0000 {
+            if let Some(dst) = register(instruction) {
+                let page =
+                    (record.address & !0xfff).checked_add_signed(adr_immediate(instruction) * 4096);
+                registers[dst] = page.map_or(Value::Unknown, Value::AdrpPage);
+            }
+            continue;
+        }
+        // ADR Xd, #offset.
+        if instruction & 0x9f00_0000 == 0x1000_0000 {
+            if let Some(dst) = register(instruction) {
+                registers[dst] =
+                    adr(instruction, record.address).map_or(Value::Unknown, Value::Address);
+            }
+            continue;
+        }
+        // ADD Xd, Xn, #imm12 (unshifted) completing a hoisted ADRP.
+        if instruction & 0xffc0_0000 == 0x9100_0000 {
+            if let Some(dst) = register(instruction) {
+                let resolved = register(instruction >> 5).and_then(|src| match registers[src] {
+                    Value::AdrpPage(page) => {
+                        page.checked_add(u64::from((instruction >> 10) & 0xfff))
+                    }
+                    _ => None,
+                });
+                registers[dst] = resolved.map_or(Value::Unknown, Value::Address);
+            }
+            continue;
+        }
+        // CMP / CMN immediate or shifted register (writes flags only).
+        if matches!(instruction & 0x7fc0_001f, 0x7100_001f | 0x3100_001f)
+            || instruction & 0x7f20_001f == 0x6b00_001f
+        {
+            continue;
+        }
+        // LDP (signed offset, no writeback): clears Rt and Rt2.
+        if instruction & 0x7fc0_0000 == 0x2940_0000 {
+            if let Some(rt) = register(instruction) {
+                registers[rt] = Value::Unknown;
+            }
+            if let Some(rt2) = register(instruction >> 10) {
+                registers[rt2] = Value::Unknown;
+            }
+            continue;
+        }
+        // Signed/unsigned single-destination ALU or plain loads.
+        if single_destination(instruction).is_some()
+            || matches!(
+                instruction & 0xffc0_0000,
+                0x3980_0000 | 0x39c0_0000 | 0x7980_0000 | 0x79c0_0000 | 0xb980_0000
+            )
+            || matches!(
+                instruction & 0x3fe0_0c00,
+                0x3840_0000 | 0x3880_0000 | 0x38c0_0000
+            )
+        {
+            if let Some(dst) = register(instruction) {
+                registers[dst] = Value::Unknown;
+            }
+            continue;
+        }
+        // BL / BLR clobber caller-saved x0..=x18.
+        if instruction & 0xfc00_0000 == 0x9400_0000 || instruction & 0xffff_fc1f == 0xd63f_0000 {
+            registers[..19].fill(Value::Unknown);
+            continue;
+        }
+        registers.fill(Value::Unknown);
+    }
+}
+
+/// The dispatch forms of GCC, Go and Clang with speculative load hardening,
+/// which [`infer_guarded`] does not accept: 64-bit bounds comparisons,
+/// `B.LS`/`B.LO`/`B.HS` guard polarities, 32-bit comparisons whose register
+/// the guard block zero-extends, hoisted `ADRP`/`ADD`/`ADR` setups ahead of
+/// the guard, signed byte/halfword/word offset tables (`LDRSB`/`LDRSH`/`LDRSW`
+/// and `SXTB`/`SXTH`/`SXTW` scaled additions), the re-clamp
+/// `cmp xN, #max; csel xN, xN, xzr, ls` inside the dispatch, stores to the
+/// stack interleaved with the setup, and rows that hold absolute 8-byte
+/// addresses (`ldr xT, [xB, xN, lsl #3]; br xT`).
 fn infer_general(
     image: &Image,
     graph: &FunctionGraph,
@@ -357,40 +450,56 @@ fn infer_general(
 ) -> Option<Dispatch> {
     let compare_address = compare_record.address;
     let compare = word(compare_record, compare_address)?;
-    // CMP Wn|Xn, #imm12 (SUBS ZR, Rn, #imm12, no shift), then B.HI.
+    // CMP Wn|Xn, #imm12 (SUBS ZR, Rn, #imm12, no shift).
     if compare & 0x7fc0_001f != 0x7100_001f {
         return None;
     }
     let wide = compare >> 31 == 1;
     let selector = register(compare >> 5)?;
     let limit = (compare >> 10) & 0xfff;
-    let count = limit + 1;
+    let guard_address = compare_address.checked_add(4)?;
+    let branch = word(branch_record, guard_address)?;
+    if branch & 0xff00_0010 != 0x5400_0000 {
+        return None;
+    }
+    let cond = branch & 0xf;
+    let (count, branch_to_dispatch, inclusive_limit) = match cond {
+        0x8 => (limit + 1, false, true), // B.HI default (0..=limit)
+        0x9 => (limit + 1, true, true),  // B.LS dispatch (0..=limit)
+        0x2 if limit > 0 => (limit, false, false), // B.HS default (0..limit)
+        0x3 if limit > 0 => (limit, true, false), // B.LO dispatch (0..limit)
+        _ => return None,
+    };
     if count > MAX_GENERAL_ENTRIES {
         return None;
     }
-    let guard_address = compare_address.checked_add(4)?;
-    let branch = word(branch_record, guard_address)?;
-    if branch & 0xff00_001f != 0x5400_0008 {
-        return None;
-    }
-    let default_address =
+    let branch_target =
         guard_address.checked_add_signed(signed((branch >> 5) & 0x7ffff, 19) * 4)?;
     let fallthrough = guard_address.checked_add(4)?;
-    let dispatch = blocks.at(fallthrough)?;
-    if dispatch.instructions.len() > 12 {
+    let (dispatch_start, default_address) = if branch_to_dispatch {
+        (branch_target, fallthrough)
+    } else {
+        (fallthrough, branch_target)
+    };
+    let dispatch = blocks.at(dispatch_start)?;
+    if dispatch.instructions.is_empty() || dispatch.instructions.len() > 12 {
+        return None;
+    }
+    let last_record = dispatch.instructions.last()?;
+    let last_word = word(last_record, last_record.address)?;
+    if last_word & 0xffff_fc1f != 0xd61f_0000 {
         return None;
     }
     let mut registers = [Value::Unknown; 31];
+    seed_pre_guard_addresses(before, &mut registers);
     registers[selector] = if wide || upper_half_is_zero(before, selector) {
         Value::Selector64
     } else {
         Value::Selector
     };
-    let mut address = fallthrough;
-    let mut table_setup = false;
-    let mut target_setup = false;
-    let mut loaded: Option<(u64, GeneralRow, usize)> = None;
-    let mut computed: Option<(usize, u64)> = None;
+    let mut address = dispatch_start;
+    let mut loaded: Option<(u64, GeneralLoad, usize)> = None;
+    let mut computed: Option<(usize, u64, GeneralEncoding)> = None;
     let mut jump = None;
     let mut instructions = dispatch.instructions.iter().peekable();
     while let Some(record) = instructions.next() {
@@ -405,11 +514,18 @@ fn infer_general(
             jump = Some((pc, register(instruction >> 5)?));
             break;
         }
-        if is_plain_store(instruction) {
+        if instruction == NOP || is_plain_store(instruction) {
             continue;
         }
         // CMP Xs, #limit; CSEL Xs, Xs, XZR, LS clamps the selector.
-        if instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5)) {
+        if inclusive_limit
+            && instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5))
+        {
+            if loaded.is_some_and(|(_, _, row)| row == selector)
+                || computed.is_some_and(|(target, _, _)| target == selector)
+            {
+                return None;
+            }
             let next = word(instructions.next()?, address)?;
             address = address.checked_add(4)?;
             let s = selector as u32;
@@ -419,44 +535,42 @@ fn infer_general(
             registers[selector] = Value::Selector64;
             continue;
         }
-        let relaxed_macho = image.info.format == "macho"
-            && instruction & 0x9f00_0000 == 0x1000_0000
-            && instructions.peek().and_then(|next| word(next, address)) == Some(NOP);
-        if instruction & 0x9f00_0000 == 0x9000_0000 || instruction == NOP || relaxed_macho {
-            if table_setup || loaded.is_some() {
+        // ADRP Xd, #page.
+        if instruction & 0x9f00_0000 == 0x9000_0000 {
+            let destination = register(instruction)?;
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
-            let second = word(instructions.next()?, address)?;
-            let (destination, table_address) = if relaxed_macho {
-                (register(instruction)?, adr(instruction, pc)?)
-            } else if instruction == NOP {
-                (register(second)?, adr(second, address)?)
-            } else {
-                let reg = register(instruction)?;
-                if second & 0xffc0_0000 != 0x9100_0000
-                    || register(second >> 5)? != reg
-                    || register(second)? != reg
-                {
-                    return None;
-                }
-                let page = (pc & !0xfff).checked_add_signed(adr_immediate(instruction) * 4096)?;
-                (reg, page.checked_add(u64::from((second >> 10) & 0xfff))?)
-            };
-            registers[destination] = Value::Table(table_address);
-            table_setup = true;
-            address = address.checked_add(4)?;
+            let page = (pc & !0xfff).checked_add_signed(adr_immediate(instruction) * 4096)?;
+            registers[destination] = Value::AdrpPage(page);
             continue;
         }
-        if instruction & 0x9f00_0000 == 0x1000_0000 {
-            if target_setup {
-                return None;
-            }
+        // ADD Xd, Xn, #imm12 (unshifted) completing an ADRP (either hoisted or in-block).
+        if instruction & 0xffc0_0000 == 0x9100_0000 {
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
-            registers[destination] = Value::TargetBase(adr(instruction, pc)?);
-            target_setup = true;
+            let Value::AdrpPage(page) = registers[register(instruction >> 5)?] else {
+                return None;
+            };
+            let target = page.checked_add(u64::from((instruction >> 10) & 0xfff))?;
+            registers[destination] = Value::Address(target);
+            continue;
+        }
+        // ADR Xd, #offset.
+        if instruction & 0x9f00_0000 == 0x1000_0000 {
+            let destination = register(instruction)?;
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
+                return None;
+            }
+            registers[destination] = Value::Address(adr(instruction, pc)?);
             continue;
         }
         if instruction & 0xffe0_ffe0 == 0x2a00_03e0 {
@@ -468,23 +582,37 @@ fn infer_general(
                 return None;
             }
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
             registers[destination] = Value::ZeroExtendedSelector;
             continue;
         }
-        let row = match instruction & 0xffe0_fc00 {
-            0x3860_4800 => Some((GeneralRow::Byte, true)), // LDRB Wt, [Xn, Wm, UXTW]
-            0x3860_6800 => Some((GeneralRow::Byte, false)), // LDRB Wt, [Xn, Xm]
-            0x7860_5800 => Some((GeneralRow::Half, true)), // LDRH Wt, [Xn, Wm, UXTW #1]
-            0x7860_7800 => Some((GeneralRow::Half, false)), // LDRH Wt, [Xn, Xm, LSL #1]
-            0xb8a0_7800 => Some((GeneralRow::Word, false)), // LDRSW Xt, [Xn, Xm, LSL #2]
-            0xf860_7800 => Some((GeneralRow::Absolute, false)), // LDR Xt, [Xn, Xm, LSL #3]
+        let load = match instruction & 0xffe0_fc00 {
+            0x3860_4800 | 0x3860_5800 => Some((GeneralLoad::UnsignedByte, true)), // LDRB Wt, [Xn, Wm, UXTW]
+            0x3860_6800 | 0x3860_7800 => Some((GeneralLoad::UnsignedByte, false)), // LDRB Wt, [Xn, Xm]
+            0x38a0_4800 | 0x38a0_5800 => Some((GeneralLoad::SignedByte64, true)), // LDRSB Xt, [Xn, Wm, UXTW]
+            0x38a0_6800 | 0x38a0_7800 => Some((GeneralLoad::SignedByte64, false)), // LDRSB Xt, [Xn, Xm]
+            0x38e0_4800 | 0x38e0_5800 => Some((GeneralLoad::SignedByte32, true)), // LDRSB Wt, [Xn, Wm, UXTW]
+            0x38e0_6800 | 0x38e0_7800 => Some((GeneralLoad::SignedByte32, false)), // LDRSB Wt, [Xn, Xm]
+            0x7860_5800 => Some((GeneralLoad::UnsignedHalf, true)), // LDRH Wt, [Xn, Wm, UXTW #1]
+            0x7860_7800 => Some((GeneralLoad::UnsignedHalf, false)), // LDRH Wt, [Xn, Xm, LSL #1]
+            0x78a0_5800 => Some((GeneralLoad::SignedHalf64, true)), // LDRSH Xt, [Xn, Wm, UXTW #1]
+            0x78a0_7800 => Some((GeneralLoad::SignedHalf64, false)), // LDRSH Xt, [Xn, Xm, LSL #1]
+            0x78e0_5800 => Some((GeneralLoad::SignedHalf32, true)), // LDRSH Wt, [Xn, Wm, UXTW #1]
+            0x78e0_7800 => Some((GeneralLoad::SignedHalf32, false)), // LDRSH Wt, [Xn, Xm, LSL #1]
+            0xb860_5800 => Some((GeneralLoad::Word32, true)),       // LDR Wt, [Xn, Wm, UXTW #2]
+            0xb860_7800 => Some((GeneralLoad::Word32, false)),      // LDR Wt, [Xn, Xm, LSL #2]
+            0xb8a0_5800 => Some((GeneralLoad::SignedWord64, true)), // LDRSW Xt, [Xn, Wm, UXTW #2]
+            0xb8a0_7800 => Some((GeneralLoad::SignedWord64, false)), // LDRSW Xt, [Xn, Xm, LSL #2]
+            0xf860_5800 => Some((GeneralLoad::Absolute, true)),     // LDR Xt, [Xn, Wm, UXTW #3]
+            0xf860_7800 => Some((GeneralLoad::Absolute, false)),    // LDR Xt, [Xn, Xm, LSL #3]
             _ => None,
         };
-        if let Some((row, uses_w)) = row {
-            let Value::Table(table_address) = registers[register(instruction >> 5)?] else {
+        if let Some((row, uses_w)) = load {
+            let Value::Address(table_address) = registers[register(instruction >> 5)?] else {
                 return None;
             };
             let index = registers[register(instruction >> 16)?];
@@ -501,53 +629,95 @@ fn infer_general(
             registers[destination] = Value::Unknown;
             continue;
         }
-        // ADD Xd, Xbase, Xrow with the row encoding's shift.
+        // ADD Xd, Xbase, Xrow/Wrow with the load's scaling/extension.
         let (_, row, row_register) = loaded?;
-        let shift = match row {
-            GeneralRow::Byte | GeneralRow::Half => 0x8b00_0800,
-            GeneralRow::Word => 0x8b00_0000,
-            GeneralRow::Absolute => return None,
-        };
-        if computed.is_some()
-            || instruction & 0xffe0_fc00 != shift
-            || register(instruction >> 16)? != row_register
-        {
+        if computed.is_some() {
             return None;
         }
-        let Value::TargetBase(base) = registers[register(instruction >> 5)?] else {
+        let op = instruction & 0xffe0_fc00;
+        let rn = register(instruction >> 5)?;
+        let rm = register(instruction >> 16)?;
+        let (base_reg, encoding) = if rm == row_register {
+            let encoding = match (row, op) {
+                (GeneralLoad::UnsignedByte, 0x8b00_0800 | 0x8b20_0800) => {
+                    GeneralEncoding::U8Scaled4
+                }
+                (GeneralLoad::UnsignedByte, 0x8b20_8800) => GeneralEncoding::I8Scaled4,
+                (GeneralLoad::SignedByte64, 0x8b00_0800 | 0x8b20_8800 | 0x8b20_c800) => {
+                    GeneralEncoding::I8Scaled4
+                }
+                (GeneralLoad::SignedByte32, 0x8b20_8800 | 0x8b20_c800) => {
+                    GeneralEncoding::I8Scaled4
+                }
+                (GeneralLoad::UnsignedHalf, 0x8b00_0800 | 0x8b20_2800) => {
+                    GeneralEncoding::U16Scaled4
+                }
+                (GeneralLoad::UnsignedHalf, 0x8b20_a800) => GeneralEncoding::I16Scaled4,
+                (GeneralLoad::SignedHalf64, 0x8b00_0800 | 0x8b20_a800 | 0x8b20_c800) => {
+                    GeneralEncoding::I16Scaled4
+                }
+                (GeneralLoad::SignedHalf32, 0x8b20_a800 | 0x8b20_c800) => {
+                    GeneralEncoding::I16Scaled4
+                }
+                (GeneralLoad::Word32, 0x8b20_c000) => GeneralEncoding::I32,
+                (GeneralLoad::Word32, 0x8b20_c800) => GeneralEncoding::I32Scaled4,
+                (GeneralLoad::Word32, 0x8b00_0800 | 0x8b20_4800) => GeneralEncoding::U32Scaled4,
+                (GeneralLoad::SignedWord64, 0x8b00_0000 | 0x8b20_c000) => GeneralEncoding::I32,
+                (GeneralLoad::SignedWord64, 0x8b00_0800 | 0x8b20_c800) => {
+                    GeneralEncoding::I32Scaled4
+                }
+                _ => return None,
+            };
+            (rn, encoding)
+        } else if op == 0x8b00_0000 && rn == row_register && row == GeneralLoad::SignedWord64 {
+            (rm, GeneralEncoding::I32)
+        } else {
+            return None;
+        };
+        let Value::Address(base) = registers[base_reg] else {
             return None;
         };
         let target = register(instruction)?;
         registers[target] = Value::Unknown;
-        computed = Some((target, base));
+        computed = Some((target, base, encoding));
     }
     let (jump_address, jump_register) = jump?;
     let (table_address, row, row_register) = loaded?;
-    let (target_base, width, encoding_name) = match row {
-        GeneralRow::Absolute => {
+    let (target_base, encoding) = match row {
+        GeneralLoad::Absolute => {
             if computed.is_some() || row_register != jump_register {
                 return None;
             }
-            (None, 8, "aarch64_absolute_u64")
+            (None, GeneralEncoding::AbsoluteU64)
         }
         _ => {
-            let (target, base) = computed?;
+            let (target, base, encoding) = computed?;
             if target != jump_register {
                 return None;
             }
-            let (width, name) = match row {
-                GeneralRow::Byte => (1, "aarch64_pc_relative_u8_scaled4"),
-                GeneralRow::Half => (2, "aarch64_pc_relative_u16_scaled4"),
-                _ => (4, "aarch64_pc_relative_i32"),
-            };
-            (Some(base), width, name)
+            (Some(base), encoding)
         }
+    };
+    let (width, encoding_name) = match encoding {
+        GeneralEncoding::U8Scaled4 => (1, "aarch64_pc_relative_u8_scaled4"),
+        GeneralEncoding::I8Scaled4 => (1, "aarch64_pc_relative_i8_scaled4"),
+        GeneralEncoding::U16Scaled4 => (2, "aarch64_pc_relative_u16_scaled4"),
+        GeneralEncoding::I16Scaled4 => (2, "aarch64_pc_relative_i16_scaled4"),
+        GeneralEncoding::I32 => (4, "aarch64_pc_relative_i32"),
+        GeneralEncoding::I32Scaled4 => (4, "aarch64_pc_relative_i32_scaled4"),
+        GeneralEncoding::U32Scaled4 => (4, "aarch64_pc_relative_u32_scaled4"),
+        GeneralEncoding::AbsoluteU64 => (8, "aarch64_absolute_u64"),
     };
     let dispatch_end = jump_address.checked_add(4)?;
     let valid_destination = |address: u64| {
-        address % 4 == 0
-            && !(compare_address..dispatch_end).contains(&address)
-            && image.is_executable_address(address)
+        let in_dispatch = if branch_to_dispatch {
+            (dispatch_start..dispatch_end).contains(&address)
+                || address == compare_address
+                || address == guard_address
+        } else {
+            (compare_address..dispatch_end).contains(&address)
+        };
+        address % 4 == 0 && !in_dispatch && image.is_executable_address(address)
     };
     if !valid_destination(default_address)
         || target_base.is_some_and(|base| base % 4 != 0)
@@ -559,7 +729,7 @@ fn infer_general(
     let mut frozen_extent = None;
     let (table_file_offset, bytes) = match image.read_static_dispatch_table(table_address, size) {
         Ok(table) => table,
-        Err(_) if allow_frozen_absolute && matches!(row, GeneralRow::Absolute) => {
+        Err(_) if allow_frozen_absolute && matches!(row, GeneralLoad::Absolute) => {
             let extent = verified_go_extent(image, graph.entry)?;
             if compare_address < extent.start || dispatch_end > extent.end {
                 return None;
@@ -579,16 +749,32 @@ fn infer_general(
         verify_local_target(image, extent, &mut verified, default_address)?;
     }
     let mut entries = Vec::with_capacity(count as usize);
-    for (index, row) in bytes.chunks_exact(width).enumerate() {
-        let target_address = match (row, target_base) {
-            ([low], Some(base)) => base.checked_add(u64::from(*low) * 4)?,
-            ([low, high], Some(base)) => {
+    for (index, row_bytes) in bytes.chunks_exact(width).enumerate() {
+        let target_address = match (encoding, row_bytes, target_base) {
+            (GeneralEncoding::U8Scaled4, [low], Some(base)) => {
+                base.checked_add(u64::from(*low) * 4)?
+            }
+            (GeneralEncoding::I8Scaled4, [low], Some(base)) => {
+                base.checked_add_signed(i64::from(*low as i8) * 4)?
+            }
+            (GeneralEncoding::U16Scaled4, [low, high], Some(base)) => {
                 base.checked_add(u64::from(u16::from_le_bytes([*low, *high])) * 4)?
             }
-            ([a, b, c, d], Some(base)) => {
+            (GeneralEncoding::I16Scaled4, [low, high], Some(base)) => {
+                base.checked_add_signed(i64::from(i16::from_le_bytes([*low, *high])) * 4)?
+            }
+            (GeneralEncoding::I32, [a, b, c, d], Some(base)) => {
                 base.checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))?
             }
-            (row, None) if row.len() == 8 => u64::from_le_bytes(row.try_into().ok()?),
+            (GeneralEncoding::I32Scaled4, [a, b, c, d], Some(base)) => {
+                base.checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])) * 4)?
+            }
+            (GeneralEncoding::U32Scaled4, [a, b, c, d], Some(base)) => {
+                base.checked_add(u64::from(u32::from_le_bytes([*a, *b, *c, *d])) * 4)?
+            }
+            (GeneralEncoding::AbsoluteU64, row_bytes, None) if row_bytes.len() == 8 => {
+                u64::from_le_bytes(row_bytes.try_into().ok()?)
+            }
             _ => return None,
         };
         if !valid_destination(target_address) {
@@ -602,19 +788,24 @@ fn infer_general(
             index: index as u32,
             entry_address: table_address.checked_add(row_offset)?,
             file_offset: table_file_offset.checked_add(row_offset)?,
-            bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: row_bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
             target_address,
         });
     }
     Some(Dispatch {
         jump_address,
-        protected_start: compare_address.checked_add(4)?,
+        protected_start: if branch_to_dispatch {
+            dispatch_start
+        } else {
+            compare_address.checked_add(4)?
+        },
         compare_address,
         evidence: JumpTableEvidence {
             encoding: encoding_name.to_owned(),
             selector: format!("{}{selector}", if wide { "x" } else { "w" }),
             guard_address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),
@@ -631,11 +822,28 @@ fn infer_general(
 const MAX_GENERAL_ENTRIES: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GeneralRow {
-    Byte,
-    Half,
-    Word,
+enum GeneralLoad {
+    UnsignedByte,
+    SignedByte32,
+    SignedByte64,
+    UnsignedHalf,
+    SignedHalf32,
+    SignedHalf64,
+    Word32,
+    SignedWord64,
     Absolute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeneralEncoding {
+    U8Scaled4,
+    I8Scaled4,
+    U16Scaled4,
+    I16Scaled4,
+    I32,
+    I32Scaled4,
+    U32Scaled4,
+    AbsoluteU64,
 }
 
 /// Recover the table behind one guard. Destinations may not lie between
@@ -831,6 +1039,7 @@ fn infer_guarded(
             selector: format!("w{selector}"),
             guard_address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),
@@ -853,6 +1062,8 @@ enum Value {
     /// The whole X register holds the bounded selector.
     Selector64,
     ZeroExtendedSelector,
+    AdrpPage(u64),
+    Address(u64),
     Table(u64),
     TargetBase(u64),
     Row {
@@ -1123,5 +1334,215 @@ mod block_lookup_tests {
         }
         assert!(matches!(BlockLookup::new(&sorted), BlockLookup::Sorted(_)));
         assert!(matches!(BlockLookup::new(&unsorted), BlockLookup::Map(_)));
+    }
+}
+
+#[cfg(test)]
+mod gcc_signed_dispatch_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::analysis::{Limits, analyze_function};
+
+    /// Build a minimal two-segment little-endian ELF64 AArch64 image with
+    /// executable code at `0x4000` and read-only table data at `0x5000`.
+    fn synthetic_aarch64_elf(code_words: &[u32], rodata: &[u8]) -> Image {
+        let mut bytes = vec![0u8; 0x3000];
+        // ELF64 header (e_machine = EM_AARCH64 = 183).
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, vaddr: u64, sz: u64| {
+            let base = 64 + idx * 56;
+            buf[base..base + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[base + 4..base + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 24..base + 32].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
+            buf[base + 40..base + 48].copy_from_slice(&sz.to_le_bytes());
+            buf[base + 48..base + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_phdr(&mut bytes, 0, 5, 0x1000, 0x4000, 0x1000); // R-X
+        write_phdr(&mut bytes, 1, 4, 0x2000, 0x5000, 0x1000); // R--
+
+        for (i, &w) in code_words.iter().enumerate() {
+            let off = 0x1000 + i * 4;
+            bytes[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes[0x2000..0x2000 + rodata.len()].copy_from_slice(rodata);
+
+        Image::open_snapshot_bytes(Path::new("gcc_jt_aarch64.elf"), Arc::from(bytes))
+            .expect("open elf")
+    }
+
+    const TEST_LIMITS: Limits = Limits {
+        max_instructions: 64,
+        max_blocks: 32,
+    };
+
+    #[test]
+    fn recovers_gcc_bls_ldrb_sxtb_and_hoisted_adrp_signed_tables() {
+        // Code layout at 0x4000 (mirrors GCC sqlite3VdbeSerialGet + hoisted ADRP):
+        // 0x4000: adrp x3, 0x5000           (hoisted before CMP + B.LS)
+        // 0x4004: cmp  w1, #2
+        // 0x4008: b.ls 0x4014               (taken = dispatch, fallthrough = default 0x400c)
+        // 0x400c: ret                       (default)
+        // 0x4010: ret                       (negative signed offset target: base 0x4028 + (-6)*4)
+        // 0x4014: add  x3, x3, #0x0         (completes hoisted ADRP -> 0x5000)
+        // 0x4018: ldrb w3, [x3, w1, uxtw]
+        // 0x401c: adr  x4, 0x4028
+        // 0x4020: add  x3, x4, w3, sxtb #2
+        // 0x4024: br   x3
+        // 0x4028: ret                       (offset 0 -> 0x4028)
+        // 0x402c: ret                       (offset +1 -> 0x402c)
+        let code = [
+            0x9000_0003u32 | (1 << 29), // adrp x3, +1 page (0x4000 -> 0x5000)
+            0x7100_083f,                // cmp w1, #2
+            0x5400_0069,                // b.ls +12 (0x4008 -> 0x4014)
+            0xd65f_03c0,                // ret (0x400c)
+            0xd65f_03c0,                // ret (0x4010)
+            0x9100_0063,                // add x3, x3, #0
+            0x3861_4863,                // ldrb w3, [x3, w1, uxtw]
+            0x1000_0064,                // adr x4, +12 (0x401c -> 0x4028)
+            0x8b23_8883,                // add x3, x4, w3, sxtb #2
+            0xd61f_0060,                // br x3
+            0xd65f_03c0,                // ret (0x4028)
+            0xd65f_03c0,                // ret (0x402c)
+        ];
+        // Signed byte table: [0, 1, -6] -> [0x4028, 0x402c, 0x4010].
+        let rodata = [0u8, 1u8, (-6i8) as u8];
+        let image = synthetic_aarch64_elf(&code, &rodata);
+        let graph = analyze_function(&image, 0x4000, TEST_LIMITS).expect("analyze");
+        assert_eq!(graph.status, crate::analysis::AnalysisStatus::Complete);
+        let jt = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("recovered jump table");
+        assert_eq!(jt.encoding, "aarch64_pc_relative_i8_scaled4");
+        assert_eq!(jt.default_address, Some(0x400c));
+        let targets: Vec<u64> = jt.entries.iter().map(|e| e.target_address).collect();
+        assert_eq!(targets, vec![0x4028, 0x402c, 0x4010]);
+    }
+
+    #[test]
+    fn recovers_gcc_ldrsh_sxth_signed_halfword_table() {
+        // 0x4000: cmp  w1, #2
+        // 0x4004: b.hi 0x4020               (default = 0x4020, fallthrough = dispatch 0x4008)
+        // 0x4008: adrp x3, 0x5000
+        // 0x400c: add  x3, x3, #0x0
+        // 0x4010: ldrsh x3, [x3, w1, uxtw #1]
+        // 0x4014: adr  x4, 0x4024
+        // 0x4018: add  x3, x4, x3, lsl #2
+        // 0x401c: br   x3
+        // 0x4020: ret                       (default & entry 2 via offset -1)
+        // 0x4024: ret                       (entry 0 via offset 0)
+        // 0x4028: ret                       (entry 1 via offset +1)
+        let code = [
+            0x7100_083f,                // cmp w1, #2
+            0x5400_00e8,                // b.hi +28 (0x4004 -> 0x4020)
+            0x9000_0003u32 | (1 << 29), // adrp x3, 0x5000
+            0x9100_0063,                // add x3, x3, #0
+            0x78a1_5863,                // ldrsh x3, [x3, w1, uxtw #1]
+            0x1000_0084,                // adr x4, +16 (0x4014 -> 0x4024)
+            0x8b03_0883,                // add x3, x4, x3, lsl #2
+            0xd61f_0060,                // br x3
+            0xd65f_03c0,                // ret (0x4020)
+            0xd65f_03c0,                // ret (0x4024)
+            0xd65f_03c0,                // ret (0x4028)
+        ];
+        let mut rodata = Vec::new();
+        for v in [0i16, 1i16, -1i16] {
+            rodata.extend_from_slice(&v.to_le_bytes());
+        }
+        let image = synthetic_aarch64_elf(&code, &rodata);
+        let graph = analyze_function(&image, 0x4000, TEST_LIMITS).expect("analyze");
+        assert_eq!(graph.status, crate::analysis::AnalysisStatus::Complete);
+        let jt = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("recovered jump table");
+        assert_eq!(jt.encoding, "aarch64_pc_relative_i16_scaled4");
+        let targets: Vec<u64> = jt.entries.iter().map(|e| e.target_address).collect();
+        assert_eq!(targets, vec![0x4024, 0x4028, 0x4020]);
+    }
+
+    #[test]
+    fn rejects_dispatch_when_computed_target_is_overwritten_before_br() {
+        // Regression for I14: after `add x3, x4, x3, lsl #2` sets `computed`,
+        // an intervening `adr x3, 0x4028` overwrites x3 before `br x3`.
+        // `infer_general` MUST NOT attribute `br x3` to the old jump table.
+        let code = [
+            0x7100_083f,                // cmp w1, #2
+            0x5400_0108,                // b.hi +32 (0x4004 -> 0x4024)
+            0x9000_0003u32 | (1 << 29), // adrp x3, 0x5000
+            0x9100_0063,                // add x3, x3, #0
+            0x78a1_5863,                // ldrsh x3, [x3, w1, uxtw #1]
+            0x1000_00a4,                // adr x4, +20 (0x4014 -> 0x4028)
+            0x8b03_0883,                // add x3, x4, x3, lsl #2
+            0x1000_0063,                // adr x3, +12 (0x401c -> 0x4028) overwrites x3!
+            0xd61f_0060,                // br x3
+            0xd65f_03c0,                // ret (0x4024)
+            0xd65f_03c0,                // ret (0x4028)
+            0xd65f_03c0,                // ret (0x402c)
+        ];
+        let mut rodata = Vec::new();
+        for v in [0i16, 1i16, -1i16] {
+            rodata.extend_from_slice(&v.to_le_bytes());
+        }
+        let image = synthetic_aarch64_elf(&code, &rodata);
+        let graph = analyze_function(&image, 0x4000, TEST_LIMITS).expect("analyze");
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .all(|i| i.jump_table.is_none()),
+            "overwritten target register must invalidate jump table recovery"
+        );
+
+        // Regression for I16: when `loaded` resides in `selector` (`x1`) and a
+        // subsequent `cmp x1, #2; csel x1, x1, xzr, ls` overwrites `x1` before
+        // `br x1`, `infer_general` must invalidate `loaded` and return None.
+        let code_csel = [
+            0xf100_083f,                // cmp x1, #2
+            0x5400_0128,                // b.hi +36
+            0x9000_0003u32 | (1 << 29), // adrp x3, 0x5000
+            0x9100_0063,                // add x3, x3, #0
+            0xf861_7861,                // ldr x1, [x3, x1, lsl #3] -> loaded into selector x1!
+            0xf100_083f,                // cmp x1, #2
+            0x9a9f_9021,                // csel x1, x1, xzr, ls -> overwrites loaded x1!
+            0xd61f_0020,                // br x1
+            0xd65f_03c0,                // ret
+        ];
+        let mut rodata64 = Vec::new();
+        for target in [0x4020u64, 0x4020, 0x4020] {
+            rodata64.extend_from_slice(&target.to_le_bytes());
+        }
+        let image_csel = synthetic_aarch64_elf(&code_csel, &rodata64);
+        let graph_csel = analyze_function(&image_csel, 0x4000, TEST_LIMITS).expect("analyze");
+        assert!(
+            graph_csel
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .all(|i| i.jump_table.is_none()),
+            "CMP; CSEL overwriting loaded register must invalidate jump table recovery"
+        );
     }
 }

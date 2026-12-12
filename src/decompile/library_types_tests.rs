@@ -631,7 +631,9 @@ fn an_export_the_database_declares_types_its_own_parameters() {
 /// The library-types layer over row 83, the first row whose emitter scales
 /// a typed pointer's steps (`SemanticProfile::scales_typed_pointer_steps`).
 fn stepping_profile() -> &'static profile::SemanticProfile {
-    profile::with_callee_types(profile::with_library_types(profile::system_float_values()))
+    profile::with_use_types(profile::with_callee_types(profile::with_library_types(
+        profile::pe_resource_calls(),
+    )))
 }
 
 /// The output under `stepping_profile`, every instruction cited.

@@ -1250,6 +1250,30 @@ fn build_form(
                 b: zero,
             }))
         }
+        Form::LeftZero(pred) => {
+            if !operands_fit {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred,
+                a: def.a,
+                b: zero,
+            }))
+        }
+        Form::RightZero(pred) => {
+            if cx.class(def.b) != Class::Int || cx.bits(def.b) != def.bits {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred,
+                a: def.b,
+                b: zero,
+            }))
+        }
         Form::SumCarry { set } => {
             if !operands_fit || cx.bits(def.b) != def.bits {
                 return None;

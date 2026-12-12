@@ -271,9 +271,15 @@ pub(super) fn append(
             };
             match decode(&BTreeMap::new()) {
                 Ok(initial) => {
-                    let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                        .into_iter()
-                        .collect::<BTreeMap<_, _>>();
+                    let stops = noreturn_calls(
+                        image,
+                        &initial,
+                        InstructionSet::X86,
+                        1,
+                        super::NoReturnRules::Archived,
+                    )
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>();
                     let mut detached = if stops.is_empty() {
                         initial
                     } else {
@@ -289,6 +295,13 @@ pub(super) fn append(
                         evidence
                             .call_targets
                             .truncate(crate::store::MAX_CALL_TARGETS);
+                        push_warning(
+                            &mut graph.warnings,
+                            format!(
+                                "{DETACHED_WARNING_PREFIX}Windows exception continuation call targets exceeded limit {}",
+                                crate::store::MAX_CALL_TARGETS
+                            ),
+                        );
                     }
                     for warning in detached.warnings {
                         push_warning(
@@ -586,9 +599,15 @@ pub(super) fn append_by_kind(
                 };
                 match decode(&BTreeMap::new()) {
                     Ok(initial) => {
-                        let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                            .into_iter()
-                            .collect::<BTreeMap<_, _>>();
+                        let stops = noreturn_calls(
+                            image,
+                            &initial,
+                            InstructionSet::X86,
+                            1,
+                            super::NoReturnRules::Archived,
+                        )
+                        .into_iter()
+                        .collect::<BTreeMap<_, _>>();
                         let mut detached = if stops.is_empty() {
                             initial
                         } else {
@@ -604,6 +623,13 @@ pub(super) fn append_by_kind(
                             evidence
                                 .call_targets
                                 .truncate(crate::store::MAX_CALL_TARGETS);
+                            push_warning(
+                                &mut graph.warnings,
+                                format!(
+                                    "{DETACHED_WARNING_PREFIX}Windows exception continuation call targets exceeded limit {}",
+                                    crate::store::MAX_CALL_TARGETS
+                                ),
+                            );
                         }
                         for warning in detached.warnings {
                             push_warning(

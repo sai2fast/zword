@@ -31,7 +31,7 @@ const OPS: [BinaryOp; 18] = [
     BinaryOp::BitExtract,
 ];
 
-const X86_RULES: [FlagRule; 17] = [
+const X86_RULES: [FlagRule; 18] = [
     FlagRule::X86Add,
     FlagRule::X86Subtract,
     FlagRule::X86AddCarry,
@@ -49,6 +49,7 @@ const X86_RULES: [FlagRule; 17] = [
     FlagRule::X86Bextr,
     FlagRule::X86Bzhi,
     FlagRule::X86StoreAh,
+    FlagRule::X86VectorTest,
 ];
 
 const NZCV_RULES: [FlagRule; 10] = [
@@ -170,6 +171,8 @@ fn form_value(
     match form {
         Form::Compare(pred) => Some(eval::compare(pred, a, b, bits)),
         Form::ResultZero(pred) => Some(eval::compare(pred, result(result_op), 0, bits)),
+        Form::LeftZero(pred) => Some(eval::compare(pred, a, 0, bits)),
+        Form::RightZero(pred) => Some(eval::compare(pred, b, 0, bits)),
         Form::SumCarry { set } => {
             let sum = eval::binary(BinaryOp::Add, a, b, bits);
             Some(eval::compare(
@@ -308,10 +311,10 @@ fn every_x86_recipe_equals_the_flag_formula_on_all_8_bit_operands() {
     }
     // Subtract 12, Decrement 10, Add 6, Increment 6, Logic 14 for each of
     // 18 operators, SignedMultiply 12, Rotate 6 for each of 2, StoreAh 2,
-    // Andn 6, Blsi 4, Blsr 4, Bzhi 4, Blsmsk 6, Bextr 12.
+    // Andn 6, Blsi 4, Blsr 4, Bzhi 4, Blsmsk 6, Bextr 12, VectorTest 14.
     assert_eq!(
         rows,
-        12 + 10 + 6 + 6 + 14 * 18 + 12 + 6 * 2 + 2 + 6 + 4 + 4 + 4 + 6 + 12
+        12 + 10 + 6 + 6 + 14 * 18 + 12 + 6 * 2 + 2 + 6 + 4 + 4 + 4 + 6 + 12 + 14
     );
     assert!(kept > 0);
     assert!(compared > 10_000_000 / (RIGHT_STEP as u64), "{compared}");

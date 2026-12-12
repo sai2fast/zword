@@ -28,8 +28,10 @@
 //! [`CalleeSource::resource_note`], whose answers are recorded with the
 //! saved output like every other callee answer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+use crate::fast_hash::FastHashMap;
 
 use crate::pe_resources::{
     Bytes, DecodeOptions, Decoded, Limits, RT_DIALOG, RT_GROUP_ICON, RT_MENU, RT_MESSAGETABLE,
@@ -38,7 +40,6 @@ use crate::pe_resources::{
 
 use super::calls::{CallTable, CalleeKind, CalleeSource, RecoveredCall};
 use super::hir::{Function, Op, ValueId};
-use super::id_hash::IdMap;
 use super::pipeline::{Output, SsaDocument};
 
 /// Notes added to one function at most.
@@ -185,7 +186,7 @@ fn constant(function: &Function, mut value: ValueId) -> Option<u64> {
 fn result_of<'a>(
     function: &Function,
     table: &'a CallTable,
-    results: &IdMap<ValueId, usize>,
+    results: &FastHashMap<ValueId, usize>,
     value: ValueId,
 ) -> Option<&'a RecoveredCall> {
     if let Some(&index) = results.get(&value) {
@@ -201,7 +202,7 @@ fn result_of<'a>(
 fn module(
     function: &Function,
     table: &CallTable,
-    results: &IdMap<ValueId, usize>,
+    results: &FastHashMap<ValueId, usize>,
     image: ImageFacts,
     value: ValueId,
 ) -> Option<Module> {
@@ -289,8 +290,8 @@ const FORMAT_MESSAGE_FROM_HMODULE: u64 = 0x800;
 fn call_query(
     function: &Function,
     table: &CallTable,
-    results: &IdMap<ValueId, usize>,
-    found: &IdMap<ValueId, u64>,
+    results: &FastHashMap<ValueId, usize>,
+    found: &FastHashMap<ValueId, u64>,
     image: ImageFacts,
     call: &RecoveredCall,
 ) -> Option<u64> {
@@ -384,7 +385,7 @@ pub(crate) fn annotate(output: &mut Output, callees: &dyn CalleeSource) {
     else {
         return;
     };
-    let results: IdMap<ValueId, usize> = table
+    let results: FastHashMap<ValueId, usize> = table
         .calls
         .iter()
         .enumerate()
@@ -399,7 +400,7 @@ pub(crate) fn annotate(output: &mut Output, callees: &dyn CalleeSource) {
             .get(table.calls[index].instruction as usize)
             .map_or(u64::MAX, |insn| insn.address)
     });
-    let mut found: IdMap<ValueId, u64> = IdMap::default();
+    let mut found: FastHashMap<ValueId, u64> = FastHashMap::default();
     let mut notes: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut count = 0;
     for index in order {
@@ -533,10 +534,10 @@ enum Summary {
 /// The resources of one file, by kind and ID, each with its languages.
 #[derive(Debug, Default)]
 struct FileResources {
-    strings: HashMap<u32, Vec<(u16, String)>>,
-    messages: HashMap<u32, Vec<(u16, String)>>,
+    strings: FastHashMap<u32, Vec<(u16, String)>>,
+    messages: FastHashMap<u32, Vec<(u16, String)>>,
     /// (type, ID) to the languages present.
-    typed: HashMap<(u16, u16), Vec<(u16, Summary)>>,
+    typed: FastHashMap<(u16, u16), Vec<(u16, Summary)>>,
     /// The tree or a decoder stopped short: an ID not found may be there.
     partial: bool,
 }
@@ -1035,7 +1036,7 @@ fn plain(text: &str) -> String {
 /// Whether a character must not appear raw in the text: controls, format
 /// characters (bidirectional overrides and isolates, zero-width marks, the
 /// byte order mark) and line or paragraph separators.
-fn hidden(ch: char) -> bool {
+pub(crate) fn is_hidden_or_control(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -1050,6 +1051,7 @@ fn hidden(ch: char) -> bool {
                 | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
                 | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -1071,16 +1073,12 @@ pub(crate) fn quoted(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '/' if previous == '*' => out.push_str("\\/"),
             '*' if previous == '/' => out.push_str("\\*"),
-            ch if hidden(ch) => {
+            ch if is_hidden_or_control(ch) => {
                 let _ = write!(out, "\\u{:04x}", u32::from(ch));
             }
             ch => out.push(ch),
         }
-        previous = match ch {
-            '/' if previous == '*' => '\0',
-            '*' if previous == '/' => '\0',
-            ch => ch,
-        };
+        previous = ch;
     }
     out.push('"');
     if total > MAX_TEXT_CHARS {
