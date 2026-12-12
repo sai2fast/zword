@@ -282,7 +282,7 @@ For Windows x86-64, use `python` and the Rust target that built the executables 
 
 ## MCP headless mode
 
-`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop, Cursor and Pi configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
+`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop, Cursor, Pi and Antigravity configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
 
 Build and run the shared local server:
 
