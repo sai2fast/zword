@@ -48,6 +48,22 @@ Then put the directory on your `PATH`, or call the executables by absolute path.
 
 Earlier local beta archives (`zword-0.1.0-beta.N-<os>-x86_64.zip`, made by the `zword-release` packer) follow the [local beta archive instructions](quickstart.md#earlier-local-beta-archives).
 
+### Windows (Scoop)
+
+Both `zword` and `zword-mcp` are published in [Scoop](https://scoop.sh/)'s official `main` bucket (`64bit` and `arm64` Windows builds):
+
+```powershell
+scoop install zword
+```
+
+If the Microsoft Visual C++ v14 runtime is not installed yet, Scoop suggests installing `extras/vcredist2022`.
+
+To upgrade later:
+
+```powershell
+scoop update zword
+```
+
 ### Verifying a release candidate
 
 In the source repository, open **Actions → Release → Run workflow**. Select
@@ -258,4 +274,4 @@ A newer build reads a store an earlier release wrote: its imports carry over, bu
 
 ## Uninstall
 
-`cargo uninstall zword`, or delete the two executables. Analysis results live in the store directories you created (`.zword` by default); delete those separately. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store.
+`scoop uninstall zword` (if installed with Scoop), `cargo uninstall zword`, or delete the two executables. Analysis results live in the store directories you created (`.zword` by default); delete those separately. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store.
