@@ -9,6 +9,7 @@ Copy the file for your client and replace every `/abs/path/to/...` with an absol
 | `claude_desktop_config.json` | Claude Desktop (stdio) | Settings, Developer, Edit Config |
 | `cursor-mcp.json` | Cursor (one stdio and one HTTP entry; keep the one you use) | `~/.cursor/mcp.json` or `.cursor/mcp.json` |
 | `pi-mcp.json` | Pi (stdio) | `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`), or `.pi/mcp.json` in a trusted project |
+| `antigravity-mcp.json` | Antigravity (stdio) | `~/.gemini/config/mcp_config.json` (global) or `.agents/mcp_config.json` (workspace) |
 | `vscode-mcp.json` | VS Code (HTTP) | `.vscode/mcp.json` |
 
 The HTTP examples expect a server started with:

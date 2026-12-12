@@ -55,8 +55,9 @@ The first command is a dry run: it lists every file it would change and every di
 | Claude Desktop | its configuration directory exists: `%APPDATA%\Claude` on Windows, `~/Library/Application Support/Claude` on macOS, `$XDG_CONFIG_HOME/Claude` or `~/.config/Claude` on Linux | `claude_desktop_config.json` there |
 | Cursor | `~/.cursor` exists | `~/.cursor/mcp.json` |
 | Pi | `~/.pi` or its agent directory exists, or `PI_CODING_AGENT_DIR` is set | `mcp.json` in the agent directory: `$PI_CODING_AGENT_DIR`, or `~/.pi/agent` when unset (the file `pi mcp add` writes). A project's own `.pi/mcp.json` is read only after Pi is granted project trust, so setup leaves it alone |
+| Antigravity | `~/.gemini/config`, `~/.gemini/antigravity` or `~/.gemini/antigravity-cli` exists | `~/.gemini/config/mcp_config.json` (global configuration for Antigravity App, IDE and CLI) |
 
-`--client claude-code`, `--client claude-desktop`, `--client cursor` and `--client pi` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
+`--client claude-code`, `--client claude-desktop`, `--client cursor`, `--client pi` and `--client antigravity` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
 
 **The tool list.** An MCP client loads the name, description and argument schema of every offered tool before the first call. Setup writes `--tools compact` into new client entries by default. Nineteen analysis and evidence tools are direct, each described by a one-line summary, and three discovery and invocation tools keep the rest available when needed. The compact catalog is about 32 KB of tool definitions and 1.9 KB of server instructions; the full one is about 326 KB. To expose direct schemas instead, choose another catalog:
 
@@ -197,6 +198,30 @@ Pi reads user-level servers from `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DI
 ```
 
 Pi infers stdio from `command` (`"type": "stdio"` is accepted too). A project entry in `.pi/mcp.json` is read only after project trust is granted for that directory. `pi mcp add zword -- /abs/zword-mcp --store /abs/zword-store --import-root /abs/samples --tools compact` does the same from the command line, `pi mcp list` checks the connection, and `/reload` in a running session picks up a change.
+
+### Antigravity
+
+Antigravity reads global servers from `~/.gemini/config/mcp_config.json` (across Antigravity App, IDE and CLI) and workspace servers from `.agents/mcp_config.json`. `zword-mcp setup --client antigravity` writes the global file; by hand:
+
+```json
+{
+  "mcpServers": {
+    "zword": {
+      "command": "/abs/zword-mcp",
+      "args": ["--store", "/abs/zword-store", "--import-root", "/abs/samples", "--tools", "compact"]
+    }
+  }
+}
+```
+
+Or register via the CLI, inspect status, and check `/mcp` inside an interactive session:
+
+```sh
+agy mcp add zword -- /abs/zword-mcp --store /abs/zword-store --import-root /abs/samples --tools compact
+agy mcp list
+```
+
+For a running Streamable HTTP server use `{"mcpServers": {"zword": {"serverUrl": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer TOKEN"}}}}` (or `url` in place of `serverUrl`).
 
 ### Codex
 
