@@ -1445,7 +1445,7 @@ fn step(
             } else {
                 index_of(value, 32)
             };
-            (selector && (1..=3).contains(&shift)).then_some(Abstract::RowAddress {
+            (selector && (1..=3).contains(&shift)).then(|| Abstract::RowAddress {
                 table: 0,
                 scale: 1 << shift,
             })
@@ -1863,6 +1863,13 @@ mod tests {
         let mut wide = block.clone();
         wide.instructions[1] = record(0x401219, &[0x48, 0xc1, 0xe0, 0x04]);
         assert!(evaluate(&wide, true).is_none());
+        // Nor is a shift by a byte or more, whose scale does not fit the
+        // row's `u8`: it is refused like any other, not computed first.
+        for count in [8, 32, 63] {
+            let mut far = block.clone();
+            far.instructions[1] = record(0x401219, &[0x48, 0xc1, 0xe0, count]);
+            assert!(evaluate(&far, true).is_none(), "shl rax, {count}");
+        }
         // The reload must read what the guard compared: another slot is
         // not the selector.
         let mut other = block;
