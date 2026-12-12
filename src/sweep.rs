@@ -2255,11 +2255,25 @@ fn flat_trace_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(flat_trace_key(key)))
 }
 
+fn frame_provenance_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, frame_provenance_profile)
+}
+
+fn frame_provenance_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_frame_provenance(semantic_profiles::with_flat_traces(
+        aligned_restart_profile(prior),
+    ))
+}
+
+fn frame_provenance_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(frame_provenance_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_frame_provenance(semantic_profiles::with_flat_traces(
-            aligned_restart_profile(prior),
-        ))
+        semantic_profiles::with_frame_bounds(frame_provenance_profile(prior))
     })
 }
 
@@ -2283,6 +2297,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let provenance = frame_provenance_key(key.clone());
+    let provenance_newest = frame_provenance_newest_key(key.clone());
     let flat = flat_trace_key(key.clone());
     let flat_newest = flat_trace_newest_key(key.clone());
     let aligned = aligned_restart_key(key.clone());
@@ -2308,6 +2324,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (provenance_newest != provenance).then_some(provenance_newest),
+        Some(provenance),
         (flat_newest != flat).then_some(flat_newest),
         Some(flat),
         (aligned_newest != aligned).then_some(aligned_newest),
@@ -5230,6 +5248,8 @@ impl SweepRunner {
                         || *key == aligned_restart_newest_key(profile(&key.name))
                         || *key == flat_trace_key(profile(&key.name))
                         || *key == flat_trace_newest_key(profile(&key.name))
+                        || *key == frame_provenance_key(profile(&key.name))
+                        || *key == frame_provenance_newest_key(profile(&key.name))
                         || *key == go_tail_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
@@ -7940,6 +7960,8 @@ mod tests {
                             || detached == super::aligned_restart_newest_key(key.clone())
                             || detached == super::flat_trace_key(key.clone())
                             || detached == super::flat_trace_newest_key(key.clone())
+                            || detached == super::frame_provenance_key(key.clone())
+                            || detached == super::frame_provenance_newest_key(key.clone())
                             || detached == super::go_tail_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())
@@ -12596,6 +12618,20 @@ mod tests {
             let mut listed = Listed::new(&keys);
             listed.next(&newest);
             listed.next(&latest);
+            for historic in [
+                frame_provenance_newest_key,
+                frame_provenance_key,
+                flat_trace_newest_key,
+                flat_trace_key,
+                aligned_restart_newest_key,
+                aligned_restart_key,
+                padded_spill_newest_key,
+                padded_spill_key,
+                go_frame_newest_key,
+                go_frame_key,
+            ] {
+                listed.next(&historic(profile(name)));
+            }
             // A v125 plan of the AAPCS64 floating-point results layer made
             // before the recorded answers: its key with the marker.
             let float_results = aapcs64_float_results_v1_newest_key(profile(name));

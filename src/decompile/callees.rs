@@ -221,6 +221,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_frame_provenance() {
         hasher.update(b"\0frame-provenance/v1");
     }
+    if semantic.has_frame_bounds() {
+        hasher.update(b"\0frame-bounds/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -828,6 +831,8 @@ pub struct CalleeNames {
     /// (`Image::arm32_vfp_arguments`).
     arm32_vfp_arguments: bool,
     functions: HashMap<u64, Entry>,
+    // Sorted exceptions only. Normal images need no additional per-name storage.
+    bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -2275,12 +2280,27 @@ impl CalleeSource for CalleeNames {
     }
 
     fn go_frame_with_provenance(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-        match self.functions.get(&address)?.go_proof? {
-            go_spills::Proof::Prefix(n) | go_spills::Proof::FlatTrace(n) => {
-                Some(crate::go_pclntab::GoFrame::Spills(n))
-            }
-            proof => proof.frame(go_spills::Padding::CallAndJump),
+        self.functions.get(&address)?.go_proof?.provenance()
+    }
+
+    fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        match self.bounded_frames.binary_search_by_key(&address, |e| e.0) {
+            Ok(i) => self.bounded_frames[i].1,
+            Err(_) => self.go_frame_with_provenance(address),
         }
+    }
+
+    fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        // A shorter record can only remove a flat group. Stack signatures
+        // and flat groups have disjoint argument sizes.
+        if self
+            .bounded_frames
+            .binary_search_by_key(&address, |e| e.0)
+            .is_ok()
+        {
+            return None;
+        }
+        self.go_flat_groups(address)
     }
 
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
@@ -4548,6 +4568,8 @@ impl Builder {
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
+        // Grow only for ambiguous traces, in strictly increasing table order.
+        let mut bounded_frames = Vec::new();
         // Keep the count in each existing name entry instead of a second
         // address index. Reject ABI0 aliases and conflicting names.
         if let Some(go) = image.go_call_index()
@@ -4556,11 +4578,12 @@ impl Builder {
             let amd64 = image.info.architecture == "x86_64";
             for function in &go.table.entries {
                 use go_spills::Proof;
+                let groups = function.input_groups.or(function.legacy_groups);
                 let proof = if function.empty_input_area() {
                     Some(Proof::Physical(0))
                 } else if amd64 {
-                    go_spills::count(image, &go.table, function)
-                        .or_else(|| function.stack_pair.map(Proof::Stack))
+                    go_spills::count(image, &go.table, function, groups)
+                        .or_else(|| function.legacy_stack_pair.map(Proof::Stack))
                 } else {
                     None
                 };
@@ -4572,7 +4595,7 @@ impl Builder {
                 } else {
                     None
                 };
-                if (proof.is_some() || area.is_some())
+                if (proof.is_some() || area.is_some() || function.stack_pair.is_some())
                     && let Some(entry) = functions.get_mut(&function.address)
                     && entry.source == NameSource::GoRuntime
                     && function.name.as_deref() == Some(&*entry.raw)
@@ -4580,7 +4603,17 @@ impl Builder {
                 {
                     entry.go_proof = proof;
                     entry.go_area_words = area;
-                    entry.go_input_groups = function.input_groups;
+                    entry.go_input_groups = groups;
+                    if amd64
+                        && (function.legacy_groups.is_some()
+                            || function.legacy_stack_pair != function.stack_pair)
+                    {
+                        let frame =
+                            go_spills::count(image, &go.table, function, function.input_groups)
+                                .or_else(|| function.stack_pair.map(Proof::Stack))
+                                .and_then(Proof::provenance);
+                        bounded_frames.push((function.address, frame));
+                    }
                 }
             }
         }
@@ -4624,6 +4657,7 @@ impl Builder {
             architecture: image.info.architecture.clone(),
             arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
+            bounded_frames,
             slots,
             objc_arc_registers: self.objc_arc_registers,
             darwin_stack_checks: self.darwin_stack_checks,

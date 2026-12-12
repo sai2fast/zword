@@ -32,6 +32,13 @@ pub(super) enum Proof {
 }
 
 impl Proof {
+    pub(super) fn provenance(self) -> Option<crate::go_pclntab::GoFrame> {
+        match self {
+            Self::Prefix(n) | Self::FlatTrace(n) => Some(crate::go_pclntab::GoFrame::Spills(n)),
+            proof => proof.frame(Padding::CallAndJump),
+        }
+    }
+
     pub(super) fn frame(self, padding: Padding) -> Option<crate::go_pclntab::GoFrame> {
         use crate::go_pclntab::GoFrame;
         match self {
@@ -52,9 +59,14 @@ pub(super) enum Padding {
     CallAndJump,
 }
 
-pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Proof> {
+pub(super) fn count(
+    image: &Image,
+    table: &GoTable,
+    f: &GoFunction,
+    groups: Option<crate::go_pclntab::GoGroups>,
+) -> Option<Proof> {
     let size = u8::try_from(f.args_size?).ok()?;
-    let restricted = f.input_groups.is_some_and(|g| g.restart_only());
+    let restricted = groups.is_some_and(|g| g.restart_only());
     if f.flag != 0
         || (f.func_id != 0 && !restricted)
         || size == 0
@@ -70,7 +82,7 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
     // Do not change physical call arguments or historical answers.
     let large = code.starts_with(&[0x49, 0x89, 0xe4]);
     let displaced = large || code.first() == Some(&0x4c);
-    if displaced && f.input_groups.is_none() {
+    if displaced && groups.is_none() {
         return None;
     }
     let split = stack_branch(f.address, code)?;
@@ -92,10 +104,7 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
     }
     // The restart can bound a callee's register inputs even if its
     // parameters are all scalars. Keep this out of historic call lists.
-    if large
-        || (matches!(proof, Proof::Padded(_) | Proof::AlignedRestart(_))
-            && f.input_groups.is_none())
-    {
+    if large || (matches!(proof, Proof::Padded(_) | Proof::AlignedRestart(_)) && groups.is_none()) {
         return Some(Proof::Prefix(count));
     }
     // Keep an ordinary physical spill visible to callers on every layer.
@@ -254,6 +263,14 @@ mod tests {
         code[12] += 1;
         assert_eq!(stack_branch(0x1000, &code), None);
         code[12] -= 1;
+        code[22] += 1;
+        assert_eq!(stack_branch(0x1000, &code), None);
+        code[22] -= 1;
+        code[6..10].copy_from_slice(&3968i32.to_le_bytes());
+        assert_eq!(stack_branch(0x1000, &code), Some(0x1040));
+        code[6..10].copy_from_slice(&3960i32.to_le_bytes());
+        assert_eq!(stack_branch(0x1000, &code), None);
+        code[6..10].copy_from_slice(&3968i32.to_le_bytes());
         code[6] += 1;
         assert_eq!(stack_branch(0x1000, &code), None);
     }
@@ -278,6 +295,8 @@ mod tests {
         path[25] = 0x66;
         path[24] = 8;
         assert_eq!(target(&path), None);
+        path[24] = 16;
+        assert_eq!(target(&path), Some(0x1035));
         path[21] = 0x89;
         assert_eq!(target(&path), None);
     }

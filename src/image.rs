@@ -7628,22 +7628,20 @@ impl GoSections {
                                 data.read_bytes_at(section.file.start, size).ok()?,
                             )
                         });
-                let mut candidate = false;
-                for entry in &mut parsed.entries {
-                    entry.input_groups = entry.trace_inputs(bytes, trace, wrapper);
-                    if !candidate && method_sections.is_some() {
-                        candidate = entry.stack_candidate(bytes, trace).is_some();
-                    }
-                }
-                if candidate
+                if let Some(data_bounds) = parsed.resolve_traces(bytes, trace, wrapper)
                     && let Some((base, ro, links, text)) = method_sections
+                    && parsed.entries.iter().any(|entry| {
+                        entry
+                            .stack_candidate(bytes, &data_bounds.legacy())
+                            .is_some()
+                    })
                     && let Ok(itabs) = data.read_bytes_at(links.start, links.end - links.start)
                     && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
                 {
                     go_pclntab::methods::resolve(
                         &mut parsed.entries,
                         bytes,
-                        trace,
+                        &data_bounds,
                         base,
                         types,
                         text,

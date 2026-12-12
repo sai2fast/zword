@@ -3220,7 +3220,7 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
-        if let Some((sp, bytes)) = self.calls.go_stack_pair
+        if let Some((super::calls::StackAccess::Objects(sp), bytes)) = self.calls.go_stack_pair
             && let Some(at) = super::calls::entry_stack_offset(self.function, address, sp)
             && (8..8 + 2 * i64::from(bytes)).contains(&at)
         {
@@ -5474,8 +5474,19 @@ impl Printer<'_> {
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
-                if let Some((_, bytes)) = self.calls.go_stack_pair {
-                    let _ = write!(line.text, " stack_{:x};", bytes + 8);
+                if let Some((access, bytes)) = self.calls.go_stack_pair {
+                    match access {
+                        super::calls::StackAccess::Objects(_) => {
+                            let _ = write!(line.text, " stack_{:x};", bytes + 8);
+                        }
+                        super::calls::StackAccess::Memory => {
+                            let _ = write!(
+                                line.text,
+                                " *(go_stack_{bytes}_t*)(entry_rsp + {:#x});",
+                                bytes + 8
+                            );
+                        }
+                    }
                     return;
                 }
                 if let Some(value) = emit::returned(function, values)
@@ -7915,14 +7926,20 @@ impl Printer<'_> {
         }
         line.text.push_str(") {");
         self.push(line);
-        if let (Some((_, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
+        if let (Some((access, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
             let mut result = Line::new(1);
-            let _ = write!(
-                result.text,
-                "{name} stack_{:x}; // input at entry rsp + 8, result at entry rsp + {:#x}",
-                bytes + 8,
-                bytes + 8
-            );
+            if matches!(access, super::calls::StackAccess::Memory) {
+                result.text.push_str(
+                    "uint64_t entry_rsp = rsp; // stack_8 at entry rsp + 8, possible stack alias",
+                );
+            } else {
+                let _ = write!(
+                    result.text,
+                    "{name} stack_{:x}; // input at entry rsp + 8, result at entry rsp + {:#x}",
+                    bytes + 8,
+                    bytes + 8
+                );
+            }
             self.push(result);
         }
         // Variables shared by several blocks are declared here once the

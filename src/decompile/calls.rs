@@ -574,6 +574,15 @@ pub trait CalleeSource {
         self.go_input_groups(address)
     }
 
+    // Recorded answers already reflect the selected trace bounds.
+    fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.go_flat_groups(address)
+    }
+
+    fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame_with_provenance(address)
+    }
+
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
         None
     }
@@ -2227,6 +2236,14 @@ impl RecoveredCall {
     }
 }
 
+/// Copy the location with the call table. The descriptor proves a type
+/// even when an escaped address prevents replacing memory by a local.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StackAccess {
+    Objects(VarId),
+    Memory,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
@@ -2241,7 +2258,7 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
-    pub(crate) go_stack_pair: Option<(VarId, u8)>,
+    pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: FastHashMap<ValueId, u32>,

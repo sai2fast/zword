@@ -676,6 +676,7 @@ fn analyze_image(
         let profile = decompile::profile::with_aligned_restarts(profile);
         let profile = decompile::profile::with_flat_traces(profile);
         let profile = decompile::profile::with_frame_provenance(profile);
+        let profile = decompile::profile::with_frame_bounds(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

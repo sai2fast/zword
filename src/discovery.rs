@@ -5112,6 +5112,8 @@ mod tests {
                                 arg_liveness: None,
                                 input_groups: None,
                                 stack_pair: None,
+                                legacy_groups: None,
+                                legacy_stack_pair: None,
                             })
                             .collect(),
                         total: 3,

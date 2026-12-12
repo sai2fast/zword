@@ -2783,7 +2783,7 @@ fn replay_v2_verified(
                 sha256_hex(&bytes) == blob.sha256,
                 "SHA-256 verification failed for recorded callee answers"
             );
-            match CalleeLog::decode(&bytes, manifest.address) {
+            match CalleeLog::decode_for(&bytes, manifest.address, profile) {
                 Ok(log) => {
                     ensure!(
                         log.preserved_tags_match(profile.preserved_rules()),
@@ -2791,8 +2791,7 @@ fn replay_v2_verified(
                     );
                     ensure!(
                         log.declared_starts_match(profile.has_static_jump_targets())
-                            && log.imports_match(profile.has_strict_tables())
-                            && log.go_inputs_match(profile),
+                            && log.imports_match(profile.has_strict_tables()),
                         "recorded callee answers hold starts or imports of another layer"
                     );
                     log
@@ -2978,7 +2977,7 @@ fn derive_document(
             Some(blob) => {
                 let bytes = storage.read_blob(blob)?;
                 hasher.update(&bytes);
-                let log = match CalleeLog::decode(&bytes, manifest.address) {
+                let log = match CalleeLog::decode_for(&bytes, manifest.address, profile) {
                     Ok(log) => {
                         ensure!(
                             log.preserved_tags_match(profile.preserved_rules()),
@@ -2986,8 +2985,7 @@ fn derive_document(
                         );
                         ensure!(
                             log.declared_starts_match(profile.has_static_jump_targets())
-                                && log.imports_match(profile.has_strict_tables())
-                                && log.go_inputs_match(profile),
+                                && log.imports_match(profile.has_strict_tables()),
                             "recorded callee answers hold starts or imports of another layer"
                         );
                         log
@@ -6295,15 +6293,26 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
-            profile.has_go_frames()
-                || match self.extension.go_tag() {
-                    None => true,
-                    Some(GO_AMD64_FRAME) => false,
-                    Some(GO_AMD64_GROUPS) => profile.has_input_proofs(),
-                    Some(GO_AMD64_AREA) => profile.has_go_tail_inputs(),
-                    Some(GO_AMD64_SPILLS) => profile.has_go_spills(),
-                    Some(_) => profile.has_go_inputs(),
-                }
+            if profile.has_frame_provenance() {
+                return true;
+            }
+            // Only the provenance layer can record a physical prefix
+            // without a multiword trace, including a single register.
+            if profile.has_go_frames() {
+                return !self
+                    .extension
+                    .callee_arities
+                    .iter()
+                    .any(|(&(_, tag), a)| tag == GO_AMD64_FRAME && a.reads == 1);
+            }
+            match self.extension.go_tag() {
+                None => true,
+                Some(GO_AMD64_FRAME) => false,
+                Some(GO_AMD64_GROUPS) => profile.has_input_proofs(),
+                Some(GO_AMD64_AREA) => profile.has_go_tail_inputs(),
+                Some(GO_AMD64_SPILLS) => profile.has_go_spills(),
+                Some(_) => profile.has_go_inputs(),
+            }
         }
 
         /// Whether a declared start (code 3) appears only in a log of a
@@ -6535,6 +6544,19 @@ mod callee_log {
                 "serialized artifact exceeds storage limit"
             );
             Ok(out)
+        }
+
+        pub(super) fn decode_for(
+            bytes: &[u8],
+            entry: u64,
+            profile: &crate::decompile::profile::SemanticProfile,
+        ) -> Result<Self> {
+            let log = Self::decode(bytes, entry)?;
+            ensure!(
+                log.go_inputs_match(profile),
+                "recorded Go inputs belong to another layer"
+            );
+            Ok(log)
         }
 
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
@@ -7760,6 +7782,14 @@ mod callee_log {
 
         fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
             Some(self.record_groups(address, self.inner.go_flat_groups(address)?))
+        }
+
+        fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            Some(self.record_groups(address, self.inner.go_bounded_groups(address)?))
+        }
+
+        fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_bounded_frame(address)?))
         }
 
         fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
@@ -9946,6 +9976,58 @@ mod tests {
         let bytes = recording.into_log().encode_v2(ENTRY)?;
         let replay = CalleeLog::decode(&bytes, ENTRY)?;
         assert_eq!(replay.go_frame_with_aligned_restart(ENTRY), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn go_frame_prefix_is_scoped_to_its_producer() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::go_pclntab::GoFrame;
+        struct Prefix(GoFrame);
+        impl CalleeSource for Prefix {
+            fn go_frame_with_provenance(&self, _: u64) -> Option<GoFrame> {
+                Some(self.0)
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        for darwin in [false, true] {
+            for frame in [
+                GoFrame::Spills(1),
+                GoFrame::Spills(2),
+                GoFrame::Spills(9),
+                GoFrame::Spills(10),
+                GoFrame::Stack(80),
+                GoFrame::Stack(120),
+            ] {
+                let source = Prefix(frame);
+                let recording = Recording::new(&source);
+                if darwin {
+                    assert!(recording.darwin_stack_check_slot(ENTRY));
+                }
+                assert_eq!(recording.go_frame_with_provenance(ENTRY), Some(frame));
+                let bytes = recording.into_log().encode_v2(ENTRY)?;
+                assert_eq!(bytes[0], if darwin { 31 } else { 30 });
+                let result = CalleeLog::decode_for(&bytes, ENTRY, profile::current());
+                if frame == GoFrame::Spills(10) {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let replay = result?;
+                assert_eq!(replay.go_frame_with_provenance(ENTRY), Some(frame));
+                let historic =
+                    |id| CalleeLog::decode_for(&bytes, ENTRY, profile::profile(id).unwrap());
+                assert_eq!(
+                    historic(0xffff_ffff_ffff_b43d)?.go_frame_with_provenance(ENTRY),
+                    Some(frame)
+                );
+                assert_eq!(
+                    historic(0xffff_ffff_ffff_b3d9).is_ok(),
+                    frame != GoFrame::Spills(1)
+                );
+            }
+        }
         Ok(())
     }
 

@@ -2014,6 +2014,83 @@ fn unproven_go_call(next: u64) -> Effect {
 }
 
 #[test]
+fn go_indirect_call_can_consume_a_pointer_after_an_argument_gap() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::GoFrame;
+    struct Method;
+    impl CalleeSource for Method {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Stack(80))
+        }
+    }
+    let render = |overwrite, damage, layer| {
+        // The builder consumes a separate program for each alias scenario.
+        let mut effects = vec![
+            write("r12", load(based("rax", 16))),
+            write("rcx", add(read("rsp"), constant(8))),
+        ];
+        for i in (0..80).step_by(16) {
+            effects.push(Effect::Write {
+                destination: location("xmm0", 0, 128),
+                // IR owns the address of the source vector.
+                value: Value::Read {
+                    location: Box::new(memory(based("rsp", 8 + i), 128)),
+                },
+                zero_extend_upper: false,
+            });
+            for dest in [88 + i, -96 + i] {
+                effects.push(Effect::Write {
+                    destination: memory(based("rsp", dest), 128),
+                    value: read_bits("xmm0", 128),
+                    zero_extend_upper: false,
+                });
+            }
+        }
+        if damage {
+            effects.push(store(based("rsp", -64), constant(3)));
+        }
+        if overwrite {
+            effects.push(set("rcx", 0));
+        }
+        let Effect::AbiCall { go_evidence, .. } = unproven_go_call(12) else {
+            unreachable!()
+        };
+        effects.extend([
+            write("rax", add(read("rsp"), constant((-96i64) as u64))),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { value: read("r12") },
+                convention: CallConvention::GoInternalAmd64,
+                link_address: None,
+                go_evidence,
+            },
+            set("rax", 9),
+            ret(),
+        ]);
+        text(&pipeline::native(
+            program(effects),
+            Some(side("elf", "x86_64")),
+            layer,
+            &BuildOptions::default(),
+            &Method,
+        ))
+    };
+    let previous = profile::profile(0xffff_ffff_ffff_b43d).unwrap();
+    let old = render(false, false, previous);
+    assert!(old.contains("return stack_58;"), "{old}");
+    for damage in [false, true] {
+        let body = render(false, damage, profile::current());
+        assert!(body.contains("go_stack_80_t stack_8)"), "{body}");
+        assert!(
+            body.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+            "{body}"
+        );
+        assert!(!body.contains("stack_8.bytes"), "{body}");
+    }
+    let clean = render(true, false, profile::current());
+    assert!(clean.contains("return stack_58;"), "{clean}");
+}
+
+#[test]
 fn go_frame_returns_the_written_stack_value() {
     use crate::decompile::{
         pipeline, profile,
@@ -2079,8 +2156,52 @@ fn go_frame_returns_the_written_stack_value() {
     };
     let previous = profile::profile(0xffff_ffff_ffff_b3d9).unwrap();
     assert!(render(80, previous, escape()).contains("return stack_58;"));
-    let escaped = render(80, profile::current(), escape());
+    let escaped = render(
+        80,
+        profile::profile(0xffff_ffff_ffff_b43d).unwrap(),
+        escape(),
+    );
     assert!(escaped.contains("return 9;"), "{escaped}");
+    let current = render(80, profile::current(), escape());
+    assert!(
+        current.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+        "{current}"
+    );
+    // The address escapes only on a side path outside the exit dominators.
+    use crate::decompile::ssa_build::tests::{branch, compare};
+    let mut exit = vec![write("rax", load(based("rax", 16)))];
+    for offset in (8..=80).step_by(8) {
+        exit.push(store(based("rsp", 80 + offset), load(based("rsp", offset))));
+    }
+    exit.extend([unproven_go_call(44), set("rax", 9), ret()]);
+    // Each block owns the effects consumed by the SSA builder.
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 32],
+            vec![compare(read("rax"), constant(0)), branch(32, Some("e"))],
+        ),
+        block(
+            2,
+            &[32],
+            vec![
+                store(absolute(0x7000), add(read("rsp"), constant(84))),
+                branch(32, None),
+            ],
+        ),
+        block(32, &[], exit),
+    ]);
+    let body = text(&pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &BuildOptions::default(),
+        &Method,
+    ));
+    assert!(
+        body.contains("return *(go_stack_80_t*)(entry_rsp + 0x58);"),
+        "{body}"
+    );
 }
 
 #[test]

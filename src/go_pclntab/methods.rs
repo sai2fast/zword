@@ -44,7 +44,7 @@ impl<'a> Types<'a> {
         f: &GoFunction,
         size: u8,
         trace: &[u8],
-    ) -> Option<()> {
+    ) -> Option<usize> {
         let receiver = self.at(word(tab, 8)?)?;
         if tab.get(16..20)? != receiver.get(16..20)? || receiver.get(20)? & 1 == 0 {
             return None;
@@ -114,7 +114,8 @@ impl<'a> Types<'a> {
             budget: 64,
         };
         self.fields(arg, 0, 1, &mut cursor)?;
-        (cursor.words > 10 && cursor.rest.first() == Some(&0xff)).then_some(())
+        (cursor.words > 10 && cursor.rest.first() == Some(&0xff))
+            .then_some(trace.len() - cursor.rest.len() + 1)
     }
 
     fn fields(&self, ty: &[u8], base: u8, depth: u8, trace: &mut Trace<'_>) -> Option<()> {
@@ -209,7 +210,7 @@ impl Trace<'_> {
 pub(crate) fn resolve(
     entries: &mut [GoFunction],
     pcln: &[u8],
-    trace: &[u8],
+    trace: &super::TraceData<'_>,
     base: u64,
     data: &[u8],
     text: u64,
@@ -220,8 +221,9 @@ pub(crate) fn resolve(
     // Deferring publication until the scan ends rejects conflicting
     // bindings and exhausted budgets without a full per-PC index.
     let mut candidates = Vec::new();
+    let legacy = trace.legacy();
     for (index, f) in entries.iter().enumerate() {
-        if let Some((size, args)) = f.stack_candidate(pcln, trace) {
+        if let Some((size, args)) = f.stack_candidate(pcln, &legacy) {
             if candidates.len() == 256 {
                 return None;
             }
@@ -255,11 +257,17 @@ pub(crate) fn resolve(
     }
     for (index, size, args, binding) in candidates {
         if let Some(Some((tab, method))) = binding
-            && types
-                .method(tab, method, &entries[index], size, args)
-                .is_some()
+            && let Some(consumed) = types.method(tab, method, &entries[index], size, args)
         {
-            entries[index].stack_pair = Some(size);
+            entries[index].legacy_stack_pair = Some(size);
+            // Both views start at the same slot. Include the terminator
+            // in the length check without repeating the descriptor walk.
+            if entries[index]
+                .stack_candidate(pcln, trace)
+                .is_some_and(|(_, record)| record.len() >= consumed)
+            {
+                entries[index].stack_pair = Some(size);
+            }
         }
     }
     Some(())
@@ -331,8 +339,22 @@ mod tests {
                 arg_liveness: None,
                 input_groups: None,
                 stack_pair: None,
+                legacy_groups: None,
+                legacy_stack_pair: None,
             }];
-            resolve(&mut rows, &pcln, args, 0, data, 0x1000, links);
+            let trace = super::super::TraceData::new(&rows, &pcln, args);
+            resolve(&mut rows, &pcln, &trace, 0, data, 0x1000, links);
+            if let Some(size) = rows[0].stack_pair {
+                let mut adjacent = pcln;
+                adjacent[44] = u8::try_from(args.len() - 1).unwrap();
+                rows[0].stack_pair = None;
+                rows[0].legacy_stack_pair = None;
+                let bounds = super::super::TraceData::new(&rows, &adjacent, args);
+                resolve(&mut rows, &adjacent, &bounds, 0, data, 0x1000, links);
+                assert_eq!(rows[0].legacy_stack_pair, Some(size));
+                assert_eq!(rows[0].stack_pair, None);
+                return Some(size);
+            }
             rows[0].stack_pair
         };
         assert_eq!(check(&data, &args, &[0; 8], "p.T.M"), Some(80));
