@@ -1631,6 +1631,15 @@ enum Command {
         /// Include supported static address computations and memory references.
         #[arg(long)]
         include_data: bool,
+        /// Most function graphs one index holds.
+        #[arg(long, default_value_t = references::ReferenceBudget::default().graphs)]
+        max_graphs: usize,
+        /// Most instructions inside the indexed function graphs.
+        #[arg(long, default_value_t = references::ReferenceBudget::default().instructions)]
+        max_instructions: usize,
+        /// Most stored references one index holds.
+        #[arg(long, default_value_t = references::ReferenceBudget::default().references)]
+        max_references: usize,
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
@@ -4299,10 +4308,18 @@ fn run(command: Command) -> Result<()> {
             binary_id,
             sweep_id,
             include_data,
+            max_graphs,
+            max_instructions,
+            max_references,
             store,
         } => {
+            let budget = references::ReferenceBudget {
+                graphs: max_graphs,
+                instructions: max_instructions,
+                references: max_references,
+            };
             let index =
-                references::build_with_options(&store, &binary_id, &sweep_id, include_data)?;
+                references::build_with_budget(&store, &binary_id, &sweep_id, include_data, budget)?;
             println!("{}", serde_json::to_string(&index)?);
         }
         Command::XrefTo {
@@ -5775,6 +5792,70 @@ mod sweep_parser_tests {
                 .map(OsString::from);
             assert!(parse_focused_args::<SweepRunArgs>(args).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod xref_budget_tests {
+    use super::*;
+
+    #[test]
+    fn xref_build_takes_graph_instruction_and_reference_budgets() {
+        let args = [
+            "zword",
+            "xref-build",
+            "binary",
+            "sweep",
+            "--include-data",
+            "--max-graphs",
+            "12",
+            "--max-instructions=3400",
+            "--max-references",
+            "56",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let (command, _) = parse_command(&args);
+        let Command::XrefBuild {
+            binary_id,
+            sweep_id,
+            include_data,
+            max_graphs,
+            max_instructions,
+            max_references,
+            ..
+        } = command
+        else {
+            panic!("expected xref-build");
+        };
+        assert_eq!(binary_id, "binary");
+        assert_eq!(sweep_id, "sweep");
+        assert!(include_data);
+        assert_eq!(
+            (max_graphs, max_instructions, max_references),
+            (12, 3400, 56)
+        );
+
+        let defaults = ["zword", "xref-build", "binary", "sweep"]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (command, _) = parse_command(&defaults);
+        let Command::XrefBuild {
+            max_graphs,
+            max_instructions,
+            max_references,
+            ..
+        } = command
+        else {
+            panic!("expected xref-build");
+        };
+        let budget = references::ReferenceBudget::default();
+        assert_eq!(
+            (max_graphs, max_instructions, max_references),
+            (budget.graphs, budget.instructions, budget.references)
+        );
     }
 }
 

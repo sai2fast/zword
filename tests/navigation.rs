@@ -692,3 +692,44 @@ fn unsupported_and_partial_states_are_explicit_from_the_cli() {
         "{error}"
     );
 }
+
+#[test]
+fn xref_build_records_the_budget_that_stopped_it_and_rejects_one_it_cannot_hold() {
+    let scratch = fixtures::Scratch::new("cli-xref-budget");
+    let store = &scratch.0;
+    let id = import(store, &fixtures::elf64());
+    let prepared = ok(store, &["sweep-prepare", &id, "--max-scan-bytes", "0"]);
+    let sweep_id = prepared["sweep_id"].as_str().unwrap().to_owned();
+    assert!(
+        prepared["candidate_count"].as_u64().unwrap() > 1,
+        "{prepared}"
+    );
+    loop {
+        let progress = ok(store, &["sweep-run", &id, &sweep_id]);
+        if progress["pending"] == 0 {
+            break;
+        }
+    }
+
+    let limited = ok(store, &["xref-build", &id, &sweep_id, "--max-graphs", "1"]);
+    assert_eq!(limited["coverage"]["budget_limited"], true, "{limited}");
+    assert_eq!(limited["coverage"]["graphs_indexed"], 1, "{limited}");
+    assert_eq!(
+        limited["coverage"]["bounded_by"],
+        serde_json::json!([{ "kind": "graphs", "limit": 1 }]),
+        "{limited}"
+    );
+
+    let (success, error) = zword(
+        store,
+        &["xref-build", &id, &sweep_id, "--max-references", "0"],
+    );
+    assert!(!success);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max-references"),
+        "{error}"
+    );
+}

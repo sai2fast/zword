@@ -92,7 +92,7 @@ zword sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
 zword sweep-integrity <binary-id> <sweep-id> [--kind native|cil|dex|jvm|wasm] [--store DIR] [--offset N] [--limit N]
 zword sweep-ranges <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
 zword sweep-inline-data <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
-zword xref-build <binary-id> <sweep-id> [--include-data] [--store DIR]
+zword xref-build <binary-id> <sweep-id> [--include-data] [--max-graphs N] [--max-instructions N] [--max-references N] [--store DIR]
 zword xref-to <binary-id> <index-id> 0xTARGET [--store DIR] [--offset N] [--limit N]
 zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offset N] [--limit N]
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
@@ -373,4 +373,4 @@ The native renderer structures verified branch diamonds and single-entry loops. 
 
 Saved native pseudocode lines can include inferred stack reads and writes relative to the entry stack pointer. Each record gives its width, displacement and SSA base definition. The existing memory state and source span remain available for verification.
 
-Build a pinned reference index from the published graphs of any sweep. A target query returns direct calls, direct branches, and inferred jump table edges with their instruction bytes and graph pins. Overlapping graph evidence is retained per function. Pending candidates, indirect sites with or without table evidence, partial graphs, and unexplored bytes appear in the coverage summary. `xref-to` takes the index ID that `xref-build` prints. The quick reference index that `xrefs` and `find-string` report (kind `quick_decode_scan`) is a different index: query it with `xrefs`. An ID with no reference index for the binary is refused with a message that says so.
+Build a pinned reference index from the published graphs of any sweep. A target query returns direct calls, direct branches, and inferred jump table edges with their instruction bytes and graph pins. Overlapping graph evidence is retained per function. Pending candidates, indirect sites with or without table evidence, partial graphs, and unexplored bytes appear in the coverage summary. A build stops at its first full budget; `--max-graphs` (default 262144), `--max-instructions` (default 16000000) and `--max-references` (default 4194304) set them, and a limited build records the bounds it reached in `coverage.bounded_by` and names the option that raises each one. The graph and reference budgets cannot exceed what a stored index can hold; the instruction budget can be raised. `xref-to` takes the index ID that `xref-build` prints. The quick reference index that `xrefs` and `find-string` report (kind `quick_decode_scan`) is a different index: query it with `xrefs`. An ID with no reference index for the binary is refused with a message that says so.

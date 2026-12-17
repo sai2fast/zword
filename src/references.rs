@@ -119,6 +119,28 @@ pub struct ReferenceCoverage {
     pub unexplored_bytes: u64,
     pub discovery_status: DiscoveryStatus,
     pub budget_limited: bool,
+    /// The budgets that stopped the build, when `budget_limited`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounded_by: Vec<ReferenceBound>,
+}
+
+/// Which budget of one reference index build ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceBoundKind {
+    /// The number of function graphs indexed.
+    Graphs,
+    /// The number of instructions inside the indexed function graphs.
+    Instructions,
+    /// The number of stored references.
+    References,
+}
+
+/// A budget that stopped a reference index build, and the value it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceBound {
+    pub kind: ReferenceBoundKind,
+    pub limit: usize,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -188,12 +210,27 @@ fn incomplete_reasons(metadata: &ReferenceMetadata, last_indexed: Option<u64>) -
         let through = last_indexed.map_or_else(String::new, |address| {
             format!(", in the sweep's order through 0x{address:x}")
         });
-        reasons.push(format!(
-            "the index reached its size bound: {} of {} functions are indexed{through}; \
-             references made from the others are missing (an index built by an earlier \
-             version had a lower bound: build it again)",
-            coverage.graphs_indexed, coverage.candidate_count
-        ));
+        if coverage.bounded_by.is_empty() {
+            reasons.push(format!(
+                "the index reached its size bound: {} of {} functions are indexed{through}; \
+                 references made from the others are missing (an index built by an earlier \
+                 version had a lower bound: build it again)",
+                coverage.graphs_indexed, coverage.candidate_count
+            ));
+        } else {
+            for bound in &coverage.bounded_by {
+                let (what, option) = match bound.kind {
+                    ReferenceBoundKind::Graphs => ("graph", "max-graphs"),
+                    ReferenceBoundKind::Instructions => ("instruction", "max-instructions"),
+                    ReferenceBoundKind::References => ("reference", "max-references"),
+                };
+                reasons.push(format!(
+                    "the index reached its {what} budget of {}: {} of {} functions are \
+                     indexed{through}; pass xref-build --{option} above {} to index more",
+                    bound.limit, coverage.graphs_indexed, coverage.candidate_count, bound.limit
+                ));
+            }
+        }
     }
     if coverage.pending_candidates > 0 {
         reasons.push(format!(
@@ -465,6 +502,65 @@ pub fn build_with_options(
     build_with_limits(root, binary_id, sweep_id, include_data, IndexLimits::FULL)
 }
 
+/// The size limits one reference index build runs under. A build that
+/// reaches one stops there and marks the index partial and budget-limited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceBudget {
+    /// Function graphs indexed at most. A stored index reads at most
+    /// `MAX_GRAPHS` graphs.
+    pub graphs: usize,
+    /// Instructions inside the indexed function graphs at most.
+    pub instructions: usize,
+    /// Stored references at most. A stored index reads at most
+    /// `MAX_REFERENCES` references.
+    pub references: usize,
+}
+
+impl Default for ReferenceBudget {
+    fn default() -> Self {
+        Self {
+            graphs: MAX_GRAPHS,
+            instructions: MAX_INSTRUCTIONS,
+            references: MAX_REFERENCES,
+        }
+    }
+}
+
+impl ReferenceBudget {
+    /// Checks each budget is at least one and within what a stored index
+    /// can hold, so a build never publishes an index the reader refuses.
+    pub fn validated(self) -> Result<Self> {
+        ensure!(
+            (1..=MAX_GRAPHS).contains(&self.graphs),
+            "max-graphs must be 1..={MAX_GRAPHS}"
+        );
+        ensure!(self.instructions > 0, "max-instructions must be at least 1");
+        ensure!(
+            (1..=MAX_REFERENCES).contains(&self.references),
+            "max-references must be 1..={MAX_REFERENCES}"
+        );
+        Ok(self)
+    }
+}
+
+/// As [`build_with_options`], within `budget`.
+pub fn build_with_budget(
+    root: &Path,
+    binary_id: &str,
+    sweep_id: &str,
+    include_data: bool,
+    budget: ReferenceBudget,
+) -> Result<ReferenceIndex> {
+    let budget = budget.validated()?;
+    let limits = IndexLimits {
+        graphs: budget.graphs,
+        instructions: budget.instructions,
+        references: budget.references,
+        run_rows: RUN_ROWS,
+    };
+    build_with_limits(root, binary_id, sweep_id, include_data, limits)
+}
+
 /// The bounds of one build. Tests lower them to reach each one with a
 /// fixture of a few functions.
 #[derive(Clone, Copy)]
@@ -620,13 +716,18 @@ fn build_with_limits(
         unexplored_bytes: progress.unexplored_bytes,
         discovery_status: progress.discovery_status,
         budget_limited: false,
+        bounded_by: Vec::new(),
     };
+    let mut bound = None;
     let mut rows = Vec::new();
     let mut graphs = Vec::new();
     let mut data = include_data.then(DataDetector::default);
     for pin in pins {
         if graphs.len() == limits.graphs {
-            coverage.budget_limited = true;
+            bound = Some(ReferenceBound {
+                kind: ReferenceBoundKind::Graphs,
+                limit: limits.graphs,
+            });
             break;
         }
         let Ok((graph, _)) = load_function_graph(
@@ -653,7 +754,10 @@ fn build_with_limits(
             _ => isa,
         };
         if graph.instruction_count > limits.instructions - coverage.instructions_indexed {
-            coverage.budget_limited = true;
+            bound = Some(ReferenceBound {
+                kind: ReferenceBoundKind::Instructions,
+                limit: limits.instructions,
+            });
             break;
         }
         let start = rows.len();
@@ -732,7 +836,10 @@ fn build_with_limits(
                             table_references(&graph, block, instruction, isa, graph_index)
                     {
                         if table_rows.len() > limits.references - runs.received - rows.len() {
-                            coverage.budget_limited = true;
+                            bound = Some(ReferenceBound {
+                                kind: ReferenceBoundKind::References,
+                                limit: limits.references,
+                            });
                             break;
                         }
                         rows.extend(table_rows);
@@ -746,7 +853,10 @@ fn build_with_limits(
                         graph_index,
                     ) {
                         if runs.received + rows.len() == limits.references {
-                            coverage.budget_limited = true;
+                            bound = Some(ReferenceBound {
+                                kind: ReferenceBoundKind::References,
+                                limit: limits.references,
+                            });
                             break;
                         }
                         rows.push(row);
@@ -760,7 +870,10 @@ fn build_with_limits(
                         .and_then(|data| data.reference(block, index, isa, graph_index))
                     {
                         if runs.received + rows.len() == limits.references {
-                            coverage.budget_limited = true;
+                            bound = Some(ReferenceBound {
+                                kind: ReferenceBoundKind::References,
+                                limit: limits.references,
+                            });
                             break;
                         }
                         rows.push(row);
@@ -777,7 +890,10 @@ fn build_with_limits(
             if let Some(row) = reference(instruction, isa, flow, kind, graph_index).or_else(paired)
             {
                 if runs.received + rows.len() == limits.references {
-                    coverage.budget_limited = true;
+                    bound = Some(ReferenceBound {
+                        kind: ReferenceBoundKind::References,
+                        limit: limits.references,
+                    });
                     break;
                 }
                 rows.push(row);
@@ -785,7 +901,7 @@ fn build_with_limits(
                 unresolved += 1;
             }
         }
-        if coverage.budget_limited {
+        if bound.is_some() {
             rows.truncate(start);
             break;
         }
@@ -810,6 +926,8 @@ fn build_with_limits(
     } else {
         runs.spill(&mut rows)?;
     }
+    coverage.bounded_by = bound.into_iter().collect();
+    coverage.budget_limited = !coverage.bounded_by.is_empty();
     coverage.graphs_indexed = graphs.len();
     coverage.references = runs.rows;
     if include_data {
@@ -1679,6 +1797,7 @@ mod tests {
                         unexplored_bytes: 0,
                         discovery_status: DiscoveryStatus::Complete,
                         budget_limited: false,
+                        bounded_by: Vec::new(),
                     },
                 },
                 graphs: vec![graph],
@@ -1756,6 +1875,7 @@ mod tests {
                             unexplored_bytes: 0,
                             discovery_status: DiscoveryStatus::Complete,
                             budget_limited: false,
+                            bounded_by: Vec::new(),
                         },
                     },
                     graphs: Vec::new(),
@@ -1863,6 +1983,7 @@ mod tests {
                         unexplored_bytes: 0,
                         discovery_status: DiscoveryStatus::Complete,
                         budget_limited: false,
+                        bounded_by: Vec::new(),
                     },
                 },
                 graphs: vec![graph],
@@ -2116,6 +2237,13 @@ mod tests {
         let limited = build_with_limits(&root, &binary, &prepared.sweep_id, false, two_graphs)?;
         let coverage = &limited.metadata.coverage;
         assert!(coverage.budget_limited);
+        assert_eq!(
+            coverage.bounded_by,
+            [ReferenceBound {
+                kind: ReferenceBoundKind::Graphs,
+                limit: 2,
+            }]
+        );
         assert_eq!(coverage.candidate_count, 3);
         assert_eq!(coverage.graphs_indexed, 2);
         assert!(matches!(limited.metadata.status, ReferenceStatus::Partial));
@@ -2142,6 +2270,15 @@ mod tests {
             "{:?}",
             absent.incomplete
         );
+        assert!(
+            absent
+                .incomplete
+                .iter()
+                .any(|reason| reason.contains("graph budget of 2")
+                    && reason.contains("--max-graphs")),
+            "{:?}",
+            absent.incomplete
+        );
         assert_eq!(absent.note, Some(NO_ROWS_NOTE));
         let reply = serde_json::to_value(&absent)?;
         assert_eq!(reply["status"], "partial");
@@ -2150,6 +2287,7 @@ mod tests {
         // At the real bound every graph of this plan fits.
         let whole = build(&root, &binary, &prepared.sweep_id)?;
         assert!(!whole.metadata.coverage.budget_limited);
+        assert!(whole.metadata.coverage.bounded_by.is_empty());
         assert_eq!(whole.metadata.coverage.graphs_indexed, 3);
         assert_ne!(whole.index_id, limited.index_id);
         assert_eq!(whole.metadata.coverage.references, 2);
@@ -2165,19 +2303,32 @@ mod tests {
 
         // The reference bound counts the rows of earlier runs too, and the
         // instruction bound stops before the graph that would exceed it.
-        for limits in [
-            IndexLimits {
-                references: 1,
-                ..one_row_runs
-            },
-            IndexLimits {
-                instructions: 3,
-                ..IndexLimits::FULL
-            },
+        for (limits, expected) in [
+            (
+                IndexLimits {
+                    references: 1,
+                    ..one_row_runs
+                },
+                ReferenceBound {
+                    kind: ReferenceBoundKind::References,
+                    limit: 1,
+                },
+            ),
+            (
+                IndexLimits {
+                    instructions: 3,
+                    ..IndexLimits::FULL
+                },
+                ReferenceBound {
+                    kind: ReferenceBoundKind::Instructions,
+                    limit: 3,
+                },
+            ),
         ] {
             let short = build_with_limits(&root, &binary, &prepared.sweep_id, false, limits)?;
             let coverage = &short.metadata.coverage;
             assert!(coverage.budget_limited);
+            assert_eq!(coverage.bounded_by, [expected]);
             assert_eq!((coverage.graphs_indexed, coverage.references), (1, 1));
             assert_eq!(
                 page(&root, &binary, &short.index_id, 0x1010, 0, 8)?.total,
@@ -2205,5 +2356,39 @@ mod tests {
         writable(&root);
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn reference_budget_stays_within_the_stored_index_limits() {
+        let full = ReferenceBudget::default();
+        assert_eq!(full.validated().unwrap(), full);
+        for bad in [
+            ReferenceBudget { graphs: 0, ..full },
+            ReferenceBudget {
+                graphs: MAX_GRAPHS + 1,
+                ..full
+            },
+            ReferenceBudget {
+                instructions: 0,
+                ..full
+            },
+            ReferenceBudget {
+                references: 0,
+                ..full
+            },
+            ReferenceBudget {
+                references: MAX_REFERENCES + 1,
+                ..full
+            },
+        ] {
+            assert!(bad.validated().is_err(), "{bad:?} must be refused");
+        }
+        // Instructions have no reader cap; a larger budget is what finishes a
+        // sweep whose graphs outgrew the default.
+        let raised = ReferenceBudget {
+            instructions: MAX_INSTRUCTIONS * 2,
+            ..full
+        };
+        assert_eq!(raised.validated().unwrap(), raised);
     }
 }
