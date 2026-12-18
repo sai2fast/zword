@@ -789,6 +789,17 @@ const PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE: &str =
 /// `AnalysisProfile::PreXbeKernelImports` and keep their keys, graphs and
 /// pseudocode.
 const ARM32_ELF_CORE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v134");
+/// From v193: new sweeps of linked little-endian ARM32 ELF inputs, v134
+/// with IR schema 62 and the readable twin of the semantic row-86
+/// dispatcher (ARM32 APCS frames and the function tracer's hook, see
+/// `docs/pseudocode-semantics.md`) over graphs made under
+/// `AnalysisProfile::Current` (analyzer
+/// `+reachable-disassembly-arm32-elf-frames-v1`), which read the APCS
+/// epilogue `LDM SP, {..., SP, PC}` as a return. Discovery and the layers
+/// of v134's key are v134's. v134 sweeps arrive as
+/// `AnalysisProfile::PreArm32Frames` and keep their keys, graphs and
+/// pseudocode.
+const ARM32_ELF_FRAMES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v193");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -828,6 +839,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
             | RAW_ARM32_TABLES_SWEEP_PROFILE
             | ARM32_ELF_CORE_SWEEP_PROFILE
+            | ARM32_ELF_FRAMES_SWEEP_PROFILE
             | PE_X64_HANDLER_KIND_SWEEP_PROFILE
             | PE_X64_FH4_THROW_SWEEP_PROFILE
             | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
@@ -1160,6 +1172,7 @@ impl Manifest {
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
                     | RAW_ARM32_TABLES_SWEEP_PROFILE
                     | ARM32_ELF_CORE_SWEEP_PROFILE
+                    | ARM32_ELF_FRAMES_SWEEP_PROFILE
                     | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                     | PE_X64_FH4_THROW_SWEEP_PROFILE
                     | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
@@ -2909,9 +2922,18 @@ fn arm32_tail_entries_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The linked ARM32 ELF sweeps: v134, and v193 which has v134's key layers
+/// (over row 86 instead of row 85).
+fn arm32_elf_sweep(name: &str) -> bool {
+    matches!(
+        name,
+        ARM32_ELF_CORE_SWEEP_PROFILE | ARM32_ELF_FRAMES_SWEEP_PROFILE
+    )
+}
+
 fn arm_shared_void_exit_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = arm32_tail_entries_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_elf_sweep(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_shared_void_exit(semantic).id;
     }
@@ -2920,7 +2942,7 @@ fn arm_shared_void_exit_semantic_key(key: ProfileKey) -> ProfileKey {
 
 fn arm_predicated_selects_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = arm_shared_void_exit_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_elf_sweep(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_predicated_selects(semantic).id;
     }
@@ -2941,7 +2963,7 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
         );
     }
     let mut key = arm_predicated_selects_semantic_key(key);
-    if key.name == ARM32_ELF_CORE_SWEEP_PROFILE {
+    if arm32_elf_sweep(&key.name) {
         let semantic = semantic_profile_of(Some(&key));
         key.semantic_profile = semantic_profiles::with_arm_subtract_zero_selects(semantic).id;
     }
@@ -3060,7 +3082,9 @@ fn with_slot_types(mut key: ProfileKey) -> ProfileKey {
 fn arm_byte_key(name: &str) -> bool {
     matches!(
         name,
-        ARM32_ELF_CORE_SWEEP_PROFILE | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
+        ARM32_ELF_CORE_SWEEP_PROFILE
+            | ARM32_ELF_FRAMES_SWEEP_PROFILE
+            | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
     )
 }
 
@@ -3720,6 +3744,7 @@ fn profile(name: &str) -> ProfileKey {
         // v47 lifts with the native profile's schema; v46 keeps the newest
         // legacy schema its semantic profile 35 lifts with.
         ARM32_ELF_CORE_SWEEP_PROFILE => crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        ARM32_ELF_FRAMES_SWEEP_PROFILE => crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION,
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -3882,6 +3907,11 @@ fn profile(name: &str) -> ProfileKey {
         ARM32_ELF_CORE_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::arm32_indirect())
         }
+        // The row-86 dispatcher (the same with ARM32 APCS frames and the
+        // function tracer's hook, IR schema 62).
+        ARM32_ELF_FRAMES_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::arm32_frames())
+        }
         SWEEP_PROFILE
         | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
         | XBE_SWEEP_PROFILE
@@ -3949,6 +3979,7 @@ fn profile(name: &str) -> ProfileKey {
             name,
             SWEEP_PROFILE
                 | ARM32_ELF_CORE_SWEEP_PROFILE
+                | ARM32_ELF_FRAMES_SWEEP_PROFILE
                 | PE_X64_HANDLER_KIND_SWEEP_PROFILE
                 | PE_X64_FH4_THROW_SWEEP_PROFILE
                 | PE_X64_PACKED_CONVERT_SWEEP_PROFILE
@@ -4458,6 +4489,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE),
         profile(PE_X64_DISPATCH_FORMS_SWEEP_PROFILE),
         profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE),
+        profile(ARM32_ELF_FRAMES_SWEEP_PROFILE),
         profile(ARM32_ELF_CORE_SWEEP_PROFILE),
         profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE),
         profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE),
@@ -4877,12 +4909,12 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
             return x86(SWEEP_PROFILE);
         }
         // Linked little-endian ARM32 ELF (`ET_EXEC` or `ET_DYN`), the
-        // images `Image` analyses as ARM32, plan v134 (v70 before).
+        // images `Image` analyses as ARM32, plan v193 (v134, and v70 before).
         if header[4..6] == [1, 1]
             && header[18..20] == [40, 0]
             && matches!(header[16..18], [2, 0] | [3, 0])
         {
-            return ordinary(ARM32_ELF_CORE_SWEEP_PROFILE);
+            return ordinary(ARM32_ELF_FRAMES_SWEEP_PROFILE);
         }
     }
     let thin_intel =
@@ -5075,7 +5107,7 @@ fn prepare_sweep_plan<'a, T>(
                             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
                             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     ),
-                    arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
+                    arm32_elf_core: arm32_elf_sweep(&profile.name),
                     arm32_literal_pools: matches!(
                         profile.name.as_str(),
                         RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE | RAW_ARM32_TABLES_SWEEP_PROFILE
@@ -6116,6 +6148,7 @@ impl SweepRunner {
         let writable = manifest.profile.as_ref() == Some(&current_profile())
             || manifest.profile.as_ref() == Some(&profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_CORE_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_FRAMES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
@@ -6439,8 +6472,9 @@ impl SweepRunner {
                 // evidence (issue #25) and system calls that continue
                 // (issue #69).
                 | ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
-                // Linked ARM32 ELF with the declared Thumb-only core.
-                | ARM32_ELF_CORE_SWEEP_PROFILE
+                // Linked ARM32 ELF with the declared Thumb-only core, and
+                // the APCS epilogue a return.
+                | ARM32_ELF_FRAMES_SWEEP_PROFILE
                 // ELF x86-64 as one-function commands analyze it, the jump
                 // tables of unoptimized code, the shifted tables and the
                 // tables no guard but a mask bounds included.
@@ -6449,6 +6483,10 @@ impl SweepRunner {
             // ELF x86-64 as one-function commands analyzed it before v191:
             // a jump no guard bounds stays unresolved.
             Some(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::PreUnguardedTables,
+            // Linked ARM32 ELF as one-function commands analyzed it before
+            // v193: the APCS epilogue `LDM SP, {..., SP, PC}` is an
+            // indirect branch.
+            Some(ARM32_ELF_CORE_SWEEP_PROFILE) => AnalysisProfile::PreArm32Frames,
             // ELF AArch64 as one-function commands analyzed it before
             // v180: a system call ends its path as a trap.
             Some(ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE) => AnalysisProfile::PreLinuxSyscalls,
@@ -9213,6 +9251,7 @@ mod tests {
             super::PE_X64_CARRIED_LOAD_SWEEP_PROFILE,
             super::ELF_AARCH64_SYSTEM_SWEEP_PROFILE,
             super::ARM32_ELF_CORE_SWEEP_PROFILE,
+            super::ARM32_ELF_FRAMES_SWEEP_PROFILE,
         ];
         let mut keys = Vec::new();
         for name in names {
@@ -9497,6 +9536,7 @@ user-definitions
             super::PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE,
             super::PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE,
             super::ARM32_ELF_CORE_SWEEP_PROFILE,
+            super::ARM32_ELF_FRAMES_SWEEP_PROFILE,
             super::RISCV_SWEEP_PROFILE,
             super::POWER_SWEEP_PROFILE,
             super::MIPS_SWEEP_PROFILE,
@@ -14435,7 +14475,7 @@ user-definitions
     }
 
     #[test]
-    fn v134_is_the_default_for_arm32_elf_and_v70_plans_keep_their_graphs() -> Result<()> {
+    fn v193_is_the_default_for_arm32_elf_and_older_plans_keep_their_graphs() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v134-{}-{}",
             std::process::id(),
@@ -14463,16 +14503,18 @@ user-definitions
         assert_eq!(
             picked,
             [
-                ARM32_ELF_CORE_SWEEP_PROFILE,
-                ARM32_ELF_CORE_SWEEP_PROFILE,
+                ARM32_ELF_FRAMES_SWEEP_PROFILE,
+                ARM32_ELF_FRAMES_SWEEP_PROFILE,
                 SWEEP_PROFILE,
-                ARM32_ELF_CORE_SWEEP_PROFILE,
-                ARM32_ELF_CORE_SWEEP_PROFILE,
+                ARM32_ELF_FRAMES_SWEEP_PROFILE,
+                ARM32_ELF_FRAMES_SWEEP_PROFILE,
                 SWEEP_PROFILE,
             ]
         );
         assert!(ARM32_ELF_CORE_SWEEP_PROFILE.ends_with("+image-sweep-v134"));
         assert!(is_sealed_profile(ARM32_ELF_CORE_SWEEP_PROFILE));
+        assert!(ARM32_ELF_FRAMES_SWEEP_PROFILE.ends_with("+image-sweep-v193"));
+        assert!(is_sealed_profile(ARM32_ELF_FRAMES_SWEEP_PROFILE));
         let v134 = profile(ARM32_ELF_CORE_SWEEP_PROFILE);
         assert_eq!(
             v134.ir_schema_version,
@@ -14483,6 +14525,25 @@ user-definitions
             semantic_profiles::with_readable(semantic_profiles::arm32_indirect()).id
         );
         assert_eq!(semantic_profile_of(Some(&v134)).id, v134.semantic_profile);
+        // v193 is v134 with row 86 and IR schema 62; its key layers are
+        // v134's, over the other row.
+        let v193 = profile(ARM32_ELF_FRAMES_SWEEP_PROFILE);
+        assert_eq!(
+            v193.ir_schema_version,
+            crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            v193.semantic_profile,
+            semantic_profiles::with_readable(semantic_profiles::arm32_frames()).id
+        );
+        assert_eq!(semantic_profile_of(Some(&v193)).id, v193.semantic_profile);
+        assert_ne!(v134.semantic_profile, v193.semantic_profile);
+        assert_eq!(
+            latest_semantic_key(v193.clone()).semantic_profile
+                - semantic_profiles::ARM32_FRAMES_PROFILE,
+            latest_semantic_key(v134.clone()).semantic_profile
+                - semantic_profiles::ARM32_INDIRECT_PROFILE
+        );
         let v70 = profile(SWEEP_PROFILE);
         assert_eq!(v70.ir_schema_version, crate::ir::NATIVE_IR_SCHEMA_VERSION);
         assert_eq!(
@@ -14524,9 +14585,15 @@ user-definitions
                 .context
                 .analysis_profile)
         };
+        // v193 analyzes as one-function commands do; v134 before the APCS
+        // epilogue was a return.
+        assert!(matches!(
+            analysis_profile(ARM32_ELF_FRAMES_SWEEP_PROFILE)?,
+            AnalysisProfile::Current
+        ));
         assert!(matches!(
             analysis_profile(ARM32_ELF_CORE_SWEEP_PROFILE)?,
-            AnalysisProfile::Current
+            AnalysisProfile::PreArm32Frames
         ));
         Ok(())
     }
@@ -16646,6 +16713,7 @@ user-definitions
             ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -16724,6 +16792,7 @@ user-definitions
             ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -16799,6 +16868,7 @@ user-definitions
             ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -16877,6 +16947,7 @@ user-definitions
             ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -16947,6 +17018,7 @@ user-definitions
             ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -17018,6 +17090,7 @@ user-definitions
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -17093,6 +17166,7 @@ user-definitions
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
@@ -17164,6 +17238,7 @@ user-definitions
             ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE,
             ARM32_ELF_CORE_SWEEP_PROFILE,
+            ARM32_ELF_FRAMES_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {

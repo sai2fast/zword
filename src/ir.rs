@@ -135,6 +135,13 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// transfers and arithmetic (`arm32_float_ir`); semantic row 85. Every
 /// other architecture lifts as under schema 60.
 pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
+/// ARM32 APCS frames and the function tracer (`arm32_stack_ir`,
+/// `arm32_ir`, `decompile::calls::model_mcount_calls`): an A32 `PUSH` of
+/// the PC, the `LDM SP, {..., SP, PC}` return, `STM` and `LDM` through SP
+/// without write-back, `CMP`, `CMN`, `TST` and `TEQ` under a condition, and
+/// a call of `__gnu_mcount_nc`, `mcount` or `_mcount`; semantic row 86.
+/// Every other architecture lifts as under schema 61.
+pub(crate) const ARM32_FRAMES_IR_SCHEMA_VERSION: u32 = 62;
 
 /// The ARM32 pseudo-register holding FPSCR's control fields and reserved
 /// bits (IR schema 61, `arm32_float_ir`).
@@ -195,6 +202,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | ARM32_FRAMES_IR_SCHEMA_VERSION
     )
 }
 
@@ -4303,6 +4311,12 @@ pub fn lift_function(graph: &FunctionGraph) -> FunctionIr {
 /// which `DecodeProfile::System` gives a fall-through flow.
 pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool {
     arm32_ir::vfp_modeled(mode, word)
+}
+
+/// What a call of the ARM32 function tracer's hook `name` does
+/// (`decompile::calls::model_mcount_calls`), or `None` for any other name.
+pub(crate) fn arm32_mcount_effects(name: &str) -> Option<Vec<Effect>> {
+    arm32_ir::mcount_effects(name)
 }
 
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {

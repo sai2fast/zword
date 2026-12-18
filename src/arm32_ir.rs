@@ -3,12 +3,12 @@
 use iced_x86::FlowControl;
 
 use super::{
-    ARM32_CONTROL_IR_SCHEMA_VERSION, ARM32_INDIRECT_IR_SCHEMA_VERSION,
-    ARM32_PARALLEL_IR_SCHEMA_VERSION, ARM32_TRANSFERS_IR_SCHEMA_VERSION,
-    ARM32_WIDE_IR_SCHEMA_VERSION, Arm32Condition, Arm32SystemOp, BinaryOp, ControlTarget, Effect,
-    EffectiveAddress, EffectiveAddressParts, FlagRule, InstructionIr, LiftStatus, Location,
-    PackedBinaryOp, RegisterSlice, SelectCondition, THUMB_IT_IR_SCHEMA_VERSION, Value, binary,
-    decode_hex_into, opaque, unsupported,
+    ARM32_CONTROL_IR_SCHEMA_VERSION, ARM32_FRAMES_IR_SCHEMA_VERSION,
+    ARM32_INDIRECT_IR_SCHEMA_VERSION, ARM32_PARALLEL_IR_SCHEMA_VERSION,
+    ARM32_TRANSFERS_IR_SCHEMA_VERSION, ARM32_WIDE_IR_SCHEMA_VERSION, Arm32Condition, Arm32SystemOp,
+    BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
+    InstructionIr, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition,
+    THUMB_IT_IR_SCHEMA_VERSION, Value, binary, decode_hex_into, opaque, unsupported,
 };
 use crate::analysis::InstructionRecord;
 use crate::arm32::{self, ArmMode, DecodeProfile, Decoded};
@@ -87,13 +87,23 @@ pub(super) fn lift_record_with(
     // current ELF analysis decoded it, where its graph says it continues,
     // a T32 `LDR PC, [SP], #imm` (`POP.W {pc}`) that its graph recorded as
     // a return (`arm32::t32_stack_return_adjustment`), and a VFP word of
-    // either set that its graph says continues (`float::modeled`).
+    // either set that its graph says continues (`float::modeled`). Schema
+    // 62 also reads the APCS epilogue `LDM SP, {..., SP, PC}` the way the
+    // current analysis decoded it, as a return (`DecodeProfile::Frames`).
+    let frames = schema_version >= ARM32_FRAMES_IR_SCHEMA_VERSION;
     let profile = if schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
         && match mode {
-            ArmMode::Arm => matches!(record.flow.as_str(), "next" | "conditional_branch"),
+            ArmMode::Arm => {
+                matches!(record.flow.as_str(), "next" | "conditional_branch")
+                    || (frames && record.flow == "return")
+            }
             ArmMode::Thumb => matches!(record.flow.as_str(), "next" | "return"),
         } {
-        DecodeProfile::System
+        if frames {
+            DecodeProfile::Frames
+        } else {
+            DecodeProfile::System
+        }
     } else if enable_parallel {
         DecodeProfile::Parallel
     } else if enable_transfers {
@@ -149,7 +159,7 @@ pub(super) fn lift_record_with(
     let upgraded = upgraded.or_else(|| {
         (schema_version >= ARM32_CONTROL_IR_SCHEMA_VERSION)
             .then(|| {
-                stack::lift(mode, bytes, &decoded).or_else(|| match decoded.flow() {
+                stack::lift(mode, bytes, &decoded, frames).or_else(|| match decoded.flow() {
                     Some(FlowControl::Next) => scalar_with_flags(mode, bytes, loose_families),
                     Some(FlowControl::ConditionalBranch) => Some(conditional_control(
                         mode,
@@ -176,7 +186,7 @@ pub(super) fn lift_record_with(
                             let halfword = u16::from_le_bytes([lo, hi]);
                             narrow::lift(halfword)
                                 .or_else(|| bitfield::thumb16(halfword))
-                                .or_else(|| block::lift(mode, bytes))
+                                .or_else(|| block::lift(mode, bytes, frames))
                         }
                         (ArmMode::Thumb, &[b0, b1, b2, b3]) if is_next(record, &decoded) => {
                             bitfield::thumb32(
@@ -184,7 +194,7 @@ pub(super) fn lift_record_with(
                                 u16::from_le_bytes([b2, b3]),
                             )
                             .or_else(|| multiply::lift(mode, bytes))
-                            .or_else(|| block::lift(mode, bytes))
+                            .or_else(|| block::lift(mode, bytes, frames))
                         }
                         // The A32 decoder gives these encodings no flow of
                         // their own; the graph's record says they continue.
@@ -195,11 +205,11 @@ pub(super) fn lift_record_with(
                         {
                             let word = u32::from_le_bytes([b0, b1, b2, b3]);
                             bitfield::a32(word)
-                                .or_else(|| a32_data_processing(word, record.address))
+                                .or_else(|| a32_data_processing(word, record.address, frames))
                                 .or_else(|| a32_register_shift(word))
                                 .or_else(|| a32_memory::lift(word, record.address))
                                 .or_else(|| multiply::lift(mode, bytes))
-                                .or_else(|| block::lift(mode, bytes))
+                                .or_else(|| block::lift(mode, bytes, frames))
                         }
                         _ => None,
                     })
@@ -357,7 +367,7 @@ fn lift_thumb_it(
         && record.flow == "return"
         && record.successors.is_empty()
         && decoded.flow() == Some(FlowControl::Return)
-        && let Some(lifted) = stack::lift(ArmMode::Thumb, bytes, decoded)
+        && let Some(lifted) = stack::lift(ArmMode::Thumb, bytes, decoded, false)
     {
         return lifted;
     }
@@ -373,7 +383,7 @@ fn lift_thumb_it(
         return lifted;
     }
     let Some((status, mut effects)) = (slot.condition == 14)
-        .then(|| stack::lift(ArmMode::Thumb, bytes, decoded))
+        .then(|| stack::lift(ArmMode::Thumb, bytes, decoded, false))
         .flatten()
         .or_else(|| {
             enable_parallel
@@ -530,8 +540,8 @@ fn partial_thumb_it(reason: &str) -> Lifted {
 }
 
 /// The taken successor the graph gave an A32 conditional return (decoded
-/// under `DecodeProfile::System`): the address of the same return without
-/// its condition.
+/// under `DecodeProfile::System` or `Frames`): the address of the same
+/// return without its condition.
 fn return_site(record: &InstructionRecord, decoded: &Decoded) -> Option<u64> {
     decoded.a32_return_word()?;
     let next = u64::from((record.address as u32).wrapping_add(record.size));
@@ -892,10 +902,13 @@ fn immediate_shift(rm: u32, kind: u32, amount: u32) -> Option<(Value, Option<Fla
 /// operand that the earlier schemas leave unmodeled (schema 61): `EOR`,
 /// `RSB`, `ORR`, `BIC` and `MVN`, a shifted `MOV`, and `AND`, `SUB` and
 /// `ADD` of a shifted register or of the PC, under any condition; with S,
-/// `EORS`, `BICS`, `MVNS` and `RSBS` where the shifter's carry is known.
+/// `EORS`, `BICS`, `MVNS` and `RSBS` where the shifter's carry is known;
+/// from schema 62 (`frames`), `CMP`, `CMN`, `TST` and `TEQ` under a
+/// condition, which update the flags where it holds
+/// (`Effect::Arm32GuardedFlags`).
 /// The carry-reading forms (`ADC`, `SBC`, `RSC`), a register-shifted
 /// register, `RRX` and a destination PC stay unmodeled.
-fn a32_data_processing(word: u32, address: u64) -> Option<Lifted> {
+fn a32_data_processing(word: u32, address: u64, frames: bool) -> Option<Lifted> {
     let code = (word >> 28) as u8;
     if code == 15 || word & 0x0c00_0000 != 0 {
         return None;
@@ -907,13 +920,16 @@ fn a32_data_processing(word: u32, address: u64) -> Option<Lifted> {
     let opcode = (word >> 21) & 15;
     let sets_flags = word & 0x0010_0000 != 0;
     // TST, TEQ, CMP and CMN without S are other instructions (MRS, MSR,
-    // MOVW, MOVT, the hints).
-    if (8..=11).contains(&opcode) {
+    // MOVW, MOVT, the hints); with S and a condition they update the flags
+    // where it holds (from schema 62; the unconditional ones are
+    // `scalar_a32_with_flags`'s).
+    let compare = (8..=11).contains(&opcode);
+    if compare && !(frames && sets_flags && code != 14) {
         return None;
     }
     let rd = (word >> 12) & 15;
     let rn = (word >> 16) & 15;
-    if rd == 15 || (word & 15 == 15 && !immediate) {
+    if rd == 15 || (word & 15 == 15 && !immediate) || (compare && rd != 0) {
         return None;
     }
     let (right, rule) = if immediate {
@@ -930,7 +946,22 @@ fn a32_data_processing(word: u32, address: u64) -> Option<Lifted> {
     };
     let not = |value: Value| binary(BinaryOp::Xor, value, constant(u32::MAX), 32);
     if sets_flags {
-        if code != 14 || rn == 15 {
+        if rn == 15 {
+            return None;
+        }
+        if compare {
+            let (_, effects) = match opcode {
+                8 => logic_flags(None, BinaryOp::And, left, right, rule),
+                9 => logic_flags(None, BinaryOp::Xor, left, right, rule),
+                10 => arithmetic_flags(None, BinaryOp::Subtract, left, right),
+                _ => arithmetic_flags(None, BinaryOp::Add, left, right),
+            }?;
+            let [flags] = effects.as_slice() else {
+                return None;
+            };
+            return Some((LiftStatus::Exact, vec![guard_thumb_flags(flags, code)?]));
+        }
+        if code != 14 {
             return None;
         }
         return match opcode {
@@ -962,7 +993,8 @@ fn a32_data_processing(word: u32, address: u64) -> Option<Lifted> {
 /// rotation goes round by the count modulo 32), and `MVN` inverts the
 /// result, under any condition. `MOVS` of `LSL`, `LSR` or `ASR` sets the
 /// flags by `FlagRule::Arm32ShiftCarry`; `RORS` and `MVNS` stay unmodeled.
-/// The analysis decodes these words under `DecodeProfile::System` only.
+/// The analysis decodes these words under `DecodeProfile::System` or
+/// `Frames` only.
 fn a32_register_shift(word: u32) -> Option<Lifted> {
     let code = (word >> 28) as u8;
     if code == 15 || word & 0x0fa0_0090 != 0x01a0_0010 || (word >> 16) & 15 != 0 {
@@ -1317,6 +1349,39 @@ fn constant(value: u32) -> Value {
 
 fn nop() -> Option<(LiftStatus, Vec<Effect>)> {
     Some((LiftStatus::Exact, vec![Effect::Nop]))
+}
+
+/// What a call of the function tracer's hook `name` does to the registers
+/// and the stack of its caller, for a call the decompiler found by name
+/// (a `BL` carries none):
+///
+/// - `__gnu_mcount_nc` (GCC `-pg` on ARM EABI, after `str lr, [sp, #-4]!`)
+///   pops that word into LR and so moves SP back up; it keeps R0-R3.
+///   It also leaves the return address in IP, which the caller never
+///   reads.
+/// - `mcount` and `_mcount` (the older form, after `mov ip, lr`) keep
+///   every register.
+pub(super) fn mcount_effects(name: &str) -> Option<Vec<Effect>> {
+    match name {
+        "__gnu_mcount_nc" => Some(vec![
+            Effect::Write {
+                destination: Location::Register {
+                    slice: register(14),
+                },
+                value: read_location(memory(13, 0)),
+                zero_extend_upper: false,
+            },
+            Effect::Write {
+                destination: Location::Register {
+                    slice: register(13),
+                },
+                value: binary(BinaryOp::Add, read(13), constant(4), 32),
+                zero_extend_upper: false,
+            },
+        ]),
+        "mcount" | "_mcount" => Some(vec![Effect::Nop]),
+        _ => None,
+    }
 }
 
 fn partial(effect: Effect, reason: &str) -> (LiftStatus, Vec<Effect>) {
@@ -1844,7 +1909,7 @@ mod tests {
 
     /// `lsl r2, ip, r3`, `asrne r0, r1, r2`, `mvn r0, r1, lsr r2` and
     /// `lsls r0, r1, r2` (A32 register-shifted MOV/MVN, which the
-    /// analysis decodes under `DecodeProfile::System`).
+    /// analysis decodes under `DecodeProfile::System` or `Frames`).
     #[test]
     fn a32_register_shifted_moves_are_lifted_from_schema_61() {
         use crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION as SCHEMA;
@@ -2005,6 +2070,141 @@ mod tests {
                 "{flow} {schema}"
             );
         }
+    }
+
+    /// The APCS frame of `-mapcs-frame`-style GCC code (`mov ip, sp; push
+    /// {r4-r9, fp, ip, lr, pc}; sub fp, ip, #4` ... `ldm sp, {r4-r9, fp,
+    /// sp, pc}`) lifts from schema 62 where the graph recorded the `ldm` as
+    /// a return, and its conditional forms as a branch to the return the
+    /// graph found after them. An earlier schema, or a graph that recorded
+    /// an indirect branch, keeps the unsupported effects.
+    #[test]
+    fn a32_apcs_frame_pushes_and_returns_lift_from_schema_62() {
+        use crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION as SCHEMA;
+        let lifted = |hex: &str, flow: &str, successors: Vec<u64>, schema| {
+            lift_record(
+                &it_record(hex, flow, successors, None),
+                ArmMode::Arm,
+                schema,
+            )
+        };
+        // push {r4, r5, r6, r7, r8, sb, fp, ip, lr, pc}: nine registers
+        // stored, the PC's slot left unwritten.
+        let push = lifted("f0db2de9", "next", vec![0x1004], SCHEMA);
+        assert_eq!(push.status, LiftStatus::Exact);
+        assert!(matches!(
+            push.effects.as_slice(),
+            [Effect::StoreWords32 { values, address }, _]
+                if values.last() == Some(&read(14))
+                    && values.len() == 9
+                    && address.displacement == -40
+        ));
+        assert_ne!(
+            lifted("f0db2de9", "next", vec![0x1004], SCHEMA - 1).status,
+            LiftStatus::Exact
+        );
+        // ldm sp, {r4, r5, r6, r7, r8, sb, fp, sp, pc}
+        let ret = lifted("f0ab9de8", "return", vec![], SCHEMA);
+        assert_eq!(ret.status, LiftStatus::Exact);
+        assert_eq!(
+            ret.effects.last(),
+            Some(&Effect::Arm32Return {
+                target: read_location(memory(13, 32)),
+            })
+        );
+        // SP takes the word stored for IP, the eighth of the list.
+        assert!(ret.effects.contains(&Effect::Write {
+            destination: Location::Register {
+                slice: register(13)
+            },
+            value: read_location(memory(13, 28)),
+            zero_extend_upper: false,
+        }));
+        for (flow, schema) in [("return", SCHEMA - 1), ("indirect_branch", SCHEMA)] {
+            let instruction = lifted("f0ab9de8", flow, vec![], schema);
+            assert_ne!(instruction.status, LiftStatus::Exact, "{flow} {schema}");
+            assert!(
+                !instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Arm32Return { .. })),
+                "{flow} {schema}"
+            );
+        }
+        // ldmeq sp, {...}: taken to the return after it, else on.
+        let conditional = lifted(
+            "f0ab9d08",
+            "conditional_branch",
+            vec![0x2000, 0x1004],
+            SCHEMA,
+        );
+        assert_eq!(conditional.status, LiftStatus::Exact);
+        assert_eq!(
+            conditional.effects,
+            [Effect::Arm32Branch {
+                target: 0x2000,
+                condition: Arm32Condition::Nzcv { code: 0 },
+            }]
+        );
+    }
+
+    /// `cmpne r3, #0`, `cmpeq r0, r3` and `cmnls r0, r4, lsl #2` (A32
+    /// compares with a condition, from schema 62) update the flags where
+    /// the condition holds; the same with a result register stays unmodeled.
+    #[test]
+    fn a32_predicated_compares_guard_the_flags() {
+        use crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION as SCHEMA;
+        let lifted = |hex: &str, schema| {
+            lift_record(
+                &it_record(hex, "next", vec![0x1004], None),
+                ArmMode::Arm,
+                schema,
+            )
+        };
+        for (hex, condition, op, rule, left, right) in [
+            (
+                "00005313",
+                1,
+                BinaryOp::Subtract,
+                FlagRule::Arm32Subtract,
+                read(3),
+                constant(0),
+            ),
+            (
+                "03005001",
+                0,
+                BinaryOp::Subtract,
+                FlagRule::Arm32Subtract,
+                read(0),
+                read(3),
+            ),
+            (
+                "04017091",
+                9,
+                BinaryOp::Add,
+                FlagRule::Arm32Add,
+                read(0),
+                binary(BinaryOp::ShiftLeft, read(4), constant(2), 32),
+            ),
+        ] {
+            let instruction = lifted(hex, SCHEMA);
+            assert_eq!(instruction.status, LiftStatus::Exact, "{hex}");
+            assert_eq!(
+                instruction.effects,
+                [Effect::Arm32GuardedFlags {
+                    condition,
+                    op,
+                    rule,
+                    left,
+                    right,
+                    bits: 32,
+                }],
+                "{hex}"
+            );
+            assert_ne!(lifted(hex, SCHEMA - 1).status, LiftStatus::Exact, "{hex}");
+        }
+        // subsne r0, r3, #0: a result register, whose write is unguarded.
+        assert_ne!(lifted("00005312", SCHEMA).status, LiftStatus::Exact);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::decompile::ssa_build::tests::{
     read, read_bits, store, straight_line, write,
 };
 use crate::decompile::summary::{ParamPlace, Returns};
-use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Value};
+use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Location, Value};
 use crate::pe_import_calls::{PeImportTransfer, PeImportUse};
 use crate::pe_metadata::{PeImportTable, PeString};
 
@@ -2729,4 +2729,105 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
         image_convention(SCHEMA, &side("elf", "x86_64")),
         Some(CallConvention::SysvAmd64)
     );
+}
+
+/// The names the image's symbol table gives the ARM32 tracer hooks and one
+/// other function.
+struct TracerHooks;
+
+impl CalleeSource for TracerHooks {
+    fn name(&self, address: u64) -> Option<String> {
+        match address {
+            0x9000 => Some("__gnu_mcount_nc".to_owned()),
+            0x9004 => Some("mcount".to_owned()),
+            0x9008 => Some("helper".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// GCC `-pg` (the Linux kernel's function tracer) calls `__gnu_mcount_nc`
+/// right after `str lr, [sp, #-4]!`. The hook pops that word into LR, so
+/// SP is back where it was, and hands back R0-R3: its calls are no AAPCS32
+/// calls, whose result in R0 would hide the function's own first argument.
+/// `mcount` keeps every register; a call of any other name is unchanged.
+#[test]
+fn arm32_function_tracer_calls_keep_r0_to_r3_and_pop_lr() {
+    use crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION as SCHEMA;
+    let aapcs32 = |address| Effect::AbiCall {
+        target: ControlTarget::Direct { address },
+        convention: CallConvention::Aapcs32,
+        link_address: None,
+        go_evidence: None,
+    };
+    let program = || {
+        let mut ir = program(vec![aapcs32(0x9000), aapcs32(0x9004), aapcs32(0x9008)]);
+        ir.schema_version = SCHEMA;
+        ir.partial_count = 3;
+        ir
+    };
+    let mut arm = side("elf", "arm");
+    arm.arm_mode = Some(crate::arm32::ArmMode::Arm);
+
+    let mut ir = program();
+    assert_eq!(model_mcount_calls(&mut ir, Some(&arm), &TracerHooks), 2);
+    let effects: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.effects.clone())
+        .collect();
+    let [gnu, plain, helper] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    let [
+        Effect::Write {
+            destination: Location::Register { slice: lr },
+            value: Value::Read { location: popped },
+            ..
+        },
+        Effect::Write {
+            destination: Location::Register { slice: sp },
+            value:
+                Value::Binary {
+                    op: BinaryOp::Add,
+                    right,
+                    ..
+                },
+            ..
+        },
+    ] = gnu.as_slice()
+    else {
+        panic!("{gnu:?}");
+    };
+    assert_eq!(&*lr.root, "arm_r14");
+    assert!(matches!(&**popped, Location::Memory { address, .. }
+        if address.displacement == 0
+            && address.base.as_ref().is_some_and(|base| &*base.root == "arm_r13")));
+    assert_eq!(&*sp.root, "arm_r13");
+    assert_eq!(**right, Value::Constant { value: 4, bits: 32 });
+    assert_eq!(plain, &[Effect::Nop]);
+    assert!(matches!(helper.as_slice(), [Effect::AbiCall { .. }]));
+    assert_eq!((ir.exact_count, ir.partial_count), (2, 1));
+    assert!(
+        ir.blocks[0].instructions[..2]
+            .iter()
+            .all(|instruction| instruction.status == LiftStatus::Exact)
+    );
+
+    // An earlier schema, another architecture and a call to an unnamed
+    // address are left alone.
+    let mut earlier = program();
+    earlier.schema_version = SCHEMA - 1;
+    assert_eq!(
+        model_mcount_calls(&mut earlier, Some(&arm), &TracerHooks),
+        0
+    );
+    let mut x86 = program();
+    assert_eq!(
+        model_mcount_calls(&mut x86, Some(&side("elf", "x86_64")), &TracerHooks),
+        0
+    );
+    let mut unnamed = program();
+    assert_eq!(model_mcount_calls(&mut unnamed, Some(&arm), &NoCallees), 0);
 }

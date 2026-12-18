@@ -1,7 +1,8 @@
 //! Load and store multiple with a base register other than SP, from IR
-//! schema 61 (`ARM32_INDIRECT_IR_SCHEMA_VERSION`). Earlier schemas leave
-//! these instructions opaque; `PUSH`, `POP` and the other SP forms are the
-//! stack lifter's (`arm32_stack_ir`).
+//! schema 61 (`ARM32_INDIRECT_IR_SCHEMA_VERSION`); in A32 SP too, without
+//! write-back, from schema 62 (`ARM32_FRAMES_IR_SCHEMA_VERSION`). Earlier
+//! schemas leave these instructions opaque; `PUSH`, `POP` and the other SP
+//! forms are the stack lifter's (`arm32_stack_ir`).
 //!
 //! - `STM` (`STMIA`, `STMDB`, and in A32 also `STMIB`, `STMDA`): the listed
 //!   registers, lowest first, to consecutive words from the start address
@@ -38,13 +39,16 @@ struct Block {
     writeback: bool,
 }
 
-pub(super) fn lift(mode: ArmMode, bytes: &[u8]) -> Option<Lifted> {
+/// `frames` is IR schema 62: an A32 block through SP without write-back.
+pub(super) fn lift(mode: ArmMode, bytes: &[u8], frames: bool) -> Option<Lifted> {
     let block = match (mode, bytes) {
         (ArmMode::Thumb, &[lo, hi]) => decode_t16(u16::from_le_bytes([lo, hi]))?,
         (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
             decode_t32(u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3]))?
         }
-        (ArmMode::Arm, &[b0, b1, b2, b3]) => decode_a32(u32::from_le_bytes([b0, b1, b2, b3]))?,
+        (ArmMode::Arm, &[b0, b1, b2, b3]) => {
+            decode_a32(u32::from_le_bytes([b0, b1, b2, b3]), frames)?
+        }
         _ => return None,
     };
     Some(lift_block(&block))
@@ -161,7 +165,7 @@ fn decode_t32(first: u16, second: u16) -> Option<Block> {
 
 /// A32 `LDM`/`STM` (cond 100 P U 0 W L Rn list), unconditional, without
 /// the user-register bit.
-fn decode_a32(word: u32) -> Option<Block> {
+fn decode_a32(word: u32, frames: bool) -> Option<Block> {
     if word & 0xfe40_0000 != 0xe800_0000 {
         return None;
     }
@@ -171,8 +175,11 @@ fn decode_a32(word: u32) -> Option<Block> {
     let before = word & 0x0100_0000 != 0;
     let base = (word >> 16) & 0xf;
     let list = word as u16;
+    // SP as the base only without write-back (`STM SP, {r1, r2}`, from
+    // schema 62): those with write-back are PUSH, POP and the stack
+    // lifter's other forms.
     if base == PC
-        || base == SP
+        || (base == SP && !(frames && !writeback && list & (1 << SP) == 0))
         || list == 0
         || list & (1 << PC) != 0
         || (writeback && list & (1 << base) != 0)
@@ -306,6 +313,23 @@ mod tests {
         }
     }
 
+    /// `STM SP, {r1, r2}` and `LDM SP, {r1, r2}` (no write-back, SP not in
+    /// the list) are plain blocks from schema 62; schema 61 leaves them.
+    #[test]
+    fn a32_blocks_through_sp_lift_from_schema_62() {
+        use crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION as SCHEMA;
+        for (hex, effects) in [
+            ("06008de8", vec![store(13, 0, &[1, 2])]),
+            ("06009de8", vec![load(1, 13, 0), load(2, 13, 4)]),
+        ] {
+            let (status, actual) = lifted(ArmMode::Arm, hex, SCHEMA);
+            assert_eq!(status, LiftStatus::Exact, "{hex}");
+            assert_eq!(actual, effects, "{hex}");
+            let (status, _) = lifted(ArmMode::Arm, hex, SCHEMA - 1);
+            assert_ne!(status, LiftStatus::Exact, "{hex} before schema 62");
+        }
+    }
+
     #[test]
     fn unpredictable_and_other_block_forms_are_left_alone() {
         for (mode, hex) in [
@@ -314,6 +338,7 @@ mod tests {
             (ArmMode::Thumb, "8ce80100"), // stmia.w ip, {r0}: one register
             (ArmMode::Thumb, "bde80300"), // ldmia.w sp!, {r0, r1}: the stack lifter's
             (ArmMode::Arm, "06008018"),   // stmiane r0, {r1, r2}
+            (ArmMode::Arm, "0600ade8"),   // stmia sp!, {r1, r2}: the stack lifter's
             (ArmMode::Arm, "0600c0e8"),   // stmia r0, {r1, r2}^
             (ArmMode::Arm, "068090e8"),   // ldm r0, {r1, r2, pc}
         ] {
@@ -321,7 +346,7 @@ mod tests {
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                 .collect();
-            assert!(lift(mode, &bytes).is_none(), "{hex}");
+            assert!(lift(mode, &bytes, true).is_none(), "{hex}");
         }
     }
 }

@@ -223,6 +223,14 @@ const ARM32_ELF_CORE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-arm32-elf-core-v1"
 );
+/// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v193
+/// and one-function commands): the rules of `ARM32_ELF_CORE_ANALYZER`
+/// (sweep v134, `AnalysisProfile::PreArm32Frames`), with the APCS epilogue
+/// `LDM SP, {..., SP, PC}` a return (`DecodeProfile::Frames`).
+const ARM32_ELF_FRAMES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-arm32-elf-frames-v1"
+);
 
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
 // the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
@@ -526,6 +534,11 @@ fn analyzer_version(
             return ELF_X64_SIGNED_DISPATCH_ANALYZER;
         }
         AnalysisProfile::PreUnguardedTables => AnalysisProfile::Current,
+        // Sweep v134 keeps its name; elsewhere the profile is `Current`.
+        AnalysisProfile::PreArm32Frames if format == "elf" && architecture == "arm" => {
+            return ARM32_ELF_CORE_ANALYZER;
+        }
+        AnalysisProfile::PreArm32Frames => AnalysisProfile::Current,
         profile => profile,
     };
     // Only `Current` itself (one-function commands and sweep v180)
@@ -629,13 +642,15 @@ fn analyzer_version(
         profile => profile,
     };
     // Only `Current` itself reads an ARM32 ELF's declared Thumb-only core
-    // (sweep v134, one-function commands); every other profile keeps the
-    // name its ARM32 ELF graphs were saved under, those that are `Current`
-    // only outside their own images (`PrePeUnwindInCode`,
-    // `PrePeAnySizeDirectory`, `PeAnySizeDirectory`, `PreElfPltExports`)
-    // included, so this reads the profile as it is asked.
+    // and the APCS epilogue as a return (sweep v193, one-function
+    // commands); sweep v134 arrives as `PreArm32Frames` and keeps the core
+    // name (above), and every other profile keeps the name its ARM32 ELF
+    // graphs were saved under, those that are `Current` only outside their
+    // own images (`PrePeUnwindInCode`, `PrePeAnySizeDirectory`,
+    // `PeAnySizeDirectory`, `PreElfPltExports`) included, so this reads the
+    // profile as it is asked.
     if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "arm" {
-        return ARM32_ELF_CORE_ANALYZER;
+        return ARM32_ELF_FRAMES_ANALYZER;
     }
     let profile = match (
         profile,
@@ -3956,6 +3971,7 @@ fn current_manifest(
                     | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
+                    | ARM32_ELF_FRAMES_ANALYZER
                     | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
@@ -4161,6 +4177,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreShiftedDispatch
             | AnalysisProfile::PreSignedDispatch
             | AnalysisProfile::PreUnguardedTables
+            | AnalysisProfile::PreArm32Frames
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
@@ -5764,11 +5781,14 @@ mod derived {
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
                 // `Current` names an ARM32 ELF graph with its own analyzer;
-                // a v70 graph of it keeps the function-bounds name.
+                // a v134 graph of it keeps the core name
+                // (`PreArm32Frames`), a v70 graph the function-bounds name.
                 | ARM32_ELF_CORE_ANALYZER
+                | ARM32_ELF_FRAMES_ANALYZER
                 // PE i386 defaults to v188. Reproduce v187 with `I386Returns`,
                 // v120 and v128 with `I386Abi`, and v70 with the bounds name.
                 | PE_I386_CALLER_CLEANUP_ANALYZER => &[
+                    AnalysisProfile::PreArm32Frames,
                     AnalysisProfile::PreLinuxSyscalls,
                     AnalysisProfile::PreBranchProofs,
                     AnalysisProfile::PreDylinkerTables,
@@ -7065,12 +7085,13 @@ mod tests {
         );
     }
 
-    /// ARM32 ELF graphs under `Current` (sweep v134, one-function commands),
-    /// which read an ELF's declared Thumb-only core, have their own analyzer
-    /// id; v70's (`PreXbeKernelImports`) and every older profile keep the
-    /// name they were saved under, and so does every other format and
-    /// architecture. Both compact pins of one graph are reproduced from the
-    /// container alone.
+    /// ARM32 ELF graphs under `Current` (sweep v193, one-function commands),
+    /// which read an ELF's declared Thumb-only core and the APCS epilogue
+    /// as a return, have their own analyzer id; v134's (`PreArm32Frames`)
+    /// keeps the core name, v70's (`PreXbeKernelImports`) and every older
+    /// profile the name they were saved under, and so does every other
+    /// format and architecture. The compact pins of one graph are
+    /// reproduced from the container alone.
     #[test]
     fn arm32_elf_core_has_its_own_analyzer_and_v70_pins_still_read() -> Result<()> {
         use crate::arm32::ArmMode;
@@ -7079,6 +7100,10 @@ mod tests {
         for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
             assert_eq!(
                 analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
+                ARM32_ELF_FRAMES_ANALYZER
+            );
+            assert_eq!(
+                analyzer_version(AnalysisProfile::PreArm32Frames, "elf", "arm", mode),
                 ARM32_ELF_CORE_ANALYZER
             );
             for profile in [
@@ -7105,10 +7130,11 @@ mod tests {
             ("macho", "aarch64"),
             ("macho", "arm"),
         ] {
-            assert_ne!(
-                analyzer_version(AnalysisProfile::Current, format, architecture, None),
-                ARM32_ELF_CORE_ANALYZER
-            );
+            for profile in [AnalysisProfile::Current, AnalysisProfile::PreArm32Frames] {
+                let version = analyzer_version(profile, format, architecture, None);
+                assert_ne!(version, ARM32_ELF_CORE_ANALYZER);
+                assert_ne!(version, ARM32_ELF_FRAMES_ANALYZER);
+            }
         }
 
         let root = fixtures::Scratch::new("compact-arm32-elf-core-profiles");
@@ -7134,7 +7160,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, ARM32_ELF_CORE_ANALYZER),
+            (AnalysisProfile::Current, ARM32_ELF_FRAMES_ANALYZER),
+            (AnalysisProfile::PreArm32Frames, ARM32_ELF_CORE_ANALYZER),
             (
                 AnalysisProfile::PreXbeKernelImports,
                 FUNCTION_BOUNDS_ANALYZER,
@@ -7149,6 +7176,8 @@ mod tests {
             rows.push((pin, version));
         }
         assert_ne!(rows[0].0, rows[1].0);
+        assert_ne!(rows[0].0, rows[2].0);
+        assert_ne!(rows[1].0, rows[2].0);
         batch_pack::clear_caches();
         for (pin, version) in rows {
             let page = read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&pin))?;

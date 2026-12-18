@@ -408,7 +408,7 @@ fn power_return_site(instruction: &DecodedInstruction, rest: &[u8], address: u64
 /// function symbols, a raw flash view's Thumb-only core, the entry point's
 /// bit 0, and with `elf_core` also the Thumb-only core a linked ARM ELF
 /// declares in its own metadata ([`Image::arm32_elf_core_mode`]):
-/// `AnalysisProfile::Current` (one-function commands, sweep v134) and v134
+/// `AnalysisProfile::Current` (one-function commands, sweeps v134 and v193) and v134
 /// discovery. Earlier profiles pass `false`, so their graphs and plans stay
 /// as they were saved.
 pub(crate) fn observed_arm_mode_with(
@@ -442,11 +442,11 @@ pub(crate) fn observed_arm_mode_with(
 }
 
 /// A32 conditional return (`BXcc LR`, `POPcc {..., pc}` and the like,
-/// `DecodeProfile::System`): its taken path returns exactly as executing
-/// the same return without the condition does. The nearest such word after
-/// it (within 16 KiB of the same mapped code, before `read_end`) stands for
-/// that path, so the graph has a block that returns, as for a PowerPC
-/// conditional `bclr`.
+/// `DecodeProfile::System`, or `Frames` for `LDMcc SP, {..., PC}`): its
+/// taken path returns exactly as executing the same return without the
+/// condition does. The nearest such word after it (within 16 KiB of the same
+/// mapped code, before `read_end`) stands for that path, so the graph has a
+/// block that returns, as for a PowerPC conditional `bclr`.
 fn arm32_return_site(
     source: &impl CodeSource,
     instruction: &DecodedInstruction,
@@ -1338,12 +1338,17 @@ pub(crate) use pe_seh::{CONTINUATION_ENTRY_WARNING, DETACHED_WARNING_PREFIX};
 pub(crate) use sparc_delay::{BEFORE_SLOT as SPARC_BEFORE_SLOT, SLOT_END as SPARC_SLOT_END};
 
 /// Whether the analysis of an ARM32 ELF function runs under the current
-/// profile (one-function commands, sweep v134): set for one
+/// profile (one-function commands, sweeps v134 and v193): set for one
 /// `analyze_function_as` call, on the analysing thread. Then an `SVC`
 /// continues at the next instruction, and A32 code decodes with
 /// `DecodeProfile::System` (coprocessor, `SVC` and media encodings).
 /// Earlier profiles and raw firmware views keep `SVC` a trap that ends the
 /// path and those A32 encodings without a flow.
+///
+/// `frames` is the rest of what sweep v193 and one-function commands add:
+/// A32 code decodes with `DecodeProfile::Frames`, which also reads the APCS
+/// epilogue `LDM SP, {..., SP, PC}` as a return. Sweep v134 analyzes with
+/// `System` alone (`AnalysisProfile::PreArm32Frames`).
 mod arm32_elf_current {
     use std::cell::Cell;
 
@@ -1351,24 +1356,33 @@ mod arm32_elf_current {
 
     thread_local! {
         static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static FRAMES: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Restores the previous setting when dropped.
-    pub(super) struct Guard(bool);
+    /// Restores the previous settings when dropped.
+    pub(super) struct Guard(bool, bool);
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            let previous = self.0;
+            let (previous, frames) = (self.0, self.1);
             ACTIVE.with(|active| active.set(previous));
+            FRAMES.with(|active| active.set(frames));
         }
     }
 
-    pub(super) fn enter(returns: bool) -> Guard {
-        Guard(ACTIVE.with(|active| active.replace(returns)))
+    pub(super) fn enter(returns: bool, frames: bool) -> Guard {
+        Guard(
+            ACTIVE.with(|active| active.replace(returns)),
+            FRAMES.with(|active| active.replace(returns && frames)),
+        )
     }
 
     pub(super) fn active() -> bool {
         ACTIVE.with(Cell::get)
+    }
+
+    pub(super) fn frames() -> bool {
+        FRAMES.with(Cell::get)
     }
 
     /// `SVC #imm`: Thumb `DF imm8`, or an unconditional A32 `EF imm24`.
@@ -2263,6 +2277,13 @@ pub(crate) enum AnalysisProfile {
     /// caller cleanup from a conditional plain return and bound nested
     /// return inference.
     I386CallerCleanup,
+    /// `Current` as sweep v134 saves it for a linked ARM32 ELF: the APCS
+    /// epilogue `LDM SP, {..., SP, PC}` is an indirect branch, not the
+    /// return of `DecodeProfile::Frames` that sweep v193 and one-function
+    /// commands read. Identical to `Current` for every other format and
+    /// architecture; keeps analyzer
+    /// `+reachable-disassembly-arm32-elf-core-v1`.
+    PreArm32Frames,
 }
 
 impl AnalysisProfile {
@@ -2293,6 +2314,7 @@ impl AnalysisProfile {
                 | Self::PreShiftedDispatch
                 | Self::PreSignedDispatch
                 | Self::PreUnguardedTables
+                | Self::PreArm32Frames
                 | Self::PreLinuxSyscalls
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
@@ -2334,6 +2356,7 @@ impl AnalysisProfile {
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
+            | Self::PreArm32Frames
             | Self::PreLinuxSyscalls
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
@@ -2387,6 +2410,7 @@ impl AnalysisProfile {
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
+            | Self::PreArm32Frames
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
                 in_code: true,
@@ -2820,8 +2844,16 @@ fn analyze_whole_function(
     // `PreUnguardedTables`, every other profile that is `Current` here as
     // itself, and keeps the graphs it was saved with.
     let unguarded_tables = profile == AnalysisProfile::Current;
+    // Only `Current` itself reads the APCS epilogue of an ARM32 ELF as a
+    // return (sweep v193, one-function commands; `DecodeProfile::Frames`).
+    // Sweep v134 arrives as `PreArm32Frames`, which is `Current` without it.
+    let arm32_frames = profile == AnalysisProfile::Current;
     let legacy_shifted_immediates = profile == AnalysisProfile::PreSignedDispatch;
-    let profile = if legacy_shifted_immediates || profile == AnalysisProfile::PreUnguardedTables {
+    let profile = if legacy_shifted_immediates
+        || matches!(
+            profile,
+            AnalysisProfile::PreUnguardedTables | AnalysisProfile::PreArm32Frames
+        ) {
         AnalysisProfile::Current
     } else {
         profile
@@ -3081,7 +3113,7 @@ fn analyze_whole_function(
     let noreturn_closure = (matches!(profile, AnalysisProfile::Current)
         && (settles_noreturn_closure(image) || pe_noreturn_closure))
         || macho_noreturn;
-    // Only `Current` itself (one-function commands, sweep v134 for ARM32
+    // Only `Current` itself (one-function commands, sweeps v134 and v193 for ARM32
     // ELF) reads the Thumb-only core a linked ARM ELF declares in its own
     // metadata. ARM32 ELF sweeps v70 and earlier arrive under older
     // profiles and keep the graphs they were saved with; the profiles that
@@ -3113,6 +3145,7 @@ fn analyze_whole_function(
         unwind_in_code,
         noreturn_closure,
         arm32_elf_core,
+        arm32_frames,
         unoptimized_dispatch,
         linux_syscalls,
         macho_unwind_rows,
@@ -3329,6 +3362,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         PeUnwindRule::from(false),
         false,
         false,
+        false,
         crate::jump_table::DispatchForms::default(),
         true,
         crate::macho_unwind::RowOrder::Libunwind,
@@ -3348,6 +3382,7 @@ fn analyze_function_as(
     unwind_in_code: PeUnwindRule,
     noreturn_closure: bool,
     arm32_elf_core: bool,
+    arm32_frames: bool,
     unoptimized_dispatch: crate::jump_table::DispatchForms,
     linux_syscalls: bool,
     macho_unwind_rows: crate::macho_unwind::RowOrder,
@@ -3370,6 +3405,7 @@ fn analyze_function_as(
             unwind_in_code,
             noreturn_closure,
             arm32_elf_core,
+            arm32_frames,
             unoptimized_dispatch,
             linux_syscalls,
             macho_unwind_rows,
@@ -3464,6 +3500,7 @@ fn analyze_function_as(
     };
     let _elf_current_scope = arm32_elf_current::enter(
         arm32_elf_core && image.info.format == "elf" && isa.arm_mode().is_some(),
+        arm32_frames,
     );
     let linux_syscalls =
         linux_syscalls && image.info.format == "elf" && isa == InstructionSet::Aarch64;
@@ -6695,6 +6732,11 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 | AnalysisProfile::PreArm32Parallel
         );
     let arm32_profile = match profile {
+        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeWrites
+            if arm32_elf_current::frames() =>
+        {
+            DecodeProfile::Frames
+        }
         AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeWrites
             if arm32_elf_current::active() =>
         {
@@ -10352,6 +10394,52 @@ pub(crate) mod shifted_dispatch_tests {
         assert!(
             read(profile::before_current_signature_reads()).0
                 == callee_reads::pinned_analysis_profile(&image)
+        );
+        Ok(())
+    }
+
+    /// Sweep v134 analyzed A32 code without the APCS rule
+    /// (`PreArm32Frames`): the epilogue `ldm sp, {fp, sp, pc}` is an
+    /// indirect branch there, so the graph of such a function is not
+    /// complete. `Current` reads it as the return it is. The words are
+    /// written here from the instruction set, over `_start` of the Cortex-A
+    /// fixture.
+    #[test]
+    fn the_apcs_epilogue_is_a_return_only_under_the_frames_analysis() -> Result<()> {
+        let mut bytes = include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf").to_vec();
+        let words: [u32; 5] = [
+            0xe1a0_c00d, // mov ip, sp
+            0xe92d_d800, // push {fp, ip, lr, pc}
+            0xe24c_b004, // sub fp, ip, #4
+            0xe280_0001, // add r0, r0, #1
+            0xe89d_a800, // ldm sp, {fp, sp, pc}
+        ];
+        // `_start` (0x100a8) is at file offset 0xa8, and begins push {r4, lr}.
+        assert_eq!(bytes[0xa8..0xac], [0x10, 0x40, 0x2d, 0xe9]);
+        for (index, word) in words.iter().enumerate() {
+            let at = 0xa8 + index * 4;
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let scratch = fixtures::Scratch::new("apcs-profile-split");
+        let path = fixtures::write(&scratch.0, &bytes);
+        let image = Image::open(&path)?;
+        let analyze = |profile| {
+            analyze_function_with_profile(
+                &image,
+                0x100a8,
+                crate::decompile::callee_reads::SIGNATURE_LIMITS,
+                profile,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            analyze(AnalysisProfile::Current).status,
+            AnalysisStatus::Complete
+        );
+        assert_ne!(
+            analyze(AnalysisProfile::PreArm32Frames).status,
+            AnalysisStatus::Complete
         );
         Ok(())
     }

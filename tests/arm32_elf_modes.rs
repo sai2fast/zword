@@ -478,3 +478,152 @@ fn aapcs32_calls_show_their_arguments_and_keep_the_stack_pointer() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A32 words as the little-endian bytes of a code section.
+fn a32(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// The Cortex-A entry `_start` (`0x100a8`) with its first instructions
+/// replaced by `words`: push {r4, lr}; ldr r4, [pc, #0x20] come first in the
+/// original, and the replacement ends in a return, so nothing after it is
+/// reached.
+fn with_start(words: &[u32]) -> Vec<u8> {
+    let mut bytes = CORTEX_A.to_vec();
+    patch(
+        &mut bytes,
+        &[0x10, 0x40, 0x2d, 0xe9, 0x20, 0x40, 0x9f, 0xe5],
+        &a32(words),
+    );
+    bytes
+}
+
+/// GCC with frame pointers opens a function with `mov ip, sp; push {fp, ip,
+/// lr, pc}; sub fp, ip, #4` and leaves with `ldm sp, {fp, sp, pc}`. The
+/// words are written here from the instruction set, not taken from any
+/// other program: the push stores the PC slot nothing reads, the `ldm` is
+/// the return, and `ldmeq` is a return that only runs when its condition
+/// holds.
+#[test]
+fn apcs_frame_functions_return_through_ldm() {
+    let root = scratch("apcs-frame");
+    // add r0, r0, #1
+    let plain = with_start(&[
+        0xe1a0_c00d, // mov ip, sp
+        0xe92d_d800, // push {fp, ip, lr, pc}
+        0xe24c_b004, // sub fp, ip, #4
+        0xe280_0001, // add r0, r0, #1
+        0xe89d_a800, // ldm sp, {fp, sp, pc}
+    ]);
+    let input = write(&root, "apcs-plain.elf", &plain);
+    let reply = decompile(&root.join("plain"), &input, "0x100a8", false);
+    assert_eq!(reply["status"], "complete", "{reply}");
+    let text = pseudocode(&reply);
+    assert!(text.contains("return arm_r0 + 1"), "{text}");
+    for absent in ["__opaque", "arm_r13"] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+
+    // cmp r0, #0; moveq r0, #1; ldmeq returns early; otherwise r0 = 2.
+    let early = with_start(&[
+        0xe1a0_c00d, // mov ip, sp
+        0xe92d_d800, // push {fp, ip, lr, pc}
+        0xe24c_b004, // sub fp, ip, #4
+        0xe350_0000, // cmp r0, #0
+        0x03a0_0001, // moveq r0, #1
+        0x089d_a800, // ldmeq sp, {fp, sp, pc}
+        0xe3a0_0002, // mov r0, #2
+        0xe89d_a800, // ldm sp, {fp, sp, pc}
+    ]);
+    let input = write(&root, "apcs-early.elf", &early);
+    let reply = decompile(&root.join("early"), &input, "0x100a8", false);
+    assert_eq!(reply["status"], "complete", "{reply}");
+    let text = pseudocode(&reply);
+    assert!(
+        text.contains("arm_r0 == 0") && text.contains("return 2"),
+        "{text}"
+    );
+    assert!(!text.contains("__opaque"), "{text}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `bytes` (an ELF32 whose section headers end the file, as the fixtures
+/// do) with a symbol table naming `address`, which the fixtures lack: two
+/// more section headers follow the others, then their data.
+fn with_symbol(bytes: &[u8], name: &str, address: u32, size: u32) -> Vec<u8> {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let half = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let (table, entry, count) = (
+        word(32) as usize,
+        usize::from(half(46)),
+        usize::from(half(48)),
+    );
+    assert_eq!(table + entry * count, bytes.len(), "headers end the file");
+    // sh_flags & SHF_EXECINSTR
+    let code = (0..count)
+        .find(|index| word(table + index * entry + 8) & 4 != 0)
+        .expect("a code section");
+    let strings = [&b"\0"[..], name.as_bytes(), b"\0"].concat();
+    let mut symbols = vec![0_u8; 16];
+    symbols.extend_from_slice(&1_u32.to_le_bytes());
+    symbols.extend_from_slice(&address.to_le_bytes());
+    symbols.extend_from_slice(&size.to_le_bytes());
+    symbols.extend_from_slice(&[0x12, 0]); // global, function
+    symbols.extend_from_slice(&(code as u16).to_le_bytes());
+    let strings_at = table + entry * (count + 2);
+    let symbols_at = strings_at + strings.len().next_multiple_of(4);
+    let header = |kind: u32, at: usize, size: usize, link: u32, info: u32, entry: u32| {
+        // name, type, flags, address, offset, size, link, info, alignment, entry size
+        [0, kind, 0, 0, at as u32, size as u32, link, info, 4, entry]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let mut out = bytes.to_vec();
+    out.extend(header(
+        2,
+        symbols_at,
+        symbols.len(),
+        count as u32 + 1,
+        1,
+        16,
+    ));
+    out.extend(header(3, strings_at, strings.len(), 0, 0, 0));
+    out.extend(&strings);
+    out.resize(symbols_at, 0);
+    out.extend(&symbols);
+    out[48..50].copy_from_slice(&(count as u16 + 2).to_le_bytes());
+    out
+}
+
+/// GCC's `-pg` starts a function with `str lr, [sp, #-4]!; bl
+/// __gnu_mcount_nc`. The hook gives LR back and keeps r0-r3, so the
+/// function's first argument is still r0 after it; as an ordinary call it
+/// would have returned a value in r0. The image names the hook only in a
+/// symbol table, which the test adds at `add_bias` (`0x10094`).
+#[test]
+fn the_function_tracer_hook_hands_the_registers_back() {
+    let root = scratch("mcount");
+    let start = with_start(&[
+        0xe52d_e004, // str lr, [sp, #-4]!
+        0xebff_fff8, // bl 0x10094
+        0xe280_0001, // add r0, r0, #1
+        0xe12f_ff1e, // bx lr
+    ]);
+    let named = with_symbol(&start, "__gnu_mcount_nc", 0x10094, 12);
+    let input = write(&root, "mcount-named.elf", &named);
+    let reply = decompile(&root.join("named"), &input, "0x100a8", false);
+    assert_eq!(reply["status"], "complete", "{reply}");
+    let text = pseudocode(&reply);
+    assert!(text.contains("return arm_r0 + 1"), "{text}");
+    for absent in ["__gnu_mcount_nc", "__opaque"] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+
+    // Without the name it is the call of an ordinary function.
+    let input = write(&root, "mcount-unnamed.elf", &start);
+    let reply = decompile(&root.join("unnamed"), &input, "0x100a8", false);
+    let text = pseudocode(&reply);
+    assert!(!text.contains("return arm_r0 + 1"), "{text}");
+    fs::remove_dir_all(root).unwrap();
+}

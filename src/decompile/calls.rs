@@ -854,6 +854,53 @@ pub fn names_integer_result(convention: CallConvention) -> bool {
     integer_return_register(convention).is_some()
 }
 
+/// The calls of an ARM32 function to the function tracer's hook
+/// (`__gnu_mcount_nc`, `mcount`, `_mcount`; GCC `-pg`, as the Linux kernel
+/// builds with it), named by the image's symbols, become what the hook does
+/// (`crate::ir::arm32_mcount_effects`). Under AAPCS32 they would be calls
+/// that return a value in R0 and clobber R1-R3 and LR, which the hook never
+/// does: it hands them all back, so the function's own first argument would
+/// read as the result of the hook. Returns how many calls changed.
+pub fn model_mcount_calls(
+    ir: &mut FunctionIr,
+    side: Option<&GraphSideInfo>,
+    callees: &dyn CalleeSource,
+) -> usize {
+    if ir.schema_version < crate::ir::ARM32_FRAMES_IR_SCHEMA_VERSION
+        || !side.is_some_and(|side| side.architecture == "arm")
+    {
+        return 0;
+    }
+    let mut changed = 0;
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention: CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp,
+                ..
+            },
+        ] = instruction.effects.as_slice()
+        else {
+            continue;
+        };
+        if let Some(effects) = callees
+            .name(*address)
+            .and_then(|name| crate::ir::arm32_mcount_effects(&name))
+        {
+            instruction.effects = effects;
+            instruction.status = crate::ir::LiftStatus::Exact;
+            changed += 1;
+        }
+    }
+    ir.exact_count += changed;
+    ir.partial_count = ir.partial_count.saturating_sub(changed);
+    changed
+}
+
 /// The hard-float AAPCS32 at every call of an ARM32 function whose image
 /// declares it (`GraphSideInfo::arm32_vfp_arguments`): the lift records
 /// the integer `Aapcs32`, under which a call reads no VFP register and so

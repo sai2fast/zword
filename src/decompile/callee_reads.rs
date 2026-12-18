@@ -498,7 +498,11 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
 /// without reading them from code). A linked ARM32 ELF is read as one-function
 /// commands read it (`Current`, which takes the Thumb-only core the file
 /// declares as mode evidence): only AAPCS32 callers, from IR schema 61 (row
-/// 85 and sweep v134), ask for an ARM32 callee's answers.
+/// 85 and sweep v134), ask for an ARM32 callee's answers. Those answers
+/// come from a lift at the schema of row 36, which models neither the APCS
+/// frame nor its return, so the APCS rule `Current` gained for sweep v193
+/// (`PreArm32Frames` is `Current` without it) changes the callee's graph but
+/// not what is read from it.
 pub(crate) fn pinned_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
     if image.info.format == "pe"
         && image.info.architecture == "aarch64"

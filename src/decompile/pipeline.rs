@@ -1704,6 +1704,9 @@ fn native_forked(
     {
         calls::resolve_slot_calls(&mut ir, &side.slot_calls);
     }
+    // An ARM32 function's calls of the function tracer's hook keep R0-R3
+    // and LR: before anything reads the calls.
+    calls::model_mcount_calls(&mut ir, side.as_ref(), callees);
     let calls_pass = profile.passes.contains(PassSet::CALLS);
     let objc_arc_calls = if profile::has_objc_arc_register_profile(profile.id) {
         calls::objc_arc_calls(&ir, callees)

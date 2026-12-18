@@ -28,11 +28,22 @@ pub(crate) enum DecodeProfile {
     /// sweep v134) and v134 discovery only, so earlier graphs and plans stay
     /// as they were saved.
     System,
+    /// `System`, and the APCS epilogue `LDM SP, {..., SP, PC}` is a return
+    /// (`a32_frame_return_list`), its conditional forms a branch to the
+    /// return after them. ARM32 ELF analysis under the current profile
+    /// (one-function commands, sweep v193) and IR schema 62; sweep v134
+    /// analyzes with `System`, and discovery of both decodes with `System`.
+    Frames,
 }
 
 impl DecodeProfile {
     fn parallel(self) -> bool {
-        matches!(self, Self::Parallel | Self::System)
+        matches!(self, Self::Parallel | Self::System | Self::Frames)
+    }
+
+    /// `System`, or `System` and more.
+    fn system(self) -> bool {
+        matches!(self, Self::System | Self::Frames)
     }
 }
 
@@ -200,9 +211,9 @@ impl Decoded {
         self.len != 0 && self.flow.is_none()
     }
 
-    /// For an A32 return with a condition (`DecodeProfile::System`), the
-    /// same return without the condition: the word whose execution is the
-    /// conditional return's taken path.
+    /// For an A32 return with a condition (`DecodeProfile::System`;
+    /// `Frames` for the APCS `LDM`), the same return without the condition:
+    /// the word whose execution is the conditional return's taken path.
     pub(crate) fn a32_return_word(&self) -> Option<u32> {
         match self.extension {
             Some(Extension::A32System(a32_system::Kind::ConditionalReturn, word, _)) => {
@@ -335,9 +346,15 @@ pub(crate) fn decode_with_profile(
                 if mode == ArmMode::Arm && a32_stack_return_adjustment(bytes).is_some() {
                     return Some(FlowControl::Return);
                 }
-                if profile == DecodeProfile::System
+                if profile.system()
                     && mode == ArmMode::Thumb
                     && t32_stack_return_adjustment(bytes).is_some()
+                {
+                    return Some(FlowControl::Return);
+                }
+                if profile == DecodeProfile::Frames
+                    && mode == ArmMode::Arm
+                    && a32_frame_return_list(bytes).is_some()
                 {
                     return Some(FlowControl::Return);
                 }
@@ -371,8 +388,8 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         return Some(hint);
     }
     if word & 0x0c00_0e00 != 0x0c00_0a00 {
-        if profile == DecodeProfile::System && mode == ArmMode::Arm {
-            return a32_system::decode(word);
+        if profile.system() && mode == ArmMode::Arm {
+            return a32_system::decode(word, profile == DecodeProfile::Frames);
         }
         return None;
     }
@@ -390,7 +407,7 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         // arithmetic, comparisons, conversions and register transfers.
         _ => {
             return decode_vfp(word, condition).or_else(|| {
-                (profile == DecodeProfile::System && crate::ir::arm32_vfp_modeled(mode, word))
+                (profile.system() && crate::ir::arm32_vfp_modeled(mode, word))
                     .then_some(Extension::Vfp(VfpOperation::Lifted, word, condition))
             });
         }
@@ -861,6 +878,21 @@ pub(crate) fn a32_stack_return_adjustment(bytes: &[u8]) -> Option<u32> {
     // post-indexing writes back the adjusted SP.
     let offset = word & 0xfff;
     (word & 0xffff_f000 == 0xe49d_f000 && offset != 0).then_some(offset)
+}
+
+/// The register list of `LDM SP, {..., SP, PC}` (A32 `LDMIA`, no
+/// write-back, condition AL): the epilogue of an APCS frame
+/// (`mov ip, sp; push {..., fp, ip, lr, pc}; sub fp, ip, #4`). Its list
+/// names the registers by number, so SP takes the word stored for IP (the
+/// caller's SP) and PC the word stored for LR (the return address); the
+/// prologue's own PC slot is never read back.
+///
+/// The instruction decoder and `DecodeProfile::System` read it as an
+/// indirect branch; `DecodeProfile::Frames` reads it as the return it is.
+pub(crate) fn a32_frame_return_list(bytes: &[u8]) -> Option<u16> {
+    let word = u32::from_le_bytes(bytes.try_into().ok()?);
+    let list = word as u16;
+    (word & 0xffff_0000 == 0xe89d_0000 && list & 0xa000 == 0xa000).then_some(list)
 }
 
 /// `LDR PC, [SP], #+imm8` (T32 `LDR` immediate, encoding T4, post-indexed

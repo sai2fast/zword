@@ -59,7 +59,8 @@ pub(crate) enum Coprocessor {
 
 const PC: u32 = 15;
 
-pub(super) fn decode(word: u32) -> Option<Extension> {
+/// `frames` is `DecodeProfile::Frames`: the APCS epilogue is a return too.
+pub(super) fn decode(word: u32, frames: bool) -> Option<Extension> {
     let condition = word >> 28;
     if condition == 15 {
         return barrier(word)
@@ -67,7 +68,7 @@ pub(super) fn decode(word: u32) -> Option<Extension> {
     }
     let next = |kind| Some(Extension::A32System(kind, word, FlowControl::Next));
     let unpredictable = Some(Extension::Unsupported);
-    if condition != 14 && conditional_return(word) {
+    if condition != 14 && conditional_return(word, frames) {
         return Some(Extension::A32System(
             Kind::ConditionalReturn,
             word,
@@ -170,13 +171,16 @@ pub(super) fn barrier(word: u32) -> Option<&'static str> {
 }
 
 /// `BX LR`, `POP {..., pc}` (`LDMIA SP!` with the PC and without SP or
-/// LR), `LDR PC, [SP], #4` or `MOV PC, LR`, whatever the condition field.
-pub(super) fn conditional_return(word: u32) -> bool {
+/// LR), `LDR PC, [SP], #4` or `MOV PC, LR`, whatever the condition field;
+/// with `frames` (`DecodeProfile::Frames`) also the APCS epilogue
+/// `LDM SP, {..., SP, PC}` (`arm32::a32_frame_return_list`).
+pub(super) fn conditional_return(word: u32, frames: bool) -> bool {
     let word = word & 0x0fff_ffff;
     word == 0x012f_ff1e
         || word == 0x049d_f004
         || word == 0x01a0_f00e
         || (word & 0x0fff_8000 == 0x08bd_8000 && word & 0x6000 == 0)
+        || (frames && word & 0x0fff_0000 == 0x089d_0000 && word & 0xa000 == 0xa000)
 }
 
 /// The mnemonic of a media instruction and the registers it writes.
