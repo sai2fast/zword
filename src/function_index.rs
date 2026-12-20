@@ -1219,6 +1219,7 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
                 bits |= evidence::DATA_POINTER;
             }
             CandidateEvidence::PeControlFlowGuard { .. } => bits |= evidence::GUARD_TABLE,
+            CandidateEvidence::PeMsvcRttiVtable { .. } => bits |= evidence::DATA_POINTER,
             CandidateEvidence::PaddingAlignedStart => bits |= evidence::PADDING_START,
             CandidateEvidence::CodeReference { .. } => bits |= evidence::CODE_REFERENCE,
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,

@@ -513,6 +513,57 @@ fn pe32_msvc_rtti_states_absolute_addresses() {
 }
 
 #[test]
+fn pe32_msvc_vtable_targets_seeds_discovery_when_enabled() {
+    for relocations in [true, false] {
+        let bytes = pe32::msvc_rtti().finish(relocations);
+        let image = Image::open_snapshot_bytes(std::path::Path::new("msvc-rtti.dll"), bytes.into())
+            .unwrap();
+        let (targets, truncated) = super::pe32_msvc_vtable_targets(&image, 1024);
+        assert!(!truncated);
+        assert!(!targets.is_empty(), "expected RTTI vtable code targets");
+        // Verify uniqueness and non-zero target addresses.
+        let mut addrs: Vec<u64> = targets.iter().map(|(addr, _, _)| *addr).collect();
+        let count = addrs.len();
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(addrs.len(), count);
+        let expected_vtable_target = targets[0].0;
+
+        let default_discovery =
+            crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+        let with_rtti = crate::discovery::discover_with_policy(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+            crate::discovery::DiscoveryPolicy {
+                pe32_msvc_rtti_vtables: true,
+                ..crate::discovery::DiscoveryPolicy::CURRENT
+            },
+        );
+        let seeded = with_rtti
+            .candidates
+            .iter()
+            .find(|c| c.address == expected_vtable_target)
+            .expect("vtable target must be seeded when pe32_msvc_rtti_vtables is enabled");
+        assert!(seeded.evidence.iter().any(|ev| matches!(
+            ev,
+            crate::discovery::CandidateEvidence::PeMsvcRttiVtable { .. }
+        )));
+        assert_eq!(
+            default_discovery
+                .candidates
+                .iter()
+                .filter(|c| c.evidence.iter().any(|ev| matches!(
+                    ev,
+                    crate::discovery::CandidateEvidence::PeMsvcRttiVtable { .. }
+                )))
+                .count(),
+            0,
+            "DiscoveryPolicy::CURRENT must not seed PeMsvcRttiVtable"
+        );
+    }
+}
+
+#[test]
 fn pe32_static_itanium_typeinfo_uses_four_byte_words() {
     for relocations in [true, false] {
         let model = read_pe32(pe32::itanium_static_rtti().finish(relocations));

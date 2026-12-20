@@ -180,6 +180,13 @@ pub enum CandidateEvidence {
         declared_size: Option<u64>,
         fragment: bool,
     },
+    /// A code slot target read from a verified PE32 i386 MSVC RTTI vtable
+    /// (`crate::classes::pe32_msvc_vtable_targets`). Where a vtable ends is
+    /// inferred, so candidates seeded from it are [`CandidateConfidence::Inferred`].
+    PeMsvcRttiVtable {
+        vtable: u64,
+        slot: u32,
+    },
     PeExport {
         ordinal: u32,
         address_table_file_offset: u64,
@@ -613,6 +620,10 @@ pub(crate) struct DiscoveryPolicy {
     /// metadata read, which a large `.rdata` exceeds, so the table was
     /// skipped. Off in [`DiscoveryPolicy::CURRENT`].
     pub pe_bounded_guard_config: bool,
+    /// Seed code slot targets from verified MSVC RTTI vtables in PE32 i386
+    /// images (sweep v193). Off in [`DiscoveryPolicy::CURRENT`], so existing
+    /// function and code indexes keep their candidates.
+    pub pe32_msvc_rtti_vtables: bool,
     /// Read the Thumb-only core a linked ARM ELF declares in its own
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
@@ -686,6 +697,7 @@ impl DiscoveryPolicy {
         pe_any_size_runtime_table: true,
         pe_tolerant_runtime_table: false,
         pe_bounded_guard_config: false,
+        pe32_msvc_rtti_vtables: false,
         arm32_elf_core: true,
         arm32_literal_pools: false,
         arm32_raw_tables: false,
@@ -1378,6 +1390,25 @@ fn discover_core(
             Err(error) => discovery.warnings.push(format!(
                 "PE control-flow guard table discovery skipped: {error:#}"
             )),
+        }
+        if policy.pe32_msvc_rtti_vtables && image.info.architecture == "i386" {
+            let (entries, truncated) =
+                crate::classes::pe32_msvc_vtable_targets(image, limits.max_candidates);
+            if truncated {
+                state
+                    .warnings
+                    .insert("PE32 MSVC RTTI vtable discovery limit reached");
+            }
+            for (address, vtable, slot) in entries {
+                if !state.is_code_address(address) {
+                    continue;
+                }
+                state.candidate(
+                    address,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::PeMsvcRttiVtable { vtable, slot },
+                );
+            }
         }
         if let Some(go) = pe_go {
             state.add_go_functions(go, &mut discovery.warnings);

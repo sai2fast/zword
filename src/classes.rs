@@ -1023,6 +1023,43 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     model
 }
 
+/// Code slot targets from MSVC RTTI vtables in a PE32 i386 image, for
+/// discovery seeding without requiring a [`FunctionIndex`] or [`QuickRefs`].
+///
+/// Only reads non-executable data sections (so merged `.text`/`.rdata`
+/// heuristics cannot seed arbitrary code pointers as vtable slots). Returns
+/// unique `(target, vtable_address, slot_index)` tuples sorted by `target`,
+/// capped at `max`, plus a flag indicating whether the cap was hit.
+pub(crate) fn pe32_msvc_vtable_targets(image: &Image, max: usize) -> (Vec<(u64, u64, u32)>, bool) {
+    if image.info.format != "pe" || image.info.architecture != "i386" || max == 0 {
+        return (Vec::new(), false);
+    }
+    let mut model = ClassModel::empty(image);
+    let data = Data::read(image);
+    // PE32 MSVC RTTI stores absolute 32-bit virtual addresses; `base` is unused
+    // when `data.word == 4`, so we intentionally avoid reading the export table.
+    msvc::read(image, &data, 0, &mut model);
+    let mut seen: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+    for vtable in &model.vtables {
+        for (slot, target) in vtable.slots.iter().enumerate() {
+            let SlotTarget::Code(address) = *target else {
+                continue;
+            };
+            let Ok(slot) = u32::try_from(slot) else {
+                continue;
+            };
+            seen.entry(address).or_insert((vtable.address, slot));
+        }
+    }
+    let truncated = seen.len() > max;
+    let entries = seen
+        .into_iter()
+        .take(max)
+        .map(|(target, (vtable, slot))| (target, vtable, slot))
+        .collect();
+    (entries, truncated)
+}
+
 /// Code that writes vtable addresses: constructors and destructors of the
 /// classes, and vtables without RTTI.
 fn stores(
