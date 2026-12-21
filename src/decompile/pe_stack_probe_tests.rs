@@ -30,7 +30,7 @@ impl CalleeSource for Helpers {
     }
 }
 
-fn block(instructions: &[&[u8]]) -> FunctionGraph {
+pub(super) fn block(instructions: &[&[u8]]) -> FunctionGraph {
     let mut graph = super::macho_cleanup::tests::fixture();
     graph.architecture = "x86_64".to_owned();
     graph.format = "pe".to_owned();

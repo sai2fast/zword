@@ -1755,6 +1755,28 @@ impl CalleeNames {
         if found.name.stack_bytes_agree == Some(false) {
             return None;
         }
+        // A Win64 scalar math binding supplies both the argument count and
+        // its register. A name match alone must not override a live RCX.
+        if self.format == "pe"
+            && self.architecture == "x86_64"
+            && found.basis == protos::MatchBasis::LibrarySymbol
+            && calls::unary_xmm_lane(found.prototype).is_some()
+        {
+            let assignment = found
+                .prototype
+                .assign(AbiId::default_for("pe", "x86_64")?)?;
+            if assignment.status == AssignStatus::Complete
+                && let [arg] = assignment.params.as_slice()
+                && arg.certain
+                && matches!(&arg.place, Place::Regs(list) if list.as_slice() == ["xmm0"])
+            {
+                return Some(Prototype {
+                    parameters: 1,
+                    variadic: false,
+                    row: found.prototype.row_id().0,
+                });
+            }
+        }
         convert(found.prototype, &self.format, &self.architecture)
     }
 }

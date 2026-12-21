@@ -264,6 +264,76 @@ fn aarch64_plt_entries_resolve_their_slot() {
 }
 
 #[test]
+fn win64_bound_math_import_uses_the_widened_scalar_not_ecx() {
+    use super::super::{pe_stack_probe_tests::block, pipeline};
+    let graph = block(&[
+        &[0x2b, 0xcb],                               // sub ecx, ebx: integer contention
+        &[0xf3, 0x41, 0x0f, 0x10, 0x46, 0x40],       // movss xmm0,[r14+40h]
+        &[0xf3, 0x0f, 0x58, 0x05, 0x00, 0x01, 0, 0], // addss xmm0,[rip+100h]
+        &[0x0f, 0x5a, 0xc0],                         // cvtps2pd xmm0,xmm0
+        &[0xe8, 0],
+        &[0x66, 0x48, 0x0f, 0x7e, 0xc0], // movq rax,xmm0
+        &[0xc3],
+    ]);
+    let render = |library: &str| {
+        let mut names = CalleeNames {
+            format: "pe".into(),
+            architecture: "x86_64".into(),
+            ..Default::default()
+        };
+        names.functions.insert(
+            0x9000,
+            Entry::new(
+                "floor",
+                "floor",
+                Some(library.into()),
+                NameSource::ImportStub,
+            ),
+        );
+        pipeline::run_with(&graph, &pipeline::Context::current(), &names)
+            .decompilation
+            .text()
+    };
+    let unknown = render("private.dll");
+    assert!(!unknown.contains("floor(/*double*/"), "{unknown}");
+    let math = render("api-ms-win-crt-math-l1-1-0.dll");
+    assert!(
+        math.contains("0x40") && math.contains("packed_widen") && math.contains("floor(/*double*/"),
+        "{math}"
+    );
+}
+
+#[test]
+fn win64_bound_math_import_takes_a_register_handed_on_whole() {
+    use super::super::{pe_stack_probe_tests::block, pipeline};
+    // sin(x) of the second floating-point parameter: movaps copies all of
+    // XMM1, so only the prototype says that a double is passed.
+    let graph = block(&[
+        &[0x0f, 0x28, 0xc1], // movaps xmm0,xmm1
+        &[0xe8, 0],
+        &[0xc3],
+    ]);
+    let mut names = CalleeNames {
+        format: "pe".into(),
+        architecture: "x86_64".into(),
+        ..Default::default()
+    };
+    let library = Some("api-ms-win-crt-math-l1-1-0.dll".into());
+    names.functions.insert(
+        0x9000,
+        Entry::new("sin", "sin", library, NameSource::ImportStub),
+    );
+    let text = pipeline::run_with(&graph, &pipeline::Context::current(), &names)
+        .decompilation
+        .text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("sin(") && line.contains("xmm1)")),
+        "{text}"
+    );
+}
+
+#[test]
 fn prototypes_give_counts_only_for_integer_register_parameters() {
     let find = |family, name| protos::lookup_exact(family, name).expect(name);
     // CreateFileW takes seven parameters (fileapi.h): four in registers and

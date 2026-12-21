@@ -1485,6 +1485,26 @@ impl FloatLane {
     }
 }
 
+/// Nonvariadic scalar-to-scalar library functions, with no hidden return buffer.
+pub(super) fn unary_xmm_lane(row: super::protos::Prototype) -> Option<FloatLane> {
+    use super::protos::{FloatKind, TypeKind};
+    if row.is_unprototyped()
+        || row.is_variadic()
+        || row.param_count() != 1
+        || !matches!(
+            row.return_type().kind(),
+            TypeKind::Float(FloatKind::Float | FloatKind::Double)
+        )
+    {
+        return None;
+    }
+    match row.params().next()?.ty.kind() {
+        TypeKind::Float(FloatKind::Float) => Some(FloatLane::Float),
+        TypeKind::Float(FloatKind::Double) => Some(FloatLane::Double),
+        _ => None,
+    }
+}
+
 /// What the XMM register value `value` holds for the convention: the
 /// scalar lane an instruction wrote into its low end, or the register as a
 /// whole where the function only hands on what it received (an entry
@@ -3638,6 +3658,34 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    // A verified unary Win64 scalar declaration overrides integer heuristics.
+    // Never use RCX when XMM0 is absent or carries the wrong scalar width.
+    if convention == CallConvention::MicrosoftX64
+        && let Some(proto) = prototype.filter(|p| p.parameters == 1 && !p.variadic)
+        && let Some(row) = super::protos::by_row_id(super::protos::RowId(proto.row))
+        && let Some(expected) = unary_xmm_lane(row)
+    {
+        let scalar = float_arguments(function, site, convention, &[])
+            .into_iter()
+            .next()
+            .flatten()
+            // A whole register handed on (an incoming XMM1 moved to XMM0)
+            // carries the scalar in its low lane.
+            .filter(|&(_, _, lane, _)| lane == expected || lane == FloatLane::Register);
+        let Some((arg, value, lane, _)) = scalar else {
+            return (Vec::new(), Source::Prototype);
+        };
+        let ArgLoc::Register(var) = arg.loc;
+        return (
+            vec![RecoveredArg {
+                place: ArgPlace::Register(var),
+                value,
+                confidence: Confidence::High,
+                float: Some(lane),
+            }],
+            Source::Prototype,
+        );
+    }
     let floats = float_arguments(function, site, convention, &state);
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
