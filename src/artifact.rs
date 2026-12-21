@@ -55,6 +55,7 @@ pub enum ArtifactKind {
     Elf,
     Pe,
     PsxExe,
+    Gba,
     PsTim,
     PsVag,
     Xbe,
@@ -204,6 +205,8 @@ pub struct ArtifactInfo {
     pub xdvdfs: Option<xdvdfs::DiscPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xbe: Option<XbePage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gba: Option<crate::gba::GbaInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r5900_elf: Option<R5900ElfPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -657,7 +660,9 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
     let mut head = [0_u8; 36];
     let n = file.read(&mut head)?;
     let bytes = &head[..n];
-    let kind = if bytes.starts_with(b"\x7fELF") {
+    let kind = if bytes.get(3) == Some(&0xea) && crate::gba::probe(file, length)?.is_some() {
+        ArtifactKind::Gba
+    } else if bytes.starts_with(b"\x7fELF") {
         ArtifactKind::Elf
     } else if bytes.starts_with(b"MZ") {
         use crate::pe_header::legacy::{self, LegacyFormat};
@@ -926,11 +931,19 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         None
     };
     let mut xbe = None;
+    let mut gba = None;
     let mut r5900_elf = None;
     let mut ps3_ppu_elf = None;
     let mut ps3_spu_elf = None;
     let mut pe_hybrid = None;
     let image = match kind {
+        ArtifactKind::Gba => {
+            gba = Some(
+                crate::gba::probe(&mut file, file_len)?
+                    .context("GBA header changed during inspection")?,
+            );
+            Some(crate::gba::image_info(file_len))
+        }
         ArtifactKind::Xbe => {
             let mut file = File::open(path)?;
             match xbe::parse(&mut file, metadata.len()) {
@@ -1223,6 +1236,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         iso9660,
         xdvdfs,
         xbe,
+        gba,
         r5900_elf,
         ps3_ppu_elf,
         ps3_spu_elf,
@@ -3977,6 +3991,90 @@ mod tests {
         })();
         fs::remove_dir_all(directory)?;
         result
+    }
+
+    fn gba_rom() -> [u8; 0xc4] {
+        let mut rom = [0; 0xc4];
+        rom[..4].copy_from_slice(&0xea00_002eu32.to_le_bytes()); // b 0xc0
+        rom[0xa0..0xa4].copy_from_slice(b"TEST");
+        rom[0xac..0xb2].copy_from_slice(b"ABCE01");
+        rom[0xb2] = 0x96;
+        rom[0xbc] = 1;
+        rom[0xbd] = 0xa4;
+        rom[0xc0..].copy_from_slice(&0xeaff_fffeu32.to_le_bytes()); // b .
+        rom
+    }
+
+    #[test]
+    fn gba_maps_the_header_and_code_once_and_starts_in_arm_state() -> Result<()> {
+        use crate::analysis::{Limits, analyze_function};
+        use crate::arm32::ArmMode;
+
+        let path = temporary_path(&std::env::temp_dir());
+        let rom = gba_rom();
+        fs::write(&path, rom)?;
+        let result = (|| -> Result<()> {
+            let inspected = inspect(&path, 16)?;
+            assert_eq!(inspected.kind, ArtifactKind::Gba);
+            let header = inspected.gba.unwrap();
+            assert_eq!(header.title, "TEST");
+            assert_eq!(header.game_code, "ABCE");
+            assert_eq!(header.maker_code, "01");
+            assert_eq!(header.software_version, 1);
+            let info = inspected.image.unwrap();
+            let base = 0x0800_0000;
+            assert_eq!(info.format, "gba");
+            assert_eq!(info.architecture, "arm");
+            assert_eq!(info.entry, Some(base));
+            assert_eq!(info.segments.len(), 1);
+            let segment = &info.segments[0];
+            assert_eq!(segment.address, base);
+            assert_eq!(segment.file_offset, 0);
+            assert_eq!(segment.file_size, rom.len() as u64);
+            assert_eq!(segment.memory_size, segment.file_size);
+            assert!(segment.readable && segment.executable && !segment.writable);
+            let image = Image::open(&path)?;
+            assert_eq!(image.read_mapped_bytes(base, rom.len())?.bytes, rom);
+            assert!(image.read_mapped_bytes(0x0a00_0000, 1).is_err());
+            let graph = analyze_function(
+                &image,
+                base,
+                Limits {
+                    max_instructions: 8,
+                    max_blocks: 4,
+                },
+            )?;
+            assert_eq!(graph.arm_mode, Some(ArmMode::Arm));
+            assert!(graph.blocks.iter().any(|block| block.start == base + 0xc0));
+            Ok(())
+        })();
+        fs::remove_file(path)?;
+        result
+    }
+
+    #[test]
+    fn gba_rejects_incomplete_or_inconsistent_headers() -> Result<()> {
+        let path = temporary_path(&std::env::temp_dir()).with_extension("gba");
+        let reject = |bytes: &[u8]| -> Result<()> {
+            fs::write(&path, bytes)?;
+            assert_eq!(kind(&path)?, ArtifactKind::Unknown);
+            assert!(Image::open(&path).is_err());
+            Ok(())
+        };
+        let rom = gba_rom();
+        reject(&[0; 0xc4])?;
+        reject(&rom[..0xbf])?;
+        reject(&rom[..0xc3])?;
+        for offset in [0, 3, 0xa0, 0xb2, 0xbd] {
+            let mut bad = rom;
+            bad[offset] += 1;
+            if offset == 0xb2 {
+                bad[0xbd] -= 1; // Keep the complement valid.
+            }
+            reject(&bad)?;
+        }
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

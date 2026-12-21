@@ -1044,7 +1044,9 @@ impl Image {
         };
         let mut open_warnings = Vec::new();
         let mut xbe_kernel_imports = Vec::new();
-        let coff_object = if &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC {
+        let length = source.len()?;
+        let gba = magic[3] == 0xea && crate::gba::probe(&mut source, length)?.is_some();
+        let coff_object = if gba || &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC {
             None
         } else {
             coff_object_kind(&mut source)?
@@ -1063,6 +1065,20 @@ impl Image {
                 open_warnings.push(warning);
             }
             (info, elf_metadata, BTreeSet::new())
+        } else if gba {
+            open_warnings.push(
+                "GBA ROM contains mixed code and data. Only the primary ROM window is mapped."
+                    .to_owned(),
+            );
+            (
+                crate::gba::image_info(length),
+                ElfMetadata {
+                    arm32: true,
+                    arm32_entry_mode: Some(ArmMode::Arm),
+                    ..ElfMetadata::default()
+                },
+                BTreeSet::new(),
+            )
         } else if psx_exe {
             let length = source.len()?;
             if length < psx::HEADER_SIZE as u64 {

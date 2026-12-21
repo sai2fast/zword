@@ -9431,6 +9431,7 @@ impl Zword {
                     kind,
                     artifact::ArtifactKind::Elf
                         | artifact::ArtifactKind::Pe
+                        | artifact::ArtifactKind::Gba
                         | artifact::ArtifactKind::PsxExe
                         | artifact::ArtifactKind::Xbe
                         | artifact::ArtifactKind::CoffObject

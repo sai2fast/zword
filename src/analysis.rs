@@ -259,7 +259,9 @@ impl InstructionSet {
             // A 16-bit NE module is 16-bit x86 code, segmented.
             crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
-            "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
+            "arm" if matches!(format, "elf" | "raw_firmware" | "gba") => {
+                Some(Self::Arm32(ArmMode::Arm))
+            }
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
             crate::mips::R5900_ARCHITECTURE if format == "elf" => Some(Self::R5900),
             architecture if aarch64::is_aarch64(architecture) => Some(Self::Aarch64),
