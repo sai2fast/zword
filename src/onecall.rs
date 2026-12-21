@@ -3533,7 +3533,10 @@ fn row_json(index: &FunctionIndex, refs: Option<&dyn ReferenceSource>, row: &Row
             brief_with_parent(index, refs, &index.function(ordinal as usize))
         }),
     });
-    if row.function.is_none()
+    // Discovery can treat a referenced MinGW table slot in .text as a
+    // function start. A pointer stored there has no calling function.
+    if row.kind != RefKind::DataPointer
+        && row.function.is_none()
         && let Containing::Inside(function) = index.containing(row.source)
     {
         if function.address == row.source {

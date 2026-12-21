@@ -12,7 +12,8 @@
 //! - x86 immediates that equal a mapped address, in images that are not
 //!   position independent;
 //! - AArch64 `adr`, literal loads, and `adrp` paired with `add` or a load;
-//! - pointer-sized values in data that equal a function start.
+//! - pointer-sized values in data that equal a function start, including
+//!   referenced MinGW constructor and destructor lists in PE code.
 //!
 //! Everything here is inferred from bytes. A linear decode can misread data
 //! embedded in code, and a function without a declared size is decoded up to
@@ -54,11 +55,13 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 ///
 /// v3 adds the table of [`QuickRefs::chained_parent`]: for each x86-64 PE
 /// unwind fragment, the function its chained unwind record names.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+///
+/// v5 includes MinGW function lists embedded in the PE text section.
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
-const PARTIAL_NAME: &str = "quick-references-v4.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
+const PARTIAL_NAME: &str = "quick-references-v5.partial";
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
 /// Exception directory rows read for the chained-parent table.
@@ -2495,8 +2498,8 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
     (width, thumb, big_endian)
 }
 
-/// Record pointer-sized values in non-executable data that equal a function
-/// start. The value is observed. That it is a code pointer is inferred.
+/// Record pointer-sized values in data and MinGW lists that equal a
+/// function start. The value is observed. Its role as a pointer is inferred.
 #[allow(clippy::too_many_arguments)]
 fn scan_data_pointers(
     image: &Image,
@@ -2519,6 +2522,10 @@ fn scan_data_pointers(
         start: 0,
         end: 0,
     };
+    // Remember references to the table itself even if discovery correctly
+    // declined to name a data slot in .text as a function.
+    let tail = mingw_text_tail(image, width).unwrap_or_default();
+    let mut referenced = vec![false; (tail.end - tail.start) as usize / width];
     let complete = scan_data_words(
         image,
         ranges,
@@ -2530,6 +2537,9 @@ fn scan_data_pointers(
             if thumb {
                 value &= !1;
             }
+            if tail.contains(&value) && value.is_multiple_of(width as u64) {
+                referenced[(value - tail.start) as usize / width] = true;
+            }
             if index.at_entry(value).is_some() {
                 scan.push(RefKind::DataPointer, slot, value, width);
             }
@@ -2538,6 +2548,86 @@ fn scan_data_pointers(
     scan.coverage.data_bytes_scanned = scanned;
     if !complete {
         scan.coverage.data_scan_limit_reached = true;
+    } else if !scan.coverage.row_limit_reached && referenced.contains(&true) {
+        let len = tail.end - tail.start;
+        if scanned.saturating_add(len) > MAX_DATA_SCAN_BYTES {
+            scan.coverage.data_scan_limit_reached = true;
+        } else if let Ok(bytes) = image.read_code(tail.start, len as usize) {
+            scan.coverage.data_bytes_scanned += bytes.len() as u64;
+            scan_mingw_lists(tail.start, &bytes, &referenced, index, width, &mut scan);
+        }
+    }
+}
+
+/// MinGW places .ctors and .dtors at the end of .text. Limit the search
+/// to the last 64 KiB of naturally aligned, file-backed words per PE.
+fn mingw_text_tail(image: &Image, width: usize) -> Option<std::ops::Range<u64>> {
+    if image.info.format != "pe"
+        || !matches!(
+            InstructionSet::for_image(image),
+            Some(InstructionSet::X86 | InstructionSet::X86_32)
+        )
+    {
+        return None;
+    }
+    let text = image
+        .info
+        .segments
+        .iter()
+        .find(|s| s.executable && s.name.as_deref() == Some(".text"))?;
+    let end = text
+        .address
+        .checked_add(text.file_size.min(text.memory_size))?;
+    let end = end - end % width as u64;
+    let start = end
+        .saturating_sub(CodeWindow::BYTES as u64)
+        .max(text.address)
+        .checked_next_multiple_of(width as u64)?;
+    (end.saturating_sub(start) >= (3 * width) as u64).then_some(start..end)
+}
+
+/// The runtime stores a pointer to the all-ones header or first slot in
+/// non-executable data. Require that evidence and a complete, zero-terminated
+/// list of known entries before treating executable bytes as pointer slots.
+fn scan_mingw_lists(
+    start: u64,
+    bytes: &[u8],
+    referenced: &[bool],
+    index: &FunctionIndex,
+    width: usize,
+    scan: &mut Scan<'_>,
+) {
+    let word = |i: usize| {
+        if width == 8 {
+            u64_at(bytes, i * width)
+        } else {
+            u64::from(u32_at(bytes, i * width))
+        }
+    };
+    let marker = if width == 8 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let mut first = None;
+    for i in 0..bytes.len() / width {
+        let value = word(i);
+        if value == marker {
+            first = (referenced[i] || referenced.get(i + 1) == Some(&true)).then_some(i + 1);
+        } else if value == 0 {
+            if let Some(begin) = first.take() {
+                for slot in begin..i {
+                    scan.push(
+                        RefKind::DataPointer,
+                        start + (slot * width) as u64,
+                        word(slot),
+                        width,
+                    );
+                }
+            }
+        } else if first.is_some() && index.at_entry(value).is_none() {
+            first = None;
+        }
     }
 }
 
@@ -3750,6 +3840,75 @@ pub(crate) mod tests {
         // enough evidence to add a one-character row.
         bytes[0x201] = 0xff;
         assert_eq!(anchored(&bytes, "qrefs-short-no-nul"), vec![]);
+    }
+
+    #[test]
+    fn mingw_lists_in_pe_text_are_data_pointers_without_callers() {
+        const ENTRY: u64 = 0x1_4000_1000;
+        let mut text = vec![0xc3; 16];
+        // A bare address in code, then adjacent MinGW .ctors and .dtors.
+        for word in [ENTRY, u64::MAX, ENTRY, ENTRY, 0, u64::MAX, ENTRY, 0] {
+            text.extend_from_slice(&word.to_le_bytes());
+        }
+        let data = [ENTRY + 24, ENTRY + 64, ENTRY]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let built = prepare("qrefs-mingw", &fixtures::pe64_sections(&text, &data));
+        let refs = ready(&built);
+        let (_, rows) = refs.references_to(ENTRY, ENTRY + 1, 0, 16);
+        let slots: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == RefKind::DataPointer)
+            .map(|row| {
+                assert_eq!(row.function, None);
+                assert_eq!(row.size, 8);
+                row.source - ENTRY
+            })
+            .collect();
+        assert_eq!(slots, [32, 40, 64, 0x1010]);
+    }
+
+    #[test]
+    fn mingw_lists_reject_invalid_and_unterminated_runs() {
+        const ENTRY: u64 = 0x1_4000_1000;
+        let mut text = vec![0xc3; 16];
+        // An unreferenced lookalike, a referenced list with a bad target,
+        // and a referenced list whose terminator is outside VirtualSize.
+        for word in [u64::MAX, ENTRY, 0, u64::MAX, ENTRY, 42, 0, u64::MAX, ENTRY] {
+            text.extend_from_slice(&word.to_le_bytes());
+        }
+        let data = [ENTRY + 40, ENTRY + 80]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let built = prepare("qrefs-bad-mingw", &fixtures::pe64_sections(&text, &data));
+        let (_, rows) = ready(&built).references_to(ENTRY, ENTRY + 1, 0, 16);
+        assert!(rows.iter().all(|row| row.kind != RefKind::DataPointer));
+    }
+
+    #[test]
+    fn mingw_pe32_list_uses_four_byte_slots() {
+        use crate::sweep::pe32_fixture::{Pe32, va};
+        let mut pe = Pe32::new();
+        pe.pointer(0x2000, va(0x11f8));
+        let mut bytes = pe.finish(false);
+        // Last three words in .text (file offset 0x400, RVA 0x1000).
+        for (word, value) in bytes[0x5f4..0x600]
+            .chunks_exact_mut(4)
+            .zip([u32::MAX, va(0x1000), 0])
+        {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        let built = prepare("qrefs-mingw32", &bytes);
+        let (_, rows) = ready(&built).references_to(0x401000, 0x401001, 0, 16);
+        assert!(
+            rows.iter().any(|row| row.kind == RefKind::DataPointer
+                && row.source == 0x4011f8
+                && row.size == 4
+                && row.function.is_none()),
+            "{rows:?}"
+        );
     }
 
     /// `fixtures::pe64()` with four `.pdata` rows (x64 exception data:
