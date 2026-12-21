@@ -3106,6 +3106,14 @@ fn with_named_objects(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn with_xgetbv(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    if base.has_x64_call_evidence() {
+        key.semantic_profile = semantic_profiles::with_xgetbv(base).id;
+    }
+    key
+}
+
 fn current_rendering(key: ProfileKey) -> ProfileKey {
     let key = with_arm_operands(with_x64_declarations(with_expressions(key)));
     let key = with_prototype_widths(with_frame_cursors(with_unwind_rows(with_tail_jumps(key))));
@@ -3118,7 +3126,7 @@ fn current_rendering(key: ProfileKey) -> ProfileKey {
     if argument_slot_key(&key.name) {
         key = with_argument_slots(key);
     }
-    with_slot_types(with_named_objects(key))
+    with_xgetbv(with_slot_types(with_named_objects(key)))
 }
 
 /// The keys with the slot types precede the keys they stand over, and
@@ -3150,6 +3158,7 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
     let widths = cursors.clone().map(with_prototype_widths);
     let locals = widths.clone().map(with_local_types);
     let pointers = locals.clone().map(with_call_pointers);
+    let objects = pointers.clone().map(with_named_objects);
     let leavew_tailed = leavew_arm.clone().map(with_tail_jumps);
     let ordinary_tailed = with_tail_jumps(ordinary_arm.clone());
     let i386 = argument_slot_key(&key.name)
@@ -3164,7 +3173,8 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
         newest.or_else(|| earlier.clone()).map(with_slot_types)
     };
     [
-        pointers.clone().map(with_named_objects),
+        objects.clone().map(with_xgetbv),
+        objects,
         pointers,
         locals,
         widths,
@@ -9527,7 +9537,17 @@ user-definitions
             let typed = (1 << 111) | (1 << 112);
             let slots = 1 << 114;
             let objects = 1 << 115;
-            if key.semantic_profile & locals == typed {
+            let xgetbv = 1 << 116;
+            if key.semantic_profile & xgetbv != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !xgetbv;
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_xgetbv(former.clone()));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & locals == typed {
                 // A key of another architecture takes bits 111 and 112
                 // alone, and stands before the same key without them.
                 let mut former = key.clone();
@@ -9661,7 +9681,7 @@ user-definitions
                 );
                 assert_ne!(expected.callee_sources, replay.callee_sources);
                 expected.semantic_profile |=
-                    key.semantic_profile & (tails | cursors | widths | locals | objects);
+                    key.semantic_profile & (tails | cursors | widths | locals | objects | xgetbv);
                 if key.semantic_profile & (1 << 110) != 0 {
                     expected = super::with_unwind_rows(expected);
                 }
@@ -12957,6 +12977,8 @@ user-definitions
         assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 76));
         assert_ne!(now.callee_sources, old.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
+        let xgetbv = &keys[0];
+        let keys = &keys[1..];
         let replay = with_expressions(now.clone());
         assert_eq!(
             replay.semantic_profile,
@@ -13013,6 +13035,11 @@ user-definitions
         );
         assert_eq!(objects.callee_sources, pointers.callee_sources);
         assert_eq!(keys[0], objects);
+        assert_eq!(*xgetbv, with_xgetbv(objects.clone()));
+        assert_eq!(
+            xgetbv.semantic_profile,
+            objects.semantic_profile | (1 << 116)
+        );
         // The keys of other architectures have bits 111 and 112 before
         // the same keys without them.
         let slots = |key: &&ProfileKey| key.semantic_profile & (3 << 111) != 0;
@@ -13123,6 +13150,10 @@ user-definitions
         );
         let fresh = fixture.prepare();
         assert_eq!(
+            fresh.sweep_id,
+            profile_id_for(plan_limits(limits, xgetbv), xgetbv)?
+        );
+        assert_ne!(
             fresh.sweep_id,
             profile_id_for(plan_limits(limits, &objects), &objects)?
         );
@@ -13580,10 +13611,12 @@ user-definitions
         );
         let listed = detached_semantic_keys(profile(v191)).collect::<Vec<_>>();
         assert_eq!(listed[0], newest);
+        assert_eq!(listed[0], with_xgetbv(listed[1].clone()));
+        let listed = &listed[1..];
         assert_eq!(listed[0], with_named_objects(listed[1].clone()));
         assert_eq!(
             listed[1].semantic_profile,
-            newest.semantic_profile & !(1 << 115)
+            listed[0].semantic_profile & !(1 << 115)
         );
         assert_eq!(
             listed[2].semantic_profile,
@@ -13667,7 +13700,10 @@ user-definitions
         assert_eq!(locals.callee_sources, owned.callee_sources);
         assert_eq!(
             fresh.semantic_profile,
-            locals.semantic_profile | (1 << 115) | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+            locals.semantic_profile
+                | (1 << 115)
+                | (1 << 116)
+                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_ne!(fresh.callee_sources, locals.callee_sources);
         assert_ne!(fresh.callee_sources, tailed.callee_sources);
@@ -13679,7 +13715,10 @@ user-definitions
         // All older keys keep their exact semantic profiles.
         let listed: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
         assert_eq!(listed[0], fresh);
+        assert_eq!(listed[0], with_xgetbv(listed[1].clone()));
+        let listed = &listed[1..];
         let pointers = with_call_pointers(locals.clone());
+        assert_eq!(listed[0], with_named_objects(pointers.clone()));
         assert_eq!(listed[1], pointers);
         assert_eq!(listed[2], locals);
         assert_eq!(listed[3], widths);
@@ -13704,7 +13743,7 @@ user-definitions
         // No key has another discovery marker than that of v125 (the keys
         // of plans made before v125 have none).
         assert_eq!(fresh.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-        for key in &listed {
+        for key in listed {
             assert!(
                 key.discovery.is_none() || key.discovery.as_deref() == Some(STUB_PADDING_DISCOVERY)
             );
@@ -13721,7 +13760,7 @@ user-definitions
             let key = newest_key(profile(other));
             let current = current_rendering(key.clone());
             assert_eq!(current.discovery, key.discovery, "{other}");
-            let newer = (3 << 114)
+            let newer = (7 << 114)
                 | (7 << 120)
                 | semantic_profiles::X64_LOCAL_TYPE_OFFSETS
                 | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET;

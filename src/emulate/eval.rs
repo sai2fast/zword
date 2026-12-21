@@ -1177,6 +1177,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     X86SystemOp::Cpuid | X86SystemOp::Rdtsc => Stop::Unmodeled(format!(
                         "{op:?}: the processor's identity and clock do not exist in the emulator"
                     )),
+                    X86SystemOp::Xgetbv => Stop::Unmodeled(format!(
+                        "{op:?}: the emulator does not model extended control registers"
+                    )),
                 });
             }
             Effect::X86Float {

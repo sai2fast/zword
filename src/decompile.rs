@@ -1436,6 +1436,11 @@ fn render_instructions(
                         )
                     }
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
+                    X86SystemOp::Xgetbv => {
+                        let index = expression.read(&Variable::Register { root: "rcx".into() });
+                        expression
+                            .x86_outputs(2, format!("x86_xgetbv(extract_bits({index}, 0, 32))"))
+                    }
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall

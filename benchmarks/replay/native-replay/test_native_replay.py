@@ -1395,6 +1395,41 @@ int main(int argc, char **argv) {
 
 
 @unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderXgetbv(unittest.TestCase):
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { exit(3); }
+int main(int argc, char **argv) {
+    zw_state s = {.rcx = 1ULL << 32, .rax = -1, .rdx = -1, .rbx = 42, .flags = 7,
+                  .set = ZW_HAS(rcx)};
+    if (argc == 2) s.set = 0;
+    if (argc == 3) s.rcx |= 0xffffffff;
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (argc == 4) return (c >> 27) & 1;
+    zw_state o = zw_effect("x86_system_xgetbv", s);
+    __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    return o.rax != a || o.rdx != d || o.rcx != s.rcx || o.rbx != s.rbx || o.flags != s.flags;
+}
+"""
+
+    def test_xgetbv_reads_ecx_and_stops_on_missing_or_unsupported_indices(self):
+        with tempfile.TemporaryDirectory(prefix="zword-xgetbv-test-") as tmp:
+            exe = Path(tmp) / "test"
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(HERE.parents[2] / "include"),
+                            "-I", str(HERE / "harness"), "-x", "c", "-", "-o", str(exe)],
+                           input=self.PROGRAM, text=True, check=True)
+            self.assertEqual(subprocess.run([exe, "missing"]).returncode, 3)
+            self.assertEqual(subprocess.run([exe, "invalid", "index"]).returncode, 3)
+            supported = subprocess.run([exe, "check", "for", "osxsave"]).returncode
+            self.assertIn(supported, (0, 1))
+            self.assertEqual(subprocess.run([exe]).returncode, 0 if supported else 3)
+
+
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
 class ZwordHeaderWideOperands(unittest.TestCase):
     """The x86 one-operand multiplies and divides (MUL, IMUL, DIV, IDIV) as
     zword prints them from the explicit-operands layer (issue #15):

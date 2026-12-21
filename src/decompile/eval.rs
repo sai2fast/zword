@@ -1892,9 +1892,8 @@ impl Machine {
                     }
                     staged.bounded.push(Key::Memory);
                 }
-                // Processor identification data and the time-stamp counter
-                // are not determined by the IR.
-                X86SystemOp::Cpuid | X86SystemOp::Rdtsc => {
+                // These values depend on the processor's runtime state.
+                X86SystemOp::Cpuid | X86SystemOp::Rdtsc | X86SystemOp::Xgetbv => {
                     let roots: &[&str] = if *op == X86SystemOp::Cpuid {
                         &["rax", "rbx", "rcx", "rdx"]
                     } else {

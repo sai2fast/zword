@@ -827,7 +827,7 @@ static uint64_t zw_explicit_operand(zw_state s, int divide) {
 
 /* X86WideMultiply and X86Divide at 32 and 64 bits on the operand `src`
  * gives, or a register operand of the text before it (above), x86 string
- * stores and moves (direction flag clear), CPUID and RDTSC on an x86-64
+ * stores and moves (direction flag clear), CPUID, XGETBV of XCR0 and RDTSC on an x86-64
  * host, AArch64 RBIT and the x86 bit counts above. Everything else stops:
  * its operands are not all in the text. */
 static zw_state zw_effect(const char *name, zw_state s) {
@@ -879,6 +879,18 @@ static zw_state zw_effect(const char *name, zw_state s) {
         uint32_t a, b, c, d;
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"((uint32_t)s.rax), "c"((uint32_t)s.rcx));
         o.rax = a, o.rbx = b, o.rcx = c, o.rdx = d;
+        return o;
+    }
+    if (zw_starts(name, "x86_system_xgetbv")) {
+        if (!(s.set & ZW_HAS(rcx))) zr_stop("missing XGETBV index");
+        /* XCR0 describes the host's enabled state. XINUSE depends on
+         * instructions the replay itself has executed. */
+        if ((uint32_t)s.rcx != 0) zr_stop("unsupported XGETBV index");
+        uint32_t a, b, c, d;
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+        if (!(c & (1u << 27))) zr_stop("XGETBV requires OSXSAVE");
+        __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"((uint32_t)s.rcx));
+        o.rax = a, o.rdx = d;
         return o;
     }
     if (zw_starts(name, "x86_system_rdtsc")) {

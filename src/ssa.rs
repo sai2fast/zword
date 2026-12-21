@@ -1486,6 +1486,10 @@ fn x86_core_access(
             X86SystemOp::Rdtsc => {
                 access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
             }
+            X86SystemOp::Xgetbv => {
+                access.reads.insert(register("rcx"));
+                access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
+            }
             X86SystemOp::Syscall => {
                 // The system call number and every register or stack slot
                 // an operating system convention may take as an argument.
@@ -2732,6 +2736,9 @@ mod tests {
                 element_bits: 8,
                 repeat: X86Repeat::None,
             },
+            Effect::X86System {
+                op: X86SystemOp::Xgetbv,
+            },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
         assert_eq!(result.status, SsaStatus::Complete);
@@ -2783,6 +2790,8 @@ mod tests {
         let direction = instructions[11].effects[0].writes[0];
         assert!(instructions[13].effects[0].reads.contains(&direction));
         assert!(!reads(13).contains(&flags));
+        assert_eq!(reads(14), [register("rcx")]);
+        assert_eq!(written(14), ["rax", "rdx"].map(register));
         assert!(reads(2).contains(&Variable::DirectionFlag) && !reads(2).contains(&flags));
 
         // A repeat form that does not exist for the operation is rejected.

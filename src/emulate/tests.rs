@@ -149,6 +149,14 @@ fn reason(body: &Map<String, Value>) -> &str {
 }
 
 #[test]
+fn xgetbv_stops_without_a_model_of_extended_control_registers() {
+    let fixture = open("emu-xgetbv", &elf(62, &[0x0f, 0x01, 0xd0, 0xc3], &[]));
+    let (_, body) = go(&fixture, &request(CODE, &[]));
+    assert_eq!(reason(&body), "unmodeled_instruction", "{body:?}");
+    assert!(body["stop"]["why"].as_str().unwrap().contains("Xgetbv"));
+}
+
+#[test]
 fn sysv_add_returns_the_sum() {
     // lea rax, [rdi+rsi]; ret
     let fixture = open("emu-add", &elf(62, &[0x48, 0x8d, 0x04, 0x37, 0xc3], &[]));

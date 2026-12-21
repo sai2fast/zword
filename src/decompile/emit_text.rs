@@ -39,7 +39,7 @@ use serde::Serialize;
 
 use crate::ir::{
     BinaryOp, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value as IrValue,
-    X86BitCountOp,
+    X86BitCountOp, X86SystemOp,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
@@ -4557,7 +4557,17 @@ impl Printer<'_> {
                         line.text.push_str(", ");
                     }
                     let _ = write!(line.text, "{}=", function.var_name(var));
-                    self.operand(line, arg, TERNARY + 1);
+                    if matches!(
+                        effect.as_ref(),
+                        Effect::X86System {
+                            op: X86SystemOp::Xgetbv
+                        }
+                    ) {
+                        self.cast(line, arg, "uint32_t");
+                        self.operand(line, arg, UNARY);
+                    } else {
+                        self.operand(line, arg, TERNARY + 1);
+                    }
                 }
             }
         }

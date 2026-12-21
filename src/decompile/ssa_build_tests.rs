@@ -2550,6 +2550,32 @@ fn bit_test_updates_and_system_calls_agree_with_the_evaluator() {
 }
 
 #[test]
+fn xgetbv_reads_only_rcx_and_leaves_both_results_undetermined() {
+    let effect = Effect::X86System {
+        op: X86SystemOp::Xgetbv,
+    };
+    let reg = |root: &str| Variable::Register { root: root.into() };
+    let (reads, writes) = effect_access(&effect).expect("modeled");
+    assert_eq!(reads, [reg("rcx")].into());
+    assert_eq!(writes, [reg("rax"), reg("rdx")]);
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![effect, Effect::Return { stack_pop_bytes: 0 }],
+    )]);
+    let trace = eval::run_ir(&ir, 0, 1).unwrap();
+    for root in ["rax", "rdx"] {
+        assert_eq!(trace.machine.register(root), None);
+    }
+    for root in ["rbx", "rcx"] {
+        assert_eq!(
+            trace.machine.register(root),
+            Some(eval::initial_register(0, root))
+        );
+    }
+}
+
+#[test]
 fn system_calls_define_what_their_kernel_conventions_leave_undetermined() {
     let access = |op| effect_access(&Effect::X86System { op }).expect("modeled");
     let reg = |root: &str| Variable::Register { root: root.into() };

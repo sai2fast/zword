@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, GoCallEvidence, InstructionRecord,
 };
+use crate::decompile::profile::PassSet;
 use crate::pe_import_calls::PeImportTransfer;
 
 #[path = "r5900_ir.rs"]
@@ -2432,6 +2433,9 @@ pub enum X86SystemOp {
     /// RDTSC loads the time-stamp counter into EDX:EAX, clearing the upper
     /// half of both roots. It changes no flags or memory.
     Rdtsc,
+    /// On success XGETBV reads the extended control register selected by
+    /// ECX into EDX:EAX, clearing both upper halves and preserving flags.
+    Xgetbv,
     /// HLT stops instruction execution until an interrupt. It is privileged
     /// and raises #GP outside ring 0.
     Halt,
@@ -4306,7 +4310,7 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
 }
 
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
-    lift_function_with_leavew(graph, schema_version, false)
+    lift_function_with_x86_passes(graph, schema_version, PassSet(0))
 }
 
 /// [`lift_function_for_schema`], with the arm64e.x1 words of profile bit 63
@@ -4320,7 +4324,7 @@ pub(crate) fn lift_function_for_schema_x1(
     lift_function_with_layers(
         graph,
         schema_version,
-        false,
+        PassSet(0),
         arm64e_x1,
         false,
         false,
@@ -4340,7 +4344,7 @@ pub(crate) fn lift_function_for_schema_thumb_coprocessors(
     lift_function_with_layers(
         graph,
         schema_version,
-        false,
+        PassSet(0),
         false,
         false,
         false,
@@ -4373,7 +4377,7 @@ pub(crate) fn lift_function_for_profile(
     let mut ir = lift_function_with_layers(
         graph,
         profile.ir_schema,
-        profile.has_leavew(),
+        profile.passes,
         profile.has_arm64e_x1(),
         profile.has_tindex_changes(),
         profile.has_a64_gaps(),
@@ -4559,15 +4563,15 @@ fn mark_darwin_exits(graph: &FunctionGraph, ir: &mut FunctionIr) {
     }
 }
 
-fn lift_function_with_leavew(
+pub(crate) fn lift_function_with_x86_passes(
     graph: &FunctionGraph,
     schema_version: u32,
-    leavew: bool,
+    passes: PassSet,
 ) -> FunctionIr {
     lift_function_with_layers(
         graph,
         schema_version,
-        leavew,
+        passes,
         false,
         false,
         false,
@@ -4579,7 +4583,7 @@ fn lift_function_with_leavew(
 fn lift_function_with_layers(
     graph: &FunctionGraph,
     schema_version: u32,
-    leavew: bool,
+    x86_passes: PassSet,
     arm64e_x1: bool,
     tindex_changes: bool,
     conditional_compares: bool,
@@ -4733,7 +4737,8 @@ fn lift_function_with_layers(
                             simd_conversions,
                         )
                     } else if graph.architecture == "x86_64" {
-                        let mut lifted = lift_record_with_leavew(record, schema_version, leavew);
+                        let mut lifted =
+                            lift_record_with_passes(record, schema_version, x86_passes);
                         // INT 29h is a Windows service, so only a PE image
                         // gives it a meaning beyond a software interrupt.
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -4770,8 +4775,11 @@ fn lift_function_with_layers(
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
-                        let mut lifted =
-                            x86_32_ir::lift_record_with_leavew(record, schema_version, leavew);
+                        let mut lifted = x86_32_ir::lift_record_with_leavew(
+                            record,
+                            schema_version,
+                            x86_passes.contains(PassSet::LEAVEW),
+                        );
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
@@ -5107,6 +5115,15 @@ fn read_graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
             })
 }
 
+pub(crate) fn is_x86_xgetbv(record: &InstructionRecord) -> bool {
+    let bytes = record.bytes.as_slice();
+    if bytes.len() != record.size as usize || !bytes.ends_with(&[0x0f, 0x01, 0xd0]) {
+        return false;
+    }
+    let instruction = Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+    instruction.len() == bytes.len() && instruction.mnemonic() == Mnemonic::Xgetbv
+}
+
 pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool {
     crate::decompile::graph_facts::once(
         graph,
@@ -5286,13 +5303,13 @@ fn read_graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
 }
 
 fn lift_record_for_schema(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
-    lift_record_with_leavew(record, schema_version, false)
+    lift_record_with_passes(record, schema_version, PassSet(0))
 }
 
-fn lift_record_with_leavew(
+fn lift_record_with_passes(
     record: &InstructionRecord,
     schema_version: u32,
-    leavew: bool,
+    passes: PassSet,
 ) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -5314,7 +5331,7 @@ fn lift_record_with_leavew(
         );
     }
     let expanded_x86 = schema_version > LEGACY_IR_SCHEMA_VERSION;
-    let (status, effects) = if leavew
+    let (status, effects) = if passes.contains(PassSet::LEAVEW)
         && schema_version >= X86_CORE_IR_SCHEMA_VERSION
         && is_x86_leavew(record, &instruction)
     {
@@ -5337,7 +5354,11 @@ fn lift_record_with_leavew(
     {
         (LiftStatus::Exact, vec![effect])
     } else {
-        lift_decoded(&instruction, schema_version)
+        lift_decoded(
+            &instruction,
+            schema_version,
+            passes.contains(PassSet::XGETBV),
+        )
     };
     InstructionIr {
         address: record.address,
@@ -5349,7 +5370,11 @@ fn lift_record_with_leavew(
     }
 }
 
-fn lift_decoded(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
+fn lift_decoded(
+    instruction: &Instruction,
+    schema_version: u32,
+    xgetbv: bool,
+) -> (LiftStatus, Vec<Effect>) {
     if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION {
         // Earlier schemas leave an instruction whose memory operand is a
         // displacement alone (a SIB-encoded disp32, or a segment offset
@@ -5363,10 +5388,10 @@ fn lift_decoded(instruction: &Instruction, schema_version: u32) -> (LiftStatus, 
             }
         }
         let _reset = Reset(DISPLACEMENT_OPERANDS.with(|flag| flag.replace(true)));
-        return x86_core::lift(instruction, schema_version);
+        return x86_core::lift(instruction, schema_version, xgetbv);
     }
     if schema_version >= X86_CORE_IR_SCHEMA_VERSION {
-        return x86_core::lift(instruction, schema_version);
+        return x86_core::lift(instruction, schema_version, xgetbv);
     }
     if instruction.has_lock_prefix()
         || instruction.has_rep_prefix()

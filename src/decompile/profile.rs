@@ -501,6 +501,8 @@ impl PassSet {
     /// Bit 115. A frame object whose address known prototypes take as one
     /// structure is declared with that type.
     pub const NAMED_OBJECTS: Self = Self(1 << 107);
+    /// Bit 116. X86-64 reads of extended control registers.
+    pub const XGETBV: Self = Self(1 << 108);
     /// Bit 123. Pointer argument evidence across x86-64 calls.
     pub const CALL_POINTERS: Self = Self(1 << 115);
     /// Bit 124. The width an x86-64 callee reads of a register it is
@@ -1617,6 +1619,7 @@ const POINTER_SLOT_OFFSETS: ProfileId = SLOT_TYPES_PROFILE_OFFSET | BYTE_ACCESS_
 /// Bits 114 and 115 stand over the layers above, whatever their numbers.
 const ARGUMENT_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 114;
 const NAMED_OBJECTS_PROFILE_OFFSET: ProfileId = 1 << 115;
+const XGETBV_PROFILE_OFFSET: ProfileId = 1 << 116;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// The x86-64 type layers above the ARM32 byte runs. A sweep takes them as
 /// one key.
@@ -1673,7 +1676,8 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | X64_ARGUMENT_OFFSETS
     | BYTE_RUNS_PROFILE_OFFSET
     | X64_LOCAL_TYPE_OFFSETS
-    | SLOT_TYPE_OFFSETS;
+    | SLOT_TYPE_OFFSETS
+    | XGETBV_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -2366,6 +2370,9 @@ fn lazy_twin_shared(
         }
         if lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::NAMED_OBJECTS);
+        }
+        if lazy & XGETBV_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::XGETBV);
         }
         if lazy & CODE_ADDRESSES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::CODE_ADDRESSES);
@@ -3790,7 +3797,8 @@ pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
         RENDERING_OFFSETS
             & (FRAME_CURSORS_PROFILE_OFFSET - 1)
             & !POINTER_SLOT_OFFSETS
-            & !SLOT_TYPE_OFFSETS,
+            & !SLOT_TYPE_OFFSETS
+            & !XGETBV_PROFILE_OFFSET,
         0,
     )
 }
@@ -3918,6 +3926,10 @@ pub(crate) fn with_named_objects(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, NAMED_OBJECTS_PROFILE_OFFSET, 0)
 }
 
+pub(crate) fn with_xgetbv(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, XGETBV_PROFILE_OFFSET, 0)
+}
+
 fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RENDERING_OFFSETS)
 }
@@ -3941,13 +3953,21 @@ fn select_rendering(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     let allowed = if graph.architecture == "x86_64" {
-        let x64 = EXPRESSION_OFFSETS
+        let mut x64 = EXPRESSION_OFFSETS
             | X64_TYPE_OFFSETS
             | X64_REACH_OFFSETS
             | TAIL_JUMP_OFFSETS
             | X64_ARGUMENT_OFFSETS
             | X64_LOCAL_TYPE_OFFSETS
             | NAMED_OBJECTS_PROFILE_OFFSET;
+        if requested & XGETBV_PROFILE_OFFSET != 0
+            && graph
+                .all_blocks()
+                .flat_map(|block| &block.instructions)
+                .any(crate::ir::is_x86_xgetbv)
+        {
+            x64 |= XGETBV_PROFILE_OFFSET;
+        }
         if graph.format == "elf" {
             x64 | UNWIND_OWNERS_PROFILE_OFFSET
         } else {
@@ -6007,7 +6027,7 @@ mod tests {
         );
         assert_eq!(
             wide >> 64,
-            481053114367 | (7 << 26) | (7 << 46) | (3 << 50) | (31 << 56) | (7 << 61)
+            481053114367 | (7 << 26) | (7 << 46) | (7 << 50) | (31 << 56) | (7 << 61)
         );
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
@@ -6071,7 +6091,7 @@ mod tests {
         // bit 112 a byte pointer the type of its accesses.
         // Bit 114 declares and names the stack arguments of PE i386 and
         // ARM32 functions. Bit 115 names x86-64 and PE i386 frame objects
-        // after the structure known prototypes take.
+        // after the structure known prototypes take. Bit 116 lifts XGETBV.
         assert_eq!(profile(wide), Some(current()));
         assert_eq!(profile(wide | 1 << 88), None);
         assert_eq!(profile(1 << 88 | NATIVE_HIR_PROFILE), None);
@@ -6762,7 +6782,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            NAMED_OBJECTS_PROFILE_OFFSET
+            XGETBV_PROFILE_OFFSET
+                + NAMED_OBJECTS_PROFILE_OFFSET
                 + ARGUMENT_SLOTS_PROFILE_OFFSET
                 + CALL_WIDTHS_PROFILE_OFFSET
                 + POINTER_USES_PROFILE_OFFSET
@@ -7595,6 +7616,7 @@ mod tests {
             BYTE_ACCESS_PROFILE_OFFSET,
             ARGUMENT_SLOTS_PROFILE_OFFSET,
             NAMED_OBJECTS_PROFILE_OFFSET,
+            XGETBV_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -7729,6 +7751,7 @@ mod tests {
             & !SLOT_TYPE_OFFSETS;
         let slots = ARGUMENT_SLOTS_PROFILE_OFFSET;
         let objects = NAMED_OBJECTS_PROFILE_OFFSET;
+        combinations.push(XGETBV_PROFILE_OFFSET);
         // The named-objects bit alone, over the bits of a PE i386 graph and
         // of an x86-64 one, and over every other layer.
         combinations.extend([
@@ -7825,6 +7848,12 @@ mod tests {
             }
         }
         combinations.push(LAZY_OFFSETS);
+        for index in rendering_start..combinations.len() {
+            let layers = combinations[index];
+            if layers & XGETBV_PROFILE_OFFSET != 0 {
+                combinations.push(layers & !XGETBV_PROFILE_OFFSET);
+            }
+        }
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
         combinations.dedup();
@@ -8205,6 +8234,10 @@ mod tests {
                 assert_eq!(
                     twin.has_named_objects(),
                     lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::XGETBV),
+                    lazy & XGETBV_PROFILE_OFFSET != 0
                 );
                 assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
@@ -8871,7 +8904,9 @@ mod tests {
         let stack_slots = before_named_objects();
         assert_eq!(stack_slots.id, called.id | ARGUMENT_SLOTS_PROFILE_OFFSET);
         assert_eq!(profile(stack_slots.id), Some(stack_slots));
-        assert_eq!(current().id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        let objects = with_named_objects(stack_slots);
+        assert_eq!(objects.id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        assert_eq!(current().id, objects.id | XGETBV_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -8890,6 +8925,7 @@ mod tests {
                 .union(PassSet::BYTE_ACCESS)
                 .union(PassSet::ARGUMENT_SLOTS)
                 .union(PassSet::NAMED_OBJECTS)
+                .union(PassSet::XGETBV)
         );
         assert_eq!(
             shared.passes,
@@ -9028,10 +9064,11 @@ mod tests {
         );
         assert_eq!(stack_slots, with_argument_slots(called));
         assert_eq!(
-            current().passes,
+            objects.passes,
             stack_slots.passes.union(PassSet::NAMED_OBJECTS)
         );
-        assert_eq!(current(), with_named_objects(stack_slots));
+        assert_eq!(current().passes, objects.passes.union(PassSet::XGETBV));
+        assert_eq!(current(), with_xgetbv(objects));
         let narrow = before_call_widths();
         assert_eq!(current().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
         assert_eq!(current().passes, narrow.passes.union(PassSet::CALL_WIDTHS));
@@ -9527,6 +9564,84 @@ mod tests {
                 darwin_stack_check_variant(x86_packed_convert(), macho_arc()).map(|p| p.id)
             );
         }
+    }
+
+    #[test]
+    fn xgetbv_binds_both_halves_only_under_the_new_profile() {
+        use crate::decompile::{DecompilationStatus, pipeline, tail_paths_tests::graph_of};
+
+        let graph = graph_of(
+            "pe",
+            "x86_64",
+            &[(
+                0x1000,
+                &[
+                    ("0f01d0", "next", &[]),
+                    ("48c1e220", "next", &[]), // shl rdx, 32
+                    ("4809d0", "next", &[]),   // or rax, rdx
+                    ("c3", "return", &[]),
+                ],
+            )],
+        );
+        let run = |row| pipeline::run(&graph, &pipeline::Context::for_profile(row));
+        let old = run(with_named_objects(before_named_objects()));
+        assert_eq!(old.decompilation.status, DecompilationStatus::Partial);
+        assert!(old.decompilation.text().contains("__opaque("));
+
+        let new = run(current());
+        let text = new.decompilation.text();
+        assert_eq!(
+            new.decompilation.status,
+            DecompilationStatus::Complete,
+            "{text}"
+        );
+        let (_, results) = text
+            .split_once("__x86_system_xgetbv__rax__rdx(rcx=(uint32_t)rcx, &")
+            .expect("ECX selects the register");
+        let (low, high) = results
+            .split_once(");")
+            .unwrap()
+            .0
+            .split_once(", &")
+            .unwrap();
+        assert!(
+            text.contains(&format!("{low} | ({high} << 0x20)")),
+            "{text}"
+        );
+        assert!(!text.contains("unknown"), "{text}");
+        assert_eq!(new.profile.id ^ old.profile.id, 1 << 116);
+        for output in [old, new] {
+            let pinned = profile(output.profile.id).unwrap();
+            assert_eq!(
+                run(pinned).decompilation.text(),
+                output.decompilation.text()
+            );
+        }
+        let set = graph_of(
+            "pe",
+            "x86_64",
+            &[(0x1000, &[("0f01d1", "next", &[]), ("c3", "return", &[])])],
+        );
+        let unsupported = pipeline::run(&set, &pipeline::Context::for_profile(current()));
+        assert!(!unsupported.profile.passes.contains(PassSet::XGETBV));
+        assert_eq!(
+            unsupported.decompilation.status,
+            DecompilationStatus::Partial
+        );
+        assert!(unsupported.decompilation.text().contains("__opaque("));
+        let immediate = graph_of(
+            "elf",
+            "x86_64",
+            &[(
+                0x1000,
+                &[("b8000f01d0", "next", &[]), ("c3", "return", &[])],
+            )],
+        );
+        assert!(
+            !for_graph(current(), &immediate)
+                .passes
+                .contains(PassSet::XGETBV)
+        );
     }
 
     #[test]

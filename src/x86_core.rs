@@ -27,7 +27,11 @@ const ARITHMETIC_FLAGS: u32 = RflagsBits::OF
     | RflagsBits::CF
     | RflagsBits::PF;
 
-pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
+pub(super) fn lift(
+    instruction: &Instruction,
+    schema_version: u32,
+    xgetbv: bool,
+) -> (LiftStatus, Vec<Effect>) {
     if let Some((op, element_bits)) = string_operation(instruction.code()) {
         return match lift_string(instruction, op, element_bits) {
             Some(effect) => (LiftStatus::Exact, vec![effect]),
@@ -40,7 +44,7 @@ pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatu
     // A repeat prefix on any other instruction does not change its
     // successful execution: `rep ret`, BND-prefixed transfers, and hint
     // prefixes such as XACQUIRE lift as the plain instruction.
-    lift_plain(instruction, schema_version)
+    lift_plain(instruction, schema_version, xgetbv)
 }
 
 fn exact(effects: Vec<Effect>) -> (LiftStatus, Vec<Effect>) {
@@ -71,14 +75,18 @@ fn lift_locked(instruction: &Instruction, schema_version: u32) -> (LiftStatus, V
     if !lockable {
         return bounded_opaque(instruction, "atomic instruction form is not modeled");
     }
-    let (status, mut effects) = lift_plain(instruction, schema_version);
+    let (status, mut effects) = lift_plain(instruction, schema_version, false);
     if status == LiftStatus::Exact {
         effects.insert(0, Effect::X86Lock);
     }
     (status, effects)
 }
 
-fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
+fn lift_plain(
+    instruction: &Instruction,
+    schema_version: u32,
+    xgetbv: bool,
+) -> (LiftStatus, Vec<Effect>) {
     use Mnemonic::*;
     let system = |op| exact(vec![Effect::X86System { op }]);
     match instruction.mnemonic() {
@@ -94,6 +102,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
         Hlt => return system(X86SystemOp::Halt),
         Cpuid => return system(X86SystemOp::Cpuid),
         Rdtsc => return system(X86SystemOp::Rdtsc),
+        Xgetbv if xgetbv => return system(X86SystemOp::Xgetbv),
         _ => {}
     }
     if instruction.flow_control() != FlowControl::Next {
@@ -1251,7 +1260,7 @@ mod tests {
 
     #[test]
     fn leavew_changes_only_bp_and_advances_at_the_stack_width() {
-        use super::super::{I386_IR_SCHEMA_VERSION, lift_record_with_leavew, x86_32_ir};
+        use super::super::{I386_IR_SCHEMA_VERSION, PassSet, lift_record_with_passes, x86_32_ir};
 
         let record = |bytes: &[u8]| InstructionRecord {
             address: 0x1000,
@@ -1271,7 +1280,8 @@ mod tests {
         for (lift, bp, sp, near_wrap) in [
             (
                 (|record, enabled| {
-                    lift_record_with_leavew(record, X86_CORE_IR_SCHEMA_VERSION, enabled)
+                    let passes = if enabled { PassSet::LEAVEW } else { PassSet(0) };
+                    lift_record_with_passes(record, X86_CORE_IR_SCHEMA_VERSION, passes)
                 }) as fn(&InstructionRecord, bool) -> InstructionIr,
                 "rbp",
                 "rsp",

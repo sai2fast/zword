@@ -3357,6 +3357,10 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.extend(["rax", "rbx", "rcx", "rdx"].map(register));
             }
             X86SystemOp::Rdtsc => writes.extend(["rax", "rdx"].map(register)),
+            X86SystemOp::Xgetbv => {
+                reads.insert(register("rcx"));
+                writes.extend(["rax", "rdx"].map(register));
+            }
             X86SystemOp::Syscall => {
                 reads.extend(["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9", "rsp"].map(register));
                 reads.insert(Variable::Memory);
