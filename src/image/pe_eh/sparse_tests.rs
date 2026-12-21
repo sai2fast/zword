@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use super::handler_fixtures::{
-    C_THUNK, C_WRAPPER, COOKIE_HANDLER, COOKIE_SLOT, FH4_THUNK, SCOPE_ACTIONS, SCOPE_BEGIN,
-    SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, import_handlers, scope_fh4,
+    C_THUNK, C_WRAPPER, COMMON, COOKIE_COMPARE, COOKIE_HANDLER, COOKIE_SLOT, FH4_THUNK,
+    SCOPE_ACTIONS, SCOPE_BEGIN, SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END,
+    import_handlers, relative, scope_fh4,
 };
 use crate::{
     analysis::{
@@ -459,6 +460,32 @@ fn slot(name: &str) -> u64 {
         .find(|row| row.name == name)
         .unwrap()
         .slot_rva
+}
+
+#[test]
+fn a_cookie_thunk_is_proved_only_in_new_graphs_of_the_same_image() {
+    let bytes = fixture_with(|pe| {
+        let thunk = 0x1f3800;
+        pe.put((COMMON + 6) as u32, &relative(COMMON + 6, &[0xe9], thunk));
+        pe.put(thunk as u32, &relative(thunk, &[0xe9], COOKIE_COMPARE));
+    });
+    let opened = open(&bytes, "cookie-thunk");
+    let analyze = |profile| {
+        analyze_function_with_profile(&opened.0, BASE + 0x1f2000, LIMITS, profile, None).unwrap()
+    };
+    for _ in 0..2 {
+        let earlier = analyze(AnalysisProfile::PrePeCookieAliases);
+        assert_eq!(earlier.status, AnalysisStatus::Partial);
+        assert!(earlier.exception_cleanup.is_none());
+        let current = analyze(AnalysisProfile::Current);
+        assert_eq!(
+            current.status,
+            AnalysisStatus::Complete,
+            "{:?}",
+            current.warnings
+        );
+        assert_eq!(scope(&current).kind, "gs_cookie_check");
+    }
 }
 
 #[test]

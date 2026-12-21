@@ -178,6 +178,8 @@ struct ImageTables {
     /// The any-size index with unwind records read only from read-only data.
     /// No profile asks for it; it keeps the two rules independent.
     pe_x64_handler_kinds_any_size_data_only: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
+    /// The any-size index with direct jumps to stack-cookie routines followed.
+    pe_x64_handler_kinds_cookie_aliases: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
     pe_x64_declared_unwind_ranges: OnceLock<BTreeMap<u64, u64>>,
     /// The same extents as the any-size index read them.

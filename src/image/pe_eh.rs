@@ -66,6 +66,8 @@ pub(crate) struct UnwindRule {
     /// [`MAX_DIRECTORY_ROWS`] (sweep v129, and one-function commands on an
     /// image with more than [`LEGACY_DIRECTORY_ROWS`] rows).
     pub any_size: bool,
+    /// Follow direct jumps to stack-cookie helpers and comparisons.
+    pub cookie_aliases: bool,
 }
 
 impl UnwindRule {
@@ -73,6 +75,7 @@ impl UnwindRule {
     pub(crate) const ANY_SIZE: Self = Self {
         in_code: true,
         any_size: true,
+        cookie_aliases: false,
     };
 }
 
@@ -83,6 +86,7 @@ impl From<bool> for UnwindRule {
         Self {
             in_code,
             any_size: false,
+            cookie_aliases: false,
         }
     }
 }
@@ -200,11 +204,8 @@ pub(super) fn handler_owner(image: &Image, address: u64, rule: UnwindRule) -> Op
 }
 
 /// The routines of the image's stack-cookie language handlers, by address
-/// (`kinds::gs_routines`), read with the current rules: those of
-/// `AnalysisProfile::Current`, which read unwind records in read-only code
-/// too, and a directory of any size when it has more than
-/// [`LEGACY_DIRECTORY_ROWS`] rows. Empty when the image is not PE x64 or its
-/// exception directory is not indexed.
+/// (`kinds::gs_routines`). The callee names also feed saved pseudocode,
+/// so this reader keeps its original rules independently of new graphs.
 pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Vec::new();
@@ -212,6 +213,7 @@ pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
     let rule = UnwindRule {
         in_code: true,
         any_size: image.pe_x64_large_exception_directory(),
+        cookie_aliases: false,
     };
     kind_index(image, rule)
         .as_ref()
@@ -228,6 +230,7 @@ pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
 fn kind_index(image: &Image, rule: UnwindRule) -> &Result<KindIndex, &'static str> {
     let evidence = &image.function_evidence;
     let cache = match (rule.any_size, rule.in_code) {
+        (true, true) if rule.cookie_aliases => &evidence.pe_x64_handler_kinds_cookie_aliases,
         (true, true) => &evidence.pe_x64_handler_kinds_any_size,
         (true, false) => &evidence.pe_x64_handler_kinds_any_size_data_only,
         (false, true) => &evidence.pe_x64_handler_kinds_unwind_in_code,

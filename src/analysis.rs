@@ -2154,6 +2154,9 @@ pub(crate) enum AnalysisProfile {
     /// `jump_table::DispatchForms::unguarded`). Identical
     /// to `Current` for every other format and architecture.
     PreUnguardedTables,
+    /// PE x64 sweep v185 checks stack-cookie routines at their direct
+    /// targets without following jump thunks.
+    PrePeCookieAliases,
     /// `Current` as sweep v133 saves it for little-endian ELF AArch64, and
     /// one-function commands before v180: a system call (`svc #0`) ends
     /// its path as a trap. Identical to `Current` for every other format
@@ -2293,6 +2296,7 @@ impl AnalysisProfile {
                 | Self::PreShiftedDispatch
                 | Self::PreSignedDispatch
                 | Self::PreUnguardedTables
+                | Self::PrePeCookieAliases
                 | Self::PreLinuxSyscalls
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
@@ -2334,6 +2338,7 @@ impl AnalysisProfile {
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
+            | Self::PrePeCookieAliases
             | Self::PreLinuxSyscalls
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
@@ -2387,10 +2392,12 @@ impl AnalysisProfile {
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
             | Self::PreUnguardedTables
+            | Self::PrePeCookieAliases
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
                 in_code: true,
                 any_size: image.pe_x64_large_exception_directory(),
+                cookie_aliases: false,
             },
             Self::PrePeAnySizeDirectory => PeUnwindRule::from(true),
             _ => PeUnwindRule::from(false),
@@ -2815,6 +2822,11 @@ fn analyze_whole_function(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    let cookie_aliases = profile == AnalysisProfile::Current;
+    let profile = match profile {
+        AnalysisProfile::PrePeCookieAliases => AnalysisProfile::Current,
+        other => other,
+    };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
     // `PreUnguardedTables`, every other profile that is `Current` here as
@@ -3071,7 +3083,10 @@ fn analyze_whole_function(
     // unwind records in read-only code (`AnalysisProfile::pe_unwind_rule`).
     // Sweeps v112 to v123 arrive as `PrePeUnwindInCode` and keep every
     // other rule of `Current`.
-    let unwind_in_code = profile.pe_unwind_rule(image);
+    let unwind_in_code = PeUnwindRule {
+        cookie_aliases,
+        ..profile.pe_unwind_rule(image)
+    };
     // Only `Current` settles calls that do not return over the direct-call
     // graph and ends a path where a call's fallthrough leaves the function
     // (issue #24), and only for the images of [`settles_noreturn_closure`].

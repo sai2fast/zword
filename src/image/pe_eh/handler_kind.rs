@@ -256,6 +256,7 @@ fn body_witnesses(base: u64, explored: &Exploration, bytes: &[u8]) -> Option<Vec
 
 struct Roles<'l, 'e, 'data> {
     lookup: &'l Lookup<'e, 'data>,
+    cookie_aliases: bool,
     cookie: BTreeMap<u64, Result<Option<Cookie>, String>>,
     common: BTreeMap<u64, Result<Option<Cookie>, String>>,
     endings: BTreeMap<u64, Result<Ending, String>>,
@@ -762,6 +763,14 @@ impl<'data> Roles<'_, '_, 'data> {
             own_exports: false,
             witnesses: Vec::new(),
         };
+        // The comparison already records the first failure entry. Keep each
+        // nested entry too, including the entire jump when it is a thunk.
+        if self.cookie_aliases && depth > 0 {
+            let entry = (self.lookup.read_code)(rva, explored.first.len() as u64)
+                .and_then(|(offset, bytes)| witness(self.lookup.base, rva, offset, bytes))
+                .ok_or_else(|| format!("the routine at 0x{at:x} has no original entry bytes"))?;
+            ending.witnesses.push(entry);
+        }
         for path in &explored.paths {
             let mut ended = false;
             for (ordinal, transfer) in path.transfers.iter().enumerate() {
@@ -881,6 +890,40 @@ impl<'data> Roles<'_, '_, 'data> {
         }
     }
 
+    /// Only a direct jump can be skipped without modeling changes to the
+    /// arguments, the stack or any other state seen by the callee.
+    fn cookie_target(&self, mut rva: u64) -> Option<(u64, Vec<ScopeEvidence>)> {
+        let mut aliases: Vec<ScopeEvidence> = Vec::new();
+        if !self.cookie_aliases {
+            return Some((rva, aliases));
+        }
+        let read = self.lookup.read_code;
+        while let Some((offset, bytes)) = read(rva, 2) {
+            let (target, offset, bytes) = match bytes {
+                [0xe9, _] => {
+                    let (offset, bytes) = read(rva, 5)?;
+                    (super::rel32_target(rva, bytes, 1)?, offset, bytes)
+                }
+                [0xeb, disp] => (
+                    rva.checked_add(2)?
+                        .checked_add_signed(i64::from(*disp as i8))?,
+                    offset,
+                    bytes,
+                ),
+                _ => break,
+            };
+            let jump = witness(self.lookup.base, rva, offset, bytes)?;
+            if aliases.len() >= usize::from(MAX_ALIAS_DEPTH)
+                || aliases.iter().any(|seen| seen.address == jump.address)
+            {
+                return None;
+            }
+            aliases.push(jump);
+            rva = target;
+        }
+        Some((rva, aliases))
+    }
+
     /// `__security_check_cookie`: compare RCX with a writable global and
     /// return with the nonvolatile registers unchanged, fast-fail, or jump
     /// to one local failure routine that ends the process. No call, no
@@ -952,8 +995,9 @@ impl<'data> Roles<'_, '_, 'data> {
                 self.address(rva)
             )
         })?;
-        let Some(entry) = [8, 4, 1]
+        let Some(entry) = [8, 5, 4, 1]
             .into_iter()
+            .filter(|&length| self.cookie_aliases || length != 5)
             .find_map(|length| (lookup.read_code)(failure, length))
             .and_then(|(offset, bytes)| witness(lookup.base, failure, offset, bytes))
         else {
@@ -1021,9 +1065,13 @@ impl<'data> Roles<'_, '_, 'data> {
         let Some(check) = check else {
             return Ok(None);
         };
+        let Some((check, aliases)) = self.cookie_target(check) else {
+            return Ok(None);
+        };
         let Some(cookie) = self.cookie_check(check)? else {
             return Ok(None);
         };
+        witnesses.extend(aliases);
         witnesses.extend(cookie.witnesses);
         Ok(Some(Cookie {
             check: cookie.check,
@@ -1075,7 +1123,9 @@ impl<'data> Roles<'_, '_, 'data> {
                 if delegated {
                     return Err("the handler transfers again after its delegate".to_owned());
                 }
-                if let (Target::Direct(target), false) = (transfer.target, transfer.tail) {
+                if let (Target::Direct(target), false) = (transfer.target, transfer.tail)
+                    && let Some((target, aliases)) = self.cookie_target(target)
+                {
                     if let Some(proof) = self.cookie_helper(target)? {
                         if helper_seen
                             || transfer.arguments[0] != original[1]
@@ -1104,6 +1154,7 @@ impl<'data> Roles<'_, '_, 'data> {
                         record = Some(place);
                         helper_seen = true;
                         if cookie.is_none() {
+                            witnesses.extend(aliases);
                             helper = Some(target);
                         }
                         cookie.get_or_insert(proof);
@@ -1111,6 +1162,9 @@ impl<'data> Roles<'_, '_, 'data> {
                     }
                     if let Some(proof) = self.cookie_check(target)? {
                         // The cookie computation is inlined in the handler.
+                        if cookie.is_none() {
+                            witnesses.extend(aliases);
+                        }
                         cookie.get_or_insert(proof);
                         continue;
                     }
@@ -1241,9 +1295,14 @@ impl<'data> Roles<'_, '_, 'data> {
 }
 
 /// Identify the language handler at `rva`, or say why it is not identified.
-pub(super) fn identify(rva: u64, lookup: &Lookup<'_, '_>) -> Result<Identified, String> {
+pub(super) fn identify(
+    rva: u64,
+    lookup: &Lookup<'_, '_>,
+    cookie_aliases: bool,
+) -> Result<Identified, String> {
     Roles {
         lookup,
+        cookie_aliases,
         cookie: BTreeMap::new(),
         common: BTreeMap::new(),
         endings: BTreeMap::new(),
@@ -1402,6 +1461,7 @@ mod tests {
                 exports: &image.exports,
                 module: image.module.as_ref(),
             },
+            true,
         )
     }
 
@@ -1509,6 +1569,148 @@ mod tests {
             identify_in(&image, COOKIE_HANDLER).unwrap_err(),
             "the cookie record address is not a known offset in the handler data"
         );
+    }
+
+    const HELPER_ALIAS: u64 = 0x3000;
+    const CHECK_ALIAS: u64 = 0x3100;
+
+    fn aliased_cookie_handler() -> Loaded {
+        let mut image = load(&import_handlers());
+        for (site, opcode, alias, target) in [
+            (FH3_WRAPPER + 38, 0xe8, HELPER_ALIAS, COMMON),
+            (COMMON + 6, 0xe9, CHECK_ALIAS, COOKIE_COMPARE),
+        ] {
+            patch(&mut image, site, &relative(site, &[opcode], alias));
+            let mut bytes = relative(alias, &[0xe9], target);
+            bytes.extend([0xcc; 16]);
+            image.code.push((alias, alias - 0x400, bytes));
+        }
+        image
+    }
+
+    #[test]
+    fn cookie_aliases_keep_the_helper_comparison_and_import_evidence() {
+        let image = aliased_cookie_handler();
+        let found = identify_in(&image, FH3_WRAPPER).unwrap();
+        assert_eq!(
+            summary(&found),
+            (
+                ScopeKind::Fh3,
+                CookieRecord::AfterWord,
+                Some(("import", RUNTIME, "__CxxFrameHandler3"))
+            )
+        );
+        assert_eq!(
+            found.cookie_routines,
+            Some(CookieRoutines {
+                helper: Some(COMMON),
+                check: COOKIE_COMPARE,
+            })
+        );
+        for (row, rva) in found.witnesses[..6].iter().zip([
+            FH3_WRAPPER,
+            HELPER_ALIAS,
+            COMMON,
+            CHECK_ALIAS,
+            COOKIE_COMPARE,
+            IMPORT_FAILURE,
+        ]) {
+            let length = match rva {
+                HELPER_ALIAS | CHECK_ALIAS => 5,
+                IMPORT_FAILURE => 8,
+                _ => image.rows[&rva] - rva,
+            };
+            let (offset, bytes) = slice(&image.code, rva, length).unwrap();
+            assert_eq!(
+                (row.address, row.file_offset, row.bytes.as_slice()),
+                (IMAGE_BASE + rva, offset, bytes)
+            );
+        }
+        assert!(
+            found
+                .witnesses
+                .iter()
+                .any(|row| row.bytes == b"TerminateProcess")
+        );
+    }
+
+    #[test]
+    fn cookie_aliases_distinguish_an_inline_check_and_keep_nested_failure_jumps() {
+        let mut image = load(&import_handlers());
+        let call = INLINE_HANDLER + 10;
+        let alias = FAST_FAIL_COMPARE - 4;
+        patch(&mut image, call, &relative(call, &[0xe8], alias));
+        image.code.push((alias, alias, vec![0xeb, 2]));
+        let nested = FAST_FAIL + 0x20;
+        patch(&mut image, FAST_FAIL, &relative(FAST_FAIL, &[0xe9], nested));
+        let jump = relative(nested, &[0xe9], IMPORT_FAILURE);
+        let mut bytes = jump.clone();
+        bytes.push(0xcc);
+        image.code.push((nested, nested, bytes));
+        let found = identify_in(&image, INLINE_HANDLER).unwrap();
+        assert_eq!(
+            found.cookie_routines,
+            Some(CookieRoutines {
+                helper: None,
+                check: FAST_FAIL_COMPARE,
+            })
+        );
+        for (rva, bytes) in [(alias, vec![0xeb, 2]), (nested, jump)] {
+            assert!(
+                found
+                    .witnesses
+                    .iter()
+                    .any(|row| row.address == IMAGE_BASE + rva
+                        && row.file_offset == rva
+                        && row.bytes == bytes)
+            );
+        }
+        patch(&mut image, IMPORT_FAILURE, &[0xc3]);
+        assert!(identify_in(&image, INLINE_HANDLER).is_err());
+    }
+
+    #[test]
+    fn cookie_aliases_reject_cycles_and_excessive_depth() {
+        for alias in [HELPER_ALIAS, CHECK_ALIAS] {
+            let mut image = aliased_cookie_handler();
+            let target = if alias == HELPER_ALIAS {
+                COMMON
+            } else {
+                COOKIE_COMPARE
+            };
+            for links in 1..=u64::from(MAX_ALIAS_DEPTH) + 1 {
+                let last = alias + (links - 1) * 5;
+                patch(&mut image, last, &relative(last, &[0xe9], alias));
+                assert!(identify_in(&image, FH3_WRAPPER).is_err());
+                patch(&mut image, last, &relative(last, &[0xe9], target));
+                assert_eq!(
+                    identify_in(&image, FH3_WRAPPER).is_ok(),
+                    links <= u64::from(MAX_ALIAS_DEPTH)
+                );
+                patch(&mut image, last, &relative(last, &[0xe9], last + 5));
+            }
+        }
+    }
+
+    #[test]
+    fn cookie_aliases_do_not_bypass_arguments_state_or_the_final_proof() {
+        for (at, bytes) in [
+            (FH3_WRAPPER + 30, &[0xc9][..]),
+            (FH3_WRAPPER + 37, &[8]),
+            (COMMON, &[0x48, 0x8b, 0xfa]),
+            (COOKIE_COMPARE + 14, &[0x48, 0x8b, 0xd9]),
+            (IMPORT_FAILURE, &[0xc3]),
+        ] {
+            let mut image = aliased_cookie_handler();
+            patch(&mut image, at, bytes);
+            assert!(identify_in(&image, FH3_WRAPPER).is_err(), "{at:x}");
+        }
+        for (alias, target) in [(HELPER_ALIAS, COMMON), (CHECK_ALIAS, COOKIE_COMPARE)] {
+            let mut image = aliased_cookie_handler();
+            patch(&mut image, alias, &[0x31, 0xc9]); // xor ecx,ecx
+            patch(&mut image, alias + 2, &relative(alias + 2, &[0xe9], target));
+            assert!(identify_in(&image, FH3_WRAPPER).is_err());
+        }
     }
 
     /// Finding 3 of the batch 9 review: any `cmp rcx,[rip+writable]; jne X;

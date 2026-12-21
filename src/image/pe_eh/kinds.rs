@@ -694,7 +694,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             exports: &exports,
             module: module.as_ref(),
         };
-        let reason = match handler_kind::identify(rva, &lookup) {
+        let reason = match handler_kind::identify(rva, &lookup, rule.cookie_aliases) {
             Ok(found) => {
                 return Ok(Proof {
                     kind: found.kind,

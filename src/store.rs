@@ -202,6 +202,12 @@ const PE_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-signed-dispatch-v1"
 );
+/// PE x64 sweep v193 and one-function commands also follow direct jumps
+/// to the common stack-cookie helper and the cookie comparison.
+const PE_X64_COOKIE_ALIASES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-pe-cookie-aliases-v1"
+);
 const ELF_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-signed-dispatch-v1"
@@ -516,6 +522,10 @@ fn analyzer_version(
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
     let profile = match profile {
+        AnalysisProfile::PrePeCookieAliases if format == "pe" && architecture == "x86_64" => {
+            return PE_X64_SIGNED_DISPATCH_ANALYZER;
+        }
+        AnalysisProfile::PrePeCookieAliases => AnalysisProfile::Current,
         AnalysisProfile::PreSignedDispatch => match (format, architecture) {
             ("pe", "x86_64") => return PE_NORETURN_CLOSURE_ANALYZER,
             ("elf", "x86_64") => return ELF_X64_SHIFTED_DISPATCH_ANALYZER,
@@ -607,12 +617,12 @@ fn analyzer_version(
     // whose exception directory plans v129 is saved as `PeAnySizeDirectory`
     // under it (`resolved_profile`). Sweep v124 arrives as
     // `PrePeAnySizeDirectory` and keeps its name below.
-    // Sweeps v144 and v185 also settle PE x64 calls that do not return
-    // over the direct-call graph and read the shifted tables. Only v185
-    // sign-extends their short immediates.
+    // Sweeps from v144 settle PE x64 calls that do not return over the
+    // direct-call graph and read the shifted tables. From v185 they
+    // sign-extend their short immediates.
     if format == "pe" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current => return PE_X64_SIGNED_DISPATCH_ANALYZER,
+            AnalysisProfile::Current => return PE_X64_COOKIE_ALIASES_ANALYZER,
             AnalysisProfile::PreShiftedDispatch => return PE_TOLERANT_DIRECTORY_ANALYZER,
             AnalysisProfile::PrePeTolerantDirectory => return PE_DISPATCH_FORMS_ANALYZER,
             _ => {}
@@ -3949,6 +3959,7 @@ fn current_manifest(
                     | PE_NORETURN_CLOSURE_ANALYZER
                     | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                     | PE_X64_SIGNED_DISPATCH_ANALYZER
+                    | PE_X64_COOKIE_ALIASES_ANALYZER
                     | ELF_X64_SIGNED_DISPATCH_ANALYZER
                     | ELF_X64_UNGUARDED_TABLES_ANALYZER
                     | ELF_NORETURN_CLOSURE_ANALYZER
@@ -3977,9 +3988,9 @@ fn current_manifest(
 
 /// Whether a graph of an earlier analyzer is also the graph `profile`
 /// makes, so one-function commands reuse a swept function's graph and its
-/// pins as before. For `Current` (one-function commands, sweeps v185 and
-/// v191), `PreUnguardedTables` (v186) and `PreSignedDispatch` (v144 and
-/// v145):
+/// pins as before. For `Current` (one-function commands, sweeps v193 and
+/// v191), `PrePeCookieAliases` (v185), `PreUnguardedTables` (v186) and
+/// `PreSignedDispatch` (v144 and v145):
 ///
 /// * an ELF x86-64 graph of the PLT export analyzer (sweep v132) or of the
 ///   unoptimized-dispatch analyzer (sweep v137), when every indirect jump
@@ -4006,6 +4017,7 @@ fn reusable_for(profile: AnalysisProfile, manifest: &Manifest, directory_alike: 
     let current = match profile {
         AnalysisProfile::Current
         | AnalysisProfile::PreUnguardedTables
+        | AnalysisProfile::PrePeCookieAliases
         | AnalysisProfile::PreSignedDispatch => true,
         AnalysisProfile::PreShiftedDispatch => false,
         _ => return false,
@@ -4161,6 +4173,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreShiftedDispatch
             | AnalysisProfile::PreSignedDispatch
             | AnalysisProfile::PreUnguardedTables
+            | AnalysisProfile::PrePeCookieAliases
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
@@ -5743,6 +5756,7 @@ mod derived {
                 | PE_NORETURN_CLOSURE_ANALYZER
                 | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                 | PE_X64_SIGNED_DISPATCH_ANALYZER
+                | PE_X64_COOKIE_ALIASES_ANALYZER
                 | ELF_X64_SIGNED_DISPATCH_ANALYZER
                 | ELF_X64_UNGUARDED_TABLES_ANALYZER
                 // `Current` names an ELF x86-64 or AArch64 graph with the
@@ -5782,6 +5796,7 @@ mod derived {
                     AnalysisProfile::PreDarwinSyscalls,
                     AnalysisProfile::PreMachoUnwindRows,
                     AnalysisProfile::PreUnguardedTables,
+                    AnalysisProfile::PrePeCookieAliases,
                     AnalysisProfile::PreSignedDispatch,
                     AnalysisProfile::PreShiftedDispatch,
                     AnalysisProfile::PreUnoptimizedDispatch,
@@ -7196,6 +7211,10 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
+            PE_X64_COOKIE_ALIASES_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PrePeCookieAliases, "pe", "x86_64", None),
             PE_X64_SIGNED_DISPATCH_ANALYZER
         );
         assert_eq!(
@@ -7396,7 +7415,11 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, PE_X64_SIGNED_DISPATCH_ANALYZER),
+            (AnalysisProfile::Current, PE_X64_COOKIE_ALIASES_ANALYZER),
+            (
+                AnalysisProfile::PrePeCookieAliases,
+                PE_X64_SIGNED_DISPATCH_ANALYZER,
+            ),
             (
                 AnalysisProfile::PreSignedDispatch,
                 PE_NORETURN_CLOSURE_ANALYZER,
@@ -7586,7 +7609,7 @@ mod tests {
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
-            PE_X64_SIGNED_DISPATCH_ANALYZER
+            PE_X64_COOKIE_ALIASES_ANALYZER
         );
         for (format, architecture) in [
             ("pe", "aarch64"),
@@ -7747,7 +7770,7 @@ mod tests {
             cached(&other_large, AnalysisProfile::Current)?,
             Some((
                 saved.artifact_id.clone(),
-                PE_X64_SIGNED_DISPATCH_ANALYZER.to_owned()
+                PE_X64_COOKIE_ALIASES_ANALYZER.to_owned()
             ))
         );
         for profile in [
@@ -7767,7 +7790,7 @@ mod tests {
             cached(&small, AnalysisProfile::Current)?,
             Some((
                 saved.artifact_id.clone(),
-                PE_X64_SIGNED_DISPATCH_ANALYZER.to_owned()
+                PE_X64_COOKIE_ALIASES_ANALYZER.to_owned()
             ))
         );
         assert_eq!(
