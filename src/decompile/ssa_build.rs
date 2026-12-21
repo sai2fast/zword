@@ -5507,6 +5507,42 @@ impl<'a> Builder<'a> {
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
         let mut merged: IdMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        // Win64 call results are named after SSA construction. Once different
+        // calls have been merged into a single unknown, neither call can own
+        // it. Keep the edges only for a real read, not a speculative argument.
+        if self.options.call_results {
+            let mut reads = None;
+            for &phi in &phis {
+                let Op::Phi { var, .. } = self.function.value(phi).op else {
+                    continue;
+                };
+                if !self.function.var_is(var, "xmm0") {
+                    continue;
+                }
+                let Some(inputs) = self.phi_inputs.get(&phi) else {
+                    continue;
+                };
+                self.budget.spend(inputs.len() as u64 + 1)?;
+                if inputs.len() >= 2
+                    && inputs.iter().all(|&(_, reach)| {
+                        let cause = match reach {
+                            Reach::Lazy { cause, var: v } if v == var => cause,
+                            Reach::Value(id) => match self.function.value(id).op {
+                                Op::Unknown { cause, var: v } if v == var => cause,
+                                _ => return false,
+                            },
+                            _ => return false,
+                        };
+                        self.plans[cause as usize].unknowns
+                            == Some(Unknowns::Call(CallConvention::MicrosoftX64))
+                    })
+                    && reads.get_or_insert_with(|| super::call_results::really_read(&self.function))
+                        [phi as usize]
+                {
+                    merged.insert(phi, false);
+                }
+            }
+        }
         loop {
             let mut changed = false;
             for &phi in &phis {

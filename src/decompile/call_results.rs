@@ -187,7 +187,7 @@ pub(super) fn name_extra_results_with_objc_arc(
 
 /// Which values something other than a call's candidate argument list
 /// reads, directly or through phis.
-fn really_read(function: &Function) -> Vec<bool> {
+pub(super) fn really_read(function: &Function) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.

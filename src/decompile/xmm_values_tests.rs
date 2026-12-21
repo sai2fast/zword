@@ -163,6 +163,46 @@ fn run(graph: &FunctionGraph) -> Run {
     run_with(graph, selected)
 }
 
+#[test]
+fn win64_scale_call_results_meet_before_division() {
+    // One arm calls a method, the other calls through an import slot. The
+    // selected XMM0 is both saved and used as a scalar divisor after the join.
+    let render = |clobber: bool| {
+        let overwrite: &[u8] = if clobber {
+            &[0x0f, 0x57, 0xc0]
+        } else {
+            &[0x90]
+        };
+        let skip = [0xeb, 6 + overwrite.len() as u8];
+        let graph = graph(&[
+            (&[&[0x48, 0x85, 0xc9], &[0x74, 8]], &[1, 2]),
+            (&[&[0xff, 0x92, 0x08, 0x01, 0, 0], &skip], &[3]),
+            (&[&[0xff, 0x15, 0, 0x20, 0, 0], overwrite], &[3]),
+            (
+                &[
+                    &[0x0f, 0x28, 0xf8],          // movaps xmm7,xmm0
+                    &[0xf2, 0x0f, 0x5e, 0xf0],    // divsd xmm6,xmm0
+                    &[0xf2, 0x0f, 0x11, 0x37],    // movsd [rdi],xmm6
+                    &[0xf2, 0x0f, 0x11, 0x7f, 8], // movsd [rdi+8],xmm7
+                    RET,
+                ],
+                &[],
+            ),
+        ]);
+        run_with(&graph, profile::for_graph(profile::current(), &graph)).text()
+    };
+    let overwritten = render(true);
+    assert_eq!(
+        overwritten.matches("__result_xmm0()").count(),
+        1,
+        "{overwritten}"
+    );
+    let joined = render(false);
+    assert!(joined.contains("bits64_divide"), "{joined}");
+    assert_eq!(joined.matches("__result_xmm0()").count(), 2, "{joined}");
+    assert!(!joined.contains("unknown_xmm0"), "{joined}");
+}
+
 /// Under the same twin of row 72.
 fn run_before(graph: &FunctionGraph) -> Run {
     let selected = profile::for_graph(dispatcher(), graph);
