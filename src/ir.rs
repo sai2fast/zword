@@ -2274,6 +2274,22 @@ pub enum X86FloatOp {
     /// CVTTPS2DQ and CVTTPD2DQ, IR schema 48: as `PackedToSigned`,
     /// truncated toward zero.
     PackedToSignedTruncate,
+    /// ADDPS/ADDPD, IR schema 48: every lane of `bits` of the register
+    /// plus the same lane of the 128-bit source.
+    PackedAdd,
+    /// SUBPS/SUBPD: every lane of the register minus the source's.
+    PackedSubtract,
+    /// MULPS/MULPD: lane by lane products.
+    PackedMultiply,
+    /// DIVPS/DIVPD: every lane of the register divided by the source's.
+    PackedDivide,
+    /// MINPS/MINPD: per lane, `Minimum`'s rule.
+    PackedMinimum,
+    /// MAXPS/MAXPD: per lane, `Maximum`'s rule.
+    PackedMaximum,
+    /// SQRTPS/SQRTPD: the square root of every lane of the source; the
+    /// register's earlier value is not read.
+    PackedSquareRoot,
 }
 
 impl X86FloatOp {
@@ -2285,8 +2301,9 @@ impl X86FloatOp {
         matches!(self, Self::ToSigned | Self::ToSignedTruncate)
     }
 
-    /// A packed conversion (IR schema 48): it writes all 128 bits of its
-    /// XMM register and does not read the register's earlier value.
+    /// A packed conversion or square root (IR schema 48): it writes all
+    /// 128 bits of its XMM register and does not read the register's
+    /// earlier value.
     pub(crate) fn is_packed(self) -> bool {
         matches!(
             self,
@@ -2295,6 +2312,22 @@ impl X86FloatOp {
                 | Self::PackedNarrow
                 | Self::PackedToSigned
                 | Self::PackedToSignedTruncate
+                | Self::PackedSquareRoot
+        )
+    }
+
+    /// A packed two-operand operation (IR schema 48): every lane of the
+    /// register with the same lane of the 128-bit source, written back to
+    /// all 128 bits.
+    pub(crate) fn is_packed_arithmetic(self) -> bool {
+        matches!(
+            self,
+            Self::PackedAdd
+                | Self::PackedSubtract
+                | Self::PackedMultiply
+                | Self::PackedDivide
+                | Self::PackedMinimum
+                | Self::PackedMaximum
         )
     }
 
@@ -2317,6 +2350,8 @@ impl X86FloatOp {
             Self::PackedFromSigned => Some(if bits == 64 { 64 } else { 128 }),
             Self::PackedWiden => Some(64),
             Self::PackedNarrow | Self::PackedToSigned | Self::PackedToSignedTruncate => Some(128),
+            Self::PackedSquareRoot => Some(128),
+            op if op.is_packed_arithmetic() => Some(128),
             _ => Some(bits),
         }
     }

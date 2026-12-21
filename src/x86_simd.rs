@@ -189,6 +189,52 @@ pub(super) fn lift_packed_convert(instruction: &Instruction) -> Option<Vec<Effec
     }])
 }
 
+/// Legacy SSE and SSE2 packed floating-point arithmetic (IR schema 48):
+/// one [`Effect::X86Float`] over every lane of the XMM register. The VEX
+/// and EVEX encodings are outside this lift.
+pub(super) fn lift_packed_arithmetic(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    use X86FloatOp::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let (op, bits) = match instruction.code() {
+        Addps_xmm_xmmm128 => (PackedAdd, 32),
+        Addpd_xmm_xmmm128 => (PackedAdd, 64),
+        Subps_xmm_xmmm128 => (PackedSubtract, 32),
+        Subpd_xmm_xmmm128 => (PackedSubtract, 64),
+        Mulps_xmm_xmmm128 => (PackedMultiply, 32),
+        Mulpd_xmm_xmmm128 => (PackedMultiply, 64),
+        Divps_xmm_xmmm128 => (PackedDivide, 32),
+        Divpd_xmm_xmmm128 => (PackedDivide, 64),
+        Minps_xmm_xmmm128 => (PackedMinimum, 32),
+        Minpd_xmm_xmmm128 => (PackedMinimum, 64),
+        Maxps_xmm_xmmm128 => (PackedMaximum, 32),
+        Maxpd_xmm_xmmm128 => (PackedMaximum, 64),
+        Sqrtps_xmm_xmmm128 => (PackedSquareRoot, 32),
+        Sqrtpd_xmm_xmmm128 => (PackedSquareRoot, 64),
+        _ => return None,
+    };
+    if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+        return None;
+    }
+    let source = operand(instruction, 1, XMM_BITS)?;
+    Some(vec![Effect::X86Float {
+        op,
+        bits,
+        integer_bits: None,
+        register: xmm(destination, XMM_BITS),
+        source: read(source),
+    }])
+}
+
 fn packed_logic(instruction: &Instruction, op: BinaryOp) -> Option<Effect> {
     let destination = operand(instruction, 0, XMM_BITS)?;
     let source = operand(instruction, 1, XMM_BITS)?;
@@ -509,6 +555,68 @@ mod tests {
             &[0x0f, 0x58, 0xc1],           // addps xmm0, xmm1
         ] {
             assert!(lift_float(&decode(bytes)).is_none());
+        }
+    }
+
+    #[test]
+    fn packed_arithmetic_reads_both_registers_and_the_whole_source() {
+        use X86FloatOp::*;
+        let packed = |bytes: &[u8]| match lift_packed_arithmetic(&decode(bytes)).as_deref() {
+            Some(
+                [
+                    Effect::X86Float {
+                        op,
+                        bits,
+                        integer_bits: None,
+                        register,
+                        source,
+                    },
+                ],
+            ) => (*op, *bits, register.clone(), source.clone()),
+            other => panic!("{bytes:x?}: {other:?}"),
+        };
+        for (bytes, op, bits) in [
+            (&[0x66, 0x0f, 0x59, 0xc8][..], PackedMultiply, 64), // mulpd xmm1, xmm0
+            (&[0x0f, 0x59, 0xc8], PackedMultiply, 32),           // mulps
+            (&[0x66, 0x0f, 0x5c, 0xc8], PackedSubtract, 64),     // subpd
+            (&[0x66, 0x0f, 0x5e, 0xc8], PackedDivide, 64),       // divpd
+            (&[0x66, 0x0f, 0x58, 0xc8], PackedAdd, 64),          // addpd
+            (&[0x66, 0x0f, 0x5d, 0xc8], PackedMinimum, 64),      // minpd
+            (&[0x0f, 0x5f, 0xc8], PackedMaximum, 32),            // maxps
+            (&[0x66, 0x0f, 0x51, 0xc8], PackedSquareRoot, 64),   // sqrtpd
+        ] {
+            assert_eq!(
+                packed(bytes),
+                (
+                    op,
+                    bits,
+                    xmm(Register::XMM1, 128),
+                    read(xmm_location(Register::XMM0, 128))
+                ),
+                "{bytes:x?}"
+            );
+            // Only the square root leaves the register's earlier value unread.
+            assert_eq!(op.is_packed(), op == PackedSquareRoot);
+            assert_eq!(op.is_packed_arithmetic(), op != PackedSquareRoot);
+            assert_eq!(op.source_bits(bits, None), Some(128));
+            assert!(lift_float(&decode(bytes)).is_none());
+        }
+        // mulpd xmm9, [rax]: a 128-bit memory source and a high register.
+        assert!(matches!(
+            packed(&[0x66, 0x44, 0x0f, 0x59, 0x08]),
+            (PackedMultiply, 64, register, Value::Read { location })
+                if register == xmm(Register::XMM9, 128)
+                    && matches!(*location, Location::Memory { bits: 128, .. })
+        ));
+        // The VEX form and the scalar form are not this lift's.
+        for bytes in [
+            &[0xc5, 0xf9, 0x59, 0xc1][..], // vmulpd xmm0, xmm0, xmm1
+            &[0xf2, 0x0f, 0x59, 0xc1],     // mulsd xmm0, xmm1
+        ] {
+            assert!(
+                lift_packed_arithmetic(&decode(bytes)).is_none(),
+                "{bytes:x?}"
+            );
         }
     }
 
