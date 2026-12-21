@@ -142,6 +142,7 @@ pub(super) fn discover_x64(
         arm32_literal_pools: false,
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
+        pe_i386_closure: false,
         // The x64 ranges of ARM64X images keep the padding rule of v121.
         strict_padding: false,
         unwind_row_interiors: false,

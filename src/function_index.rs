@@ -31,7 +31,7 @@ use crate::{
     arm32::ArmMode,
     discovery::{
         CandidateConfidence, CandidateEvidence, Discovery, DiscoveryLimits, DiscoveryScope,
-        DiscoveryStatus, discover,
+        DiscoveryStatus,
     },
     image::{FunctionSymbols, Image},
     nav_file::{self, Loaded, ReadOutcome, u32_at, u64_at},
@@ -71,7 +71,11 @@ const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf
 /// v13 names the import slots of a PE32 i386 image (its 4-byte import
 /// address table, ordinary and delay-load rows), which v6 left unnamed
 /// (tester report H6). A v6 file of such an image is not reused.
-const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
+/// v20 (0.2.4) runs the PE32 i386 closure discovery pass (4-byte data
+/// pointers and jump-thunk destinations, direct call targets in executable
+/// gaps) on top of v13, so an index built under an earlier profile is
+/// rebuilt for those images.
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v20-pe-i386-closure";
 /// A PE32+ x64 image whose exception directory is larger than the readers of
 /// sweep v124 read in full (`Image::pe_x64_large_exception_directory`):
 /// discovery reads every row of it, as sweep v129 does, under the discovery
@@ -1675,14 +1679,12 @@ fn discover_with_definitions(
     image: &Image,
 ) -> Result<(Discovery, Option<String>)> {
     let definitions = crate::function_definitions::load(root, binary_id)?;
-    if definitions.starts.is_empty() {
-        return Ok((discover(image, discovery_limits(image)), None));
-    }
     Ok((
         crate::discovery::discover_with_user_starts(
             image,
             discovery_limits(image),
             definitions.starts.clone(),
+            is_pe_i386(&image.info.format, &image.info.architecture),
         ),
         definitions.digest.clone(),
     ))

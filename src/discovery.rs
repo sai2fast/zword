@@ -672,6 +672,17 @@ pub(crate) struct DiscoveryPolicy {
     /// counts the patterns left out. Off in [`DiscoveryPolicy::CURRENT`]
     /// too: the function and code indexes keep the candidates they have.
     pub elf_unwind_row_interiors: bool,
+    /// Close PE32 i386 discovery over the evidence the image itself holds:
+    /// scan readable data for 4-byte code pointers (vtables, callbacks) and
+    /// follow direct jump thunks to their destination; decode undecoded
+    /// executable gaps for direct `call` targets and seed them. This finds
+    /// functions that neither a prologue pattern nor a call reached during
+    /// traversal seeds, such as vtable slots behind jump thunks and callees
+    /// past an unresolved switch in a partial function. Off in
+    /// [`DiscoveryPolicy::CURRENT`] so existing profiles and indexes keep
+    /// their candidates; sweep v193 and function-index v20 turn it on for
+    /// PE32 i386 images.
+    pub pe_i386_closure: bool,
 }
 
 impl DiscoveryPolicy {
@@ -693,6 +704,7 @@ impl DiscoveryPolicy {
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
         elf_unwind_row_interiors: false,
+        pe_i386_closure: false,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -710,12 +722,14 @@ pub(crate) fn discover_with_user_starts(
     image: &Image,
     limits: DiscoveryLimits,
     user_starts: Vec<UserStart>,
+    pe_i386_closure: bool,
 ) -> Discovery {
     discover_with_decoded_policy(
         image,
         limits,
         DiscoveryPolicy {
             user_starts,
+            pe_i386_closure,
             ..DiscoveryPolicy::CURRENT
         },
     )
@@ -1039,6 +1053,9 @@ fn discover_core(
             && isa.arm_mode().is_some(),
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
+        pe_i386_closure: policy.pe_i386_closure
+            && image.info.format == "pe"
+            && isa == InstructionSet::X86_32,
     };
     if state.unwind_row_interiors {
         state.plt_sections = image
@@ -1554,7 +1571,8 @@ fn discover_core(
 
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
-        && matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64)
+        && (matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64)
+            || state.pe_i386_closure)
         && !overlaps
     {
         state.scan_data_pointers();
@@ -1653,6 +1671,18 @@ fn discover_core(
     {
         state.seed_tail_jumps();
         state.traverse();
+    }
+    // PE32 i386 closure: decode the executable gaps that traversal and the
+    // entry-pattern scan left, take every direct call target in a run that
+    // decodes cleanly, and traverse the new functions to a fixed point.
+    if limits.max_scan_bytes > 0 && state.pe_i386_closure && !overlaps {
+        for _ in 0..8 {
+            let gaps = unexplored(&ranges, &state.decoded);
+            if !state.seed_pe_gap_calls(&gaps) {
+                break;
+            }
+            state.traverse();
+        }
     }
     // v134 discovery of an ARM32 ELF: a direct branch that leaves the
     // function it lies in starts a function at its target, in its own mode.
@@ -2002,6 +2032,8 @@ struct Traversal<'a> {
     /// after it fell through a call (without a pop of LR since), whose own
     /// runs start the same way. A function seed is taken out.
     arm32_after_call: BTreeSet<u64>,
+    /// [`DiscoveryPolicy::pe_i386_closure`], for a PE32 i386 image.
+    pe_i386_closure: bool,
 }
 
 impl Traversal<'_> {
@@ -3649,6 +3681,141 @@ impl Traversal<'_> {
             .collect()
     }
 
+    /// PE32 i386 closure (sweep v193, function-index v20): decode executable
+    /// gaps that traversal and the entry-pattern scan left, and seed every
+    /// direct `call` target of a run that decodes cleanly to a terminator.
+    /// A direct call target reached from undecoded code is evidence of a
+    /// function start even when the caller's own function is partial.
+    fn seed_pe_gap_calls(&mut self, gaps: &[ExecutableRange]) -> bool {
+        const MAX_RUN_BYTES: usize = 4096;
+        const MAX_REJECTED_STARTS: usize = 32;
+        let mut added = false;
+        for gap in gaps {
+            let mut cursor = gap.start;
+            let mut rejected = 0_usize;
+            while cursor < gap.end && rejected < MAX_REJECTED_STARTS {
+                if self.attempts >= self.limits.max_instructions {
+                    self.warnings.insert("instruction decode limit reached");
+                    return added;
+                }
+                let wanted = (gap.end - cursor).min(MAX_RUN_BYTES as u64) as usize;
+                let Ok(bytes) = self.image.read_code(cursor, wanted) else {
+                    break;
+                };
+                // Skip leading padding the same way the unreached-code pass
+                // does; a gap that opens on padding starts code after it.
+                // INT3 and zero fill are skipped a byte at a time: the gap
+                // start is arbitrary, so decoding `00 00` pairs from it can
+                // land one byte inside the first real instruction and let a
+                // misaligned run swallow a call.
+                let mut offset = 0_usize;
+                while offset < bytes.len() {
+                    if matches!(bytes[offset], 0x00 | 0xcc) {
+                        offset += 1;
+                        continue;
+                    }
+                    let address = cursor + offset as u64;
+                    let instruction =
+                        InstructionDecoder::new(self.isa, &bytes[offset..], address).decode();
+                    let length = instruction.len();
+                    if length == 0 || offset + length > bytes.len() {
+                        break;
+                    }
+                    if let DecodedInstruction::X86(x86) = &instruction {
+                        if x86.mnemonic() == Mnemonic::Nop {
+                            offset += length;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if offset >= bytes.len() {
+                    cursor += bytes.len() as u64;
+                    continue;
+                }
+                let run_start = cursor + offset as u64;
+                let mut local = offset;
+                let mut starts: Vec<usize> = Vec::new();
+                let mut targets: Vec<u64> = Vec::new();
+                let mut calls: Vec<(u64, u64)> = Vec::new();
+                let mut verdict = None;
+                while verdict.is_none() {
+                    if local == bytes.len() {
+                        let reaches_code = cursor + local as u64 == gap.end
+                            && self.decoded.is_start(gap.end);
+                        verdict = Some(reaches_code || bytes.len() == MAX_RUN_BYTES);
+                        break;
+                    }
+                    self.attempts += 1;
+                    let address = cursor + local as u64;
+                    let instruction =
+                        InstructionDecoder::new(self.isa, &bytes[local..], address).decode();
+                    let length = instruction.len();
+                    let Some(flow) = instruction
+                        .flow()
+                        .filter(|_| length != 0 && local + length <= bytes.len())
+                    else {
+                        verdict = Some(false);
+                        break;
+                    };
+                    starts.push(local);
+                    if let Some(target) = instruction.direct_target(address) {
+                        targets.push(target);
+                        if flow == FlowControl::Call {
+                            calls.push((address, target));
+                        }
+                    }
+                    local += length;
+                    match flow {
+                        FlowControl::Next
+                        | FlowControl::Call
+                        | FlowControl::IndirectCall
+                        | FlowControl::ConditionalBranch => {}
+                        _ => verdict = Some(true),
+                    }
+                }
+                let run_end = cursor + local as u64;
+                let Some(accepted) = verdict else {
+                    cursor = run_end;
+                    continue;
+                };
+                let consistent = targets.iter().all(|&target| {
+                    if (run_start..run_end).contains(&target) {
+                        starts.binary_search(&((target - cursor) as usize)).is_ok()
+                    } else {
+                        self.is_code_address(target) && !self.decoded.is_interior(target)
+                    }
+                });
+                if accepted && consistent && !starts.is_empty() {
+                    for (source, target) in calls {
+                        if self.candidates.contains_key(&target)
+                            || !self.is_code_address(target)
+                            || self.decoded.is_interior(target)
+                            || !self.pe_entry_plausible(target)
+                        {
+                            continue;
+                        }
+                        if self.candidates.len() == self.limits.max_candidates {
+                            self.warnings.insert("candidate limit reached");
+                            return added;
+                        }
+                        self.candidate(
+                            target,
+                            CandidateConfidence::Inferred,
+                            CandidateEvidence::DirectCall { source },
+                        );
+                        added = true;
+                    }
+                    cursor = run_end;
+                } else {
+                    rejected += 1;
+                    cursor = run_start.saturating_add(1);
+                }
+            }
+        }
+        added
+    }
+
     /// Seed functions from code pointers stored in the data of a PE image.
     /// Its exception directory gives every function with unwind data a
     /// range, so a pointer into the interior of one is not a function, and
@@ -3670,7 +3837,11 @@ impl Traversal<'_> {
                     })
             })
             .collect();
-        if declared.is_empty() {
+        // A PE32 i386 image has no exception directory to bound a function,
+        // so declared is empty there; the closure pass still reads its
+        // 4-byte pointer tables (vtables, callbacks, thunks).
+        let word = if self.pe_i386_closure { 4_usize } else { 8 };
+        if declared.is_empty() && !self.pe_i386_closure {
             return;
         }
         let mut scanned = 0_usize;
@@ -3681,24 +3852,34 @@ impl Traversal<'_> {
             }
             let (base, backed) = (segment.address, segment.file_size.min(segment.memory_size));
             // Pointers are stored at their natural alignment.
-            let mut delta = base.wrapping_neg() & 7;
-            while delta.checked_add(8).is_some_and(|end| end <= backed) {
+            let mut delta = base.wrapping_neg() & (word as u64 - 1);
+            while delta
+                .checked_add(word as u64)
+                .is_some_and(|end| end <= backed)
+            {
                 if scanned >= self.limits.max_scan_bytes {
                     self.warnings.insert("data pointer scan limit reached");
                     return;
                 }
                 let wanted = (self.limits.max_scan_bytes - scanned).min(WINDOW_BYTES * 4);
-                let Ok(bytes) = self.image.read_data_chunk(index, delta, wanted.max(8)) else {
+                let Ok(bytes) = self
+                    .image
+                    .read_data_chunk(index, delta, wanted.max(word))
+                else {
                     self.warnings
                         .insert("could not read data bytes for the pointer scan");
                     break;
                 };
-                let usable = bytes.len() & !7;
+                let usable = bytes.len() & !(word - 1);
                 if usable == 0 {
                     break;
                 }
-                for (row, value) in bytes[..usable].chunks_exact(8).enumerate() {
-                    let target = u64::from_le_bytes(value.try_into().expect("eight bytes"));
+                for (row, value) in bytes[..usable].chunks_exact(word).enumerate() {
+                    let target = if word == 4 {
+                        u64::from(u32::from_le_bytes(value.try_into().expect("four bytes")))
+                    } else {
+                        u64::from_le_bytes(value.try_into().expect("eight bytes"))
+                    };
                     if !self.is_code_address(target) || self.decoded.is_interior(target) {
                         continue;
                     }
@@ -3712,13 +3893,16 @@ impl Traversal<'_> {
                     if inside {
                         continue;
                     }
+                    if self.pe_i386_closure && !self.pe_entry_plausible(target) {
+                        continue;
+                    }
                     if self.candidates.len() == self.limits.max_candidates
                         && !self.candidates.contains_key(&target)
                     {
                         self.warnings.insert("candidate limit reached");
                         return;
                     }
-                    let Some(slot) = base.checked_add(delta + (row * 8) as u64) else {
+                    let Some(slot) = base.checked_add(delta + (row * word) as u64) else {
                         continue;
                     };
                     self.candidate(
@@ -3726,11 +3910,118 @@ impl Traversal<'_> {
                         CandidateConfidence::Inferred,
                         CandidateEvidence::DataPointer { slot },
                     );
+                    // A vtable slot often points at a jump thunk (`jmp rel32`)
+                    // rather than at the method body. Seed the destination too
+                    // so the thunk's target owns its own function.
+                    if self.pe_i386_closure
+                        && let Some(destination) = self.pe_jump_thunk_target(target)
+                        && destination != target
+                        && self.is_code_address(destination)
+                        && !self.decoded.is_interior(destination)
+                        && !inside_declared(&declared, destination)
+                        && self.pe_entry_plausible(destination)
+                    {
+                        if self.candidates.len() == self.limits.max_candidates
+                            && !self.candidates.contains_key(&destination)
+                        {
+                            self.warnings.insert("candidate limit reached");
+                            return;
+                        }
+                        self.candidate(
+                            destination,
+                            CandidateConfidence::Inferred,
+                            CandidateEvidence::DataPointer { slot },
+                        );
+                    }
                 }
                 delta += usable as u64;
                 scanned += usable;
             }
         }
+    }
+
+    /// Whether `address` reads as the entry of a PE32 i386 function: the
+    /// first instruction is not padding and a linear decode reaches a
+    /// return or transfer within a bounded run without an invalid
+    /// instruction. Used to reject values in data that happen to fall in
+    /// the code range.
+    fn pe_entry_plausible(&self, address: u64) -> bool {
+        if !self.is_code_address(address) || self.decoded.is_interior(address) {
+            return false;
+        }
+        let Ok(bytes) = self.image.read_code(address, 512) else {
+            return false;
+        };
+        if bytes.len() < 2 {
+            return false;
+        }
+        let mut offset = 0_usize;
+        let mut instructions = 0_usize;
+        while offset < bytes.len() && instructions < 64 {
+            let instruction =
+                InstructionDecoder::new(self.isa, &bytes[offset..], address + offset as u64)
+                    .decode();
+            let length = instruction.len();
+            if length == 0 || offset + length > bytes.len() {
+                return false;
+            }
+            if let DecodedInstruction::X86(x86) = &instruction {
+                if x86.is_invalid() || x86.mnemonic() == Mnemonic::Int3 {
+                    return false;
+                }
+                if instructions == 0 && x86.mnemonic() == Mnemonic::Nop {
+                    return false;
+                }
+            }
+            let Some(flow) = instruction.flow() else {
+                return false;
+            };
+            offset += length;
+            instructions += 1;
+            match flow {
+                FlowControl::Next
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::ConditionalBranch => {}
+                FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Follow a PE32 i386 direct jump thunk (`jmp rel32` or `jmp rel8`) to
+    /// its destination, through a short chain of such thunks. A thunk that
+    /// jumps through memory or a register is not followed.
+    fn pe_jump_thunk_target(&self, address: u64) -> Option<u64> {
+        let mut current = address;
+        for hop in 0..8_u32 {
+            let bytes = self.image.read_code(current, 5).ok()?;
+            let (length, displacement) = if bytes.len() >= 5 && bytes[0] == 0xe9 {
+                (
+                    5_u64,
+                    i64::from(i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]])),
+                )
+            } else if bytes.len() >= 2 && bytes[0] == 0xeb {
+                (2_u64, i64::from(bytes[1] as i8))
+            } else {
+                // The chain ends at the first address that is not a jump
+                // thunk. A pointer that names code directly has no
+                // destination to add.
+                return (hop > 0).then_some(current);
+            };
+            let next = current.checked_add(length)?.checked_add_signed(displacement)?;
+            if next == current {
+                return None;
+            }
+            if next == address {
+                return Some(next);
+            }
+            current = next;
+        }
+        Some(current)
     }
 
     /// Whether the decoded x86-64 instruction that ends at `end` is a return,
@@ -4571,6 +4862,10 @@ mod padding_tests;
 #[cfg(test)]
 #[path = "discovery/pe_any_size_tests.rs"]
 mod pe_any_size_tests;
+
+#[cfg(test)]
+#[path = "discovery/pe_i386_closure_tests.rs"]
+mod pe_i386_closure_tests;
 
 #[cfg(test)]
 #[path = "discovery/unwind_row_tests.rs"]
