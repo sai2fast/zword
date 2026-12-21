@@ -1853,6 +1853,14 @@ trait CodeSource {
         false
     }
 
+    fn cleanup_import(
+        &self,
+        _instruction: &DecodedInstruction,
+        _bytes: &[u8],
+    ) -> Option<Box<PeImportTransfer>> {
+        None
+    }
+
     /// Whether A64 code here is arm64e.x1 code, decoded with the encodings
     /// of `crate::aarch64_ext` (`aarch64::decode_x1`).
     fn arm64e_x1(&self) -> bool {
@@ -2146,8 +2154,10 @@ pub(crate) enum AnalysisProfile {
     PreShiftedDispatch,
     /// Sweeps v144 (PE x64) and v145 (ELF x86-64) used the raw byte
     /// for short signed CMP and AND immediates in shifted dispatches.
-    /// Otherwise identical to Current, including PE no-return closure.
+    /// Both retain no-return closure and predate cleanup import tails.
     PreSignedDispatch,
+    /// PE x64 sweep v185 leaves cleanup veneers that jump through imports unresolved.
+    PrePeCleanupImports,
     /// `Current` as sweep v186 saved it for ELF x86-64, and one-function
     /// commands before v191: a jump with no guard whose selector a mask
     /// bounds stays unresolved (not read as under
@@ -2292,6 +2302,7 @@ impl AnalysisProfile {
                 | Self::PrePeTolerantDirectory
                 | Self::PreShiftedDispatch
                 | Self::PreSignedDispatch
+                | Self::PrePeCleanupImports
                 | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
                 | Self::PreMachoUnwindRows
@@ -2333,6 +2344,7 @@ impl AnalysisProfile {
             | Self::PrePeTolerantDirectory
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PrePeCleanupImports
             | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
             | Self::PreMachoUnwindRows
@@ -2386,6 +2398,7 @@ impl AnalysisProfile {
             Self::Current
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PrePeCleanupImports
             | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
@@ -2815,6 +2828,14 @@ fn analyze_whole_function(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    let cleanup_imports = !matches!(
+        profile,
+        AnalysisProfile::PrePeCleanupImports | AnalysisProfile::PreSignedDispatch
+    );
+    let profile = match profile {
+        AnalysisProfile::PrePeCleanupImports => AnalysisProfile::Current,
+        profile => profile,
+    };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
     // `PreUnguardedTables`, every other profile that is `Current` here as
@@ -3031,6 +3052,7 @@ fn analyze_whole_function(
     // shifted tables of `dispatch_forms`.
     let pe_noreturn_closure =
         matches!(profile, AnalysisProfile::Current) && settles_pe_noreturn_closure(image);
+    let cleanup_imports = cleanup_imports && profile == AnalysisProfile::Current;
     let profile = match profile {
         AnalysisProfile::PreUnoptimizedDispatch | AnalysisProfile::PreShiftedDispatch => {
             AnalysisProfile::Current
@@ -3110,6 +3132,7 @@ fn analyze_whole_function(
         inferred_arm_mode,
         pe_handler_kinds,
         matches!(profile, AnalysisProfile::Current),
+        cleanup_imports,
         unwind_in_code,
         noreturn_closure,
         arm32_elf_core,
@@ -3326,6 +3349,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         None,
         true,
         false,
+        false,
         PeUnwindRule::from(false),
         false,
         false,
@@ -3345,6 +3369,7 @@ fn analyze_function_as(
     inferred_arm_mode: Option<ArmMode>,
     pe_handler_kinds: bool,
     prove_fh4_rethrows: bool,
+    cleanup_imports: bool,
     unwind_in_code: PeUnwindRule,
     noreturn_closure: bool,
     arm32_elf_core: bool,
@@ -3367,6 +3392,7 @@ fn analyze_function_as(
             inferred_arm_mode,
             pe_handler_kinds,
             prove_fh4_rethrows,
+            cleanup_imports,
             unwind_in_code,
             noreturn_closure,
             arm32_elf_core,
@@ -3781,6 +3807,7 @@ fn analyze_function_as(
             &mut graph,
             decode_profile,
             prove_fh4_rethrows,
+            cleanup_imports,
             unwind_in_code,
         );
     } else if pe_exception_scopes && graph.format == "pe" && isa == InstructionSet::X86 {
@@ -6948,6 +6975,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 };
                 let mut successors = Successors::new();
                 let mut jump_table = None;
+                let mut pe_import = None;
                 let mut stop = false;
                 let mut leaves = false;
                 let label = match flow {
@@ -7101,6 +7129,10 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                          an ADD before it form"
                                     ),
                                 );
+                            } else if let Some(import) =
+                                source.cleanup_import(&instruction, source_bytes)
+                            {
+                                pe_import = Some(import);
                             } else {
                                 partial = true;
                                 push_warning(
@@ -7312,7 +7344,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                     } else {
                         None
                     },
-                    pe_import: None,
+                    pe_import,
                     xbe_kernel_import: None,
                 };
                 decoded.insert(record);

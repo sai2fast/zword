@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::handler_fixtures::{
     C_THUNK, C_WRAPPER, COOKIE_HANDLER, COOKIE_SLOT, FH4_THUNK, SCOPE_ACTIONS, SCOPE_BEGIN,
-    SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, import_handlers, scope_fh4,
+    SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, SCOPE_INFO, import_handlers, scope_fh4,
 };
 use crate::{
     analysis::{
@@ -923,6 +923,79 @@ fn a_callback_inside_its_owner_is_not_accounted_for() {
     let c = by_kind(&opened.0, BASE + SCOPE_BEGIN, LIMITS).unwrap();
     assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
     assert_eq!(c.warnings[1], UNMODELED);
+}
+
+#[test]
+fn cleanup_veneer_requires_a_named_rip_relative_import_for_an_indirect_tail() {
+    let entry = BASE + SCOPE_ACTIONS[0].0;
+    let import = slot("fixture_cleanup");
+    let setup = unhex("488b4a184883c110"); // mov rcx,[rdx+18h]; add rcx,10h
+    let jump = entry + setup.len() as u64;
+    let analyze = |tail: &[u8], profile, limits| {
+        let bytes = fixture_with(|pe| {
+            // Keep the unwind map and IP map without the unrelated catch continuation.
+            pe.put(SCOPE_INFO as u32, &[0x08]);
+            pe.words(SCOPE_INFO as u32 + 5, &[SCOPE_DATA as u32 + 0x60]);
+            pe.put(SCOPE_ACTIONS[0].0 as u32, &setup);
+            pe.put((jump - BASE) as u32, tail);
+        });
+        let opened = open(&bytes, "cleanup-import");
+        analyze_function_with_profile(&opened.0, BASE + SCOPE_BEGIN, limits, profile, None).unwrap()
+    };
+    let transfer = |mut opcode: Vec<u8>, target: u64| {
+        let next = jump + opcode.len() as u64 + 4;
+        opcode.extend((target.wrapping_sub(next) as u32).to_le_bytes());
+        opcode
+    };
+    for tail in [
+        transfer(vec![0xff, 0x25], BASE + META as u64),
+        transfer(vec![0xf2, 0xff, 0x25], import),
+        vec![0xff, 0xe0],
+        transfer(vec![0xe9], BASE + SCOPE_BEGIN + 1),
+    ] {
+        let graph = analyze(&tail, AnalysisProfile::Current, LIMITS);
+        assert_eq!(graph.status, AnalysisStatus::Partial);
+        assert_eq!(scope(&graph).fh4.unwrap().unwind_actions[0].body_end, None);
+        assert!(graph.exception_cleanup.unwrap().blocks.is_empty());
+    }
+    for opcode in [vec![0xff, 0x25], vec![0x48, 0xff, 0x25]] {
+        let tail = transfer(opcode, import);
+        let previous = analyze(&tail, AnalysisProfile::PrePeCleanupImports, LIMITS);
+        assert_eq!(previous.status, AnalysisStatus::Partial);
+        assert!(previous.exception_cleanup.unwrap().blocks.is_empty());
+        let short = Limits {
+            max_instructions: 3,
+            ..LIMITS
+        };
+        let limited = analyze(&tail, AnalysisProfile::Current, short);
+        assert_eq!(limited.status, AnalysisStatus::Partial);
+        assert!(limited.exception_cleanup.unwrap().blocks.is_empty());
+        let graph = analyze(&tail, AnalysisProfile::Current, LIMITS);
+        assert_eq!(
+            graph.status,
+            AnalysisStatus::Complete,
+            "{:?}",
+            graph.warnings
+        );
+        assert_eq!(
+            scope(&graph).fh4.unwrap().unwind_actions[0].body_end,
+            Some(jump + tail.len() as u64)
+        );
+        let cleanup = graph.exception_cleanup.unwrap();
+        let block = &cleanup.blocks[0];
+        assert_eq!(block.start, entry);
+        assert_eq!(block.instructions.len(), 3);
+        let last = &block.instructions[2];
+        assert_eq!(last.flow, "indirect_branch");
+        assert_eq!(crate::ir::decode_hex(&last.bytes).unwrap(), tail);
+        let evidence = last.pe_import.as_ref().unwrap();
+        assert_eq!(evidence.use_site.load_address, jump);
+        assert_eq!(evidence.use_site.slot_address, import);
+        assert_eq!(
+            evidence.target.name.as_ref().unwrap().text,
+            "fixture_cleanup"
+        );
+    }
 }
 
 /// Finding 9 of the batch 9 review: handler routines were read from any

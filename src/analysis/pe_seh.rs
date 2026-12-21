@@ -24,6 +24,7 @@ struct ExceptionSource<'a> {
     image: &'a Image,
     owner: Range<u64>,
     ordinary: BTreeMap<u64, u64>,
+    cleanup_imports: bool,
 }
 
 impl CodeSource for ExceptionSource<'_> {
@@ -62,6 +63,33 @@ impl CodeSource for ExceptionSource<'_> {
     fn windows_system_services(&self) -> bool {
         true
     }
+
+    fn cleanup_import(
+        &self,
+        instruction: &super::DecodedInstruction,
+        bytes: &[u8],
+    ) -> Option<Box<super::PeImportTransfer>> {
+        let super::DecodedInstruction::X86(jump) = instruction else {
+            return None;
+        };
+        if !self.cleanup_imports || jump.next_ip() != self.owner.end {
+            return None;
+        }
+        let use_site = crate::pe_import_calls::x86_rip_jump(jump, bytes)?;
+        let target = named_import(self.image, use_site.slot_address)?;
+        Some(Box::new(super::PeImportTransfer {
+            use_site,
+            target: target.clone(),
+        }))
+    }
+}
+
+fn named_import(image: &Image, slot: u64) -> Option<&crate::pe_metadata::PeImportTarget> {
+    image
+        .pe_import_index()
+        .ok()??
+        .get(&slot)
+        .filter(|import| import.slot_address == slot && import.name.is_some())
 }
 
 pub(super) fn append(
@@ -204,6 +232,7 @@ pub(super) fn append(
 
     let source = ExceptionSource {
         image,
+        cleanup_imports: false,
         owner: graph.entry..table.code_end,
         ordinary: graph
             .blocks
@@ -388,6 +417,7 @@ pub(super) fn append_by_kind(
     graph: &mut FunctionGraph,
     profile: AnalysisProfile,
     prove_rethrows: bool,
+    cleanup_imports: bool,
     unwind_in_code: PeUnwindRule,
 ) {
     use crate::image::PeOwnerEvidence;
@@ -539,6 +569,7 @@ pub(super) fn append_by_kind(
         push_warning(&mut graph.warnings, CONTINUATION_ENTRY_WARNING.to_owned());
         let source = ExceptionSource {
             image,
+            cleanup_imports: false,
             owner: graph.entry..table.code_end,
             ordinary: graph
                 .blocks
@@ -672,15 +703,7 @@ pub(super) fn append_by_kind(
         let slot = address
             .wrapping_add(6)
             .wrapping_add_signed(i64::from(i32::from_le_bytes([a, b, c, d])));
-        image
-            .pe_import_index()
-            .ok()
-            .flatten()
-            .is_some_and(|imports| {
-                imports
-                    .get(&slot)
-                    .is_some_and(|import| import.slot_address == slot && import.name.is_some())
-            })
+        named_import(image, slot).is_some()
     };
     // A callback whose address lies in the owner's own range, or in a
     // fragment chained to the owner, is not another routine: it is code of
@@ -753,8 +776,8 @@ pub(super) fn append_by_kind(
         profile,
         &mut blocks,
         &veneers,
-        &owner,
-        unwind_in_code,
+        (&owner, unwind_in_code),
+        cleanup_imports,
     );
     unaccounted.extend(
         veneers
@@ -793,8 +816,8 @@ fn decode_veneers(
     profile: AnalysisProfile,
     blocks: &mut Vec<super::Block>,
     entries: &BTreeSet<u64>,
-    owner: &Range<u64>,
-    unwind_in_code: PeUnwindRule,
+    owner: (&Range<u64>, PeUnwindRule),
+    cleanup_imports: bool,
 ) -> BTreeMap<u64, u64> {
     let mut occupied: BTreeMap<u64, u64> = graph
         .blocks
@@ -816,13 +839,9 @@ fn decode_veneers(
             .range((std::ops::Bound::Excluded(entry), std::ops::Bound::Unbounded))
             .next()
             .copied();
-        let Some((extent, tail, expected_count)) = fh4_leaf(
-            image,
-            entry,
-            next,
-            max_instructions,
-            Some((owner, unwind_in_code)),
-        ) else {
+        let Some((extent, tail, expected_count)) =
+            fh4_leaf(image, entry, next, max_instructions, Some(owner))
+        else {
             continue;
         };
         if occupied
@@ -834,6 +853,7 @@ fn decode_veneers(
         }
         let source = ExceptionSource {
             image,
+            cleanup_imports,
             owner: extent.clone(),
             ordinary: BTreeMap::new(),
         };
@@ -917,6 +937,14 @@ fn fh4_leaf(
         }
         let tail = match insn.flow_control() {
             FlowControl::Return if insn.code() == Code::Retnq => Some(BTreeMap::new()),
+            // The detached decoder still has to prove the named import from the slot.
+            FlowControl::IndirectBranch
+                if any_operand
+                    && insn.code() == Code::Jmp_rm64
+                    && insn.memory_base() == Register::RIP =>
+            {
+                Some(BTreeMap::new())
+            }
             FlowControl::UnconditionalBranch
                 if matches!(insn.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64) =>
             {
@@ -1018,6 +1046,7 @@ fn append_fh4_actions(
         }
         let source = ExceptionSource {
             image,
+            cleanup_imports: false,
             owner: extent.clone(),
             ordinary: BTreeMap::new(),
         };

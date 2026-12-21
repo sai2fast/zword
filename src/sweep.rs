@@ -775,6 +775,9 @@ const PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE: &str =
 /// masks of shifted dispatches. v144 keeps the raw-byte interpretation.
 const PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v185");
+/// From v193, v185 with named imports at the end of cleanup veneers.
+const PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v193");
 /// From v134: new sweeps of linked little-endian ARM32 ELF inputs
 /// (`ET_EXEC`, `ET_DYN`; v70 before), with IR schema 61 and the readable
 /// twin of the semantic row-85 dispatcher (ARM32 register transfers, table
@@ -844,6 +847,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
             | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
@@ -1176,6 +1180,7 @@ impl Manifest {
                     | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
                     | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
                     | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                    | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
                     | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                     | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
@@ -2015,6 +2020,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
             | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
@@ -3196,6 +3202,7 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
         SWEEP_PROFILE
             | XBE_SWEEP_PROFILE
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
             | PE_I386_RET_SWEEP_PROFILE
@@ -3692,6 +3699,7 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
         | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
         | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
         | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
         | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
@@ -3850,6 +3858,7 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
         | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
         | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
         | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
         | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
@@ -3965,6 +3974,7 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
                 | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
                 | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
                 | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
@@ -4453,6 +4463,7 @@ fn prepare_earlier_sweep_without_snapshot(
         // Prefer the newest plan in stores that hold more than one version.
         profile(RAW_ARM32_TABLES_SWEEP_PROFILE),
         profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE),
+        profile(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE),
         profile(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
         profile(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE),
         profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE),
@@ -4786,11 +4797,8 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
     }
     if header.starts_with(b"MZ") {
         return match snapshot_pe32_plus_machine(&mut file) {
-            // Every x64 image plans v185, whatever its exception
-            // directory (v139 before; v129 for one the readers of v124
-            // do not read in full, v138 for every other one before
-            // that).
-            Some(0x8664) => x86(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+            // Every x64 image plans v193 regardless of exception directory size.
+            Some(0x8664) => x86(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE),
             Some(0xaa64) => ordinary(PE_AARCH64_SWEEP_PROFILE),
             _ if snapshot_is_pe32_i386(&mut file) => x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
             _ => ordinary(SWEEP_PROFILE),
@@ -4978,6 +4986,7 @@ fn plan_limits(limits: DiscoveryLimits, profile: &ProfileKey) -> DiscoveryLimits
         PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
             | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
     ) && limits == DiscoveryLimits::default()
     {
@@ -5067,12 +5076,14 @@ fn prepare_sweep_plan<'a, T>(
                         profile.name.as_str(),
                         PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
                             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
                             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     ),
                     pe_bounded_guard_config: matches!(
                         profile.name.as_str(),
                         PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
                             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                            | PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE
                             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     ),
                     arm32_elf_core: profile.name == ARM32_ELF_CORE_SWEEP_PROFILE,
@@ -6118,6 +6129,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_CORE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_DISPATCH_FORMS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
@@ -6471,8 +6483,9 @@ impl SweepRunner {
             // PE x64 as one-function commands analyze it: every exception
             // directory under one rule, the unoptimized, masked and shifted
             // dispatch forms on every image (PR #54, issue #16), and the
-            // no-return closure.
-            Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::Current,
+            // no-return closure and cleanup import tails.
+            Some(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE) => AnalysisProfile::Current,
+            Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::PrePeCleanupImports,
             // v144 and v145 predate sign extension for shifted dispatches.
             Some(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE) => {
                 AnalysisProfile::PreSignedDispatch
@@ -12615,6 +12628,10 @@ user-definitions
         ));
         assert!(matches!(
             analysis_profile(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE)?,
+            AnalysisProfile::PrePeCleanupImports
+        ));
+        assert!(matches!(
+            analysis_profile(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE)?,
             AnalysisProfile::Current
         ));
         assert!(matches!(
@@ -12664,11 +12681,10 @@ user-definitions
         // own readers.
         let arm64 = picked(0xaa64, 1_000_000)?;
         let _ = fs::remove_dir_all(&root);
-        // v185 replaced v144 as the plan of every PE32+ x64 image.
-        assert_eq!(none, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
-        assert_eq!(at_limit, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
-        assert_eq!(over_limit, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
-        assert_eq!(browser, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+        assert_eq!(none, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
+        assert_eq!(at_limit, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
+        assert_eq!(over_limit, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
+        assert_eq!(browser, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
         assert_eq!(arm64, PE_AARCH64_SWEEP_PROFILE);
         // The earlier readers stop at 65,536 rows (the by-kind index) and at
         // 32,768 (two metadata reads per row against 65,536): the limit is
@@ -12710,10 +12726,11 @@ user-definitions
         let v139 = newest_key(profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE));
         let v144 = newest_key(profile(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE));
         let v185 = newest_key_for_snapshot(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE, true);
+        let v193 = newest_key_for_snapshot(PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE, true);
         let v124 = newest_key(profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
         let v138 = newest_key(profile(PE_X64_DISPATCH_FORMS_SWEEP_PROFILE));
         assert!(default.max_candidates < 1_597_758);
-        for raised in [&v129, &v139, &v144, &v185] {
+        for raised in [&v129, &v139, &v144, &v185, &v193] {
             assert_eq!(
                 plan_limits(default, raised),
                 DiscoveryLimits {
@@ -13713,6 +13730,7 @@ user-definitions
         // key with the bit.
         for other in [
             PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
+            PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE,
             ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE,
             READABLE_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
@@ -13830,7 +13848,7 @@ user-definitions
         Ok(())
     }
 
-    /// New PE32+ x64 plans select v185: v124's key under its own name, as
+    /// New PE32+ x64 plans select v193: v124's key under its own name, as
     /// v139's and v138's are, over `AnalysisProfile::Current` graphs, which
     /// also read the masked table Clang emits for a switch that covers its
     /// masked selector (issue #16), as one-function commands do, with the
@@ -13840,7 +13858,9 @@ user-definitions
     /// v124 was the default with, opens as `PrePeAnySizeDirectory` and keeps
     /// its graphs: there the jump stays unresolved.
     #[test]
-    fn v185_is_the_pe_x64_default_and_v144_keeps_its_shifted_graphs() -> Result<()> {
+    fn v193_is_the_pe_x64_default_and_earlier_plans_keep_their_graphs() -> Result<()> {
+        let v193 = PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE;
+        assert!(v193.ends_with("+image-sweep-v193") && is_sealed_profile(v193));
         let v185 = PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE;
         assert!(v185.ends_with("+image-sweep-v185") && is_sealed_profile(v185));
         let v144 = PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE;
@@ -13855,7 +13875,7 @@ user-definitions
             |name| latest_semantic_key(profile(name)),
             |name| newest_key(profile(name)),
         ] {
-            for name in [v138, v139, v144, v185] {
+            for name in [v138, v139, v144, v185, v193] {
                 let mut renamed = key(v124);
                 renamed.name = name.to_owned();
                 assert_eq!(key(name), renamed);
@@ -13868,11 +13888,22 @@ user-definitions
         let limits = DiscoveryLimits::default();
         let fixture = Fixture::build_with_bytes(crate::analysis::pe_dispatch_forms_tests::MASKED);
         let default = fixture.prepare();
-        let default_key = current_rendering(newest_key_for_snapshot(v185, true));
+        let default_key = current_rendering(newest_key_for_snapshot(v193, true));
         assert_eq!(
             default.sweep_id,
             profile_id_for(plan_limits(limits, &default_key), &default_key)?
         );
+        let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
+        let key = current_rendering(newest_key_for_snapshot(v185, true));
+        let signed = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            plan_limits(limits, &key),
+            key,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_ne!(default.sweep_id, signed.sweep_id);
         let shifted = fixture.prepare_shifted(v144)?;
         let old_key = leavew_newest_key(profile(v144));
         assert_eq!(
@@ -13904,6 +13935,7 @@ user-definitions
         let mut rows = Vec::new();
         for (id, expected) in [
             (&default.sweep_id, AnalysisProfile::Current),
+            (&signed.sweep_id, AnalysisProfile::PrePeCleanupImports),
             (&shifted.sweep_id, AnalysisProfile::PreSignedDispatch),
             (&tolerant.sweep_id, AnalysisProfile::PreShiftedDispatch),
             (
@@ -13929,13 +13961,13 @@ user-definitions
                     .context("missing stored entry")?,
             );
         }
-        // v185, v144, v139 and v138 read the masked table, v124 leaves the jump
+        // v193, v185, v144, v139 and v138 read the masked table, v124 leaves the jump
         // unresolved; each keeps its own analyzer, so its own graph id.
-        for row in &rows[..4] {
+        for row in &rows[..5] {
             assert_eq!(row.graph_status, Some(AnalysisStatus::Complete));
             assert_eq!(row.status, SweepResultStatus::Complete);
         }
-        assert_eq!(rows[4].graph_status, Some(AnalysisStatus::Partial));
+        assert_eq!(rows[5].graph_status, Some(AnalysisStatus::Partial));
         let ids: std::collections::BTreeSet<_> = rows
             .iter()
             .map(|row| row.graph_artifact_id.clone())
@@ -14950,8 +14982,7 @@ user-definitions
         fs::write(&path, &bytes)?;
         let pe32 = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        // v185 replaced v144, which replaced v139, as the default.
-        assert_eq!(picked, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+        assert_eq!(picked, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
         assert_eq!(pe32, SWEEP_PROFILE);
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.ends_with("+image-sweep-v124"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
@@ -15139,7 +15170,7 @@ user-definitions
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
         assert_eq!(picked, PE_AARCH64_SWEEP_PROFILE);
-        assert_eq!(x64, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+        assert_eq!(x64, PE_X64_CLEANUP_IMPORTS_SWEEP_PROFILE);
         assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_AARCH64_SWEEP_PROFILE.ends_with("+image-sweep-v121"));
         assert!(is_sealed_profile(PE_AARCH64_SWEEP_PROFILE));

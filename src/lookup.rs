@@ -2021,7 +2021,7 @@ mod tests {
     /// `adjust_sample` in the switch regression fixture at `-O2` (`tests/fixtures/pe_clang_switch`).
     const PE_SWITCH: u64 = 0x1_8000_1000;
 
-    /// New PE x64 sweeps (v185) analyze as one-function commands do: the
+    /// New PE x64 sweeps (v193) analyze as one-function commands do: the
     /// sweep reads the masked table of a Clang switch, its graph and
     /// pseudocode are those the one-function command makes in a store that
     /// holds no sweep, and that command reuses them.
@@ -2044,7 +2044,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-pe-signed-dispatch-v1")
+                .ends_with("+reachable-disassembly-pe-cleanup-imports-v1")
         );
         let text: Vec<&str> = direct
             .decompilation

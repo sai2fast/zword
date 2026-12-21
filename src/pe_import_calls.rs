@@ -80,11 +80,7 @@ fn x86_record(record: &InstructionRecord, opcode: u8) -> Option<(Instruction, Ve
         return None;
     }
     let bytes = decode_hex(&record.bytes)?;
-    let lead = *bytes.first()?;
-    // Admit only the opcode and, optionally, a single REX byte. This
-    // excludes legacy segment, address-size, repeat, and lock prefixes.
-    let opcode_index = usize::from((0x40..=0x4f).contains(&lead));
-    if bytes.get(opcode_index).copied()? != opcode {
+    if !has_opcode(&bytes, opcode) {
         return None;
     }
     let instruction = Decoder::with_ip(64, &bytes, record.address, DecoderOptions::NONE).decode();
@@ -92,6 +88,28 @@ fn x86_record(record: &InstructionRecord, opcode: u8) -> Option<(Instruction, Ve
         && instruction.len() == bytes.len()
         && instruction.next_ip() == record.address.checked_add(u64::from(record.size))?)
     .then_some((instruction, bytes))
+}
+
+fn has_opcode(bytes: &[u8], opcode: u8) -> bool {
+    // Admit only the opcode and, optionally, a single REX byte. This
+    // excludes legacy segment, address-size, repeat, and lock prefixes.
+    let opcode_index = usize::from(matches!(bytes.first(), Some(0x40..=0x4f)));
+    bytes.get(opcode_index).copied() == Some(opcode)
+}
+
+pub(crate) fn x86_rip_jump(instruction: &Instruction, bytes: &[u8]) -> Option<PeImportUse> {
+    if instruction.code() != Code::Jmp_rm64
+        || instruction.op0_kind() != OpKind::Memory
+        || !has_opcode(bytes, 0xff)
+        || instruction.next_ip() != instruction.ip().checked_add(bytes.len() as u64)?
+    {
+        return None;
+    }
+    Some(PeImportUse {
+        slot_address: rip_slot(instruction, bytes)?,
+        load_address: instruction.ip(),
+        setup_address: None,
+    })
 }
 
 fn rip_slot(instruction: &Instruction, bytes: &[u8]) -> Option<u64> {
