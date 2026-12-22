@@ -1119,12 +1119,12 @@ impl CallOrder {
         .expect("sites from an existing index are always available")
     }
 
-    /// The call order of an AArch64 ELF or Mach-O sweep. Stream executable
+    /// The call order of an AArch64 ELF, Mach-O or PE sweep. Stream executable
     /// bytes directly into edges between candidates, discarding other targets.
     #[cold]
     pub(crate) fn for_aarch64_image(image: &Image, entries: &[u64]) -> Option<Self> {
         if image.info.architecture != "aarch64"
-            || !matches!(image.info.format.as_str(), "elf" | "macho")
+            || !matches!(image.info.format.as_str(), "elf" | "macho" | "pe")
         {
             return None;
         }

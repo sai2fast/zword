@@ -3008,7 +3008,7 @@ impl DerivedDocuments {
         Self {
             writer: BufWriter::with_capacity(
                 DIGEST_BUFFER_BYTES,
-                LimitedWriter::new(DigestingDocument(Sha256::new()), MAX_BLOB_BYTES),
+                LimitedWriter::new(DigestingDocument(FastSha256::new()), MAX_BLOB_BYTES),
             ),
         }
     }
@@ -3036,11 +3036,11 @@ impl DerivedDocuments {
         let (limited, buffer) = self.writer.into_parts();
         debug_assert!(buffer.is_ok_and(|bytes| bytes.is_empty()));
         let DigestingDocument(hash) = limited.inner;
-        format!("{:x}", hash.finalize())
+        crate::analysis::hex(&hash.finalize())
     }
 }
 
-struct DigestingDocument(Sha256);
+struct DigestingDocument(FastSha256);
 
 impl Write for DigestingDocument {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -3114,7 +3114,7 @@ fn save_compact_chunk(
     offset: usize,
 ) -> Result<()> {
     let parts = line_codec::encode(lines)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut bytes = 0_u64;
     for (part, column) in parts.into_iter().zip(line_codec::COLUMNS) {
         hasher.update(&part);
@@ -3129,7 +3129,7 @@ fn save_compact_chunk(
         offset,
         line_count: lines.len(),
         blob: SemanticBlob {
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: crate::analysis::hex(&hasher.finalize()),
             bytes,
             page_hashes: Vec::new(),
             derived: false,
@@ -3142,14 +3142,14 @@ fn save_compact_chunk(
 #[derive(Default)]
 struct PageHashes {
     hashes: Vec<String>,
-    page_digest: Sha256,
+    page_digest: FastSha256,
     used: usize,
 }
 
 impl PageHashes {
     fn finish_page(&mut self) {
         let digest = std::mem::take(&mut self.page_digest).finalize();
-        self.hashes.push(format!("{digest:x}"));
+        self.hashes.push(crate::analysis::hex(&digest));
         self.used = 0;
     }
 
@@ -3214,7 +3214,7 @@ impl<W: Write> Write for LimitedWriter<W> {
 
 struct HashingWriter<W> {
     target: W,
-    hasher: Sha256,
+    hasher: FastSha256,
     index: Option<PageHashes>,
 }
 
@@ -3272,7 +3272,7 @@ fn encode_json_blob<T: Serialize>(
 ) -> Result<SemanticBlob> {
     let output = HashingWriter {
         target: LimitedWriter::new(pack, limit),
-        hasher: Sha256::new(),
+        hasher: FastSha256::new(),
         index: index_pages.then(PageHashes::default),
     };
     let capacity = if index_pages {
@@ -3291,7 +3291,7 @@ fn encode_json_blob<T: Serialize>(
         index.hashes
     });
     Ok(SemanticBlob {
-        sha256: format!("{:x}", output.hasher.finalize()),
+        sha256: crate::analysis::hex(&output.hasher.finalize()),
         bytes: output.target.bytes,
         page_hashes,
         derived: false,
