@@ -941,7 +941,10 @@ fn mz_image_info(program: &crate::mz::Program) -> ImageInfo {
 }
 
 /// What the layout of a DOS program rests on, and what it leaves out.
-fn mz_open_warnings(program: &crate::mz::Program) -> Vec<String> {
+fn mz_open_warnings(
+    program: &crate::mz::Program,
+    packer: Option<crate::dos_unpack::Packer>,
+) -> Vec<String> {
     let mut warnings = vec![
         "DOS code is addressed one segment per 64 KiB window, as if loaded at paragraph 0x1000: \
          segment:offset is the address (segment << 16) | offset"
@@ -951,7 +954,13 @@ fn mz_open_warnings(program: &crate::mz::Program) -> Vec<String> {
          code leads to it, other than through a jump slot in the data segment. Code reached only through a pointer is mapped as data"
             .to_owned(),
     ];
-    if program.relocation_count < MIN_MZ_RELOCATIONS {
+    if let Some(packer) = packer {
+        warnings.push(format!(
+            "the program is packed with {}, so only its unpacker is analyzed: unpack it with \
+             `zword unpack-dos` (MCP `unpack_dos_program`) and analyze the result",
+            packer.name()
+        ));
+    } else if program.relocation_count < MIN_MZ_RELOCATIONS {
         warnings.push(format!(
             "the program has {} relocations, too few to tell its segments apart: it may be packed \
              or use one segment for code and data",
@@ -1287,7 +1296,8 @@ impl Image {
             )
         } else if crate::mz::probe(&mut source)? {
             let program = crate::mz::parse(&mut source)?;
-            open_warnings.extend(mz_open_warnings(&program));
+            let packer = crate::dos_unpack::identify(&mut source)?;
+            open_warnings.extend(mz_open_warnings(&program, packer));
             (
                 mz_image_info(&program),
                 ElfMetadata::default(),

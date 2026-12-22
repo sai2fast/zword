@@ -281,12 +281,34 @@ fn segment_start(segment: u16) -> (u32, u16) {
     }
 }
 
-/// Read the program: its segments, its entry and its far transfers.
+/// Where the program image of a file lies.
+pub(crate) struct ImageLayout {
+    /// The file offset of the image.
+    pub(crate) start: usize,
+    /// The bytes of the image, at most 960 KiB.
+    pub(crate) size: usize,
+    /// The image offset of the entry point, inside the image.
+    pub(crate) entry: usize,
+}
+
+/// Read where the program image lies.
 ///
 /// # Errors
 ///
 /// When the file cannot be read or its header is not one [`probe`] accepts.
-pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
+pub(crate) fn image_layout(source: &mut (impl Read + Seek)) -> Result<ImageLayout> {
+    let header = read_header(source)?;
+    let (start, first_offset) = segment_start(header.entry_segment);
+
+    Ok(ImageLayout {
+        start: usize::try_from(header.image_start)?,
+        size: header.image_size as usize,
+        entry: start as usize + usize::from(header.entry_offset - first_offset),
+    })
+}
+
+/// Read and check the MZ header.
+fn read_header(source: &mut (impl Read + Seek)) -> Result<Header> {
     let length = source.seek(SeekFrom::End(0))?;
     source.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::with_capacity(HEADER_BYTES);
@@ -294,7 +316,18 @@ pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
         .by_ref()
         .take(HEADER_BYTES as u64)
         .read_to_end(&mut bytes)?;
-    let header = parse_header(&bytes, length)?;
+
+    parse_header(&bytes, length)
+}
+
+/// Read the program: its segments, its entry and its far transfers.
+///
+/// # Errors
+///
+/// When the file cannot be read or its header is not one [`probe`] accepts.
+pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
+    let header = read_header(source)?;
+    let length = source.seek(SeekFrom::End(0))?;
 
     let image = read_at(source, header.image_start, header.image_size as usize)
         .context("reading the MZ program image")?;

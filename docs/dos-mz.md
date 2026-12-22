@@ -53,6 +53,25 @@ like instructions, and `--assume-entry` refuses an address inside it.
   `int 34h` to `3Fh`, which the floating-point emulator and overlay managers
   follow with data. Their effects are not modelled.
 
+## Packed programs
+
+A packed program holds only its unpacker as code. `inspect` then reports the
+packer in `dos_packer`, and `zword unpack-dos` (MCP `unpack_dos_program`)
+writes the original program as a new MZ file, to analyze in its place:
+
+| Packer | Supported | Refused |
+| --- | --- | --- |
+| EXEPACK | headers of 16 and 18 bytes | other header sizes are not recognized |
+| PKLITE | 1.00 to 1.15, small and large programs | extra compression, 1.20 and later |
+
+The data is decoded directly and no code of the program runs. The decoded
+program must agree with what the packer stored about it: for PKLITE the
+original header, with its image size, relocation count and registers, and for
+EXEPACK the sizes. Otherwise the program is refused.
+
+Data after the packed program image, such as overlays, is not copied.
+`trailing_bytes` gives its size.
+
 ## Limits
 
 - A segment that only pointers lead to stays data, and its code is not
@@ -63,9 +82,9 @@ like instructions, and `--assume-entry` refuses an address inside it.
 - Switches of other compilers stay unresolved, such as the Microsoft C form
   (`shl ax, 1; xchg ax, bx; jmp cs:[bx + table]`). The function is `partial`.
 - A program with one segment for code and data has no boundary between them.
-- Packed programs (EXEPACK, PKLITE, LZEXE and others) show their unpacker only.
-  Unpack them first. An image with fewer than four relocations carries a
-  warning.
+- Programs packed with anything but the variants under
+  [Packed programs](#packed-programs), such as LZEXE or DIET, show their
+  unpacker only. An image with fewer than four relocations carries a warning.
 - Overlays and other data after the program image are not mapped. A warning
   gives their size.
 - `.COM` files, and LE programs such as those of DOS/4GW, are not supported.
@@ -77,6 +96,7 @@ like instructions, and `--assume-entry` refuses an address inside it.
 
 ```bash
 zword inspect PROGRAM.EXE                 # segments, code and data
+zword unpack-dos PROGRAM.EXE              # the original of a packed program
 zword decompile --entry PROGRAM.EXE       # the entry point
 zword decompile PROGRAM.EXE 0x12340010    # 1234:0010
 zword xrefs PROGRAM.EXE 0x12340010        # its callers

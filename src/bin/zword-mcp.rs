@@ -3734,6 +3734,13 @@ struct HfsFileRequest {
     max_bytes: Option<u64>,
 }
 
+/// The packed program `unpack_dos_program` works on.
+#[derive(Deserialize, JsonSchema)]
+struct UnpackDosRequest {
+    /// SHA-256 of the imported DOS program.
+    binary_id: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct ApfsDirectoryRequest {
     /// SHA-256 of an imported APFS container, including a materialized UDIF child.
@@ -9666,6 +9673,43 @@ impl Zword {
         .await
     }
 
+    /// Unpack a DOS program into the store.
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Unpack a DOS program packed with EXEPACK or PKLITE (inspect_artifact reports dos_packer) into the store and return the unpacked program's binary_id. Nothing is executed. Analyze the returned program: the packed one holds only its unpacker as code."
+    )]
+    async fn unpack_dos_program(
+        &self,
+        Parameters(request): Parameters<UnpackDosRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let staging = store::Materialization::new(&state.store)?;
+            let child = artifact::unpack_dos_program(&path, staging.directory())?;
+            let snapshot = store::adopt_materialized(staging, &child.sha256, child.size)?;
+            state.remember_snapshot(&snapshot.binary_id, snapshot.path);
+            Ok(json!({
+                "status": "complete",
+                "binary_id": snapshot.binary_id,
+                "parent_binary_id": id,
+                "packer": child.packer,
+                "kind": child.kind,
+                "size": snapshot.size,
+                "relocation_count": child.relocation_count,
+                "trailing_bytes": child.trailing_bytes,
+            }))
+        })
+        .await
+    }
+
     async fn materialize_child(
         &self,
         request: MaterializeRequest,
@@ -14271,18 +14315,21 @@ const IMPORT_NEXT_NATIVE: &str = "Query by binary_id: find_string for a text clu
 const IMPORT_NEXT_INSPECT: &str =
     "inspect_artifact reports members, slices, segments or why the image is unavailable.";
 
+/// The next step for a packed DOS program.
+const IMPORT_NEXT_UNPACK: &str = "This DOS program is packed, and only its unpacker is code: call unpack_dos_program and analyze the binary_id it returns.";
+
 /// Header facts for the import reply, so that a single executable needs no
 /// inspect_artifact call before analysis: the artifact kind and, for a native
 /// image, the architecture, entry and segment extent its headers state.
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Elf, MachO, Mz, Pe, PsxExe};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
-    if !matches!(kind, Elf | Pe | MachO | PsxExe) {
+    if !matches!(kind, Elf | Pe | MachO | Mz | PsxExe) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
     // The same header read as inspect_artifact, with no member or table page.
@@ -14306,6 +14353,10 @@ fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
     }
     if let Some(unavailable) = &info.image_status {
         observed["image_status"] = json!(unavailable.status);
+    }
+    if let Some(note) = &info.dos_packer {
+        observed["dos_packer"] = json!(note.packer);
+        return (Some(observed), IMPORT_NEXT_UNPACK);
     }
     // An encrypted image, a managed assembly, a universal file and a
     // relocatable object each need a detail only inspect_artifact reports.
@@ -25273,6 +25324,31 @@ mod tests {
 
     /// The import reply alone tells an agent what the file is and which
     /// call comes next, without an inspect_artifact round.
+    /// A synthetic EXEPACK program: 16 bytes kept as they are, then 16 filled
+    /// ones, and an empty relocation table.
+    fn exepack_program() -> Vec<u8> {
+        let words = |words: &[u16]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let mut image = vec![0x90; 16];
+        image.extend([0xcc, 16, 0, 0xb1]);
+        image.resize(32, 0xff);
+        image.extend(words(&[0, 0, 0, 70, 0x100, 0, 2]));
+        image.extend(b"RB");
+        image.extend(b"Packed file is corrupt");
+        image.extend([0; 32]);
+
+        let size = 32 + image.len() as u16;
+        let mut file = b"MZ".to_vec();
+        file.extend(words(&[
+            size, 1, 0, 2, 1, 0xffff, 0, 0x80, 0, 16, 2, 0x1c, 0,
+        ]));
+        file.resize(32, 0);
+        file.extend(image);
+
+        file
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn import_artifact_summarizes_observed_headers_and_names_the_next_call() -> Result<()> {
         let import = |service: Zword| async move {
@@ -25335,6 +25411,26 @@ mod tests {
         let (reply, _, _service) = import(cold_service(&scratch.0, &object, 1 << 20)).await;
         assert_eq!(reply["observed"]["kind"], "elf", "{reply}");
         assert_eq!(reply["next"], IMPORT_NEXT_INSPECT);
+
+        // A packed DOS program leads to the unpacker, and what that returns is
+        // a DOS program ready for analysis.
+        let scratch = native_fixtures::Scratch::new("mcp-import-summary-packed");
+        let packed = exepack_program();
+        let (reply, size, service) = import(cold_service(&scratch.0, &packed, 1 << 20)).await;
+        assert_eq!(reply["observed"]["dos_packer"], "exepack", "{reply}");
+        assert_eq!(reply["next"], IMPORT_NEXT_UNPACK);
+        assert!(size <= 512, "{size} bytes: {reply}");
+        let unpacked = structured(
+            service
+                .unpack_dos_program(Parameters(UnpackDosRequest {
+                    binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
+                }))
+                .await,
+        );
+        assert_eq!(unpacked["status"], "complete", "{unpacked}");
+        assert_eq!(unpacked["parent_binary_id"], reply["binary_id"]);
+        assert_eq!(unpacked["kind"], "mz");
+        assert_ne!(unpacked["binary_id"], reply["binary_id"]);
 
         // An unrecognized file imports, is named unknown, and gets no
         // image facts or direct analysis route.

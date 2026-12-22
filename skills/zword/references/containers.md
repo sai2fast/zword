@@ -9,6 +9,8 @@ Most container work needs no separate steps: add `image` to an analysis tool (se
 3. To work on a member step by step instead of with `image`: `materialize_member {"binary_id":"…","index":N}`, then inspect the returned child `binary_id`. Others: `materialize_slice`, `select_macho_slice`, `select_fileset_image`, `materialize_img4_payload`, `decode_img4_payload`, `materialize_dmg_volume`.
 4. Keep the `origin_id` a materialization returns: `read_child_origin` reopens the child's original coordinates later.
 
+A DOS program packed with EXEPACK or PKLITE (`dos_packer` in the replies of `import_artifact` and `inspect_artifact`) holds only its unpacker: `unpack_dos_program {"binary_id":"…"}` returns the original program's `binary_id` to analyze.
+
 An archive given by path with `image` is read in place: only the selected member is copied into the store.
 
 ## Kernelcaches
