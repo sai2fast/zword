@@ -635,6 +635,26 @@ fn brief_answers_are_full_answers_with_keys_left_out() {
 }
 
 #[test]
+fn a_mingw_pointer_slot_with_an_indexed_address_is_not_a_caller() {
+    let mut bytes = onecall_fixtures::pe(fixtures::pe64());
+    // Keep the second exported address (0x140001010) in the function
+    // index, but make it a slot in a MinGW list referenced from .rdata.
+    bytes[0x200..0x208].fill(0xc3);
+    bytes[0x208..0x210].fill(0xff);
+    bytes[0x210..0x218].copy_from_slice(&0x1_4000_1000_u64.to_le_bytes());
+    bytes[0x218..0x220].fill(0);
+    bytes[0x400..0x408].copy_from_slice(&0x1_4000_1010_u64.to_le_bytes());
+    let cold = Cold::new("onecall-mingw", &bytes);
+    let answer = cold.cold("xrefs", &["pe_entry"]);
+    let rows = answer["references"].as_array().unwrap();
+    let slot = rows
+        .iter()
+        .find(|r| r["source"] == "0x140001010" && r["kind"] == "data_pointer")
+        .unwrap();
+    assert!(slot["function"].is_null(), "{slot}");
+}
+
+#[test]
 fn six_tasks_answer_in_one_call_from_a_cold_store_on_pe() {
     let cold = Cold::new("onecall-pe", &onecall_fixtures::pe(fixtures::pe64()));
 
@@ -1348,7 +1368,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         let name = path.rsplit('/').next().unwrap();
         assert!(
             name == "function-index-v6.zwi"
-                || name == "quick-references-v4.zwi"
+                || name == "quick-references-v5.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
                 || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
@@ -1387,7 +1407,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
     let other = cold.store("store-again");
     ok(&other, &["prepare", &cold.path, "--wait"]);
     let repeated = tree_digests(&other);
-    for name in ["function-index-v6.zwi", "quick-references-v4.zwi"] {
+    for name in ["function-index-v6.zwi", "quick-references-v5.zwi"] {
         let find = |tree: &std::collections::BTreeMap<String, String>| {
             tree.iter()
                 .find(|(path, _)| path.ends_with(name))
