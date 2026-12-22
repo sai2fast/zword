@@ -99,6 +99,23 @@ fn far_calls_of_known_code_tell_code_from_data() {
 }
 
 #[test]
+fn a_table_in_a_data_segment_is_never_a_function() {
+    let image = open(&three_segments()).unwrap();
+    let found = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let starts: Vec<_> = found.candidates.iter().map(|found| found.address).collect();
+
+    // The second one is reached by the far call alone.
+    assert_eq!(starts, [0x1000_0000, 0x1002_0004]);
+    assert!(!image.is_executable_address(0x1004_0000));
+    let limits = Limits {
+        max_instructions: 100,
+        max_blocks: 10,
+    };
+    let data = crate::analysis::analyze_function(&image, 0x1004_0000, limits);
+    assert!(data.is_err() || data.unwrap().blocks.is_empty());
+}
+
+#[test]
 fn a_far_call_becomes_a_direct_call() {
     let image = open(&three_segments()).unwrap();
     let limits = Limits {
@@ -180,6 +197,25 @@ fn text_where_a_new_header_offset_would_be_is_no_new_header() {
     file[0x3c..0x40].copy_from_slice(b"c. A");
 
     assert!(probe(&mut Cursor::new(&file[..])).unwrap());
+}
+
+#[test]
+fn dos_calls_return_unless_they_end_the_program() {
+    // mov ah, 30h; int 21h; call 0x10; mov ax, 4C00h; int 21h; then a call
+    // to 0x14 that nothing reaches.
+    let mut image = vec![0xc3; 0x20];
+    image[..15].copy_from_slice(&[
+        0xb4, 0x30, 0xcd, 0x21, 0xe8, 0x09, 0x00, 0xb8, 0x00, 0x4c, 0xcd, 0x21, 0xe8, 0x05, 0x00,
+    ]);
+    let image = open(&program(&image, &[], (0, 0))).unwrap();
+    let found = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let starts: Vec<_> = found.candidates.iter().map(|found| found.address).collect();
+
+    assert_eq!(starts, [0x1000_0000, 0x1000_0010]);
+    assert!(interrupt_returns(0x10, &[]));
+    assert!(!interrupt_returns(0x20, &[]));
+    assert!(!interrupt_returns(0x3f, &[]));
+    assert!(!interrupt_returns(0x21, &[0xb4, 0x4c, 0x8a, 0x46, 0x04]));
 }
 
 #[test]

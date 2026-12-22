@@ -4294,6 +4294,58 @@ impl Image {
             .map_err(String::as_str)
     }
 
+    /// The relocated far calls and jumps in the code of a DOS program: the
+    /// address of each instruction and of its target. Empty for any other
+    /// format; an NE module's far transfers stay relocation evidence only.
+    pub(crate) fn dos_far_transfers(&self) -> impl Iterator<Item = (u64, u64)> {
+        let relocations = (self.info.format == crate::mz::FORMAT)
+            .then(|| self.far_relocation_index().ok().flatten())
+            .flatten();
+
+        relocations
+            .into_iter()
+            .flatten()
+            .filter_map(|(pointer, target)| Some((pointer - 1, target.internal()?)))
+    }
+
+    /// The target of the relocated far call or jump of a DOS program at
+    /// `address`.
+    pub(crate) fn dos_far_target(&self, address: u64) -> Option<u64> {
+        if self.info.format != crate::mz::FORMAT {
+            return None;
+        }
+
+        // The inline far pointer follows the opcode.
+        self.far_relocation_index()
+            .ok()??
+            .get(&(address + 1))?
+            .internal()
+    }
+
+    /// Whether the instruction at `address` is a software interrupt of a DOS
+    /// program that returns to the next instruction
+    /// ([`crate::mz::interrupt_returns`]).
+    pub(crate) fn dos_interrupt_returns(&self, address: u64) -> bool {
+        /// Bytes before the interrupt that may load its function number.
+        const SETUP_BYTES: u64 = 5;
+
+        if self.info.format != crate::mz::FORMAT {
+            return false;
+        }
+        let Ok(code) = self.read_code(address, 2) else {
+            return false;
+        };
+        let &[0xcd, vector] = code.as_slice() else {
+            return false;
+        };
+
+        let start = (address - SETUP_BYTES..address)
+            .find(|&start| self.is_executable_address(start))
+            .unwrap_or(address);
+        let before = self.read_code(start, (address - start) as usize);
+        crate::mz::interrupt_returns(vector, before.as_deref().unwrap_or_default())
+    }
+
     /// Whether this is an NE module or a DOS program: 16-bit code with one
     /// segment per 64 KiB window.
     pub(crate) fn is_segmented_x86_16(&self) -> bool {

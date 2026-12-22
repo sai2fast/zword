@@ -496,6 +496,35 @@ fn decode_far_transfer(
     ))
 }
 
+/// Whether `int vector` returns to the instruction after it. `before` holds
+/// the code right before the interrupt.
+///
+/// Most DOS and BIOS services do. These do not:
+///
+/// - `int 20h` and `int 27h`, and the `int 21h` functions 4Ch and 31h, end the
+///   program. The function number is read from the instructions that load `ah`
+///   right before the call; one loaded earlier is not seen.
+/// - `int 34h` to `int 3Fh` are followed by operands of the floating-point
+///   emulator or the overlay manager, not by an instruction.
+#[must_use]
+pub(crate) fn interrupt_returns(vector: u8, before: &[u8]) -> bool {
+    match vector {
+        0x20 | 0x27 | 0x34..=0x3f => false,
+        0x21 => !matches!(
+            before,
+            // mov ax, 4Cxxh
+            [.., 0xb8, _, 0x4c | 0x31]
+                // mov ah, 4Ch
+                | [.., 0xb4, 0x4c | 0x31]
+                // mov ah, 4Ch; mov al, imm8
+                | [.., 0xb4, 0x4c | 0x31, 0xb0, _]
+                // mov ah, 4Ch; mov al, [bp + disp8]
+                | [.., 0xb4, 0x4c | 0x31, 0x8a, 0x46, _]
+        ),
+        _ => true,
+    }
+}
+
 /// The index of the segment that stores the byte `paragraph:offset`.
 fn segment_index(segments: &[Segment], paragraph: u16, offset: u16) -> Option<usize> {
     segments

@@ -2109,6 +2109,18 @@ trait CodeSource {
         true
     }
 
+    /// Whether the software interrupt at `address` is a DOS or BIOS call that
+    /// returns to the next instruction.
+    fn dos_interrupt_returns(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// The target of the relocated far call or jump of a DOS program at
+    /// `address`.
+    fn dos_far_target(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// Whether `INT 2Eh` is the Windows system service interrupt here: the
     /// code comes from a PE image.
     fn windows_system_services(&self) -> bool {
@@ -2124,6 +2136,14 @@ trait CodeSource {
 impl CodeSource for Image {
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
+    }
+
+    fn dos_interrupt_returns(&self, address: u64) -> bool {
+        self.dos_interrupt_returns(address)
+    }
+
+    fn dos_far_target(&self, address: u64) -> Option<u64> {
+        self.dos_far_target(address)
     }
 
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
@@ -7313,7 +7333,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             "next"
                         }
                         FlowControl::Call => {
-                            let target = instruction.direct_target(current);
+                            let target = instruction
+                                .direct_target(current)
+                                .or_else(|| source.dos_far_target(current));
                             if let Some(target) = target {
                                 calls.insert(current, target);
                                 if let Some(mode) = instruction.arm_target_mode()
@@ -7394,7 +7416,10 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             "conditional_branch"
                         }
                         FlowControl::UnconditionalBranch => {
-                            if let Some(target) = instruction.direct_target(current) {
+                            if let Some(target) = instruction
+                                .direct_target(current)
+                                .or_else(|| source.dos_far_target(current))
+                            {
                                 successors.push(target);
                             } else {
                                 partial = true;
@@ -7464,6 +7489,15 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 && isa == InstructionSet::X86
                                 && source.windows_system_services()
                                 && source_bytes == [0xcd, 0x2e] =>
+                        {
+                            successors.push(next);
+                            "next"
+                        }
+                        // A DOS or BIOS call. The lift keeps its effects
+                        // unsupported.
+                        FlowControl::Interrupt
+                            if isa == InstructionSet::X86_16
+                                && source.dos_interrupt_returns(current) =>
                         {
                             successors.push(next);
                             "next"
