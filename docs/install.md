@@ -158,7 +158,7 @@ Install both executables into `~/.cargo/bin` (on your `PATH` after a rustup inst
 cargo install --locked --path . --bin zword --bin zword-mcp
 ```
 
-Without the `--bin` options, `cargo install` also installs three developer tools (`zword-bench`, `zword-protogen`, `zword-release`) that users do not need. `cargo install` uses the `release` profile. The release workflow uses the `dist` profile, which enables fat LTO, one codegen unit and stripping. In an earlier Linux x86-64 trial this reduced the two executable sizes by 30% and 39% and increased one-CPU build time from 12.5 to 17 minutes. For your build, keep the toolchain and options fixed, time clean builds of each profile and compare the size of each corresponding executable.
+Without the `--bin` options, `cargo install` also installs four developer tools (`zword-bench`, `zword-capsule`, `zword-protogen`, `zword-release`) that users do not need. `cargo install` uses the `release` profile. The release workflow uses the `dist` profile, which enables fat LTO, one codegen unit and stripping. In an earlier Linux x86-64 trial this reduced the two executable sizes by 30% and 39% and increased one-CPU build time from 12.5 to 17 minutes. For your build, keep the toolchain and options fixed, time clean builds of each profile and compare the size of each corresponding executable.
 
 ```sh
 cargo build --locked --profile dist --bin zword --bin zword-mcp

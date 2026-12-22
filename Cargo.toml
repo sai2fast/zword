@@ -37,12 +37,15 @@ bench-switches = []
 # library does not cover (secret: volatile writes that clear key material):
 # - on a module declaration in lib.rs, which covers every submodule too:
 #   capsule, patch, source_index, store;
-# - at the top of a module: capsule::unnamed, isolation::os_limits (Job
-#   Objects, setrlimit, proc_pid_rusage), macos_path_trust, patch::write,
-#   secret, store::import_paths, store::trust, and the inline module
-#   windows_path_trust::windows_profile;
-# - on single functions: annotations (one), artifact (two), patch::write
-#   (one more), sweep::export (six), and the MCP server's security module
+# - at the top of a module: capsule::unnamed, isolation::cgroup (getxattr and
+#   pre-exec cgroup writes), isolation::os_limits (Job Objects, setrlimit,
+#   proc_pid_rusage), macos_path_trust, patch::write, secret,
+#   store::import_paths, store::trust, and the inline modules
+#   windows_path_trust::windows_profile and the MCP server's
+#   local_session::{unix, windows} (src/bin/zword_mcp/local_session.rs, two);
+# - on single functions: annotations (one), artifact (two), isolation::pool
+#   (one), main (`use_one_malloc_arena`, one), patch::write (one more),
+#   sweep::export (six), and the MCP server's security module
 #   (src/bin/zword_mcp/security.rs, two).
 # The library's unit tests (lib.rs) and two integration test files
 # (tests/common/mod.rs, tests/parser_alloc_limits.rs) may use `unsafe`.
