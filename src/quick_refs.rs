@@ -2820,7 +2820,7 @@ pub fn build(
     // A 16-bit NE module's relocation records patch far pointers; the
     // internal ones are data references at the places they patch.
     if isa == Some(InstructionSet::X86_16) {
-        if let Ok(Some(relocations)) = image.ne_relocation_index() {
+        if let Ok(Some(relocations)) = image.far_relocation_index() {
             let ne_layout = Layout::new(image);
             let mut ne_scan = Scan {
                 layout: &ne_layout,

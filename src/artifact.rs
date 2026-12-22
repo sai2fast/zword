@@ -88,6 +88,8 @@ pub enum ArtifactKind {
     CoffObject,
     /// A 16-bit NE executable after an MZ stub (Windows 3.x, OS/2 1.x).
     Ne,
+    /// A plain DOS MZ program, with no new-style header.
+    Mz,
     /// An LE linear executable (Windows 3.x/9x VxD, OS/2 2.x).
     Le,
     /// A 32-bit LX executable (OS/2 2.x and later).
@@ -665,6 +667,7 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
             Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
             Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
+            None if crate::mz::probe(file)? => ArtifactKind::Mz,
             None => ArtifactKind::Pe,
         }
     } else if bytes.starts_with(psx::MAGIC) {
@@ -960,6 +963,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::MachO
         | ArtifactKind::PsxExe
             if fat.is_none() && image_status.is_none() =>

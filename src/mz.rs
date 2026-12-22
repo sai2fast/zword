@@ -1,0 +1,508 @@
+//! Plain DOS MZ programs: real-mode 16-bit x86 with no NE, LE, LX or PE part.
+//!
+//! An MZ header names no segments. It only lists the places that hold a
+//! segment number the loader adjusts. Those numbers are the program's
+//! segments, and how each is used tells code from data: a segment that known
+//! code reaches with a far call or jump is code, and every other one is data.
+//! Data is not executable, so a table there is never decoded as instructions.
+//!
+//! The program is addressed as if DOS had loaded it at paragraph
+//! [`LOAD_PARAGRAPH`]: `segment:offset` is the address
+//! `(segment << 16) | offset`. Each segment then has its own 64 KiB window,
+//! as in an NE module ([`crate::ne`]), and 16-bit branches stay inside it.
+//!
+//! ```mermaid
+//! flowchart LR
+//!     H[MZ header] --> R[relocated segment words]
+//!     R --> B[segment bases]
+//!     E[entry CS] --> C[code segments]
+//!     B --> C
+//!     C -->|far calls and jumps| C
+//! ```
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::ne::NeRelocation;
+
+/// The image format name of a plain DOS MZ program.
+pub const FORMAT: &str = "mz";
+
+/// The paragraph the program image is placed at. Ghidra uses the same one,
+/// and no address of the program is 0.
+pub const LOAD_PARAGRAPH: u16 = 0x1000;
+
+/// The bytes of the fixed MZ header.
+const HEADER_BYTES: usize = 0x1c;
+
+/// The most bytes of program image: what lies between the load paragraph and
+/// the end of the real-mode address space.
+const MAX_IMAGE_BYTES: u64 = 0xf_0000;
+
+/// The size of one segment's window.
+const WINDOW_BYTES: u32 = 0x1_0000;
+
+/// Initial CS values from this one up count down from the load paragraph, as
+/// in programs converted from `.COM` files (CS = -10h, IP = 100h).
+const FIRST_NEGATIVE_SEGMENT: u16 = 0xf000;
+
+/// How far a segment may run past the next base. A linker packs segments
+/// without padding, and a base is the paragraph its first byte lies in, so
+/// the bytes before that one still belong to the segment before.
+const SHARED_BYTES: u32 = 15;
+
+/// Windows accepts no new-style header at this file offset or later. A larger
+/// value at 0x3c is other data, such as the text a packer leaves there.
+const NEW_HEADER_LIMIT: u32 = 0x1000_0000;
+
+/// The opcode of `call far ptr16:16`.
+const FAR_CALL: u8 = 0x9a;
+
+/// The opcode of `jmp far ptr16:16`.
+const FAR_JUMP: u8 = 0xea;
+
+/// The checked fields of an MZ header.
+#[derive(Debug, Clone, Copy)]
+struct Header {
+    /// File offset of the program image, in bytes.
+    image_start: u64,
+    /// Bytes of the program image stored in the file.
+    image_size: u32,
+    /// Bytes of memory the program needs after its image.
+    extra_memory: u32,
+    /// Initial CS, relative to the load paragraph.
+    entry_segment: u16,
+    /// Initial IP.
+    entry_offset: u16,
+    /// File offset of the relocation table.
+    relocation_table: u64,
+    /// Entries in the relocation table, each an `offset:segment` pair.
+    relocation_count: u16,
+}
+
+/// One segment of the program: the bytes from its base to the next base, and
+/// the rest of the paragraph that base starts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// The segment number, with [`LOAD_PARAGRAPH`] added.
+    pub paragraph: u16,
+    /// The offset of the segment's first mapped byte. It is 0 except for an
+    /// entry segment that starts before the program image.
+    pub offset: u16,
+    /// Where the segment's first mapped byte is in the program image.
+    image_offset: u32,
+    /// Bytes of the segment stored in the file.
+    pub file_size: u32,
+    /// Bytes of the segment in memory, never less than [`Self::file_size`].
+    pub memory_size: u32,
+    /// Whether the program's entry or a far transfer of known code leads here.
+    pub is_code: bool,
+}
+
+impl Segment {
+    /// The address of the first mapped byte.
+    #[must_use]
+    pub fn address(&self) -> u64 {
+        linear(self.paragraph, self.offset)
+    }
+
+    /// Whether the file stores a byte for `offset` of this segment.
+    fn stores(&self, offset: u16) -> bool {
+        offset
+            .checked_sub(self.offset)
+            .is_some_and(|distance| u32::from(distance) < self.file_size)
+    }
+}
+
+/// A parsed DOS program.
+#[derive(Debug, Clone)]
+pub struct Program {
+    /// The segments, in the order of their bytes. Their addresses are
+    /// disjoint; neighbours share up to 15 bytes of the file.
+    pub segments: Vec<Segment>,
+    /// The address of the entry point. A code segment always holds it.
+    pub entry: u64,
+    /// The targets of the relocated far calls and jumps in code segments, by
+    /// the address of the inline far pointer.
+    pub far_transfers: BTreeMap<u64, NeRelocation>,
+    /// Entries in the relocation table.
+    pub relocation_count: u16,
+    /// File offset of the program image, in bytes.
+    pub image_start: u64,
+    /// Bytes of the image that lie more than 64 KiB after the last segment
+    /// base before them. No segment maps them.
+    pub unmapped_bytes: u32,
+    /// Bytes of the file after the program image (overlays or appended data).
+    pub trailing_bytes: u64,
+}
+
+impl Program {
+    /// The file offset of a segment's first mapped byte.
+    #[must_use]
+    pub fn file_offset(&self, segment: &Segment) -> u64 {
+        self.image_start + u64::from(segment.image_offset)
+    }
+}
+
+/// The address of `segment:offset`.
+fn linear(segment: u16, offset: u16) -> u64 {
+    (u64::from(segment) << 16) | u64::from(offset)
+}
+
+/// The little-endian word at `at`, when `bytes` holds it.
+fn word(bytes: &[u8], at: usize) -> Option<u16> {
+    let bytes = bytes.get(at..at.checked_add(2)?)?;
+
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// Whether the file is a plain DOS program this module opens. Only the header
+/// is read. Callers check for NE, LE and LX first.
+///
+/// A header that names a new-style header (`e_lfanew`) by the usual
+/// convention, a relocation table at 0x40 or later, is not a plain program:
+/// it is a PE, possibly a damaged one, and stays with the PE reader.
+///
+/// # Errors
+///
+/// When the file cannot be read.
+pub fn probe(source: &mut (impl Read + Seek)) -> Result<bool> {
+    let length = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(0x40);
+    source.by_ref().take(0x40).read_to_end(&mut bytes)?;
+
+    Ok(!names_new_header(source, &bytes, length)? && parse_header(&bytes, length).is_ok())
+}
+
+/// Whether `bytes`, the start of the file, lead to a new-style header.
+fn names_new_header(source: &mut (impl Read + Seek), bytes: &[u8], length: u64) -> Result<bool> {
+    let Some(raw) = bytes.get(0x3c..0x40) else {
+        return Ok(false);
+    };
+    let new_header = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if new_header >= NEW_HEADER_LIMIT {
+        return Ok(false);
+    }
+    if new_header != 0 && word(bytes, 0x18).is_some_and(|table| table >= 0x40) {
+        return Ok(true);
+    }
+    if u64::from(new_header) + 4 > length {
+        return Ok(false);
+    }
+
+    let mut signature = [0; 4];
+    source.seek(SeekFrom::Start(u64::from(new_header)))?;
+    source.read_exact(&mut signature)?;
+    Ok(&signature == b"PE\0\0")
+}
+
+/// Check the MZ header in `bytes` against a file of `length` bytes.
+fn parse_header(bytes: &[u8], length: u64) -> Result<Header> {
+    ensure!(
+        bytes.len() >= HEADER_BYTES && bytes.starts_with(b"MZ"),
+        "not an MZ header"
+    );
+    let field = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+
+    let last_page = field(0x02);
+    let pages = field(0x04);
+    ensure!(pages > 0 && last_page < 512, "invalid MZ page counts");
+    let end = match last_page {
+        0 => u64::from(pages) * 512,
+        used => (u64::from(pages) - 1) * 512 + u64::from(used),
+    };
+    ensure!(end <= length, "the MZ program image extends past the file");
+
+    let image_start = u64::from(field(0x08)) * 16;
+    ensure!(
+        image_start >= HEADER_BYTES as u64 && image_start < end,
+        "the MZ header size is invalid"
+    );
+    let image_size = end - image_start;
+    ensure!(
+        image_size <= MAX_IMAGE_BYTES,
+        "the MZ program image does not fit in real-mode memory"
+    );
+
+    let relocation_table = u64::from(field(0x18));
+    let relocation_count = field(0x06);
+    ensure!(
+        relocation_count == 0
+            || (relocation_table >= HEADER_BYTES as u64
+                && relocation_table + u64::from(relocation_count) * 4 <= image_start),
+        "the MZ relocation table does not fit in the header"
+    );
+
+    let header = Header {
+        image_start,
+        image_size: u32::try_from(image_size)?,
+        extra_memory: u32::from(field(0x0a)) * 16,
+        entry_segment: field(0x16),
+        entry_offset: field(0x14),
+        relocation_table,
+        relocation_count,
+    };
+    let (start, first_offset) = segment_start(header.entry_segment);
+    ensure!(
+        header
+            .entry_offset
+            .checked_sub(first_offset)
+            .is_some_and(|distance| start + u32::from(distance) < header.image_size),
+        "the MZ entry point is outside the program image"
+    );
+
+    Ok(header)
+}
+
+/// Where a segment number, relative to the load paragraph, starts: the image
+/// offset of its first byte inside the image, and that byte's offset in the
+/// segment.
+fn segment_start(segment: u16) -> (u32, u16) {
+    if segment >= FIRST_NEGATIVE_SEGMENT {
+        // At most 0x1000 paragraphs below the image; 0xf000 itself is a whole
+        // window below it and is clamped to the last offset.
+        let below = (0x1_0000 - u32::from(segment)) * 16;
+        (0, u16::try_from(below).unwrap_or(u16::MAX))
+    } else {
+        (u32::from(segment) * 16, 0)
+    }
+}
+
+/// Read the program: its segments, its entry and its far transfers.
+///
+/// # Errors
+///
+/// When the file cannot be read or its header is not one [`probe`] accepts.
+pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
+    let length = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(HEADER_BYTES);
+    source
+        .by_ref()
+        .take(HEADER_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    let header = parse_header(&bytes, length)?;
+
+    let image = read_at(source, header.image_start, header.image_size as usize)
+        .context("reading the MZ program image")?;
+    let table = read_at(
+        source,
+        header.relocation_table,
+        usize::from(header.relocation_count) * 4,
+    )
+    .context("reading the MZ relocation table")?;
+    let places = relocated_places(&table, &image);
+
+    let mut segments = lay_out_segments(&header, &image, &places);
+    let far_transfers = classify_code(&mut segments, &header, &image, &places);
+    let unmapped_bytes = unmapped_bytes(&segments, header.image_size);
+
+    Ok(Program {
+        segments,
+        entry: linear(
+            LOAD_PARAGRAPH.wrapping_add(header.entry_segment),
+            header.entry_offset,
+        ),
+        far_transfers,
+        relocation_count: header.relocation_count,
+        image_start: header.image_start,
+        unmapped_bytes,
+        trailing_bytes: length - header.image_start - u64::from(header.image_size),
+    })
+}
+
+/// The bytes of an image of `image_size` bytes that no segment maps.
+fn unmapped_bytes(segments: &[Segment], image_size: u32) -> u32 {
+    let mut covered = 0;
+    let mut unmapped = 0;
+    for segment in segments.iter().filter(|segment| segment.file_size != 0) {
+        unmapped += segment.image_offset.saturating_sub(covered);
+        covered = covered.max(segment.image_offset + segment.file_size);
+    }
+
+    unmapped + (image_size - covered)
+}
+
+/// Read exactly `size` bytes at `offset`.
+fn read_at(source: &mut (impl Read + Seek), offset: u64, size: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; size];
+    source.seek(SeekFrom::Start(offset))?;
+    source.read_exact(&mut bytes)?;
+
+    Ok(bytes)
+}
+
+/// The image offsets of the segment words the loader adjusts, sorted. An
+/// entry that names a place outside the image is dropped.
+fn relocated_places(table: &[u8], image: &[u8]) -> Vec<usize> {
+    let mut places: Vec<usize> = table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|entry| {
+            let offset = u16::from_le_bytes([entry[0], entry[1]]);
+            let segment = u16::from_le_bytes([entry[2], entry[3]]);
+            usize::from(segment) * 16 + usize::from(offset)
+        })
+        .filter(|&place| place + 2 <= image.len())
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+
+    places
+}
+
+/// Cut the image at every segment base: the entry CS and each relocated
+/// segment word. All segments start out as data.
+fn lay_out_segments(header: &Header, image: &[u8], places: &[usize]) -> Vec<Segment> {
+    let memory_end = header.image_size + header.extra_memory;
+    // The entry comes first, so its numbering wins where two bases share
+    // their first byte.
+    let mut bases = BTreeMap::new();
+    let words = places.iter().filter_map(|&place| word(image, place));
+    for segment in std::iter::once(header.entry_segment).chain(words) {
+        let (start, offset) = segment_start(segment);
+        if start < memory_end {
+            bases
+                .entry(start)
+                .or_insert((LOAD_PARAGRAPH.wrapping_add(segment), offset));
+        }
+    }
+
+    let ends = bases.keys().copied().skip(1).chain([memory_end]);
+    bases
+        .iter()
+        .zip(ends)
+        .map(|((&start, &(paragraph, offset)), end)| {
+            let end = (end + SHARED_BYTES).min(memory_end);
+            let memory_size = (end - start).min(WINDOW_BYTES - u32::from(offset));
+            Segment {
+                paragraph,
+                offset,
+                image_offset: start,
+                file_size: memory_size.min(header.image_size.saturating_sub(start)),
+                memory_size,
+                is_code: false,
+            }
+        })
+        .collect()
+}
+
+/// A relocated far call or jump.
+struct FarTransfer {
+    /// The index of the last segment that starts at or before the
+    /// instruction. What it is decides whether the bytes are code: where
+    /// neighbours share a paragraph, a table that starts the second one must
+    /// not count as code of the first.
+    owner: usize,
+    /// The index of the segment whose window [`Self::pointer`] lies in.
+    source: usize,
+    /// The address of its inline far pointer.
+    pointer: u64,
+    /// The index of the segment it leads to.
+    target: usize,
+    /// The address it leads to.
+    address: u64,
+}
+
+/// Mark the code segments: the entry's, then each one that a far transfer in
+/// a code segment leads to. Returns the far transfers of the code segments.
+///
+/// A far-call byte pattern in a data segment proves nothing, so it marks
+/// nothing.
+fn classify_code(
+    segments: &mut [Segment],
+    header: &Header,
+    image: &[u8],
+    places: &[usize],
+) -> BTreeMap<u64, NeRelocation> {
+    let transfers: Vec<FarTransfer> = places
+        .iter()
+        .flat_map(|&place| far_transfers(segments, image, place))
+        .collect();
+    let mut outgoing = vec![Vec::new(); segments.len()];
+    for transfer in &transfers {
+        outgoing[transfer.owner].push(transfer.target);
+    }
+
+    let entry = LOAD_PARAGRAPH.wrapping_add(header.entry_segment);
+    let mut pending: Vec<usize> = segment_index(segments, entry, header.entry_offset)
+        .into_iter()
+        .collect();
+    while let Some(index) = pending.pop() {
+        if !std::mem::replace(&mut segments[index].is_code, true) {
+            pending.extend(&outgoing[index]);
+        }
+    }
+
+    transfers
+        .into_iter()
+        .filter(|transfer| segments[transfer.owner].is_code && segments[transfer.source].is_code)
+        .map(|transfer| {
+            let target = NeRelocation::Internal {
+                address: transfer.address,
+            };
+            (transfer.pointer, target)
+        })
+        .collect()
+}
+
+/// The far call or jump whose segment word is at `place`, once for each
+/// segment that holds the whole instruction: two do where neighbours share a
+/// paragraph. Its target must be a stored byte of a segment.
+fn far_transfers(segments: &[Segment], image: &[u8], place: usize) -> Vec<FarTransfer> {
+    let Some((start, target, address)) = decode_far_transfer(segments, image, place) else {
+        return Vec::new();
+    };
+
+    let next = segments.partition_point(|segment| segment.image_offset <= start);
+    (next.saturating_sub(2)..next)
+        .filter_map(|source| {
+            let holder = &segments[source];
+            let distance = start - holder.image_offset;
+            (distance + 5 <= holder.file_size).then(|| FarTransfer {
+                owner: next - 1,
+                source,
+                pointer: holder.address() + u64::from(distance) + 1,
+                target,
+                address,
+            })
+        })
+        .collect()
+}
+
+/// Read the far call or jump whose segment word is at `place`: its image
+/// offset, the index of the segment it leads to, and the address there.
+fn decode_far_transfer(
+    segments: &[Segment],
+    image: &[u8],
+    place: usize,
+) -> Option<(u32, usize, u64)> {
+    let opcode = place.checked_sub(3)?;
+    if !matches!(image.get(opcode), Some(&(FAR_CALL | FAR_JUMP))) {
+        return None;
+    }
+
+    let offset = word(image, place - 2)?;
+    let paragraph = LOAD_PARAGRAPH.wrapping_add(word(image, place)?);
+    let target = segment_index(segments, paragraph, offset)?;
+    Some((
+        u32::try_from(opcode).ok()?,
+        target,
+        linear(paragraph, offset),
+    ))
+}
+
+/// The index of the segment that stores the byte `paragraph:offset`.
+fn segment_index(segments: &[Segment], paragraph: u16, offset: u16) -> Option<usize> {
+    segments
+        .iter()
+        .position(|segment| segment.paragraph == paragraph && segment.stores(offset))
+}
+
+#[cfg(test)]
+#[path = "mz_tests.rs"]
+pub(crate) mod tests;

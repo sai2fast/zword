@@ -6635,7 +6635,8 @@ impl Zword {
                 // A 16-bit NE module whose image opens has a segment-
                 // linearized layout, but inspection does not list its entry,
                 // import and resource tables: partial.
-                artifact::ArtifactKind::Ne => {
+                // A DOS program declares no segments: its layout is inferred.
+                artifact::ArtifactKind::Ne | artifact::ArtifactKind::Mz => {
                     if info.image.is_some() {
                         "partial"
                     } else {
