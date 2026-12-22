@@ -2689,6 +2689,14 @@ impl Traversal<'_> {
                                     slot,
                                 },
                             );
+                        } else if let Some(targets) =
+                            crate::jump_table_x86_16::targets(self.image, cursor, |address| {
+                                self.decoded.is_start(address)
+                            })
+                        {
+                            for target in targets {
+                                self.enqueue(target, confidence, isa);
+                            }
                         } else {
                             self.warnings
                                 .insert("control flow has unresolved successors");
