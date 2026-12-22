@@ -5023,7 +5023,7 @@ fn encode_graph_with(
         call_targets_truncated && note_call_target_limit(&mut status, &mut warnings);
     let mut block_index = Vec::with_capacity(graph.block_count());
     let mut offset = 0_u64;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut encoded = Vec::new();
     for block in graph.all_blocks() {
         encoded.clear();
@@ -5044,7 +5044,7 @@ fn encode_graph_with(
             start: block.start,
             offset,
             length,
-            sha256: crate::analysis::hex(&Sha256::digest(&encoded)),
+            sha256: crate::analysis::hex(&FastSha256::digest(&encoded)),
         });
         offset = next_offset;
     }
@@ -5089,7 +5089,7 @@ fn encode_graph_with(
     if encoded_manifest.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
     }
-    let manifest_sha256: [u8; 32] = Sha256::digest(&encoded_manifest).into();
+    let manifest_sha256: [u8; 32] = FastSha256::digest(&encoded_manifest).into();
     let manifest_digest = crate::analysis::hex(&manifest_sha256);
     Ok(EncodedGraph {
         manifest,
