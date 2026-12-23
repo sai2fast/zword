@@ -325,6 +325,8 @@ pub(crate) enum Details {
     Elf(Elf),
     Pe,
     Mach(Mach),
+    /// A plain DOS program.
+    Dos,
 }
 
 pub(crate) struct Layout {
@@ -336,8 +338,8 @@ pub(crate) struct Layout {
     pub details: Details,
 }
 
-/// Parse the header tables of an ELF, PE, or thin Mach-O image. `Ok(None)`
-/// means the bytes are not one of those formats.
+/// Parse the header tables of an ELF, PE, or thin Mach-O image, or of a plain
+/// DOS program. `Ok(None)` means the bytes are not one of those formats.
 pub(crate) fn parse(source: &mut Source) -> Result<Option<Layout>> {
     if source.size < 4 {
         return Ok(None);
@@ -345,7 +347,10 @@ pub(crate) fn parse(source: &mut Source) -> Result<Option<Layout>> {
     let magic = source.read(0, 4)?;
     match magic.as_slice() {
         b"\x7fELF" => parse_elf(source).map(Some),
-        [b'M', b'Z', ..] => parse_pe(source),
+        [b'M', b'Z', ..] => match parse_pe(source)? {
+            Some(layout) => Ok(Some(layout)),
+            None => parse_dos(source),
+        },
         [0xfe, 0xed, 0xfa, 0xce] | [0xfe, 0xed, 0xfa, 0xcf] => {
             parse_macho(source, Endian { little: false }).map(Some)
         }
@@ -633,6 +638,57 @@ fn parse_elf(source: &mut Source) -> Result<Layout> {
             sections,
         }),
     })
+}
+
+/// The most bytes that hold the header and the image of a DOS program.
+const MAX_DOS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The layout of a plain DOS program, whose segments are inferred
+/// ([`crate::mz`]). `None` for any other file that starts with `MZ`.
+fn parse_dos(source: &mut Source) -> Result<Option<Layout>> {
+    let bytes = source.read(0, source.size.min(MAX_DOS_BYTES) as usize)?;
+    let mut bytes = std::io::Cursor::new(bytes);
+    if !crate::mz::probe(&mut bytes)? {
+        return Ok(None);
+    }
+
+    let program = crate::mz::parse(&mut bytes)?;
+    // Neighbours can share the bytes before a base. Regions are disjoint, so
+    // each ends where the next begins.
+    let ends = program
+        .segments
+        .iter()
+        .skip(1)
+        .map(|next| program.file_offset(next))
+        .chain([u64::MAX]);
+    let segments = program
+        .segments
+        .iter()
+        .zip(ends)
+        .map(|(segment, end)| {
+            let file_offset = program.file_offset(segment);
+            Region {
+                name: format!("segment {:04x}", segment.paragraph),
+                segment: None,
+                file_offset,
+                file_size: u64::from(segment.file_size).min(end - file_offset),
+                address: Some(segment.address()),
+                loaded: true,
+                writable: !segment.is_code,
+                executable: segment.is_code,
+            }
+        })
+        .filter(|region| region.file_size != 0)
+        .collect();
+
+    Ok(Some(Layout {
+        format: crate::mz::FORMAT,
+        architecture: crate::ne::ARCHITECTURE.to_owned(),
+        sections: Vec::new(),
+        segments,
+        warnings: Vec::new(),
+        details: Details::Dos,
+    }))
 }
 
 fn parse_pe(source: &mut Source) -> Result<Option<Layout>> {

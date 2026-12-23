@@ -137,6 +137,9 @@ pub struct Program {
     /// The targets of the relocated far calls and jumps in code segments, by
     /// the address of the inline far pointer.
     pub far_transfers: BTreeMap<u64, NeRelocation>,
+    /// The other relocated segment numbers in code segments, by address, with
+    /// [`LOAD_PARAGRAPH`] added.
+    pub segment_words: BTreeMap<u64, u16>,
     /// Entries in the relocation table.
     pub relocation_count: u16,
     /// File offset of the program image, in bytes.
@@ -157,7 +160,7 @@ impl Program {
 }
 
 /// The address of `segment:offset`.
-fn linear(segment: u16, offset: u16) -> u64 {
+pub(crate) fn linear(segment: u16, offset: u16) -> u64 {
     (u64::from(segment) << 16) | u64::from(offset)
 }
 
@@ -169,7 +172,7 @@ fn word(bytes: &[u8], at: usize) -> Option<u16> {
 }
 
 /// Whether the file is a plain DOS program this module opens. Only the header
-/// is read. Callers check for NE, LE and LX first.
+/// is read.
 ///
 /// A header that names a new-style header (`e_lfanew`) by the usual
 /// convention, a relocation table at 0x40 or later, is not a plain program:
@@ -206,7 +209,7 @@ fn names_new_header(source: &mut (impl Read + Seek), bytes: &[u8], length: u64) 
     let mut signature = [0; 4];
     source.seek(SeekFrom::Start(u64::from(new_header)))?;
     source.read_exact(&mut signature)?;
-    Ok(&signature == b"PE\0\0")
+    Ok(&signature == b"PE\0\0" || matches!(&signature[..2], b"NE" | b"LE" | b"LX"))
 }
 
 /// Check the MZ header in `bytes` against a file of `length` bytes.
@@ -341,6 +344,7 @@ pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
 
     let mut segments = lay_out_segments(&header, &image, &places);
     let far_transfers = classify_code(&mut segments, &header, &image, &places);
+    let segment_words = segment_words(&segments, &image, &places, &far_transfers);
     let unmapped_bytes = unmapped_bytes(&segments, header.image_size);
 
     Ok(Program {
@@ -350,10 +354,51 @@ pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
             header.entry_offset,
         ),
         far_transfers,
+        segment_words,
         relocation_count: header.relocation_count,
         image_start: header.image_start,
         unmapped_bytes,
         trailing_bytes: length - header.image_start - u64::from(header.image_size),
+    })
+}
+
+/// The relocated segment numbers in code that are no part of a far transfer.
+fn segment_words(
+    segments: &[Segment],
+    image: &[u8],
+    places: &[usize],
+    far_transfers: &BTreeMap<u64, NeRelocation>,
+) -> BTreeMap<u64, u16> {
+    let mut words = BTreeMap::new();
+    for &place in places {
+        let (Ok(start), Some(number)) = (u32::try_from(place), word(image, place)) else {
+            continue;
+        };
+        for (_, address) in
+            holders(segments, start, 2).filter(|&(source, _)| segments[source].is_code)
+        {
+            // The segment is the upper word of a far pointer.
+            let pointer = address.checked_sub(2);
+            if !pointer.is_some_and(|pointer| far_transfers.contains_key(&pointer)) {
+                words.insert(address, LOAD_PARAGRAPH.wrapping_add(number));
+            }
+        }
+    }
+
+    words
+}
+
+/// The segments that hold all of the `size` bytes at `start` of the image, by
+/// index, and the address of the first byte in each. Two do where neighbours
+/// share a paragraph.
+fn holders(segments: &[Segment], start: u32, size: u32) -> impl Iterator<Item = (usize, u64)> {
+    let next = segments.partition_point(|segment| segment.image_offset <= start);
+
+    (next.saturating_sub(2)..next).filter_map(move |index| {
+        let segment = &segments[index];
+        let distance = start - segment.image_offset;
+        (distance + size <= segment.file_size)
+            .then(|| (index, segment.address() + u64::from(distance)))
     })
 }
 
@@ -616,18 +661,20 @@ fn far_transfers(segments: &[Segment], image: &[u8], place: usize) -> Vec<FarTra
         return Vec::new();
     };
 
-    let next = segments.partition_point(|segment| segment.image_offset <= start);
-    (next.saturating_sub(2)..next)
-        .filter_map(|source| {
-            let holder = &segments[source];
-            let distance = start - holder.image_offset;
-            (distance + 5 <= holder.file_size).then(|| FarTransfer {
-                owner: next - 1,
-                source,
-                pointer: holder.address() + u64::from(distance) + 1,
-                target,
-                address,
-            })
+    let Some(owner) = segments
+        .iter()
+        .rposition(|segment| segment.image_offset <= start)
+    else {
+        // Code before the first segment base belongs to no segment.
+        return Vec::new();
+    };
+    holders(segments, start, 5)
+        .map(|(source, instruction)| FarTransfer {
+            owner,
+            source,
+            pointer: instruction + 1,
+            target,
+            address,
         })
         .collect()
 }

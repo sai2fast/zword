@@ -1097,14 +1097,22 @@ fn x86_static_memory(instruction: &Instruction) -> Option<u64> {
     .then(|| instruction.memory_displacement64())
 }
 
-/// Record the references of one x86 function. `far_target` gives the target of
-/// a 16-bit far call or jump by its address, where relocations name it.
+/// What the scan of a DOS program knows beyond the bytes.
+struct DosScan<'a> {
+    /// The program, for the targets of relocated far calls and jumps.
+    image: &'a Image,
+    /// The segments its data addresses lie in.
+    segments: &'a crate::dos_data::Segments,
+}
+
+/// Record the references of one x86 function. `dos` is given for the code of
+/// a DOS program.
 fn scan_x86(
     scan: &mut Scan<'_>,
     window: &mut CodeWindow<'_>,
     bits: u32,
     info: &mut InstructionInfoFactory,
-    far_target: &dyn Fn(u64) -> Option<u64>,
+    dos: Option<&DosScan<'_>>,
 ) -> bool {
     let mut cursor = scan.start;
     let mut instruction = Instruction::default();
@@ -1112,6 +1120,7 @@ fn scan_x86(
     // the instruction count then.
     let mut address_register: Option<(Register, u64, u32)> = None;
     let mut count = 0_u32;
+    let mut data = dos.map(|dos| crate::dos_data::Reader::new(dos.segments));
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
         let chunk = window.get(cursor, want);
@@ -1170,6 +1179,12 @@ fn scan_x86(
                 instruction.op0_kind(),
                 OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
             );
+            if let Some((kind, address)) = data
+                .as_mut()
+                .and_then(|data| data.read(&decoder, &instruction, info))
+            {
+                scan.data(kind, source, address, size);
+            }
             // 16-bit code (an NE segment) is linearized one segment per
             // 64 KiB window: a near branch stays in its instruction's window
             // (see `DecodedInstruction::direct_target`). Its memory operands
@@ -1199,7 +1214,7 @@ fn scan_x86(
                     scan.transfer(RefKind::ConditionalBranch, source, near_target(), size)
                 }
                 FlowControl::Call | FlowControl::UnconditionalBranch if bits == 16 => {
-                    if let Some(target) = far_target(source) {
+                    if let Some(target) = dos.and_then(|dos| dos.image.dos_far_target(source)) {
                         let kind = if instruction.flow_control() == FlowControl::Call {
                             RefKind::Call
                         } else {
@@ -2707,6 +2722,10 @@ pub fn build(
     let mut window = CodeWindow::new(image);
     let mut info = InstructionInfoFactory::new();
     let is_dos = image.info.format == crate::mz::FORMAT;
+    let dos_segments = image.dos_segments();
+    let dos = dos_segments
+        .as_ref()
+        .map(|segments| DosScan { image, segments });
     let fraction = |next: usize| {
         if function_count == 0 {
             1.0
@@ -2776,16 +2795,12 @@ pub fn build(
                 end,
             };
             let readable = match isa {
-                Some(InstructionSet::X86) => {
-                    scan_x86(&mut scan, &mut window, 64, &mut info, &|_| None)
-                }
+                Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info, None),
                 Some(InstructionSet::X86_32) => {
-                    scan_x86(&mut scan, &mut window, 32, &mut info, &|_| None)
+                    scan_x86(&mut scan, &mut window, 32, &mut info, None)
                 }
                 Some(InstructionSet::X86_16) => {
-                    scan_x86(&mut scan, &mut window, 16, &mut info, &|source| {
-                        image.dos_far_target(source)
-                    })
+                    scan_x86(&mut scan, &mut window, 16, &mut info, dos.as_ref())
                 }
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) => scan_arm32(
@@ -2923,8 +2938,10 @@ pub fn build(
             }
             Some(InstructionSet::X86_16) if is_dos => {
                 "16-bit DOS: near calls and jumps within their segment's 64 KiB window, and far \
-                 calls and jumps whose pointer is relocated; far pointers in data, 16-bit memory \
-                 operands and immediates are not matched to addresses"
+                 calls and jumps whose pointer is relocated; fixed memory operands and far \
+                 pointers the code builds, with segments inferred from relocations and the \
+                 program's data segment; near pointers and far pointers in data are not matched \
+                 to addresses"
             }
             Some(InstructionSet::X86_16) => {
                 "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \

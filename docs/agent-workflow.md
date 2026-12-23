@@ -282,7 +282,7 @@ These tools answer common questions in one call. The CLI command for each is in 
 
 Start a new session with `list_store` (`catalog`). It pages the binaries in the store in ID order. Each row gives the input kind and size, the parent of a view, the number of saved functions, every sweep with its durable counts, and the reference and string index IDs. Pass `binary_id` to list up to 64 sweeps and indexes for one binary. The listing reports presence. Inputs are hashed when another tool opens them.
 
-Call `build_string_index` (`strings-build`) once for an ELF, PE, or thin Mach-O image, or for a Mach-O slice or fileset view. It scans for ASCII, UTF-8, and UTF-16LE runs of at least 4 visible characters and saves a verified index. Building again returns the same `index_id`. Dyld cache views, universal files, and non-native artifacts return `unsupported`.
+Call `build_string_index` (`strings-build`) once for an ELF, PE, or thin Mach-O image, a DOS MZ program, or for a Mach-O slice or fileset view. It scans for ASCII, UTF-8, and UTF-16LE runs of at least 4 visible characters and saves a verified index. Building again returns the same `index_id`. Dyld cache views, universal files, and non-native artifacts return `unsupported`.
 
 For either [fileset view version](cli-reference.md#mach-o-fileset-members), the string index covers the whole parent collection. File offsets refer to the collection. `find_string` reports `string_scope.scope` as `kernel_collection`. A match can belong to another member, while function references come from the selected member.
 

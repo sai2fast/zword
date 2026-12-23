@@ -315,6 +315,7 @@ fn mutated_programs_never_panic() {
         };
 
         opened += usize::from(image.info.format == FORMAT);
+        image.dos_segments();
         for segment in &image.info.segments {
             if let Ok(graph) = crate::analysis::analyze_function(&image, segment.address, limits) {
                 crate::ir::lift_function(&graph);

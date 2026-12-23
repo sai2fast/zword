@@ -6,6 +6,7 @@
 
 - **DOS MZ programs.** A plain DOS `.exe` opens as an image (format `mz`, architecture `x86_16`) instead of being reported as a damaged PE. MZ files declare no segments, so Zword infers them from the relocations: a segment is code only when the entry point or a relocated far call or jump of known code leads to it, and every other one is data that is never decoded as instructions. Discovery follows far calls, returning DOS and BIOS interrupts and the cases of two Borland C switch forms, whose tables lie in the code segment. Far returns stay unsupported, so most functions are `partial`. See the [DOS notes](docs/dos-mz.md).
 - **Unpacking of DOS programs: `zword unpack-dos` (MCP `unpack_dos_program`).** `inspect` names the packer of a DOS program packed with EXEPACK or PKLITE (`dos_packer`), and the command writes the original program, with its relocations and registers, as a new file to analyze. No code of the program runs. PKLITE's extra compression and versions from 1.20 are refused. See the [DOS notes](docs/dos-mz.md#packed-programs).
+- **String search in DOS programs.** `find-string` and the string index accept DOS MZ programs and list the functions that use a string, and `xrefs` lists the uses of a data address. An address is reported only where the code joins an offset to a known segment: a fixed memory operand, or a far pointer it pushes or stores. Near pointers and far pointers in data are not matched. See the [DOS notes](docs/dos-mz.md#strings-and-data).
 
 ## 0.2.4 · 2026-12-22
 

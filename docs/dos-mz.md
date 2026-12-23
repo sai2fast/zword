@@ -53,6 +53,30 @@ like instructions, and `--assume-entry` refuses an address inside it.
   `int 34h` to `3Fh`, which the floating-point emulator and overlay managers
   follow with data. Their effects are not modelled.
 
+## Strings and data
+
+`find-string` (MCP `find_string`) finds text and the functions that use it, and
+`xrefs` lists the uses of a data address. 16-bit code names data by an offset
+in a segment, so Zword reports an address only where the code joins the two:
+
+- a memory operand at a fixed offset, such as `mov ax, [1234h]`
+- a far pointer that is pushed, such as `push ds; push 1234h`
+- a far pointer set in two registers or two neighbouring words of memory by
+  consecutive instructions
+
+The segment comes from a relocated segment number, or from `ds`. Zword takes
+the program's data segment from the first load of `ds` at the entry point, or
+else from the most frequent one, and assumes that `ds` holds it at the start of
+each function. All of these references are inferred:
+
+- A function that runs with its caller's `ds`, as assembly routines can, gets
+  addresses in the wrong segment.
+- Near pointers (`push 1234h` alone) are not reported, because they look like
+  any other number. Neither are far pointers stored in data, such as tables of
+  strings. A string with no function listed can therefore be in use.
+- Text in the characters of an old code page is split at each character
+  outside ASCII. Search for a part without one.
+
 ## Packed programs
 
 A packed program holds only its unpacker as code. `inspect` then reports the
@@ -100,4 +124,5 @@ zword unpack-dos PROGRAM.EXE              # the original of a packed program
 zword decompile --entry PROGRAM.EXE       # the entry point
 zword decompile PROGRAM.EXE 0x12340010    # 1234:0010
 zword xrefs PROGRAM.EXE 0x12340010        # its callers
+zword find-string PROGRAM.EXE .DAT        # file names and their users
 ```

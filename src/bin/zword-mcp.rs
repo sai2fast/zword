@@ -11120,7 +11120,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string or search_strings, which build the index when it is missing. Scan an imported ELF, PE, thin Mach-O image or Mach-O slice for ASCII, UTF-8 and UTF-16LE strings of 4 or more visible characters. For a fileset member, the scan covers its entire parent collection. Returns index_id and coverage counts. One pass scans data before executable regions, up to 1,000,000 rows and 2 GiB. When the budget leaves runs out, status is partial. Coverage gives the first missing file offsets for data (data_complete_before_file_offset) and code (executable_complete_before_file_offset). Building again returns the same index_id. Other artifact kinds return status unsupported. Use search_strings to page the results."
+        description = "Prefer find_string or search_strings, which build the index when it is missing. Scan an imported ELF, PE, thin Mach-O image, DOS program or Mach-O slice for ASCII, UTF-8 and UTF-16LE strings of 4 or more visible characters. For a fileset member, the scan covers its entire parent collection. Returns index_id and coverage counts. One pass scans data before executable regions, up to 1,000,000 rows and 2 GiB. When the budget leaves runs out, status is partial. Coverage gives the first missing file offsets for data (data_complete_before_file_offset) and code (executable_complete_before_file_offset). Building again returns the same index_id. Other artifact kinds return status unsupported. Use search_strings to page the results."
     )]
     async fn build_string_index(
         &self,

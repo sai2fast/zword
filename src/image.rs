@@ -4304,6 +4304,18 @@ impl Image {
             .map_err(String::as_str)
     }
 
+    /// The segments of a DOS program, read again from the file. `None` for any
+    /// other format.
+    pub(crate) fn dos_segments(&self) -> Option<crate::dos_data::Segments> {
+        if self.info.format != crate::mz::FORMAT {
+            return None;
+        }
+
+        let mut source = self.file.lock().ok()?.try_clone().ok()?;
+        let program = crate::mz::parse(&mut source).ok()?;
+        Some(crate::dos_data::Segments::new(self, program))
+    }
+
     /// The relocated far calls and jumps in the code of a DOS program: the
     /// address of each instruction and of its target. Empty for any other
     /// format; an NE module's far transfers stay relocation evidence only.

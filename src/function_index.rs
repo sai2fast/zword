@@ -1664,7 +1664,7 @@ pub(crate) fn pointer_data_ranges(root: &Path, snapshot: &Path, image: &Image) -
                         .map(|end| (section.address, end))
                 }));
             }
-            nav_format::Details::Elf(_) => {}
+            nav_format::Details::Elf(_) | nav_format::Details::Dos => {}
             nav_format::Details::Pe | nav_format::Details::Mach(_) => {
                 ranges.extend(layout.sections.iter().filter_map(|section| {
                     let start = section.address?;
