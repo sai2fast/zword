@@ -2349,8 +2349,8 @@ struct Builder<'a> {
     /// The copies went past their bound: this tree is not used.
     compound_overflow: bool,
     /// The first tests of the two-test conditions this tree has, each with
-    /// the labels in its copied region.
-    compounds: Vec<(BlockId, Vec<BlockId>)>,
+    /// the labels in its copied region and the targets of the jumps there.
+    compounds: Vec<(BlockId, Vec<BlockId>, Vec<BlockId>)>,
     /// First tests that are not joined with a second one in this tree.
     compound_refused: BTreeSet<BlockId>,
     depth: usize,
@@ -4282,9 +4282,9 @@ impl Builder<'_> {
         let remaining = MAX_COMPOUND_COPIED_NODES.saturating_sub(self.compound_copied);
         let size = count_nodes_up_to(&region, remaining.saturating_add(1));
         self.budget.spend(u64::from(size))?;
-        let mut labels = Vec::new();
-        labels_in(&region, &mut labels);
-        self.compounds.push((block, labels));
+        let (mut labels, mut jumps) = (Vec::new(), Vec::new());
+        labels_in(&region, &mut labels, &mut jumps);
+        self.compounds.push((block, labels, jumps));
         if size > remaining {
             self.compound_overflow = true;
         } else {
@@ -5807,18 +5807,31 @@ fn build_inner(
             if function.delphi && compound_rounds < MAX_COMPOUND_ROUNDS {
                 compound_rounds += 1;
                 if builder.compound_overflow {
-                    compound_refused.extend(builder.compounds.last().map(|(block, _)| *block));
+                    compound_refused.extend(builder.compounds.last().map(|(block, ..)| *block));
                 } else {
                     let repeated = repeated_labels(&nodes, &builder.label_used);
-                    compound_refused.extend(
-                        builder
-                            .compounds
-                            .iter()
-                            .filter(|(_, labels)| {
-                                labels.iter().any(|label| repeated.contains(label))
-                            })
-                            .map(|(block, _)| *block),
-                    );
+                    let (mut labels, mut jumps) = (Vec::new(), Vec::new());
+                    labels_in(&nodes, &mut labels, &mut jumps);
+                    let count = |list: &[BlockId], label: BlockId| {
+                        list.iter().filter(|&&block| block == label).count()
+                    };
+                    for (block, own_labels, own_jumps) in &builder.compounds {
+                        // A label named only from its own region stands
+                        // once in the text, as the region does: every copy
+                        // has the same jumps for each label.
+                        let named_from_outside = repeated.iter().any(|&label| {
+                            let own = count(own_labels, label);
+                            own != 0
+                                && count(&jumps, label) * own
+                                    != count(own_jumps, label) * count(&labels, label)
+                        });
+                        if named_from_outside {
+                            compound_refused.insert(*block);
+                        }
+                    }
+                    if compound_refused.len() == before {
+                        break (builder, nodes);
+                    }
                 }
             }
             compound_ok = compound_refused.len() > before;
@@ -5926,28 +5939,29 @@ fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
     count.min(limit)
 }
 
-/// The labels in the tree, in order, repeats included.
-fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>) {
+/// The labels in the tree and the targets of its jumps, repeats included.
+fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>, jumps: &mut Vec<BlockId>) {
     for node in nodes {
         match node {
             Node::Label(block) => out.push(*block),
             Node::If { then_, else_, .. } => {
-                labels_in(then_, out);
-                labels_in(else_, out);
+                labels_in(then_, out, jumps);
+                labels_in(else_, out, jumps);
             }
             Node::While { prelude, body, .. } => {
-                labels_in(prelude, out);
-                labels_in(body, out);
+                labels_in(prelude, out, jumps);
+                labels_in(body, out, jumps);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => labels_in(body, out),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } => labels_in(body, out, jumps),
             Node::Switch { cases, default, .. } => {
                 for case in cases {
-                    labels_in(&case.body, out);
+                    labels_in(&case.body, out, jumps);
                 }
                 if let Some(body) = default {
-                    labels_in(body, out);
+                    labels_in(body, out, jumps);
                 }
             }
+            Node::Goto { target, .. } => jumps.push(*target),
             _ => {}
         }
     }
@@ -5957,7 +5971,7 @@ fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>) {
 /// label of a copied block is past the end of `label_used`: none names it.
 fn repeated_labels(nodes: &[Node], label_used: &[bool]) -> BTreeSet<BlockId> {
     let mut seen = Vec::new();
-    labels_in(nodes, &mut seen);
+    labels_in(nodes, &mut seen, &mut Vec::new());
     seen.retain(|&block| label_used.get(block as usize).copied().unwrap_or(false));
     seen.sort_unstable();
     seen.windows(2)

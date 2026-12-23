@@ -843,13 +843,14 @@ fn assert_labels_stand_once(printed: &str) {
     assert!(jumps > 0, "{printed}");
 }
 
-/// In a Delphi function only the condition whose region holds the repeated
-/// label is laid out as two tests; the other one stays joined.
+/// In a Delphi function a condition stays joined when every jump to the
+/// label comes from the shared region: that region prints once, and the
+/// label with it.
 #[test]
-fn a_repeated_label_takes_apart_only_its_own_condition() {
+fn a_label_named_only_in_its_own_region_keeps_the_condition() {
     let ir = one_condition_repeats_a_label(true);
     let (_, printed) = checked_readable("one_condition_repeats_a_label", &ir);
-    assert_eq!(printed.matches(" || ").count(), 1, "{printed}");
+    assert_eq!(printed.matches(" || ").count(), 2, "{printed}");
     assert_labels_stand_once(&printed);
 }
 
