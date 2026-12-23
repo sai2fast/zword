@@ -1430,6 +1430,28 @@ fn a_delphi_try_finally_ret_continues_at_its_landing_pad() {
     }
 }
 
+/// The pushed address may lie past the second jump, when a jump there would
+/// only go to it; one before that jump is not this shape.
+#[test]
+fn a_delphi_try_finally_continues_where_its_push_says() {
+    for (pushed, follows) in [(0x40101du32, true), (0x401004, false)] {
+        let (mut bytes, _) = try_finally_bytes(true);
+        bytes[0x40c..0x410].copy_from_slice(&pushed.to_le_bytes());
+        let image = open_try_finally(delphi_marked(bytes));
+        let graph = crate::analysis::analyze_function(&image, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == 0x401010)
+            .expect("the ret is decoded");
+        assert_eq!(record.flow, if follows { "branch" } else { "return" });
+        if follows {
+            assert_eq!(record.successors.as_slice(), [u64::from(pushed)]);
+        }
+    }
+}
+
 /// The words of a Delphi summary with its register inputs and counted cleanup parse back to it.
 #[test]
 fn delphi_summary_words_round_trip_with_registers_and_counted_cleanup() {

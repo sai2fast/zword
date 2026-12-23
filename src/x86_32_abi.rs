@@ -356,6 +356,9 @@ pub(crate) struct CalleeStack {
     /// Some direct caller reads what the function, a Delphi one, leaves in
     /// EAX: only in the line for the function itself.
     pub(crate) result_read: bool,
+    /// The address is a pointer routines are called through, and this many
+    /// stack words are pushed for most of its calls ([`pointer_words`]).
+    through: Option<u8>,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -388,6 +391,7 @@ impl Default for CalleeStack {
             x87: None,
             floats: 0,
             result_read: false,
+            through: None,
             float_seen: 0,
             float_other: 0,
             straight: None,
@@ -436,6 +440,8 @@ struct SummaryCache {
     noreturn_slots: HashMap<u64, bool>,
     /// Where the direct calls of each address return to ([`call_sites`]).
     call_sites: Option<HashMap<u64, Vec<u64>>>,
+    /// The stack words calls through each pointer take ([`pointer_words`]).
+    pointer_words: Option<HashMap<u64, u8>>,
 }
 
 thread_local! {
@@ -459,6 +465,10 @@ impl CalleeStack {
         }
         if self.guard {
             words.push("guard".to_owned());
+            return words;
+        }
+        if let Some(count) = self.through {
+            words.push(format!("through={count}"));
             return words;
         }
         match &self.pops {
@@ -563,6 +573,12 @@ impl CalleeStack {
                         summary.x87 = Some((count(takes)?, count(gives)?));
                     } else if let Some(hex) = word.strip_prefix("float=") {
                         summary.floats = u64::from_str_radix(hex, 16).ok()?;
+                    } else if let Some(count) = word.strip_prefix("through=") {
+                        let count = count.parse::<u8>().ok()?;
+                        if u16::from(count) > MAX_STACK_WORDS {
+                            return None;
+                        }
+                        summary.through = Some(count);
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -749,6 +765,25 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             words.push("result".to_owned());
         }
         summaries.insert(DELPHI_MARKER, words);
+        let pointers: BTreeSet<u64> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| (0..block.instructions.len()).map(move |index| (block, index)))
+            .filter(|(block, index)| block.instructions[*index].flow == "indirect_call")
+            .filter_map(|(block, index)| match goes_through(block, index) {
+                Through::Pointer(address) => Some(address),
+                _ => None,
+            })
+            .collect();
+        for (pointer, count) in taken_through(image, pointers) {
+            summaries.entry(pointer).or_insert_with(|| {
+                CalleeStack {
+                    through: Some(count),
+                    ..CalleeStack::default()
+                }
+                .words()
+            });
+        }
         for warning in
             crate::callee_effects::warnings(CODE_NUMBER_WARNING_PREFIX, &code_numbers(image, graph))
         {
@@ -816,30 +851,13 @@ pub(crate) fn delphi_result_read(graph: &FunctionGraph) -> bool {
 /// Where the direct calls (`call rel32`) of each address in the image's code
 /// return to. Bytes that only look like a call add a site to look at.
 fn call_sites(image: &Image) -> HashMap<u64, Vec<u64>> {
-    let code: Vec<(u64, u64)> = image
-        .info
-        .segments
-        .iter()
-        .filter(|segment| segment.executable)
-        .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
-        .collect();
-    let mut sites: HashMap<u64, Vec<u64>> = HashMap::new();
-    if code.iter().map(|&(_, size)| size).sum::<u64>() > MAX_CALL_SITE_BYTES {
-        return sites;
-    }
+    let code = code_bytes(image);
     let inside = |address: u64| {
         code.iter()
-            .any(|&(start, size)| address >= start && address - start < size)
+            .any(|(start, bytes)| address >= *start && address - start < bytes.len() as u64)
     };
-    for &(start, size) in &code {
-        let mut bytes = Vec::with_capacity(size as usize);
-        while (bytes.len() as u64) < size {
-            let want = (size - bytes.len() as u64).min(64 * 1024) as usize;
-            match image.read_code(start + bytes.len() as u64, want) {
-                Ok(read) if !read.is_empty() => bytes.extend(read),
-                _ => break,
-            }
-        }
+    let mut sites: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (start, bytes) in &code {
         for (at, call) in bytes.windows(5).enumerate() {
             if call[0] != 0xe8 {
                 continue;
@@ -853,6 +871,157 @@ fn call_sites(image: &Image) -> HashMap<u64, Vec<u64>> {
         }
     }
     sites
+}
+
+/// The bytes of the executable segments, none when there are too many.
+fn code_bytes(image: &Image) -> Vec<(u64, Vec<u8>)> {
+    let code: Vec<(u64, u64)> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
+        .collect();
+    if code.iter().map(|&(_, size)| size).sum::<u64>() > MAX_CALL_SITE_BYTES {
+        return Vec::new();
+    }
+    code.into_iter()
+        .map(|(start, size)| {
+            let mut bytes = Vec::with_capacity(size as usize);
+            while (bytes.len() as u64) < size {
+                let want = (size - bytes.len() as u64).min(64 * 1024) as usize;
+                match image.read_code(start + bytes.len() as u64, want) {
+                    Ok(read) if !read.is_empty() => bytes.extend(read),
+                    _ => break,
+                }
+            }
+            (start, bytes)
+        })
+        .collect()
+}
+
+/// How many stack words the calls through each pointer in memory take, by
+/// what the image's code pushes for them. Only calls count whose pushes no
+/// other call or pop comes between, and most of them must agree. The code is
+/// read from each direct call target to the next.
+fn pointer_words(image: &Image, sites: &HashMap<u64, Vec<u64>>) -> HashMap<u64, u8> {
+    let mut entries: Vec<u64> = sites.keys().copied().collect();
+    entries.sort_unstable();
+    let mut votes: HashMap<u64, BTreeMap<u32, usize>> = HashMap::new();
+    let mut factory = InstructionInfoFactory::new();
+    for (start, bytes) in code_bytes(image) {
+        let end = start + bytes.len() as u64;
+        for (at, &entry) in entries.iter().enumerate() {
+            if entry < start || entry >= end {
+                continue;
+            }
+            let stop = entries.get(at + 1).map_or(end, |next| end.min(*next));
+            let code = &bytes[(entry - start) as usize..(stop - start) as usize];
+            // The words pushed, unless something else may have moved the
+            // stack since; and the pointer each register was loaded from.
+            let mut pushed = Some(0u32);
+            let mut loaded = [None::<u64>; 8];
+            for instruction in Decoder::with_ip(32, code, entry, DecoderOptions::NONE) {
+                if instruction.is_invalid() {
+                    break;
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => {}
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        let pointer = match instruction.op0_kind() {
+                            OpKind::Register => index_of(instruction.op0_register())
+                                .and_then(|register| loaded[register]),
+                            OpKind::Memory => absolute_operand(&instruction),
+                            _ => None,
+                        };
+                        if let (Some(pointer), Some(words)) = (pointer, pushed) {
+                            *votes.entry(pointer).or_default().entry(words).or_default() += 1;
+                        }
+                        // A call that is known to nobody here may leave some.
+                        if pointer.is_some() {
+                            pushed = pushed.map(|_| 0);
+                        } else if pushed != Some(0) {
+                            pushed = None;
+                        }
+                        loaded = [None; 8];
+                        continue;
+                    }
+                    _ => {
+                        pushed = Some(0);
+                        loaded = [None; 8];
+                        continue;
+                    }
+                }
+                let pointer = (instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Memory)
+                    .then(|| {
+                        absolute_operand(&instruction).or_else(|| {
+                            let base = index_of(instruction.memory_base())?;
+                            (instruction.memory_index() == Register::None
+                                && instruction.memory_displacement32() == 0)
+                                .then_some(loaded[base])
+                                .flatten()
+                        })
+                    })
+                    .flatten();
+                for used in factory.info(&instruction).used_registers() {
+                    if !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                        && let Some(register) = index_of(used.register())
+                    {
+                        loaded[register] = None;
+                    }
+                }
+                if let Some(register) = index_of(instruction.op0_register())
+                    && pointer.is_some()
+                {
+                    loaded[register] = pointer;
+                }
+                let words = -instruction.stack_pointer_increment() / 4;
+                let frame = instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_segment() == Register::FS;
+                if instruction.mnemonic() == Mnemonic::Push && words > 0 {
+                    pushed = pushed.map(|pushed| pushed + words as u32);
+                } else if frame {
+                    pushed = Some(0);
+                } else if words != 0
+                    || instruction.op_count() > 0
+                        && instruction.op0_kind() == OpKind::Register
+                        && instruction.op0_register() == Register::ESP
+                {
+                    pushed = None;
+                }
+            }
+        }
+    }
+    votes
+        .into_iter()
+        .filter_map(|(pointer, votes)| {
+            let all: usize = votes.values().sum();
+            let (&words, &most) = votes.iter().max_by_key(|&(_, &count)| count)?;
+            (most >= 2 && most * 3 >= all * 2 && words <= u32::from(MAX_STACK_WORDS))
+                .then_some((pointer, words as u8))
+        })
+        .collect()
+}
+
+/// The [`pointer_words`] of some pointers.
+fn taken_through(image: &Image, pointers: BTreeSet<u64>) -> Vec<(u64, u8)> {
+    if pointers.is_empty() {
+        return Vec::new();
+    }
+    CACHE.with(|cache| {
+        let cache = &mut *cache.borrow_mut();
+        let sites = cache.call_sites.get_or_insert_with(|| call_sites(image));
+        let words = cache
+            .pointer_words
+            .get_or_insert_with(|| pointer_words(image, sites));
+        pointers
+            .into_iter()
+            .filter_map(|pointer| Some((pointer, *words.get(&pointer)?)))
+            .collect()
+    })
 }
 
 /// Whether some direct call of the Delphi function at `entry` is followed by
@@ -1171,6 +1340,7 @@ fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -
             cache.summaries.clear();
             cache.noreturn_slots.clear();
             cache.call_sites = None;
+            cache.pointer_words = None;
         }
         cache.summaries.get(&cache_key).cloned()
     });
@@ -3008,7 +3178,7 @@ pub(crate) fn model_calls(
                 continue;
             }
             let cleanup = caller_cleanup(graph, block, index)
-                .filter(|_| !(delphi && releases_frame(graph, block, index)));
+                .filter(|_| !(delphi && pops_its_own(graph, block, index)));
             let returns = index + 1 < block.instructions.len() || !block.successors.is_empty();
             // A frame helper no convention describes: its effect is
             // composed from its code instead.
@@ -3069,6 +3239,8 @@ pub(crate) fn model_calls(
         let mut cleaned: HashMap<u64, u32> = HashMap::new();
         let mut direct: HashMap<u64, u64> = HashMap::new();
         let mut prepared: HashMap<u64, (u8, u8)> = HashMap::new();
+        // What the other calls through the same pointer take.
+        let mut others: HashMap<u64, u32> = HashMap::new();
         for block in &graph.blocks {
             for (index, record) in block.instructions.iter().enumerate() {
                 if matches!(decisions.get(&record.address), Some(Err(_))) {
@@ -3078,10 +3250,16 @@ pub(crate) fn model_calls(
                         direct.insert(record.address, call.near_branch_target());
                     } else {
                         prepared.insert(record.address, prepared_registers(block, index));
+                        if let Through::Pointer(pointer) = goes_through(block, index)
+                            && let Some(words) =
+                                callees.get(&pointer).and_then(|callee| callee.through)
+                        {
+                            others.insert(record.address, u32::from(words) * 4);
+                        }
                     }
                     let pushed = pending_pushes(block, index, prologue.contains(&block.start));
                     let removed = caller_cleanup(graph, block, index)
-                        .filter(|_| !releases_frame(graph, block, index))
+                        .filter(|_| !pops_its_own(graph, block, index))
                         .map_or(0, u32::from);
                     if let Some(bytes) = pushed.checked_sub(removed) {
                         cleaned.insert(record.address, bytes);
@@ -3089,7 +3267,8 @@ pub(crate) fn model_calls(
                 }
             }
         }
-        let balances = |cleaned: &HashMap<u64, u32>| {
+        let balances = |decisions: &HashMap<u64, Result<Decision, String>>,
+                        cleaned: &HashMap<u64, u32>| {
             let trial = walk(
                 graph,
                 true,
@@ -3111,17 +3290,53 @@ pub(crate) fn model_calls(
                     .values()
                     .all(|esp| esp.is_none_or(|esp| esp == 0))
         };
-        if !balances(&cleaned) {
+        let guess = |decisions: &HashMap<u64, Result<Decision, String>>,
+                     mut cleaned: HashMap<u64, u32>| {
+            if balances(decisions, &cleaned) {
+                return Some(cleaned);
+            }
             let mut carried = cleaned.clone();
-            carry_earlier_arguments(graph, &decisions, &mut carried);
+            carry_earlier_arguments(graph, decisions, &mut carried);
             let mut both = carried.clone();
-            leave_later_arguments(graph, &decisions, &mut both);
-            leave_later_arguments(graph, &decisions, &mut cleaned);
-            cleaned = [carried, cleaned, both]
+            leave_later_arguments(graph, decisions, &mut both);
+            leave_later_arguments(graph, decisions, &mut cleaned);
+            let shared = share_pushed_words(graph, decisions, true);
+            let alone = share_pushed_words(graph, decisions, false);
+            [carried, cleaned, both, shared, alone]
                 .into_iter()
-                .find(|cleaned| balances(cleaned))
-                .unwrap_or_default();
-        }
+                .find(|cleaned| balances(decisions, cleaned))
+        };
+        // First with what the other calls through a pointer show, as if it
+        // were known; then without.
+        let told = (!others.is_empty())
+            .then(|| {
+                let mut known = decisions.clone();
+                let mut open = cleaned.clone();
+                for (&address, &bytes) in &others {
+                    open.remove(&address);
+                    known.insert(
+                        address,
+                        Ok(Decision::Call(I386Call {
+                            keeps: 0,
+                            narrow: 0,
+                            x87: None,
+                            x87_base: 0,
+                            floats: 0,
+                            kind: I386Kind::Unresolved,
+                            callee_pops: bytes as u16,
+                            stack_words: None,
+                            basis: I386Basis::PendingPushes,
+                        })),
+                    );
+                }
+                let mut found = guess(&known, open)?;
+                found.extend(others);
+                Some(found)
+            })
+            .flatten();
+        let cleaned = told
+            .or_else(|| guess(&decisions, cleaned))
+            .unwrap_or_default();
         for (address, bytes) in cleaned {
             let Ok(bytes) = u16::try_from(bytes) else {
                 continue;
@@ -3300,6 +3515,258 @@ fn prologue_blocks(graph: &FunctionGraph) -> HashSet<u64> {
     found
 }
 
+/// What a call nothing is known about goes through: calls through one pointer
+/// or one method slot take the same arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Through {
+    Direct(u64),
+    /// A pointer in memory, `call [p]` or `mov edi, [p]; mov edi, [edi]; call edi`.
+    Pointer(u64),
+    /// `call [ecx + slot]`.
+    Method(u64),
+    /// Anything else, by the call's own address.
+    Other(u64),
+}
+
+fn goes_through(block: &crate::analysis::Block, index: usize) -> Through {
+    let record = &block.instructions[index];
+    let other = Through::Other(record.address);
+    let Some(call) = decode(record) else {
+        return other;
+    };
+    match call.op0_kind() {
+        OpKind::NearBranch32 => return Through::Direct(call.near_branch_target()),
+        OpKind::Memory => {
+            return match absolute_operand(&call) {
+                Some(address) => Through::Pointer(address),
+                None if call.memory_index() == Register::None => {
+                    Through::Method(u64::from(call.memory_displacement32()))
+                }
+                None => other,
+            };
+        }
+        OpKind::Register => {}
+        _ => return other,
+    }
+    // Back to where the register was loaded, through itself.
+    let register = call.op0_register();
+    for earlier in block.instructions[..index].iter().rev().filter_map(decode) {
+        if earlier.op_count() == 0
+            || earlier.op0_kind() != OpKind::Register
+            || earlier.op0_register() != register
+        {
+            continue;
+        }
+        if earlier.mnemonic() != Mnemonic::Mov || earlier.op1_kind() != OpKind::Memory {
+            return other;
+        }
+        if let Some(address) = absolute_operand(&earlier) {
+            return Through::Pointer(address);
+        }
+        if earlier.memory_base() != register || earlier.memory_index() != Register::None {
+            return other;
+        }
+    }
+    other
+}
+
+/// What one instruction does to the words a block pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Words {
+    Push(u32),
+    /// Taken by a `pop` into EAX, ECX or EDX, or by a call that is known.
+    Take(u32),
+    /// A call nothing is known about, by its address.
+    Call(u64, Through),
+    /// The frame, saved registers or a `try`: no argument is waiting here.
+    Clear,
+}
+
+/// The pushed words, block by block, in order.
+fn word_steps(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+) -> Vec<Vec<Words>> {
+    let volatile = |register| index_of(register).is_some_and(|index| index < 3);
+    let prologue = prologue_blocks(graph);
+    let mut all = Vec::with_capacity(graph.blocks.len());
+    for block in &graph.blocks {
+        let entered = prologue.contains(&block.start);
+        let mut steps = Vec::new();
+        let decoded: Vec<Option<Instruction>> = block.instructions.iter().map(decode).collect();
+        for (index, record) in block.instructions.iter().enumerate() {
+            match decisions.get(&record.address) {
+                Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => {
+                    steps.push(Words::Take(u32::from(call.callee_pops) / 4));
+                    continue;
+                }
+                Some(Ok(_)) => {
+                    steps.push(Words::Clear);
+                    continue;
+                }
+                Some(Err(_)) => {
+                    steps.push(Words::Call(record.address, goes_through(block, index)));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(instruction) = &decoded[index] else {
+                steps.push(Words::Clear);
+                continue;
+            };
+            let to_handlers = instruction.mnemonic() == Mnemonic::Mov
+                && instruction.memory_segment() == Register::FS
+                && instruction.op0_kind() == OpKind::Memory;
+            let words = -instruction.stack_pointer_increment() / 4;
+            if instruction.mnemonic() == Mnemonic::Push && words > 0 {
+                steps.push(
+                    if entered && saves_or_makes_room(block, index, instruction) {
+                        Words::Clear
+                    } else {
+                        Words::Push(words as u32)
+                    },
+                );
+            } else if instruction.code() == Code::Pop_r32 && volatile(instruction.op0_register()) {
+                // The end of a `try`, or of the function: the pops that lead
+                // to it take no argument.
+                let end = decoded[index + 1..]
+                    .iter()
+                    .flatten()
+                    .find(|next| next.code() != Code::Pop_r32 || !volatile(next.op0_register()));
+                let ends = end.is_some_and(|next| {
+                    next.code() == Code::Pop_r32
+                        || next.flow_control() == FlowControl::Return
+                        || next.memory_segment() == Register::FS
+                });
+                steps.push(if ends { Words::Clear } else { Words::Take(1) });
+            } else if to_handlers
+                || words != 0
+                || instruction.op_count() > 0
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::ESP
+            {
+                steps.push(Words::Clear);
+            }
+        }
+        all.push(steps);
+    }
+    all
+}
+
+/// How many bytes each call nothing is known about removes, when the words a
+/// block pushes are followed to who takes them. Delphi keeps the first parts
+/// of an expression on the stack (`push eax`, other calls, `pop edx`), so a
+/// call leaves what the pops and the known calls after it still need. It takes
+/// the words pushed since the call before it, and the last such call of a
+/// block takes all that are left. With `alike`, calls that go through one
+/// pointer or method slot take the same number, the least any of them finds.
+///
+/// Only a guess: the function's stack must balance with it.
+fn share_pushed_words(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    alike: bool,
+) -> HashMap<u64, u32> {
+    let blocks = word_steps(graph, decisions);
+    let mut taken: HashMap<u64, u32> = HashMap::new();
+    let mut most: HashMap<Through, u32> = HashMap::new();
+    for limited in [false, true] {
+        if limited && !alike {
+            break;
+        }
+        for steps in &blocks {
+            // What is needed from the stack after each step.
+            let mut needed = vec![0u32; steps.len()];
+            let mut need = 0u32;
+            for (index, step) in steps.iter().enumerate().rev() {
+                needed[index] = need;
+                match *step {
+                    Words::Push(words) => need = need.saturating_sub(words),
+                    Words::Take(words) => need += words,
+                    Words::Clear => need = 0,
+                    Words::Call(..) => {}
+                }
+            }
+            let last = steps
+                .iter()
+                .rposition(|step| matches!(step, Words::Call(..)));
+            // The words on the stack, how many of them lie below what was
+            // pushed since the last call, and how many there would be had no
+            // guess taken any.
+            let (mut depth, mut older, mut untaken) = (0u32, 0u32, 0u32);
+            for (index, step) in steps.iter().enumerate() {
+                match *step {
+                    Words::Push(words) => {
+                        depth += words;
+                        untaken += words;
+                    }
+                    Words::Take(words) => {
+                        depth = depth.saturating_sub(words);
+                        untaken = untaken.saturating_sub(words);
+                        older = older.min(depth);
+                    }
+                    Words::Clear => (depth, older, untaken) = (0, 0, 0),
+                    Words::Call(address, through) => {
+                        let free = depth.saturating_sub(needed[index]);
+                        let recent = depth - older;
+                        let mut words = if recent == 0 || last == Some(index) {
+                            free
+                        } else {
+                            recent.min(free)
+                        };
+                        let limit = most.entry(through).or_insert(u32::MAX);
+                        if limited {
+                            words = words.min(*limit);
+                        } else {
+                            let found = if recent == 0 { untaken } else { recent };
+                            *limit = (*limit).min(found);
+                        }
+                        taken.insert(address, words * 4);
+                        depth -= words;
+                        older = depth;
+                    }
+                }
+            }
+        }
+    }
+    taken
+}
+
+/// Whether the push at `at` of a prologue block saves a register of the
+/// caller's or makes room for one local, and so pushes no argument.
+fn saves_or_makes_room(
+    block: &crate::analysis::Block,
+    at: usize,
+    instruction: &Instruction,
+) -> bool {
+    let saved = matches!(
+        instruction.op0_register(),
+        Register::EBX | Register::ESI | Register::EDI | Register::EBP
+    ) && !block.instructions[..at].iter().any(|earlier| {
+        decode(earlier).is_some_and(|earlier| {
+            earlier.op0_kind() == OpKind::Register
+                && earlier.op0_register() == instruction.op0_register()
+                && !matches!(
+                    earlier.mnemonic(),
+                    Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test
+                )
+        })
+    });
+    // `push ebp; mov ebp, esp; push ecx`: room for one local.
+    let room = instruction.op0_register() == Register::ECX
+        && block.instructions[..at]
+            .iter()
+            .rev()
+            .filter_map(decode)
+            .find(|earlier| earlier.mnemonic() != Mnemonic::Push)
+            .is_some_and(|earlier| {
+                earlier.mnemonic() == Mnemonic::Mov
+                    && earlier.op0_register() == Register::EBP
+                    && earlier.op1_register() == Register::ESP
+            });
+    saved || room
+}
+
 /// Bytes pushed for the call at `index`: the pushes before it in its block,
 /// back to the previous call or to anything else that moves the stack
 /// pointer. Registers a prologue saves and the frame a `try` sets up (which
@@ -3312,35 +3779,7 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
         };
         match instruction.mnemonic() {
             Mnemonic::Push => {
-                let saved = prologue
-                    && matches!(
-                        instruction.op0_register(),
-                        Register::EBX | Register::ESI | Register::EDI | Register::EBP
-                    )
-                    && !block.instructions[..at].iter().any(|earlier| {
-                        decode(earlier).is_some_and(|earlier| {
-                            earlier.op0_kind() == OpKind::Register
-                                && earlier.op0_register() == instruction.op0_register()
-                                && !matches!(
-                                    earlier.mnemonic(),
-                                    Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test
-                                )
-                        })
-                    });
-                // `push ebp; mov ebp, esp; push ecx`: room for one local.
-                let room = prologue
-                    && instruction.op0_register() == Register::ECX
-                    && block.instructions[..at]
-                        .iter()
-                        .rev()
-                        .filter_map(decode)
-                        .find(|earlier| earlier.mnemonic() != Mnemonic::Push)
-                        .is_some_and(|earlier| {
-                            earlier.mnemonic() == Mnemonic::Mov
-                                && earlier.op0_register() == Register::EBP
-                                && earlier.op1_register() == Register::ESP
-                        });
-                if saved || room {
+                if prologue && saves_or_makes_room(block, at, &instruction) {
                     break;
                 }
                 bytes += -instruction.stack_pointer_increment() as u32;
@@ -3480,6 +3919,15 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
             break;
         };
         if instruction.flow_control() != FlowControl::Next {
+            // The first argument may be what the call before returned:
+            // `call f; pop edx; call edi`.
+            let returns = matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            if returns && ready & 0b100 != 0 && (seen | read) & 1 == 0 {
+                ready |= 1;
+            }
             break;
         }
         let (mut reads, mut writes) = (0u8, 0u8);
@@ -3834,6 +4282,98 @@ fn caller_cleanup(
     }
 }
 
+/// Whether the pops after the call at `index` of a Delphi function take back
+/// words of the function's own, not the arguments of that call.
+fn pops_its_own(graph: &FunctionGraph, block: &crate::analysis::Block, index: usize) -> bool {
+    releases_frame(graph, block, index) || restores_a_register(graph, block, index)
+}
+
+/// Whether what one of the pops after the call at `index` takes from the
+/// stack is used: the register is read before anything writes it, or EDX
+/// goes into the next call (a cleanup pops ECX).
+fn restores_a_register(
+    graph: &FunctionGraph,
+    block: &crate::analysis::Block,
+    index: usize,
+) -> bool {
+    let mut factory = InstructionInfoFactory::new();
+    let mut popped = 0u8;
+    let mut pops = true;
+    let mut rest = &block.instructions[index + 1..];
+    let mut successors = block.successors.as_slice();
+    // The rest of the block, and on while there is one way or the next
+    // instructions follow a jump that is not taken.
+    for _ in 0..3 {
+        for instruction in rest.iter().map_while(decode) {
+            if pops
+                && instruction.code() == Code::Pop_r32
+                && let Some(register @ 0..3) = index_of(instruction.op0_register())
+            {
+                popped |= 1 << register;
+                continue;
+            }
+            pops = false;
+            if popped == 0 {
+                return false;
+            }
+            match instruction.flow_control() {
+                FlowControl::Next | FlowControl::ConditionalBranch => {}
+                FlowControl::UnconditionalBranch => break,
+                FlowControl::Call | FlowControl::IndirectCall => return popped & 0b100 != 0,
+                _ => return false,
+            }
+            if reads_not_counted(&instruction).is_some() {
+                // `xor ecx, ecx` only writes; `push ecx` makes room.
+                if let Some(register) = index_of(instruction.op0_register())
+                    && instruction.mnemonic() != Mnemonic::Push
+                {
+                    popped &= !(1 << register);
+                }
+                continue;
+            }
+            let info = factory.info(&instruction);
+            let touched = |reads: bool| {
+                info.used_registers()
+                    .iter()
+                    .filter(|used| {
+                        matches!(
+                            used.access(),
+                            OpAccess::Read
+                                | OpAccess::CondRead
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) == reads
+                    })
+                    .filter_map(|used| index_of(used.register()))
+                    .fold(0u8, |all, register| all | 1 << register)
+            };
+            if touched(true) & popped != 0 {
+                return true;
+            }
+            popped &= !touched(false);
+        }
+        let next = match successors {
+            [next] => *next,
+            [taken, other] => {
+                let after = rest
+                    .last()
+                    .map(|last| last.address.wrapping_add(u64::from(last.size)));
+                match after {
+                    Some(after) if after == *taken || after == *other => after,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let Some(next) = graph.blocks.iter().find(|block| block.start == next) else {
+            return false;
+        };
+        rest = &next.instructions;
+        successors = &next.successors;
+    }
+    false
+}
+
 /// Whether the pops after the call at `index` release the function's own
 /// locals: Delphi ends a small frame with `pop ecx` once per word, then
 /// restores the saved registers and returns.
@@ -3913,7 +4453,13 @@ fn pops_counted_words(graph: &FunctionGraph) -> bool {
     };
     let entry = graph.blocks.iter().find(|block| block.start == graph.entry);
     let reads = entry.is_some_and(|block| {
-        let code = decoded(block);
+        let mut code = decoded(block);
+        // The loop over the words may begin right after the entry block.
+        if let [next] = block.successors[..]
+            && let Some(next) = graph.blocks.iter().find(|block| block.start == next)
+        {
+            code.extend(decoded(next));
+        }
         let saved = code
             .iter()
             .position(|i| i.code() == Code::Push_r32 && i.op0_register() == Register::EDX);

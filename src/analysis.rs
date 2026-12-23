@@ -2065,11 +2065,15 @@ mod darwin_syscalls {
     }
 }
 
+/// How far after its `finally` code a Delphi `try` may continue.
+const MAX_FINALLY_SKIP: u64 = 64 * 1024;
+
 /// Where a Delphi `try`/`finally` `ret` at `ret_at` continues, or `None`
 /// when the bytes are not that shape. The shape is `ret`, `jmp` to the
 /// `@HandleFinally` code, then `jmp` (short or near) to the finally body at
 /// `B`, which must lie before `ret_at` and be preceded by `push L`, with `L`
-/// the byte after the second jump. Only the image's Delphi form uses it.
+/// the byte after the second jump or, when a jump would stand there, where
+/// that jump goes. Only the image's Delphi form uses it.
 fn delphi_try_finally_continuation(source: &dyn CodeSource, ret_at: u64) -> Option<u64> {
     let bytes = source.read_code(ret_at, 11).ok()?;
     if bytes.len() < 11 || bytes[0] != 0xc3 || bytes[1] != 0xe9 {
@@ -2096,8 +2100,13 @@ fn delphi_try_finally_continuation(source: &dyn CodeSource, ret_at: u64) -> Opti
         return None;
     }
     let push = source.read_code(body - 5, 5).ok()?;
-    let continuation_le = u32::try_from(continuation).ok()?.to_le_bytes();
-    (push.len() == 5 && push[0] == 0x68 && push[1..] == continuation_le).then_some(continuation)
+    if push.len() != 5 || push[0] != 0x68 {
+        return None;
+    }
+    // The code after the two jumps, or further on when that code would only
+    // jump there.
+    let pushed = u64::from(u32::from_le_bytes([push[1], push[2], push[3], push[4]]));
+    (pushed >= continuation && pushed - continuation <= MAX_FINALLY_SKIP).then_some(pushed)
 }
 
 trait CodeSource {

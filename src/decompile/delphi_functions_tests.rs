@@ -134,3 +134,156 @@ fn a_constructor_keeps_its_stack_and_returns_the_object() {
     let shown = text(&constructor(16, &other), true);
     assert!(shown.contains("unknown_ecx"), "{shown}");
 }
+
+/// push ebx; mov ebx, eax; push [ebx+4]; mov eax, ebx; mov ecx, [eax];
+/// call [ecx+16]; pop edx; mov eax, ebx; mov ecx, [eax]; call [ecx+20];
+/// pop ebx; ret: the word waits below the first call for the `pop`.
+#[test]
+fn a_word_a_later_pop_takes_is_no_argument_of_the_call_between() {
+    let code = [
+        0x53, 0x8b, 0xd8, 0xff, 0x73, 0x04, 0x8b, 0xc3, 0x8b, 0x08, 0xff, 0x51, 0x10, 0x5a, 0x8b,
+        0xc3, 0x8b, 0x08, 0xff, 0x51, 0x14, 0x5b, 0xc3,
+    ];
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("+ 0x10))(/*?*/ eax)"), "{shown}");
+    assert!(shown.contains("+ 0x14))(/*?*/ eax, /*?*/ "), "{shown}");
+    assert!(!shown.contains("unknown"), "{shown}");
+}
+
+/// push ebx; mov ebx, eax; push 1; call [p]; push 2; push 3; call [p];
+/// push 4; call [p]; pop edx; mov eax, ebx; mov ecx, [eax]; call [ecx+20];
+/// pop ebx; ret: the second call leaves the 2, as the first took one word.
+#[test]
+fn calls_through_one_pointer_take_the_same_words() {
+    let slot = [0xff, 0x15, 0x00, 0x20, 0x40, 0x00];
+    let mut code = vec![0x53, 0x8b, 0xd8, 0x6a, 0x01];
+    code.extend(slot);
+    code.extend([0x6a, 0x02, 0x6a, 0x03]);
+    code.extend(slot);
+    code.extend([0x6a, 0x04]);
+    code.extend(slot);
+    code.extend([0x5a, 0x8b, 0xc3, 0x8b, 0x08, 0xff, 0x51, 0x14, 0x5b, 0xc3]);
+    let shown = text(&image(&[(0, &code)]), true);
+    for argument in [
+        "(/*?*/ 1)",
+        "local_8 = 2;",
+        "(/*?*/ 3)",
+        "(/*?*/ 4)",
+        "eax, /*?*/ local_8)",
+    ] {
+        assert!(shown.contains(argument), "{argument}: {shown}");
+    }
+}
+
+/// push 5; push 6; call [p]; call [q]; ret, where `others` more functions
+/// push one word for `[p]`.
+fn through_a_pointer(others: usize) -> Vec<u8> {
+    let code = [
+        0x6a, 0x05, 0x6a, 0x06, 0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0xff, 0x15, 0x04, 0x20, 0x40,
+        0x00, 0xc3,
+    ];
+    let other = [0x6a, 0x09, 0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0xc3];
+    let mut bytes = image(&[(0, &code)]);
+    for (index, at) in [0usize, 0x40, 0x60]
+        .into_iter()
+        .take(others + 1)
+        .enumerate()
+    {
+        if at != 0 {
+            bytes[at..at + other.len()].copy_from_slice(&other);
+        }
+        let from = 0x100 + 5 * index;
+        bytes[from..from + 5].copy_from_slice(&call(from, at));
+    }
+    bytes
+}
+
+#[test]
+fn other_calls_through_a_pointer_say_how_many_words_it_takes() {
+    let shown = text(&through_a_pointer(2), true);
+    assert!(shown.contains("(/*?*/ 6)"), "{shown}");
+    assert!(shown.contains("(/*?*/ 5)"), "{shown}");
+    // One other call against this one is no majority.
+    let shown = text(&through_a_pointer(1), true);
+    assert!(shown.contains("(/*?*/ 6, /*?*/ 5)"), "{shown}");
+}
+
+/// push edx; call f; pop edx; call [p]; ret, with f: mov eax, [eax]; ret.
+#[test]
+fn the_result_of_the_call_before_is_the_first_argument() {
+    let build = |restored: &[u8]| {
+        let first = call(1, 0x60);
+        image(&[
+            (0, &[0x52]),
+            (1, &first),
+            (6, restored),
+            (8, &[0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0xc3]),
+            (0x60, &[0x8b, 0x00, 0xc3]),
+        ])
+    };
+    let shown = text(&build(&[0x5a, 0x90]), true);
+    assert!(shown.contains("sub_401060(eax)"), "{shown}");
+    assert!(shown.contains(", /*?*/ edx)"), "{shown}");
+    // pop ecx: with EDX not set up there is no second argument, and nothing
+    // says that EAX is the first.
+    let shown = text(&build(&[0x59, 0x90]), true);
+    assert!(!shown.contains(", /*?*/ "), "{shown}");
+}
+
+/// A routine that joins as many strings as EDX says, reading them in a loop:
+/// push ebx; push edx; mov ebx, edx; L: mov ecx, [esp+edx*4+8]; dec edx;
+/// jne L; pop edx; pop ebx; pop ecx; lea esp, [esp+edx*4]; jmp ecx.
+#[test]
+fn words_counted_by_edx_are_found_when_a_loop_reads_them() {
+    let join = [
+        0x53, 0x52, 0x8b, 0xda, 0x8b, 0x4c, 0x94, 0x08, 0x4a, 0x75, 0xf9, 0x5a, 0x5b, 0x59, 0x8d,
+        0x24, 0x94, 0xff, 0xe1,
+    ];
+    // push 5; push 6; push 7; mov edx, 2; call join; call [q]; ret.
+    let mut code = vec![0x6a, 0x05, 0x6a, 0x06, 0x6a, 0x07, 0xba, 2, 0, 0, 0];
+    code.extend(call(code.len(), 0x60));
+    code.extend([0xff, 0x15, 0x04, 0x20, 0x40, 0x00, 0xc3]);
+    let shown = text(&image(&[(0, &code), (0x60, &join)]), true);
+    assert!(shown.contains(", 2, 6, 7)"), "{shown}");
+    assert!(shown.contains("(/*?*/ 5)"), "{shown}");
+}
+
+/// push ebx; call [p]; pop ecx; test eax, eax; je N; mov [ecx], eax; N: ret:
+/// the pop brings back the address the caller pushed. With `after` instead
+/// of the last move the word was an argument, and the pop drops it.
+#[test]
+fn a_pop_whose_value_is_used_is_no_cleanup() {
+    let build = |after: &[u8]| {
+        let mut code = vec![0x51, 0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0x59];
+        code.extend([0x85, 0xc0, 0x74, after.len() as u8]);
+        code.extend(after);
+        code.push(0xc3);
+        image(&[(0, &code)])
+    };
+    let shown = text(&build(&[0x89, 0x01]), true);
+    assert!(
+        shown.contains("*ecx = ") || shown.contains("(ecx) = "),
+        "{shown}"
+    );
+    assert!(!shown.contains("cleanup"), "{shown}");
+    // mov ecx, eax; mov [ecx], ecx.
+    let shown = text(&build(&[0x89, 0xc1, 0x89, 0x09]), true);
+    assert!(shown.contains("caller cleanup"), "{shown}");
+}
+
+/// push ebx; mov ebx, eax; push 1; call [p]; push 2; push 5; push 3;
+/// call [p]; pop edx; mov eax, ebx; mov ecx, [eax]; call [ecx+20]; pop ebx;
+/// ret: what the second call must leave goes to the last one.
+#[test]
+fn the_last_call_takes_the_words_the_others_leave() {
+    let slot = [0xff, 0x15, 0x00, 0x20, 0x40, 0x00];
+    let mut code = vec![0x53, 0x8b, 0xd8, 0x6a, 0x01];
+    code.extend(slot);
+    code.extend([0x6a, 0x02, 0x6a, 0x05, 0x6a, 0x03]);
+    code.extend(slot);
+    code.extend([0x5a, 0x8b, 0xc3, 0x8b, 0x08, 0xff, 0x51, 0x14, 0x5b, 0xc3]);
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("(/*?*/ 3)"), "{shown}");
+    assert!(shown.contains("+ 0x14))(/*?*/ eax, /*?*/ "), "{shown}");
+    assert!(shown.contains(", /*?*/ 2)"), "{shown}");
+}
