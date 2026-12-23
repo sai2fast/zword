@@ -503,7 +503,9 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_ssa_provenance(macho_arm64_float_dispatch(&before_dispatch).unwrap())
+                &with_explicit_returns(with_ssa_provenance(
+                    macho_arm64_float_dispatch(&before_dispatch).unwrap()
+                ))
             )?
         );
         let mut v183 = before_dispatch;

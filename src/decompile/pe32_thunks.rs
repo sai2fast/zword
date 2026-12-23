@@ -312,6 +312,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.unread_result_viewed(address, view)
     }
 
+    fn first_result_read(&self, address: u64) -> Option<u64> {
+        self.inner.first_result_read(address)
+    }
+
     fn second_result(
         &self,
         address: u64,

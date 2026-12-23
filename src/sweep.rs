@@ -3778,19 +3778,21 @@ fn with_itanium_names(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
-// Bit 99 stands over bit 105 on the keys of linked ARM32 ELF and ELF
-// AArch64 images, the two whose return register is also the first argument
-// register, and over the layers above bit 105 there (bit 97 on ARM32). No
-// other key takes it: an x86-64, i386, PE or Mach-O key keeps its id and
-// its pins. Only the text of a function some of whose returns show a value
+// Bit 99 stands over bit 105 on the keys of linked ARM32 ELF, ELF AArch64
+// and thin Mach-O arm64 images (v201 and v202), whose return register is
+// also the first argument register, and over the layers above bit 105 there
+// (bit 97 on ARM32). No other key takes it: an x86-64, i386, PE or other
+// Mach-O key keeps its id and its pins. Plans of v201 and v202 made before
+// the bit keep theirs and are still listed (`detached_semantic_keys`). Only the text of a function some of whose returns show a value
 // and some none changes; the callee source is asked nothing new, so the
 // callee sources, the schemas, the analysis and the discovery of the key
 // stay as they are.
 fn takes_explicit_returns(key: &ProfileKey) -> bool {
-    matches!(
+    (matches!(
         key.name.as_str(),
         ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE | ARM32_ELF_CORE_SWEEP_PROFILE
-    ) && semantic_profile_of(Some(key)).has_ssa_provenance()
+    ) || macho_float_checks(&key.name))
+        && semantic_profile_of(Some(key)).has_ssa_provenance()
 }
 
 fn with_explicit_returns(mut key: ProfileKey) -> ProfileKey {
@@ -4173,11 +4175,16 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     );
     let armv7 =
         (key.name == MACHO_SLICE_SWEEP_PROFILE).then(|| current_rendering(newest_key(key.clone())));
-    // v201 to v206 began with one key each, the one new plans take.
+    // v201 to v206 began with one key each. New plans of v201 and v202 add
+    // bit 99 to theirs; the others still take the first.
     let fresh = one_function_key(&key.name).or_else(|| {
         (macho_float_checks(&key.name) || key.name == RAW_ARM32_INDIRECT_SWEEP_PROFILE)
             .then(|| current_rendering(newest_key(key.clone())))
     });
+    // The v201 and v202 plans made before bit 99.
+    let before_returns = macho_float_checks(&key.name)
+        .then(|| before_explicit_returns(newest_key(key.clone())))
+        .filter(|prior| Some(prior) != fresh.as_ref());
     let view = view || fresh.is_some();
     let recent = expression_keys(&key).filter(move |candidate| {
         !view
@@ -4186,6 +4193,7 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
                     != 0)
             || Some(candidate) == armv7.as_ref()
             || Some(candidate) == fresh.as_ref()
+            || Some(candidate) == before_returns.as_ref()
     });
     let earlier = (!view).then(|| prior_expression_keys(key));
     recent.chain(earlier.into_iter().flatten())

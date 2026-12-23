@@ -1,0 +1,44 @@
+
+tests/fixtures/explicit_returns/concealed-clang-O1.macho:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000100000310 <_gcd>:
+100000310: 340000e1    	cbz	w1, 0x10000032c <_gcd+0x1c>
+100000314: aa0103e8    	mov	x8, x1
+100000318: 1ac10c09    	sdiv	w9, w0, w1
+10000031c: 1b018121    	msub	w1, w9, w1, w0
+100000320: aa0803e0    	mov	x0, x8
+100000324: 35ffff81    	cbnz	w1, 0x100000314 <_gcd+0x4>
+100000328: aa0803e0    	mov	x0, x8
+10000032c: d65f03c0    	ret
+
+0000000100000330 <_mark>:
+100000330: b40000a0    	cbz	x0, 0x100000344 <_mark+0x14>
+100000334: 52800028    	mov	w8, #0x1                ; =1
+100000338: b9000808    	str	w8, [x0, #0x8]
+10000033c: f9400000    	ldr	x0, [x0]
+100000340: b5ffffc0    	cbnz	x0, 0x100000338 <_mark+0x8>
+100000344: d65f03c0    	ret
+
+0000000100000348 <_main>:
+100000348: d10103ff    	sub	sp, sp, #0x40
+10000034c: a9024ff4    	stp	x20, x19, [sp, #0x20]
+100000350: a9037bfd    	stp	x29, x30, [sp, #0x30]
+100000354: 9100c3fd    	add	x29, sp, #0x30
+100000358: aa0003f3    	mov	x19, x0
+10000035c: a9017fff    	stp	xzr, xzr, [sp, #0x10]
+100000360: 910043e8    	add	x8, sp, #0x10
+100000364: a9007fe8    	stp	x8, xzr, [sp]
+100000368: 910003e0    	mov	x0, sp
+10000036c: 97fffff1    	bl	0x100000330 <_mark>
+100000370: b9400be8    	ldr	w8, [sp, #0x8]
+100000374: 0b130100    	add	w0, w8, w19
+100000378: 52800481    	mov	w1, #0x24               ; =36
+10000037c: 97ffffe5    	bl	0x100000310 <_gcd>
+100000380: b9401be8    	ldr	w8, [sp, #0x18]
+100000384: 0b000100    	add	w0, w8, w0
+100000388: a9437bfd    	ldp	x29, x30, [sp, #0x30]
+10000038c: a9424ff4    	ldp	x20, x19, [sp, #0x20]
+100000390: 910103ff    	add	sp, sp, #0x40
+100000394: d65f03c0    	ret

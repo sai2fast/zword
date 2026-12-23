@@ -1393,6 +1393,12 @@ pub struct A64Callers {
     /// its calls and the other direct branches to it
     /// ([`SecondResult::Overwritten`]). Sorted by target.
     overwritten: Vec<(u64, Box<[u64]>, Box<[u64]>)>,
+    /// `(target, call)` of each callee with at most
+    /// [`super::return_uses::MAX_CALL_SITES`] calls, the straight code after
+    /// one of which reads X0 before writing it: the first such call. The
+    /// explicit-returns layer asks ([`Self::first_result_read`]). Sorted by
+    /// target.
+    reading_first: Vec<(u64, u64)>,
 }
 
 /// Calls one [`SecondResult::CallReaches`] answer lists.
@@ -1706,6 +1712,34 @@ impl<C: Code + ?Sized> Walker<'_, C> {
         None
     }
 
+    /// Whether the straight code from `start`, up to the first transfer of
+    /// control, reads X0 before anything writes it. A conditional branch
+    /// that tests the register reads it (`bl f; cbz w0, ...`). The next
+    /// call may take X0 as its argument or not, so it says nothing; nor does
+    /// a return, which hands on whatever is there, a read only past a
+    /// branch, or an instruction this reading does not classify.
+    fn x0_read_after(&self, start: u64) -> bool {
+        let mut address = start;
+        for _ in 0..super::return_uses::MAX_STEPS {
+            let Some(instruction) = self
+                .word_at(address)
+                .and_then(|word| crate::aarch64::decode(&word).ok())
+            else {
+                return false;
+            };
+            match register_access(&instruction, 0) {
+                Access::Read => return true,
+                Access::Write | Access::Unknown => return false,
+                Access::None => {}
+            }
+            if crate::aarch64::flow(&instruction) != Some(iced_x86::FlowControl::Next) {
+                return false;
+            }
+            address = address.wrapping_add(4);
+        }
+        false
+    }
+
     /// What the straight code from `start` does first with X1
     /// ([`Fate`]), read as [`Self::x1_read_after`] reads it with the
     /// extension decoder, up to the first transfer of control.
@@ -1859,6 +1893,8 @@ impl A64Callers {
         let mut other = vec![false; few.len()];
         // The direct branches to each target that are not calls.
         let mut jumps: Vec<(usize, u64)> = Vec::new();
+        // The first call whose straight code reads X0.
+        let mut first_result: Vec<Option<u64>> = vec![None; few.len()];
         if !few.is_empty() {
             read_all(&extents, &mut |segment, at, piece, address, word| {
                 if let Some(target) = branch_target(address, word) {
@@ -1874,9 +1910,6 @@ impl A64Callers {
                     return;
                 };
                 let next = address.wrapping_add(4);
-                if first[index].is_some_and(|known| known <= next) {
-                    return;
-                }
                 let walker = Walker {
                     code,
                     extents: &extents,
@@ -1884,6 +1917,14 @@ impl A64Callers {
                     at,
                     piece,
                 };
+                if first_result[index].is_none_or(|known| address < known)
+                    && walker.x0_read_after(next)
+                {
+                    first_result[index] = Some(address);
+                }
+                if first[index].is_some_and(|known| known <= next) {
+                    return;
+                }
                 match walker.x1_read_after(next, true, false) {
                     Some(false) => first[index] = Some(next),
                     Some(true) if first_past[index].is_none_or(|known| next < known) => {
@@ -1970,13 +2011,32 @@ impl A64Callers {
             .filter_map(|(&target, next)| Some((target, next?.wrapping_sub(4))))
             .collect();
         reading.shrink_to_fit();
+        let mut reading_first: Vec<(u64, u64)> = few
+            .iter()
+            .zip(first_result)
+            .filter_map(|(&target, call)| Some((target, call?)))
+            .collect();
+        reading_first.shrink_to_fit();
         Some(Self {
             reading,
             reading_past_branch,
             reading_extension,
             reaching_call,
             overwritten,
+            reading_first,
         })
+    }
+
+    /// The first call of `entry` whose straight code reads X0 before writing
+    /// it: under AAPCS64 a call leaves X0 to its callee's result, so the
+    /// function at `entry` returns one there. `None` where no call shows
+    /// that, which says nothing: the result may be ignored, or the function
+    /// called through a pointer or from more places than the index reads.
+    pub fn first_result_read(&self, entry: u64) -> Option<u64> {
+        self.reading_first
+            .binary_search_by_key(&entry, |&(target, _)| target)
+            .ok()
+            .map(|at| self.reading_first[at].1)
     }
 
     /// [`SecondResult::Read`] when the code after some `bl` of the entry
@@ -2204,7 +2264,7 @@ pub(crate) enum Access {
     None,
 }
 
-/// How an operand names X1 (or W1).
+/// How an operand names a register ([`mention_of`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mention {
     No,
@@ -2213,15 +2273,33 @@ enum Mention {
     Other,
 }
 
+/// How `operand` names X1 (or W1).
 fn mention(operand: &Operand) -> Mention {
+    mention_of(operand, 1)
+}
+
+/// How `operand` names X0 or X1 (or W0 or W1), as `register` says. A
+/// register pair starts at an even register, so X0's names both.
+fn mention_of(operand: &Operand, register: u16) -> Mention {
+    debug_assert!(register <= 1);
     match *operand {
-        Operand::Register(_, 1) | Operand::RegisterOrSP(_, 1) | Operand::RegShift(_, _, _, 1) => {
+        Operand::Register(_, number)
+        | Operand::RegisterOrSP(_, number)
+        | Operand::RegShift(_, _, _, number)
+            if number == register =>
+        {
             Mention::Register
         }
         Operand::RegisterPair(_, number) if number <= 1 => Mention::Other,
-        Operand::RegRegOffset(base, index, ..) if base == 1 || index == 1 => Mention::Address,
-        Operand::RegPreIndex(1, ..) | Operand::RegPostIndex(1, ..) => Mention::Address,
-        Operand::RegPostIndexReg(base, index) if base == 1 || index == 1 => Mention::Address,
+        Operand::RegRegOffset(base, index, ..) if base == register || index == register => {
+            Mention::Address
+        }
+        Operand::RegPreIndex(base, ..) | Operand::RegPostIndex(base, ..) if base == register => {
+            Mention::Address
+        }
+        Operand::RegPostIndexReg(base, index) if base == register || index == register => {
+            Mention::Address
+        }
         _ => Mention::No,
     }
 }
@@ -2281,7 +2359,13 @@ pub(crate) fn extension_x1_access(ext: &crate::aarch64_ext::Ext) -> Access {
 }
 
 pub(crate) fn x1_access(instruction: &Instruction) -> Access {
-    let mentions: [Mention; 4] = std::array::from_fn(|at| mention(&instruction.operands[at]));
+    register_access(instruction, 1)
+}
+
+/// [`x1_access`] for X0 or X1, as `register` says.
+fn register_access(instruction: &Instruction, register: u16) -> Access {
+    let mentions: [Mention; 4] =
+        std::array::from_fn(|at| mention_of(&instruction.operands[at], register));
     if mentions.iter().all(|mention| *mention == Mention::No) {
         return Access::None;
     }

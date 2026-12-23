@@ -34,18 +34,20 @@ fn versions() -> Vec<u32> {
 }
 
 /// Of every key new plans can take, under every name the code defines,
-/// only those named for linked ELF AArch64 (v180) and ARM32 ELF (v134)
-/// carry bit 99, and under the CPUs those names are planned with they
+/// only those named for linked ELF AArch64 (v180), ARM32 ELF (v134) and
+/// thin Mach-O arm64 (v201, v202) carry bit 99, and under the CPUs those names are planned with they
 /// always do. The keys that do not come from a name carry it only for the
 /// Thumb entry of an ARM32 ELF (v197, planned under the v134 name).
 #[test]
-fn only_the_elf_aarch64_and_arm32_names_carry_explicit_returns() {
+fn only_the_arm_elf_and_macho_arm64_names_carry_explicit_returns() {
     let carrying = [
         ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE,
         ARM32_ELF_CORE_SWEEP_PROFILE,
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE,
+        MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
     ];
     let versions = versions();
-    // The constants of this file are all found, the two above among them.
+    // The constants of this file are all found, those above among them.
     assert!(versions.len() > 150, "{}", versions.len());
     let mut found = 0;
     for version in versions {
@@ -249,9 +251,10 @@ fn a_one_function_request_selects_explicit_returns_where_the_sweep_key_carries_t
     Ok(())
 }
 
-/// A graph of another format never selects the bit, whatever its CPU: no
-/// key of a Mach-O, PE or raw image carries it (the test of the names
-/// above).
+/// A Mach-O arm64 graph selects the bit, as its sweep's key does. A graph
+/// of another format never does, whatever its CPU: no key of a PE or raw
+/// image or of a Mach-O one for another CPU carries it (the test of the
+/// names above).
 #[test]
 fn graphs_of_other_formats_select_no_explicit_returns() -> Result<()> {
     let words: Vec<u8> = [0xb400_0060_u32, 0xd280_0020, 0xd65f_03c0, 0xd65f_03c0]
@@ -272,8 +275,10 @@ fn graphs_of_other_formats_select_no_explicit_returns() -> Result<()> {
     )?;
     let current = semantic_profiles::current();
     assert!(semantic_profiles::for_graph(current, &graph).has_explicit_returns());
+    let mut macho = graph.clone();
+    macho.format = "macho".to_owned();
+    assert!(semantic_profiles::for_graph(current, &macho).has_explicit_returns());
     for (format, architecture) in [
-        ("macho", "aarch64"),
         ("macho", "aarch64_ilp32"),
         ("pe", "aarch64"),
         ("raw_firmware", "aarch64"),
@@ -292,4 +297,21 @@ fn graphs_of_other_formats_select_no_explicit_returns() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Plans of v201 and v202 made before bit 99 are found under their own key,
+/// after the one new plans take.
+#[test]
+fn macho_arm64_plans_from_before_the_bit_are_still_listed() {
+    for name in [
+        MACHO_FLOAT_CHECKS_SWEEP_PROFILE,
+        MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
+    ] {
+        let fresh = SnapshotCpu::Other.rendering_key(name);
+        assert_ne!(fresh.semantic_profile & BIT, 0, "{name}");
+        let mut before = fresh.clone();
+        before.semantic_profile &= !BIT;
+        let listed: Vec<ProfileKey> = detached_semantic_keys(fresh.clone()).collect();
+        assert_eq!(listed, [fresh, before], "{name}");
+    }
 }

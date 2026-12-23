@@ -1,6 +1,6 @@
 # Fixtures for explicit returns (semantic profile bit 99)
 
-Small ELF files for analysis only. Those of `returns.c` import `note`, `free`, `strlen` and `strchr` from a
+Small ELF files and one Mach-O file for analysis only. Those of `returns.c` import `note`, `free`, `strlen` and `strchr` from a
 stub (`libc_stub.c`); `ignored.c` imports nothing. None is ever run; no C library or start-up code is
 linked into them.
 
@@ -10,6 +10,7 @@ linked into them.
 | `returns-clang-O2.a64` | `returns.c` | Clang 18.1.3 `--target=aarch64-linux-gnu -O2`, LLD 18.1.3 |
 | `returns-clang-O2.a64be` | `returns.c` | Clang 18.1.3 `--target=aarch64_be-linux-gnu -O2`, LLD 18.1.3 |
 | `ignored-clang-O2.a64` | `ignored.c` | Clang 18.1.3 `--target=aarch64-linux-gnu -O2`, LLD 18.1.3 |
+| `concealed-clang-O1.macho` | `concealed.c` | Apple clang version 21.0.0 (clang-2100.5.3.3) `-O1 -arch arm64 -mmacosx-version-min=13.0 -Wl,-no_uuid` |
 
 `*.objdump.txt` are the reference disassemblies.
 
@@ -63,3 +64,8 @@ and without it.
 Rebuild with `sh build.sh <output directory>` on Ubuntu 24.04 (GCC, Clang and
 LLD; no AArch64 GCC or sysroot is needed).
 `src/decompile/explicit_returns_tests.rs` reads the files.
+
+`concealed.c` (Mach-O arm64) holds `gcd` and `mark`, each with one `ret` that
+joins X0 as it came with a value of the function. `main` reads X0 after its
+call of `gcd` and not after its call of `mark`: the first is declared with a
+result, the second stays `void`.

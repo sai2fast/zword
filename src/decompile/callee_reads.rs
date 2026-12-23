@@ -2195,6 +2195,14 @@ impl StoredReads {
         found
     }
 
+    /// The first call in the image after which the code reads X0 before
+    /// writing it, for the function at `entry` of an AArch64 image
+    /// (`pair_results::A64Callers::first_result_read`, the explicit-returns
+    /// layer). A search of the index built once per process.
+    pub fn first_result_read(&self, entry: u64) -> Option<u64> {
+        self.a64_callers()?.first_result_read(entry)
+    }
+
     /// As `unread_result`, where a caller that hands the result on to
     /// callers that ignore it does not read it (the source-structure layer,
     /// `CallerIndex::unread_result_handed_on`), read once per process.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Mach-O arm64: results that a function's returns hid are shown.** Two cases, both in text marked `complete`. A function with one return that sets X0 and another that leaves it printed `return;` on the second path; the explicit-returns layer (semantic profile bit 99) now covers thin Mach-O arm64 images as it does ELF ones: `if (x0 == 0) return x0;`. A function none of whose returns showed a value because each joins X0 as it came with a value of the function (`int gcd(int a, int b)`, whose `b == 0` path returns `a` untouched) was declared `void`; it is declared with a result where the straight code after some direct call of it reads X0 before writing it. Without such a call it stays `void`: the body alone cannot tell a result from a loop cursor that lives in X0. New sweeps of thin Mach-O arm64 images get a new sweep ID; plans of 0.2.4 are still found and resumed under theirs. ELF, PE and x86-64 text is unchanged.
+
 ## 0.2.4 · 2026-12-22
 
 Zword lays out ARM32 relocatable objects and kernel modules, reads more Apple kernel caches (split and merged prelinked kernels, Intel kernel collections, iOS 12 kernel wrappers, mixed arm64e.x1 filesets) and arm64e.x1 dyld caches, and exports a decompiled function as C (`decompile --emit-c`). ELF x86-64 pseudocode prints C++ names decoded in full, and sweeps of Mach-O arm64, raw ARM32 firmware, Windows ARM64, COFF objects and Mach-O x86-64 now give the same status and text as `decompile`. This release recovers more parameter and variable types on x86-64 and ARM, shows the value an ARM return hands back where the text left it out, serves browser-based agents over HTTP and lets reference index builds raise their bounds. See the [release notes](docs/release-0.2.4.md) for upgrading and measurements, and [pseudocode semantics](docs/pseudocode-semantics.md) for the analysis rules and their limits.

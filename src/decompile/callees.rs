@@ -3984,6 +3984,10 @@ impl CalleeSource for CalleeNames {
         )
     }
 
+    fn first_result_read(&self, address: u64) -> Option<u64> {
+        self.reads.as_ref()?.first_result_read(address)
+    }
+
     fn unread_result_handed_on(
         &self,
         address: u64,

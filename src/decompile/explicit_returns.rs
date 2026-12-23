@@ -1,10 +1,14 @@
 //! The explicit-returns layer (`PassSet::EXPLICIT_RETURNS`, semantic
 //! profile bit 99): no `return;` in a function declared with a result.
 //!
-//! The bit is selected only for graphs of ARM32 and AArch64 ELF images
-//! (`profile::select_rendering`, `sweep::takes_explicit_returns`): there
-//! the return register is the first argument register and the layer has
-//! something to state. Of those, only little-endian ELF64 AArch64 and
+//! The bit is selected only for graphs of ARM32 and AArch64 ELF images and
+//! of Mach-O arm64 images (`profile::select_rendering`,
+//! `sweep::takes_explicit_returns`): there the return register is the first
+//! argument register and the layer has something to state. The Mach-O sweep
+//! keys that carry it are those of thin arm64 images (v201, v202). In
+//! Mach-O arm64 images the layer also takes a function whose returns all
+//! hide its result, where a caller reads it ([`concealed`]). Of the ELF
+//! images, only little-endian ELF64 AArch64 and
 //! little-endian ELF32 ARM images plan a sweep key with the bit; a graph
 //! of another one made for a one-function request carries
 //! `analysis::BARE_RETURNS_WARNING` and is not given the bit either
@@ -69,7 +73,8 @@
 //! the layer (`emit::declared_returned`), as the callers read it.
 //!
 //! Nothing else changes: a function whose returns show no value stays
-//! `void`, one the return-types layer made `void` because every caller in
+//! `void` (but for [`concealed`]), one the return-types layer made `void`
+//! because every caller in
 //! the image ignores its result stays `void` (`return_uses`; the layer
 //! is not asked then, and that index of callers exists for x86-64 images
 //! and the handlers of a Cortex-M vector table only, so an AArch64 or
@@ -113,9 +118,56 @@ pub(crate) fn mixed(function: &Function, entry: bool) -> bool {
     shown && bare
 }
 
+/// Whether every return of `function` shows nothing while one of them hides
+/// a result: the integer return register holds a join there that some path
+/// reaches with the register's entry value and another with a value of the
+/// function, and a caller in the image reads the register after a call.
+///
+/// `if (!p) return p; ...; return 1;` compiles to one `ret` that both paths
+/// reach, or to several that each join such paths. No return shows a value
+/// then ([`mixed`] sees none), and the function was declared `void` in text
+/// marked `complete`.
+///
+/// The body alone does not decide it: a loop that walks its argument in X0
+/// and returns nothing leaves the same join, and in optimized code that is
+/// the common case by far. The callers do
+/// (`CalleeSource::first_result_read`); without one that reads the register
+/// the function stays `void`, as it was. Nor is a join stated that some path
+/// reaches with an unknown (what a call left there, for one): the text would
+/// name a value nobody claims.
+///
+/// Asked only where the return register is an argument register, with the
+/// layer off.
+pub(crate) fn concealed(function: &Function, callees: &dyn CalleeSource) -> bool {
+    debug_assert!(!function.explicit_returns);
+    let mut hidden = false;
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                if emit::returned_at(function, values).is_some() {
+                    return false;
+                }
+                hidden |= emit::left_integer(function, values, true).is_some_and(|(_, value)| {
+                    matches!(function.value(value).op, Op::Phi { .. })
+                        && !emit::reaches(function, value, |op| matches!(op, Op::Unknown { .. }))
+                });
+            }
+            // What such an exit returns is not known here.
+            Terminator::TailCall { .. }
+            | Terminator::Unrecovered { .. }
+            | Terminator::IndirectJump { .. } => return false,
+            _ => {}
+        }
+    }
+    hidden && callees.first_result_read(function.entry).is_some()
+}
+
 /// Decide the layer for `function`: set `Function::explicit_returns` where
 /// its returns are [`mixed`], clear it elsewhere. Run again after the
-/// function's return values changed. `entry` as for [`mixed`].
+/// function's return values changed. `entry` as for [`mixed`]; with
+/// `conceal` a function whose returns all hide its result ([`concealed`])
+/// is taken too. Returns whether the layer took such a function: the
+/// summary read before says `Returns::Nothing` for it.
 ///
 /// `callees` says which callees are documented to return nothing
 /// (`CalleeSource::returns_void`): what such a call left in the return
@@ -128,19 +180,30 @@ pub(crate) fn settle(
     function: &mut Function,
     enabled: bool,
     entry: bool,
+    conceal: bool,
     callees: &dyn CalleeSource,
-) {
+) -> bool {
     function.explicit_returns = false;
     function.explicit_entry_returns = false;
-    if !enabled || !mixed(function, entry) {
-        return;
+    if !enabled {
+        return false;
     }
-    let listed = list_void_calls(function, callees) | list_restart_calls(function, callees);
-    if listed && !mixed(function, entry) {
-        return;
+    let taken = |function: &Function| {
+        let concealed = conceal && entry && concealed(function, callees);
+        (concealed || mixed(function, entry)).then_some(concealed)
+    };
+    let Some(mut concealed) = taken(function) else {
+        return false;
+    };
+    if list_void_calls(function, callees) | list_restart_calls(function, callees) {
+        let Some(again) = taken(function) else {
+            return false;
+        };
+        concealed = again;
     }
     function.explicit_returns = true;
     function.explicit_entry_returns = entry;
+    concealed
 }
 
 /// List the direct calls of `function` to callees documented to return
@@ -258,12 +321,27 @@ pub(crate) fn result_is_argument(function: &Function, convention: CallConvention
 /// instructions. A function with one return has one return statement,
 /// which shows a value or none.
 ///
+/// In a Mach-O arm64 image one return that several paths reach can hide a
+/// result ([`concealed`]), so a return and more than one block are enough
+/// there.
+///
 /// Read once for a graph whose answers the selecting thread holds
 /// (`graph_facts`): a sweep selects several times from one graph.
 pub(crate) fn candidate(graph: &crate::analysis::FunctionGraph) -> bool {
     super::graph_facts::once(graph, super::graph_facts::Fact::TwoReturns, 0, || {
         has_two_returns(graph)
+            || (states_concealed(&graph.format, &graph.architecture)
+                && graph.blocks.len() > 1
+                && has_returns(graph, 1))
     })
+}
+
+/// Whether the layer also states the results every return of a function
+/// hides ([`concealed`]): in Mach-O arm64 images only. The sweep plans of
+/// ELF images carried bit 99 before that rule existed, and their text must
+/// not change under the same key.
+pub(crate) fn states_concealed(format: &str, architecture: &str) -> bool {
+    format == "macho" && architecture == "aarch64"
 }
 
 /// Whether the analysis marked `graph` as one of an image whose sweep
@@ -280,12 +358,17 @@ pub(crate) fn sweep_keeps_bare_returns(graph: &crate::analysis::FunctionGraph) -
 
 /// Whether `graph` has two return instructions.
 pub(crate) fn has_two_returns(graph: &crate::analysis::FunctionGraph) -> bool {
+    has_returns(graph, 2)
+}
+
+/// Whether `graph` has at least `count` return instructions (`count` > 0).
+fn has_returns(graph: &crate::analysis::FunctionGraph, count: usize) -> bool {
     graph
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
         .filter(|record| record.flow == "return")
-        .nth(1)
+        .nth(count - 1)
         .is_some()
 }
 
@@ -349,7 +432,7 @@ mod tests {
             None
         );
 
-        settle(function, true, true, &NoCallees);
+        settle(function, true, true, false, &NoCallees);
         assert!(function.explicit_returns);
         assert_eq!(shown(function, bare), Some(entry));
         assert_eq!(shown(function, set), Some(five));
@@ -363,13 +446,61 @@ mod tests {
             None
         );
         // Settling again reads the returns as they are without the layer.
-        settle(function, true, true, &NoCallees);
+        settle(function, true, true, false, &NoCallees);
         assert!(function.explicit_returns);
 
-        settle(function, false, true, &NoCallees);
+        settle(function, false, true, false, &NoCallees);
         assert!(!function.explicit_returns);
         assert_eq!(shown(function, bare), None);
         assert_eq!(shown(function, set), Some(five));
+    }
+
+    /// The only return joins the entry value with a value of the function:
+    /// a caller that reads the register makes it a result, and nothing else
+    /// does. The rule is asked for only where `conceal` says so.
+    #[test]
+    fn a_join_every_return_hides_is_a_result_where_a_caller_reads_it() {
+        struct Reader(bool);
+        impl CalleeSource for Reader {
+            fn first_result_read(&self, _: u64) -> Option<u64> {
+                self.0.then_some(0x4000)
+            }
+        }
+        let (mut sketch, rax, entry) = sketch();
+        let five = sketch.k(5, 64);
+        let join = sketch.op(
+            Op::Phi {
+                var: rax,
+                inputs: vec![(0, entry), (0, five)].into(),
+            },
+            64,
+        );
+        let only = ret(&mut sketch, rax, join);
+        let function = &mut sketch.function;
+        assert!(!mixed(function, true));
+        assert_eq!(shown(function, only), None);
+        for (conceal, entry, read) in [
+            (true, true, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            assert!(!settle(function, true, entry, conceal, &Reader(read)));
+            assert!(!function.explicit_returns);
+        }
+        assert!(settle(function, true, true, true, &Reader(true)));
+        assert!(function.explicit_returns);
+        assert_eq!(shown(function, only), Some(join));
+        // Returns that leave only the entry value hide nothing.
+        let (mut sketch, rax, entry) = self::sketch();
+        ret(&mut sketch, rax, entry);
+        assert!(!settle(
+            &mut sketch.function,
+            true,
+            true,
+            true,
+            &Reader(true)
+        ));
+        assert!(!sketch.function.explicit_returns);
     }
 
     /// A function whose returns all show a value, or all show none, is not
@@ -380,7 +511,7 @@ mod tests {
         let one = ret(&mut sketch, rax, entry);
         let two = ret(&mut sketch, rax, entry);
         assert!(!mixed(&sketch.function, true));
-        settle(&mut sketch.function, true, true, &NoCallees);
+        settle(&mut sketch.function, true, true, false, &NoCallees);
         assert!(!sketch.function.explicit_returns);
         assert_eq!(shown(&sketch.function, one), None);
         assert_eq!(shown(&sketch.function, two), None);
@@ -391,7 +522,7 @@ mod tests {
         ret(&mut sketch, rax, five);
         ret(&mut sketch, rax, six);
         assert!(!mixed(&sketch.function, true));
-        settle(&mut sketch.function, true, true, &NoCallees);
+        settle(&mut sketch.function, true, true, false, &NoCallees);
         assert!(!sketch.function.explicit_returns);
     }
 
@@ -415,7 +546,7 @@ mod tests {
             stack_pop_bytes: 0,
         };
         assert!(!mixed(&sketch.function, true));
-        settle(&mut sketch.function, true, true, &NoCallees);
+        settle(&mut sketch.function, true, true, false, &NoCallees);
         assert!(!sketch.function.explicit_returns);
         assert_eq!(shown(&sketch.function, block), None);
     }
@@ -453,7 +584,7 @@ mod tests {
         assert!(mixed(function, true));
         assert_eq!(shown(function, block), None);
         assert_eq!(shown(function, joined), None);
-        settle(function, true, true, &NoCallees);
+        settle(function, true, true, false, &NoCallees);
         assert_eq!(shown(function, set), Some(five));
         assert_eq!(shown(function, block), Some(unknown));
         assert_eq!(shown(function, joined), Some(join));
@@ -500,13 +631,13 @@ mod tests {
         assert!(!plain.contains("explicit_returns"));
         let read: Function = serde_json::from_str(&plain).unwrap();
         assert!(!read.explicit_returns);
-        settle(&mut sketch.function, true, true, &NoCallees);
+        settle(&mut sketch.function, true, true, false, &NoCallees);
         let marked = serde_json::to_string(&sketch.function).unwrap();
         assert!(marked.contains("\"explicit_returns\":true"));
         assert!(marked.contains("\"explicit_entry_returns\":true"));
         let read: Function = serde_json::from_str(&marked).unwrap();
         assert!(read.explicit_returns && read.explicit_entry_returns);
-        settle(&mut sketch.function, false, true, &NoCallees);
+        settle(&mut sketch.function, false, true, false, &NoCallees);
         assert_eq!(serde_json::to_string(&sketch.function).unwrap(), plain);
     }
 
@@ -523,7 +654,7 @@ mod tests {
         let set = ret(&mut sketch, rax, five);
         assert!(mixed(&sketch.function, true));
         assert!(!mixed(&sketch.function, false));
-        settle(&mut sketch.function, true, false, &NoCallees);
+        settle(&mut sketch.function, true, false, false, &NoCallees);
         assert!(!sketch.function.explicit_returns);
         assert!(!sketch.function.explicit_entry_returns);
         assert_eq!(shown(&sketch.function, bare), None);
@@ -554,7 +685,7 @@ mod tests {
         };
         let function = &mut sketch.function;
         assert!(mixed(function, false));
-        settle(function, true, false, &NoCallees);
+        settle(function, true, false, false, &NoCallees);
         assert!(function.explicit_returns);
         assert!(!function.explicit_entry_returns);
         assert_eq!(shown(function, set), Some(five));
@@ -568,7 +699,7 @@ mod tests {
             );
         }
         // The same returns where the register is an argument register.
-        settle(function, true, true, &NoCallees);
+        settle(function, true, true, false, &NoCallees);
         assert!(function.explicit_entry_returns);
         assert_eq!(shown(function, bare), Some(entry));
         assert_eq!(shown(function, joined), Some(join));
@@ -616,15 +747,15 @@ mod tests {
             let function = &mut sketch.function;
             // Not listed, it is an unknown like any other.
             assert!(mixed(function, entry));
-            settle(function, true, entry, &NoCallees);
+            settle(function, true, entry, false, &NoCallees);
             assert!(function.explicit_returns);
             assert_eq!(shown(function, left), Some(leftover));
             assert_eq!(shown(function, joined), Some(join));
 
             function.void_leftovers.push(cause);
-            settle(function, false, false, &NoCallees);
+            settle(function, false, false, false, &NoCallees);
             assert!(!mixed(function, entry));
-            settle(function, true, entry, &NoCallees);
+            settle(function, true, entry, false, &NoCallees);
             assert!(!function.explicit_returns);
             assert_eq!(shown(function, left), None);
             assert_eq!(shown(function, joined), None);
@@ -644,7 +775,7 @@ mod tests {
             );
             let lost = ret(&mut sketch, rax, unknown);
             let function = &mut sketch.function;
-            settle(function, true, entry, &NoCallees);
+            settle(function, true, entry, false, &NoCallees);
             assert!(function.explicit_returns);
             assert_eq!(shown(function, lost), Some(unknown));
             assert_eq!(shown(function, left), None);

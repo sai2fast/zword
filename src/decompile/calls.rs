@@ -696,6 +696,17 @@ pub trait CalleeSource {
         None
     }
 
+    /// A direct call of the function at `address` after which the caller
+    /// reads the integer return register before writing it, which only the
+    /// function's result can then hold (AArch64 images, see
+    /// `pair_results::A64Callers::first_result_read`). Asked by the
+    /// explicit-returns layer alone, for a Mach-O arm64 function whose
+    /// returns all hide what they leave there. `None` is no evidence. The
+    /// answer must be a function of the image and the address alone.
+    fn first_result_read(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// As `unread_result`, where a caller that returns the result to its
     /// own callers, all of whom ignore it, does not read it either (the
     /// source-structure layer, `return_uses::CallerIndex::

@@ -4781,15 +4781,17 @@ fn select_rendering(
         allowed |= SSA_PROVENANCE_PROFILE_OFFSET;
         // Bit 99 stands over bit 105 where it can change the text: a
         // graph of an ARM32 or AArch64 ELF image (the return register is
-        // the first argument register there) with two return instructions.
+        // the first argument register there) with two return instructions,
+        // or of a Mach-O arm64 image with a return and a branch
+        // (`explicit_returns::candidate`).
         // No other graph is asked: it keeps its profile at no cost. Nor
         // is the graph of an image whose sweep plans a key without the
         // bit (a big-endian image, an ELF32 AArch64 one), which the
         // analysis marks: a one-function request selects what the sweep
         // of its image does.
         if requested & EXPLICIT_RETURNS_PROFILE_OFFSET != 0
-            && graph.format == "elf"
-            && is_arm_architecture(&graph.architecture)
+            && ((graph.format == "elf" && is_arm_architecture(&graph.architecture))
+                || super::explicit_returns::states_concealed(&graph.format, &graph.architecture))
             && super::explicit_returns::candidate(graph)
             && !super::explicit_returns::sweep_keeps_bare_returns(graph)
         {
@@ -7076,12 +7078,12 @@ mod tests {
         for (format, architecture, words, status, taken) in [
             ("elf", "aarch64", &a64[..], true, true),
             ("elf", "arm", &a32[..], true, true),
+            ("macho", "aarch64", &a64[..], true, true),
             // Rows with bit 105 whose return register is no argument
-            // register, or that are not ELF, keep their profiles.
+            // register keep their profiles.
             ("elf", "x86_64", &x64[..], true, false),
             ("macho", "x86_64", &x64[..], true, false),
             ("pe", "x86_64", &x64[..], true, false),
-            ("macho", "aarch64", &a64[..], true, false),
             // So do rows without bit 105.
             ("raw_firmware", "arm", &a32[..], false, false),
             ("elf", "i386", &x64[1..], false, false),

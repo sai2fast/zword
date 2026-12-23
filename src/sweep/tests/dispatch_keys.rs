@@ -145,14 +145,26 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
             expected
         );
         expected.semantic_profile |= STATUS;
+        // The key 0.2.4 planned, and over it the explicit returns (bit 99)
+        // of new plans, which ask the same callee sources.
+        let first = expected.clone();
+        assert_eq!(
+            before_explicit_returns(newest_key(profile(successor))),
+            first
+        );
+        assert_eq!(
+            profile_id_for(limits, &first)?,
+            if x1 { V202_ID } else { V201_ID }
+        );
+        expected.semantic_profile |= 1 << 99;
         assert_eq!(fresh, expected);
         let semantic = semantic_profile_of(Some(&fresh));
         assert_eq!(semantic.id, fresh.semantic_profile);
         assert_eq!(semantic.ir_schema, 60);
         assert!(semantic.reports_unrendered_xmm_results() && semantic.has_ssa_provenance());
         assert!(!semantic_profile_of(Some(&released)).reports_unrendered_xmm_results());
-        // No Mach-O key takes bit 98 or bit 99; bit 63 is the x1 profile's.
-        assert_eq!(fresh.semantic_profile & (3 << 98), 0);
+        // No Mach-O key takes bit 98; bit 63 is the x1 profile's.
+        assert_eq!(fresh.semantic_profile & (1 << 98), 0);
         assert_eq!(fresh.semantic_profile & (1 << 63) != 0, x1);
         assert_eq!(fresh.discovery, released.discovery);
         assert_eq!(fresh.function_limits, released.function_limits);
@@ -161,10 +173,11 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
             profile_id_for(limits, &fresh)?,
             profile_id_for(limits, &released)?
         );
-        // One key began the name, and a detached lookup probes it alone.
+        // A detached lookup probes the key of new plans, then the one that
+        // began the name.
         assert_eq!(
             detached_semantic_keys(profile(successor)).collect::<Vec<_>>(),
-            [fresh.clone()]
+            [fresh.clone(), first.clone()]
         );
         assert_eq!(
             expression_keys(&profile(successor)).next(),
@@ -195,18 +208,22 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
             limits,
             &SnapshotCpu::Other.rendering_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE)
         )?,
-        V201_ID
+        V201_RETURNS_ID
     );
     assert_eq!(
         profile_id_for(
             limits,
             &SnapshotCpu::Other.rendering_key(MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE)
         )?,
-        V202_ID
+        V202_RETURNS_ID
     );
     Ok(())
 }
 
+/// The ids of new plans, with bit 99.
+const V201_RETURNS_ID: &str = "94a3550a0616e8f0b35d95612d73d1eaf6809746aa3d3f655e870c0b139ebf49";
+const V202_RETURNS_ID: &str = "5a81e66c1b9a8e864fc0714317e7134a08639795981685c1efe29ce76dc9da1c";
+/// The ids 0.2.4 planned.
 const V201_ID: &str = "22c7a3e7fda034a854ad1eb534e425b854d12b5e35ed0aec6c0dc9a2a0128204";
 const V202_ID: &str = "edaef13f0cfa13bbf81789dcb8e57885a7f5b41e715fda7b22e47bac9e9b36db";
 const V203_ID: &str = "e7c826e05023425e74b5d96bdee72fcfbae8ff4bb0221aa82580dcbdf86a4869";

@@ -615,7 +615,7 @@ pub(super) fn left_integer(
 
 /// Whether `value` is one `found` accepts or a join that some path reaches
 /// with one (the walk of `summary::returned_value`).
-fn reaches(function: &Function, value: ValueId, found: impl Fn(&Op) -> bool) -> bool {
+pub(super) fn reaches(function: &Function, value: ValueId, found: impl Fn(&Op) -> bool) -> bool {
     let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
     let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {

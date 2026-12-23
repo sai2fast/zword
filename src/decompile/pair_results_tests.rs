@@ -1781,3 +1781,33 @@ fn a_pair_whose_first_half_no_caller_reads_keeps_both_halves() {
     assert!(text.contains(REPORTED_SECOND_HALF), "{text}");
     assert_eq!(after.status(), DecompilationStatus::Partial, "{text}");
 }
+
+/// The explicit-returns layer's evidence: the straight code after a call
+/// reads X0 before writing it. A write, the next call, a return and a read
+/// only past a branch are none.
+#[test]
+fn a_call_whose_code_reads_x0_shows_a_first_result() {
+    const START: u64 = 0x1_0000;
+    const CALLEE: u64 = 0x1_0100;
+    let read = |after: &[u32]| {
+        let mut words = vec![0x9400_0040]; // 10000: bl 0x10100
+        words.extend_from_slice(after);
+        words.resize(0x41, 0xd65f_03c0);
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        A64Callers::scan(vec![(START, bytes)]).first_result_read(CALLEE)
+    };
+    for (after, found) in [
+        (&[0xaa00_03e8][..], true),           // mov x8, x0
+        (&[0xf940_0be8, 0xb900_0100], true),  // ldr x8, [sp, #0x10]; str w0, [x8]
+        (&[0x3400_0040], true),               // cbz w0, ...
+        (&[0xf940_0000], true),               // ldr x0, [x0]
+        (&[0xd280_0000], false),              // mov x0, #0
+        (&[0xa940_07e0], false),              // ldp x0, x1, [sp]
+        (&[0x9400_0002], false),              // bl ...
+        (&[0xd65f_03c0], false),              // ret
+        (&[0x5400_0040, 0xaa00_03e8], false), // b.eq ...; mov x8, x0
+        (&[0xaa01_03e8], false),              // mov x8, x1; ret
+    ] {
+        assert_eq!(read(after), found.then_some(START), "{after:x?}");
+    }
+}

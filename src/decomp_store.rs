@@ -3611,6 +3611,11 @@ mod callee_log {
         /// answer of its own, in the order of the forms, so that a replay
         /// answers every question of the run as the source did.
         itanium_names: BTreeMap<(u8, u64), Vec<(String, String)>>,
+        /// `CalleeSource::first_result_read` answers (bit 99 on Mach-O
+        /// arm64), by function entry: the call after which the caller reads
+        /// X0. Written after the Itanium names, which are then written even
+        /// when empty.
+        first_result_reads: BTreeMap<u64, u64>,
     }
 
     /// `Extension::void_returns`: the callee was asked by its address.
@@ -3656,6 +3661,7 @@ mod callee_log {
                 && self.caller_widths.is_empty()
                 && self.forwarded_pointers.is_empty()
                 && self.itanium_names.is_empty()
+                && self.first_result_reads.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3678,7 +3684,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let itanium = !self.itanium_names.is_empty();
+            let first_results = !self.first_result_reads.is_empty();
+            let itanium = !self.itanium_names.is_empty() || first_results;
             let forwarded = !self.forwarded_pointers.is_empty() || itanium;
             let caller_widths = !self.caller_widths.is_empty() || forwarded;
             let structs = !self.caller_structs.is_empty() || caller_widths;
@@ -3890,6 +3897,15 @@ mod callee_log {
                         push_str(out, shown);
                         push_str(out, spelled);
                     }
+                }
+            }
+            if first_results {
+                push_varint(out, self.first_result_reads.len() as u64);
+                let mut previous = entry;
+                for (&address, &call) in &self.first_result_reads {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(call.wrapping_sub(entry) as i64));
+                    previous = address;
                 }
             }
         }
@@ -4337,7 +4353,8 @@ mod callee_log {
             if !input.0.is_empty() {
                 let count = input.count()?;
                 ensure!(
-                    count != 0,
+                    // Empty only when first-result reads follow: one encoding.
+                    count != 0 || !input.0.is_empty(),
                     "callee answers have an empty Itanium-name section"
                 );
                 for _ in 0..count {
@@ -4363,6 +4380,18 @@ mod callee_log {
                     forms.push((shown, spelled));
                 }
             }
+            let first_result_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    Ok(entry.wrapping_add(unzigzag(input.varint()?) as u64))
+                })?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty first-result section"
+                );
+                answers
+            };
             let extension = Self {
                 defined_names,
                 name_evidence,
@@ -4401,6 +4430,7 @@ mod callee_log {
                 caller_widths,
                 forwarded_pointers,
                 itanium_names,
+                first_result_reads,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4857,6 +4887,13 @@ mod callee_log {
                             .is_some_and(|p| p.has_itanium_names())),
                 "Itanium name answers require the ELF x86-64 Itanium-names profile"
             );
+            ensure!(
+                log.extension.first_result_reads.is_empty()
+                    || (crate::decompile::explicit_returns::states_concealed(format, architecture)
+                        && crate::decompile::profile::profile(profile)
+                            .is_some_and(|p| p.has_explicit_returns())),
+                "first-result answers require the Mach-O arm64 explicit-returns profile"
+            );
             Ok(log)
         }
 
@@ -5178,6 +5215,10 @@ mod callee_log {
                 serde_json::from_str(json).ok().map(Arc::new),
                 view,
             )
+        }
+
+        fn first_result_read(&self, address: u64) -> Option<u64> {
+            self.extension.first_result_reads.get(&address).copied()
         }
 
         fn unwind_entry(&self, entry: u64) -> Option<Arc<UnwindEntry>> {
@@ -5852,6 +5893,15 @@ mod callee_log {
                     .extension
                     .second_results
                     .insert(address, json);
+            }
+            answer
+        }
+
+        fn first_result_read(&self, address: u64) -> Option<u64> {
+            let answer = self.inner.first_result_read(address);
+            if let Some(call) = answer {
+                let mut log = self.log.borrow_mut();
+                log.extension.first_result_reads.insert(address, call);
             }
             answer
         }
@@ -7098,6 +7148,48 @@ mod callee_log_tests {
             contradictory[5] = kind;
             assert!(CalleeLog::decode(&contradictory, ENTRY).is_err());
         }
+        Ok(())
+    }
+
+    /// A caller's read of X0 (bit 99 on Mach-O arm64) is the last section:
+    /// recorded only when there is one, replayed as given, and refused in
+    /// the log of any other image or profile.
+    #[test]
+    fn first_result_reads_are_a_record_after_the_itanium_names() -> Result<()> {
+        const ENTRY: u64 = 0x4000;
+        struct Source;
+        impl CalleeSource for Source {
+            fn first_result_read(&self, address: u64) -> Option<u64> {
+                (address == ENTRY).then_some(0x3ff0)
+            }
+        }
+        let now = profile::current();
+        let empty = Recording::for_profile(&Source, now)
+            .into_log()
+            .encode(ENTRY)?;
+        let silent = Recording::for_profile(&Source, now);
+        assert_eq!(silent.first_result_read(0x5000), None);
+        assert_eq!(silent.into_log().encode(ENTRY)?, empty);
+        let recording = Recording::for_profile(&Source, now);
+        assert_eq!(recording.first_result_read(ENTRY), Some(0x3ff0));
+        let bytes = recording.into_log().encode(ENTRY)?;
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.encode(ENTRY)?, bytes);
+        assert_eq!(replay.first_result_read(ENTRY), Some(0x3ff0));
+        assert_eq!(replay.first_result_read(0x5000), None);
+        let accepted = |id, arch: &str, format: &str| {
+            CalleeLog::decode_for_profile(&bytes, ENTRY, id, arch, format).is_ok()
+        };
+        assert!(accepted(now.id, "aarch64", "macho"));
+        assert!(!accepted(now.id, "aarch64", "elf"));
+        assert!(!accepted(now.id, "x86_64", "macho"));
+        assert!(!accepted(
+            profile::before_explicit_returns().id,
+            "aarch64",
+            "macho"
+        ));
+        // Cut short, it is no log.
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
         Ok(())
     }
 

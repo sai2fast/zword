@@ -2672,7 +2672,7 @@ fn typed_text(
     // summary is read before the layer is set: a register the function
     // reads nowhere but hands back at such a return is no parameter of
     // it, and the callers that read the signature pass none.
-    super::explicit_returns::settle(function, false, false, callees);
+    super::explicit_returns::settle(function, false, false, false, callees);
     let convention = calls::function_convention(ir, side);
     let mut summary = summary::summarize(
         function,
@@ -2691,15 +2691,18 @@ fn typed_text(
         );
     }
     let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
-    super::explicit_returns::settle(
-        function,
-        explicit,
-        explicit
-            && convention.is_some_and(|convention| {
-                super::explicit_returns::result_is_argument(function, convention)
-            }),
-        callees,
-    );
+    let entry_result = explicit
+        && convention.is_some_and(|convention| {
+            super::explicit_returns::result_is_argument(function, convention)
+        });
+    let conceal = side.is_some_and(|side| {
+        super::explicit_returns::states_concealed(&side.format, &side.architecture)
+    });
+    if super::explicit_returns::settle(function, explicit, entry_result, conceal, callees) {
+        // The summary found no return that shows a value. The layer states
+        // one: the text declares it.
+        summary.returns = summary::Returns::Sometimes;
+    }
     if unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;

@@ -1,8 +1,8 @@
 //! A one-function request and a sweep of one image print one text.
 //!
 //! The explicit-returns layer (semantic profile bit 99) is carried by the
-//! sweep keys of little-endian ELF64 AArch64 and little-endian ELF32 ARM
-//! images only. A big-endian AArch64 image plans another key, and its
+//! sweep keys of little-endian ELF64 AArch64, little-endian ELF32 ARM and
+//! thin Mach-O arm64 images only. A big-endian AArch64 image plans another key, and its
 //! graphs say `elf` and `aarch64` like those of a little-endian one, so a
 //! `decompile` of it once selected the layer its sweep did not: the same
 //! function printed `return x0;` from one and `return;` from the other.
@@ -126,5 +126,35 @@ fn decompile_and_sweep_agree_on_both_byte_orders() {
             assert_eq!(bare, 4, "{file}");
             assert_eq!(entry, 0, "{file}");
         }
+    }
+}
+
+/// A Mach-O arm64 function whose only return hides its result is declared
+/// with one where a caller reads X0 after a call, and stays `void` where
+/// none does, although the body leaves the same join. `decompile` and the
+/// sweep print one text, and so does a second read of the stored answer.
+#[test]
+fn a_macho_arm64_result_a_caller_reads_is_stated() {
+    let file = "concealed-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("explicit-returns-concealed");
+    let rows = swept(&scratch, file);
+    for (name, header, stated) in [
+        ("_gcd", "uint64_t gcd(", &["return x0;", "return v1;"][..]),
+        ("_mark", "void mark(", &[][..]),
+    ] {
+        let answer = one(&scratch, file, name);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains(header), "{text}");
+        for line in stated {
+            assert!(text.contains(line), "{text}");
+        }
+        if !stated.is_empty() {
+            assert!(!text.contains("return;"), "{text}");
+        }
+        let address = answer["address"].as_str().unwrap();
+        let (_, status, row) = rows.iter().find(|row| row.0 == address).unwrap();
+        assert_eq!(row.trim_end(), text.trim_end(), "{name}");
+        assert_eq!(answer["status"].as_str().unwrap(), status, "{name}");
+        assert_eq!(one(&scratch, file, name)["pseudocode"], text, "{name}");
     }
 }
