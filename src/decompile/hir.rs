@@ -1034,6 +1034,9 @@ pub struct Function {
     /// Numbers of the code section are shown as what the file holds there
     /// (`FunctionIr::x87_numbers`).
     pub code_numbers: bool,
+    /// The stack argument dwords read only as x87 single floats, as
+    /// `FunctionIr::float_args` has them.
+    pub float_args: u64,
     /// The width of a Delphi function's result when every return sets only
     /// the low byte or word of EAX (`condense_demand`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

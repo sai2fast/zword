@@ -983,6 +983,7 @@ fn only_a_bare_assumed_call_leaves_the_function_exact() {
             delphi: None,
             x87: None,
             x87_numbers: Vec::new(),
+            float_args: 0,
             schema_version: IR_SCHEMA_VERSION,
             source_schema_version: 2,
             entry: 0x1000,

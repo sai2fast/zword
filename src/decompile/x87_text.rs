@@ -450,6 +450,62 @@ impl Printer<'_> {
     }
 }
 
+/// The bit of a stack argument mask that the `stack_<hex>` parameter
+/// `name` stands for: the dword at entry offset `hex` is bit `(hex - 4) / 4`.
+/// None for any other name.
+fn stack_param_bit(name: &str) -> Option<u32> {
+    let offset = u32::from_str_radix(name.strip_prefix("stack_")?, 16).ok()?;
+    (offset >= 4 && offset % 4 == 0).then(|| (offset - 4) / 4)
+}
+
+/// Whether a parameter `name` may print as `float` under `mask` (the callee's
+/// `float_args`). A `stack_<hex>` parameter may only when its bit is set.
+pub(super) fn may_print_float(mask: u64, name: &str) -> bool {
+    match stack_param_bit(name) {
+        Some(bit) => bit < 64 && (mask >> bit) & 1 == 1,
+        None => true,
+    }
+}
+
+/// Whether the stack argument at `offset` of a call (relative to the stack
+/// pointer at the call, so the callee's entry offset is `offset + 4`) is
+/// one the callee reads as a float under `mask` (`I386Call::floats`).
+pub(super) fn stack_float_arg(mask: u64, offset: u32) -> bool {
+    offset % 4 == 0 && offset / 4 < 64 && (mask >> (offset / 4)) & 1 == 1
+}
+
+impl Printer<'_> {
+    /// A stack argument the callee reads as a `float`. An x87 value with no
+    /// variable of its own is cast as C does; a constant prints as its
+    /// `float` text; anything else has its bits reinterpreted.
+    pub(super) fn stack_float(&mut self, line: &mut Line, id: ValueId) {
+        let function = self.function;
+        let value = function.value(id);
+        if self.tree.var(id).is_none() {
+            if let Some((
+                ValueOp::X87To {
+                    format: X87Format::F32,
+                },
+                &[number],
+            )) = operation(function, id)
+            {
+                line.text.push_str("(float)(");
+                self.operand(line, number, 0);
+                line.text.push(')');
+                return;
+            }
+            if let Op::Const(constant) = value.op {
+                let bits = constant.get() as u64 as u32;
+                let text = narrow_text(X87Format::F32, u64::from(bits))
+                    .unwrap_or_else(|| format!("__f32_from_bits({bits:#x})"));
+                self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                return;
+            }
+        }
+        self.call_like(line, id, "__f32_from_bits", &[id]);
+    }
+}
+
 /// Which of `names` the text reads and writes only as `float` or `double`
 /// objects, `*(double*)&local_24`, apart from the one declaration.
 pub(super) fn float_names<'n>(

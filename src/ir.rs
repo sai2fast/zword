@@ -4582,6 +4582,14 @@ pub struct FunctionIr {
     /// read in the code section, by address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub x87_numbers: Vec<(u64, Vec<u8>)>,
+    /// For a Delphi function, the stack argument dwords its code reads only
+    /// as x87 single floats (bit 0 is the first stack argument).
+    #[serde(default, skip_serializing_if = "is_zero_floats")]
+    pub float_args: u64,
+}
+
+fn is_zero_floats(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5436,6 +5444,7 @@ fn lift_function_with_layers(
             .collect(),
         delphi: crate::x86_32_abi::delphi_registers(graph),
         x87: crate::x86_32_abi::delphi_x87(graph),
+        float_args: crate::x86_32_abi::delphi_floats(graph),
         x87_numbers: crate::x86_32_abi::delphi_numbers(graph),
     }
 }

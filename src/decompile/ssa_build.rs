@@ -4375,6 +4375,7 @@ impl<'a> Builder<'a> {
                 entry: ir.entry,
                 delphi: ir.delphi.is_some(),
                 code_numbers: !ir.x87_numbers.is_empty(),
+                float_args: ir.float_args,
                 result_bits: None,
                 source_schema_version: ir.schema_version,
                 status: Status::Complete,

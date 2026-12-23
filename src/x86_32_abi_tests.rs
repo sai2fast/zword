@@ -701,6 +701,7 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
                 narrow: 0,
                 x87: None,
                 x87_base: 0,
+                floats: 0,
                 basis: I386Basis::CallerCleanup,
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
@@ -791,6 +792,7 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind: I386Kind::Stdcall,
             callee_pops: 8,
             stack_words: Some(2),
@@ -848,6 +850,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                     narrow: 0,
                     x87: None,
                     x87_base: 0,
+                    floats: 0,
                     kind: I386Kind::Cdecl,
                     callee_pops: 0,
                     stack_words: Some(1),
@@ -876,6 +879,7 @@ fn the_header_names_each_convention_with_its_basis() {
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind,
             callee_pops: 0,
             stack_words: None,
@@ -1675,6 +1679,7 @@ fn a_word_pushed_for_a_later_call_is_not_the_earlier_ones() {
         narrow: 0,
         x87: None,
         x87_base: 0,
+        floats: 0,
     };
     let decisions = HashMap::from([
         (0x1002, Err("an indirect call".to_owned())),
@@ -1714,6 +1719,7 @@ fn a_word_pushed_before_a_helper_call_belongs_to_the_next_one() {
         narrow: 0,
         x87: None,
         x87_base: 0,
+        floats: 0,
     };
     let decisions = HashMap::from([
         (0x1002, Ok(Decision::Call(known))),
@@ -1723,4 +1729,82 @@ fn a_word_pushed_before_a_helper_call_belongs_to_the_next_one() {
     let mut cleaned = HashMap::from([(0x1008, 4)]);
     carry_earlier_arguments(&code, &decisions, &mut cleaned);
     assert_eq!(cleaned[&0x1008], 8);
+}
+
+/// The summary of a Delphi routine: a frame set-up, the hand-made `body`,
+/// then `pop ebp` and `ret 8`. Its arguments are at [ebp+8] and [ebp+12].
+fn float_summary(body: &[u8]) -> CalleeStack {
+    use crate::sweep::pe32_fixture::Pe32;
+    let mut code = vec![0x55, 0x8b, 0xec]; // push ebp; mov ebp, esp
+    code.extend(body);
+    code.extend([0x5d, 0xc2, 0x08, 0x00]); // pop ebp; ret 8
+    let mut bytes = Pe32::new().finish(false);
+    bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
+    let image = open_try_finally(delphi_marked(bytes));
+    summarize(
+        &image,
+        0x401000,
+        NESTED_DEPTH,
+        AnalysisProfile::I386CallerCleanup,
+    )
+}
+
+/// A stack dword read only by `fld dword [ebp+8]` is a float argument.
+#[test]
+fn a_dword_read_only_as_an_x87_float_is_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0xdd, 0xd8]); // fld; fstp st(0)
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0b1);
+}
+
+/// The same dword also read by a `mov` is no float argument.
+#[test]
+fn a_dword_also_read_by_a_mov_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8b, 0x45, 0x08]); // fld; mov eax, [ebp+8]
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0);
+}
+
+/// A dword the body also writes is no float argument.
+#[test]
+fn a_dword_that_is_also_written_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x89, 0x45, 0x08]); // fld; mov [ebp+8], eax
+    assert_eq!(summary.floats, 0);
+}
+
+/// A dword whose address is taken by `lea` is no float argument.
+#[test]
+fn a_dword_whose_address_is_taken_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8d, 0x45, 0x08]); // fld; lea eax, [ebp+8]
+    assert!(summary.escapes);
+    assert_eq!(summary.floats, 0);
+}
+
+/// Of two arguments only the one read as a float keeps its bit.
+#[test]
+fn of_two_arguments_only_the_float_one_has_its_bit() {
+    // fld dword [ebp+12]; mov eax, [ebp+8]
+    let summary = float_summary(&[0xd9, 0x45, 0x0c, 0x8b, 0x45, 0x08]);
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0b10);
+}
+
+/// The float mask is a summary word and parses back, and is omitted at 0.
+#[test]
+fn the_float_mask_is_a_summary_word_that_round_trips() {
+    let summary = CalleeStack {
+        pops: Ok(8),
+        delphi: true,
+        floats: 0b101,
+        ..CalleeStack::default()
+    };
+    let words = summary.words();
+    assert!(words.contains(&"float=5".to_owned()));
+    assert_eq!(CalleeStack::parse(&words), Some(summary));
+    let none = CalleeStack {
+        pops: Ok(8),
+        delphi: true,
+        ..CalleeStack::default()
+    };
+    assert!(!none.words().iter().any(|word| word.starts_with("float=")));
 }

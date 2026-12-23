@@ -4240,6 +4240,14 @@ impl Printer<'_> {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
             }
+            // A stack dword a Delphi callee reads as a `float`.
+            if let ArgPlace::Stack { offset } = arg.place
+                && let Some(crate::ir::CallConvention::I386(convention)) = call.convention
+                && x87_text::stack_float_arg(convention.floats, offset)
+            {
+                self.stack_float(line, arg.value);
+                continue;
+            }
             // A floating-point argument: its lane, under the type the
             // width of the instruction that wrote it gives.
             if let Some(lane) = arg.float {
@@ -10827,7 +10835,15 @@ fn emit_with(
     let float_names = if function.delphi {
         let named = decls.named.iter().map(|named| decls.named_name(named));
         let names: Vec<String> = named
-            .chain(summary.params.iter().map(|param| param.name.clone()))
+            // A stack parameter the callee does not read as a float is
+            // never declared `float`.
+            .chain(
+                summary
+                    .params
+                    .iter()
+                    .filter(|param| x87_text::may_print_float(function.float_args, &param.name))
+                    .map(|param| param.name.clone()),
+            )
             .collect();
         x87_text::float_names(&printer.lines, names.iter().map(String::as_str))
     } else {

@@ -48,8 +48,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemorySize,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
 
@@ -214,9 +214,18 @@ pub struct I386Call {
     /// (`decompile::x87_values` sets it).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub x87_base: u8,
+    /// Stack argument dwords the callee reads only as x87 loads of a
+    /// single float (bit 0 is the first stack argument). Zero unless the
+    /// callee is a Delphi routine.
+    #[serde(default, skip_serializing_if = "is_zero_mask")]
+    pub floats: u64,
 }
 
 fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+fn is_zero_mask(value: &u64) -> bool {
     *value == 0
 }
 
@@ -338,6 +347,12 @@ pub(crate) struct CalleeStack {
     counted: bool,
     /// As [`I386Call::x87`], of a Delphi routine.
     pub(crate) x87: Option<(u8, u8)>,
+    /// As [`I386Call::floats`], of a Delphi routine.
+    pub(crate) floats: u64,
+    /// Scratch while the body is walked: stack dwords read only as x87
+    /// single-float operands, and dwords used in any other way.
+    float_seen: u64,
+    float_other: u64,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -368,6 +383,9 @@ impl Default for CalleeStack {
             pushed: 0,
             counted: false,
             x87: None,
+            floats: 0,
+            float_seen: 0,
+            float_other: 0,
             straight: None,
             guard: false,
         }
@@ -464,6 +482,9 @@ impl CalleeStack {
             if let Some((takes, gives)) = self.x87 {
                 words.push(format!("x87={takes}/{gives}"));
             }
+            if self.floats != 0 {
+                words.push(format!("float={:x}", self.floats));
+            }
         }
         if let Some(other) = self.other {
             words.push(format!("in={other}"));
@@ -524,6 +545,8 @@ impl CalleeStack {
                         let (takes, gives) = stack.split_once('/')?;
                         let count = |text: &str| text.parse::<u8>().ok().filter(|&n| n <= 8);
                         summary.x87 = Some((count(takes)?, count(gives)?));
+                    } else if let Some(hex) = word.strip_prefix("float=") {
+                        summary.floats = u64::from_str_radix(hex, 16).ok()?;
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -549,6 +572,9 @@ impl CalleeStack {
             return None;
         }
         if summary.eax && !summary.delphi {
+            return None;
+        }
+        if summary.floats != 0 && !summary.delphi {
             return None;
         }
         Some(summary)
@@ -700,6 +726,9 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         if let Some((takes, gives)) = own.x87.filter(|&x87| x87 != (0, 0)) {
             words.push(format!("x87={takes}/{gives}"));
         }
+        if own.floats != 0 {
+            words.push(format!("float={:x}", own.floats));
+        }
         summaries.insert(DELPHI_MARKER, words);
         for warning in
             crate::callee_effects::warnings(CODE_NUMBER_WARNING_PREFIX, &code_numbers(image, graph))
@@ -742,6 +771,18 @@ pub(crate) fn delphi_x87(graph: &FunctionGraph) -> Option<(u8, u8)> {
         return None;
     }
     callee_summaries(graph).remove(&DELPHI_MARKER)?.x87
+}
+
+/// The stack argument dwords the function of this graph reads only as x87
+/// single floats (bit 0 is the first), when its code proves it and there are
+/// any.
+pub(crate) fn delphi_floats(graph: &FunctionGraph) -> u64 {
+    if graph.architecture != "i386" {
+        return 0;
+    }
+    callee_summaries(graph)
+        .remove(&DELPHI_MARKER)
+        .map_or(0, |own| own.floats)
 }
 
 /// The callee summaries a graph's warnings record.
@@ -1363,6 +1404,20 @@ fn summarize_with_kept(
     if inferred && summary.pops.is_ok() {
         summary.pops = Err("depth-unknown".to_owned());
     }
+    // Float arguments count only for a plain Delphi return: a tail jump,
+    // a conflict, an escaped argument address or an unknown depth gives none.
+    let plain = report
+        .exits
+        .iter()
+        .all(|exit| matches!(exit.kind, ExitKind::Return(_)));
+    summary.floats =
+        if delphi && summary.pops.is_ok() && !report.conflict && !summary.escapes && plain {
+            summary.float_seen & !summary.float_other
+        } else {
+            0
+        };
+    summary.float_seen = 0;
+    summary.float_other = 0;
     summary
 }
 
@@ -1689,6 +1744,32 @@ fn observe_body(
             summary.stack_read = summary.stack_read.max(end);
         }
     }
+    // Stack argument dwords: a single-float x87 read keeps its bit, any
+    // other access to the dword clears it.
+    let x87 = crate::x87_stack::stack_effect(instruction).is_some();
+    for memory in info.used_memory() {
+        let base = memory.base();
+        let Some(offset) = frame_offset(state, base, memory.index(), memory.displacement()) else {
+            if matches!(base, Register::ESP | Register::EBP) {
+                // An unknown place on the frame: any dword may be touched.
+                summary.float_other = u64::MAX;
+            }
+            continue;
+        };
+        let size = memory.memory_size().size() as i64;
+        let single = x87
+            && memory.memory_size() == MemorySize::Float32
+            && matches!(memory.access(), OpAccess::Read | OpAccess::CondRead)
+            && offset >= 4
+            && (offset - 4) % 4 == 0
+            && size == 4;
+        let bits = dword_bits(offset, size);
+        if single {
+            summary.float_seen |= bits;
+        } else {
+            summary.float_other |= bits;
+        }
+    }
     match instruction.mnemonic() {
         Mnemonic::Lea => {
             if let Some(offset) = frame_offset(
@@ -1699,6 +1780,7 @@ fn observe_body(
             ) && offset >= 4
             {
                 summary.escapes = true;
+                summary.float_other |= dword_bits(offset, 1);
             }
         }
         Mnemonic::Mov
@@ -1736,6 +1818,29 @@ fn reads_not_counted(instruction: &Instruction) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// The bits of the argument dwords (bit 0 is the one at entry + 4) that an
+/// access of `size` bytes at the entry-relative `offset` touches. Dwords
+/// from 64 on have no bit.
+fn dword_bits(offset: i64, size: i64) -> u64 {
+    let start = offset.max(4);
+    let end = offset + size;
+    if start >= end {
+        return 0;
+    }
+    let first = (start - 4) / 4;
+    let last = ((end - 1 - 4) / 4).min(63);
+    if first > 63 {
+        return 0;
+    }
+    let width = (last - first + 1) as u32;
+    let mask = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    mask << first
 }
 
 /// The entry-relative offset of `[base + index + displacement]` when its
@@ -2611,6 +2716,7 @@ pub(crate) fn model_calls(
                         narrow: 0,
                         x87: None,
                         x87_base: 0,
+                        floats: 0,
                         kind: I386Kind::Register2,
                         callee_pops: u16::from(words) * 4,
                         stack_words: Some(words),
@@ -2628,6 +2734,7 @@ pub(crate) fn model_calls(
                         keeps: callees.get(address).map_or(0, |callee| callee.kept & 0b110),
                         narrow: callees.get(address).map_or(0, CalleeStack::narrow),
                         x87: callees.get(address).and_then(|callee| callee.x87),
+                        floats: callees.get(address).map_or(0, |callee| callee.floats),
                         ..call
                     }))
                 }
@@ -2733,6 +2840,7 @@ pub(crate) fn model_calls(
                     },
                     x87: callee.and_then(|callee| callee.x87),
                     x87_base: 0,
+                    floats: callee.map_or(0, |callee| callee.floats),
                     kind,
                     callee_pops: bytes,
                     stack_words: (kind != I386Kind::Unresolved)
@@ -3499,6 +3607,7 @@ fn decide(
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind: evidence.kind,
             callee_pops: evidence.pops,
             stack_words: evidence.words,
@@ -3515,6 +3624,7 @@ fn decide(
                 narrow: 0,
                 x87: None,
                 x87_base: 0,
+                floats: 0,
                 kind: I386Kind::StackProbe,
                 callee_pops: 0,
                 stack_words: Some(0),
@@ -3562,6 +3672,7 @@ fn decide(
                     narrow: 0,
                     x87: None,
                     x87_base: 0,
+                    floats: 0,
                     kind,
                     callee_pops: *pops,
                     stack_words,
@@ -3575,6 +3686,7 @@ fn decide(
                     narrow: 0,
                     x87: None,
                     x87_base: 0,
+                    floats: 0,
                     kind: kind_for(0),
                     callee_pops: 0,
                     stack_words: (!callee.escapes)
@@ -3607,6 +3719,7 @@ fn decide(
                         narrow: 0,
                         x87: None,
                         x87_base: 0,
+                        floats: 0,
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if callee.delphi {
@@ -3625,6 +3738,7 @@ fn decide(
                         narrow: 0,
                         x87: None,
                         x87_base: 0,
+                        floats: 0,
                         kind: I386Kind::Cdecl,
                         callee_pops: 0,
                         stack_words: words(bytes),
@@ -3647,6 +3761,7 @@ fn decide(
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind: I386Kind::Thiscall,
             callee_pops: 0,
             stack_words: Some(0),
@@ -3659,6 +3774,7 @@ fn decide(
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: None,
@@ -3671,6 +3787,7 @@ fn decide(
             narrow: 0,
             x87: None,
             x87_base: 0,
+            floats: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: words(bytes),
@@ -3782,6 +3899,7 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         narrow: 0,
         x87: ir.x87,
         x87_base: 0,
+        floats: ir.float_args,
         kind,
         callee_pops: pops,
         stack_words: None,

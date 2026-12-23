@@ -7,6 +7,11 @@ use crate::image::Image;
 /// The text of a function made of `code`, in an image with the linker
 /// version and section names of Borland Delphi, or without them.
 fn text(code: &[u8], delphi: bool) -> String {
+    text_at(code, delphi, 0x401000)
+}
+
+/// The text of the function at `address` in the image of `code` (see `text`).
+fn text_at(code: &[u8], delphi: bool, address: u64) -> String {
     let mut bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
     bytes[0x400..0x400 + code.len()].copy_from_slice(code);
     if delphi {
@@ -28,7 +33,7 @@ fn text(code: &[u8], delphi: bool) -> String {
     };
     let graph = crate::analysis::analyze_function_with_profile(
         &image,
-        0x401000,
+        address,
         limits,
         AnalysisProfile::I386CallerCleanup,
         None,
@@ -226,4 +231,98 @@ fn a_long_expression_and_its_store_are_one_assignment() {
     let shown = text(&code, true);
     assert!(!shown.contains("__f32_bits"), "{shown}");
     assert!(shown.contains("= (float)("), "{shown}");
+}
+
+/// A Delphi routine that reads its stack argument only as a `float`: `push
+/// ebp; mov ebp,esp; fld dword [ebp+8]; fstp dword [eax]; pop ebp; ret 4`.
+const FLOAT_CALLEE: [u8; 12] = [
+    0x55, 0x8b, 0xec, 0xd9, 0x45, 0x08, 0xd9, 0x18, 0x5d, 0xc2, 0x04, 0x00,
+];
+
+/// One with an integer, pushed first, and a `float`: `push ebp; mov
+/// ebp,esp; mov ecx,[ebp+12]; mov [eax],ecx; fld dword [ebp+8]; fstp dword
+/// [eax+4]; pop ebp; ret 8`.
+const INTEGER_AND_FLOAT_CALLEE: [u8; 18] = [
+    0x55, 0x8b, 0xec, 0x8b, 0x4d, 0x0c, 0x89, 0x08, 0xd9, 0x45, 0x08, 0xd9, 0x58, 0x04, 0x5d, 0xc2,
+    0x08, 0x00,
+];
+
+/// The image of a caller at 0x401000 and `callee` at 0x401020.
+fn with_callee(caller: &[u8], callee: &[u8]) -> Vec<u8> {
+    let mut code = caller.to_vec();
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(callee);
+    code
+}
+
+/// `push 1.0f; call sub_401020; ret`: a constant passed to a
+/// `float` parameter prints as a `float` constant.
+#[test]
+fn a_constant_passed_to_a_float_parameter_is_a_float() {
+    let code = with_callee(
+        &[
+            0x68, 0x00, 0x00, 0x80, 0x3f, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+        ],
+        &FLOAT_CALLEE,
+    );
+    let caller = text_at(&code, true, 0x401000);
+    let callee = text_at(&code, true, 0x401020);
+    assert!(callee.contains("float stack_4"), "{callee}");
+    assert!(caller.contains("sub_401020(eax, 1.0f)"), "{caller}");
+}
+
+/// `fld qword [edx]; add esp,-4; fstp dword [esp]; call sub_401020; ret`:
+/// the bits stored for the argument are read back as the number they are.
+#[test]
+fn an_x87_expression_passed_to_a_float_parameter_stays_a_float() {
+    let code = with_callee(
+        &[
+            0xdd, 0x02, 0x83, 0xc4, 0xfc, 0xd9, 0x1c, 0x24, 0xe8, 0x13, 0x00, 0x00, 0x00, 0xc3,
+        ],
+        &FLOAT_CALLEE,
+    );
+    let caller = text_at(&code, true, 0x401000);
+    assert!(
+        caller.contains("v1 = __f32_bits((float)*(double*)edx);"),
+        "{caller}"
+    );
+    assert!(
+        caller.contains("sub_401020(eax, __f32_from_bits(v1))"),
+        "{caller}"
+    );
+}
+
+/// `push dword [edx]; call sub_401020; ret`: an unknown dword passed to a
+/// `float` parameter has its bits reinterpreted.
+#[test]
+fn an_unknown_dword_passed_to_a_float_parameter_reinterprets_its_bits() {
+    let code = with_callee(
+        &[0xff, 0x32, 0xe8, 0x19, 0x00, 0x00, 0x00, 0xc3],
+        &FLOAT_CALLEE,
+    );
+    let caller = text_at(&code, true, 0x401000);
+    assert!(
+        caller.contains("sub_401020(eax, __f32_from_bits("),
+        "{caller}"
+    );
+}
+
+/// A callee with an integer and a `float` stack argument, called with an
+/// unknown dword (integer, offset 8) and 1.0f (`float`, offset 4): only the
+/// last printed argument is a float.
+#[test]
+fn a_callee_with_an_integer_and_a_float_argument_takes_each_as_declared() {
+    let code = with_callee(
+        &[
+            0xff, 0x32, 0x68, 0x00, 0x00, 0x80, 0x3f, 0xe8, 0x14, 0x00, 0x00, 0x00, 0xc3,
+        ],
+        &INTEGER_AND_FLOAT_CALLEE,
+    );
+    let callee = text_at(&code, true, 0x401020);
+    assert!(
+        callee.contains("uint32_t stack_8, float stack_4"),
+        "{callee}"
+    );
+    let caller = text_at(&code, true, 0x401000);
+    assert!(caller.contains("sub_401020(eax, *edx, 1.0f)"), "{caller}");
 }

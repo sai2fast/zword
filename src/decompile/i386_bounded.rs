@@ -163,6 +163,7 @@ mod tests {
             delphi,
             x87: None,
             x87_numbers: Vec::new(),
+            float_args: 0,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,
