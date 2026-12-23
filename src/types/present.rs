@@ -1398,7 +1398,15 @@ impl<'a> PinnedTypes<'a> {
                 // Packed entries keep the source outside the payload.
                 // Require an explicit source here because `provenance`
                 // defaults older entries without one to `declared`.
-                .filter(|entry| entry.value["source"] == store::DECLARED)
+                // Non-forced DWARF/debug entries opt in alongside declared
+                // prototypes so ARM32 `arm_r0..arm_r3` parameters and
+                // struct members apply (issue #127).
+                .filter(|entry| {
+                    entry.value["source"] == store::DECLARED
+                        || (entry.value["source"] == store::DEBUG_INFO
+                            && entry.value["forced"] != true
+                            && store::provenance(set, &entry.value) == store::DEBUG_INFO)
+                })
                 .is_some_and(|entry| {
                     let value = store::unpack(&entry.value);
                     value["name_only"] != true && !value["return"].is_null()
@@ -1574,6 +1582,16 @@ fn apply_page(
         .as_ref()
         .filter(|_| native_arm_names)
         .and_then(|(name, sig, _)| context.arm_parameters(name.as_deref(), sig));
+    if native_arm_names && arm_reason.is_none() {
+        let saved = store::argument_registers(&context.abi);
+        for (slot, binding) in context.arm_names.iter().enumerate() {
+            if let Some(mut var) = context.vars.get(saved[slot]).cloned() {
+                var.name = Some(binding.shown.clone());
+                var.key = binding.register.to_owned();
+                context.vars.insert(binding.register.to_owned(), var);
+            }
+        }
+    }
     if arm_reason.is_some() {
         // The generic loader also populated the older bare rN aliases.
         // A withheld prototype must not rename either spelling.
@@ -2466,12 +2484,13 @@ impl Context<'_> {
             .map(|name| crate::ident::display(name).into_owned())
             .unwrap_or_else(|| original.to_owned());
         let registers = store::argument_registers(&self.abi);
-        if self.native_arm_names
+        let arm_native_header = self.native_arm_names
             && (params.is_empty()
                 || params.iter().any(|token| {
                     token_text(&line.text, token).is_none_or(|name| !registers.contains(&name))
-                }))
-        {
+                }));
+        let mut arm_header_override = false;
+        if arm_native_header {
             // A page containing only the header cannot prove the width
             // of a later access. Compare the complete declaration using
             // the stored names before replacing any of them.
@@ -2481,28 +2500,43 @@ impl Context<'_> {
             for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
                 *param = binding.register.to_owned();
             }
-            if params.len() != self.arm_names.len()
-                || params
+            let exact_match = params.len() == self.arm_names.len()
+                && params.iter().zip(&self.arm_names).all(|(token, binding)| {
+                    token_text(&line.text, token) == Some(binding.register)
+                })
+                && c::render_signature(original, &expected) == was;
+            let source = self
+                .set
+                .get(store::SIGNATURE, &annotations::address_key(self.entry))
+                .map(|entry| store::provenance(self.set, &entry.value));
+            let allow_type_rewrite = source == Some(store::DEBUG_INFO)
+                || sig
+                    .params
                     .iter()
-                    .zip(&self.arm_names)
-                    .any(|(token, binding)| token_text(&line.text, token) != Some(binding.register))
-                || c::render_signature(original, &expected) != was
-            {
+                    .any(|(_, ty)| self.aggregate_pointer(ty).is_some());
+            if exact_match {
+                for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
+                    param.clone_from(&binding.shown);
+                }
+                return Some(LineEdit {
+                    start,
+                    end,
+                    text: c::render_signature(&shown, &expected),
+                    kind: "signature",
+                    was: was.to_owned(),
+                });
+            }
+            let regs_match = params.len() == self.arm_names.len()
+                && params.iter().zip(&self.arm_names).all(|(token, binding)| {
+                    token_text(&line.text, token) == Some(binding.register)
+                });
+            if !allow_type_rewrite || !regs_match {
                 self.header_partial = Some(
                     "the stored AAPCS32 return type, parameters or register order differ from the prototype, so only matching names are shown".into()
                 );
                 return None;
             }
-            for ((param, _), binding) in expected.params.iter_mut().zip(&self.arm_names) {
-                param.clone_from(&binding.shown);
-            }
-            return Some(LineEdit {
-                start,
-                end,
-                text: c::render_signature(&shown, &expected),
-                kind: "signature",
-                was: was.to_owned(),
-            });
+            arm_header_override = true;
         }
         let covered = params.len().min(sig.params.len());
         let counts_agree = params.len() == sig.params.len();
@@ -2538,10 +2572,20 @@ impl Context<'_> {
             shown_sig.params.truncate(covered);
         }
         for (index, (param, _)) in shown_sig.params.iter_mut().enumerate() {
-            if let Some(register) = registers.get(index)
-                && self.vars.get(*register).is_some_and(|var| {
+            let register = if arm_header_override {
+                self.arm_names.get(index).map(|binding| binding.register)
+            } else {
+                registers.get(index).copied()
+            };
+            if let Some(register) = register
+                && self.vars.get(register).is_some_and(|var| {
                     var.name.as_deref() == Some(param.as_str())
                         || (param.is_empty() && var.name.is_none())
+                        || (arm_header_override
+                            && self
+                                .arm_names
+                                .get(index)
+                                .is_some_and(|binding| var.name.as_deref() == Some(&binding.shown)))
                 })
             {
                 *param = self.display(register);
@@ -2609,16 +2653,28 @@ impl Context<'_> {
             }
             self.header_partial = Some(reason);
         }
-        self.header_registers = registers
-            .iter()
-            .take(if counts_agree {
-                registers.len()
-            } else {
-                covered
-            })
-            .filter(|register| self.vars.get(**register).is_some_and(|var| !var.applied))
-            .map(|register| (*register).to_owned())
-            .collect();
+        self.header_registers = if arm_header_override {
+            self.arm_names
+                .iter()
+                .filter(|binding| {
+                    self.vars
+                        .get(binding.register)
+                        .is_some_and(|var| !var.applied)
+                })
+                .map(|binding| binding.register.to_owned())
+                .collect()
+        } else {
+            registers
+                .iter()
+                .take(if counts_agree {
+                    registers.len()
+                } else {
+                    covered
+                })
+                .filter(|register| self.vars.get(**register).is_some_and(|var| !var.applied))
+                .map(|register| (*register).to_owned())
+                .collect()
+        };
         let start = line.text.len() - line.text.trim_start().len();
         Some(LineEdit {
             start,
@@ -2741,8 +2797,13 @@ impl Context<'_> {
                 continue;
             }
             match (token.kind, token.entity) {
-                // Only a typed variable gets a name here.
-                (TokenKind::Param | TokenKind::Local, _) if self.vars.contains_key(original) => {
+                // Only a typed variable gets a name here; native AAPCS32
+                // parameter aliases apply only to `TokenKind::Param` tokens.
+                (TokenKind::Param | TokenKind::Local, _)
+                    if self.vars.get(original).is_some_and(|var| {
+                        token.kind == TokenKind::Param || var.applied || !self.native_arm_names
+                    }) =>
+                {
                     let shown = self.display(original);
                     if shown != original
                         && self
@@ -5981,7 +6042,9 @@ mod tests {
                     assert_eq!(whole[1], "    return n;");
                     assert_eq!(summary["signature"]["source"], store::DECLARED);
                 } else {
-                    assert_eq!(whole[1], lines[1].text);
+                    // Verified DWARF debug prototypes also opt into native
+                    // AAPCS32 parameter names and types (issue #127).
+                    assert_eq!(whole[1], "    return n;");
                     assert_eq!(summary["signature"]["source"], store::DEBUG_INFO);
                 }
                 assert!(partial_reason(&summary).is_none());
@@ -6024,7 +6087,9 @@ mod tests {
                             tokened("    return sub_1000(7);", &[(11, 8, TokenKind::Function)]);
                         call.tokens[0].entity = Some(EntityRef::Address { address: 0x1000 });
                         let lines = [header, body, call];
-                        assert_historical_arm_display(&set, &lines);
+                        if !matched {
+                            assert_historical_arm_display(&set, &lines);
+                        }
                         let (whole, summary) = shown_lines(&set, &lines, true);
                         assert_eq!(
                             summary["signature"]["source"],
@@ -6120,11 +6185,66 @@ mod tests {
                         .unwrap()
                         .contains("field_0")
                 );
-                assert_historical_arm_display(&set, &lines);
+                if !matched {
+                    assert_historical_arm_display(&set, &lines);
+                }
                 assert_eq!(shown_lines(&set, &lines[1..], false).0, whole[1..]);
                 assert_eq!(shown_lines(&set, &lines[2..], false).0, whole[2..]);
             }
         }
+    }
+
+    #[test]
+    fn aapcs32_debug_struct_pointer_applies_signature_and_member_names() {
+        let mut set = arm_debug_signature("int sum(struct dev *d)", true, true);
+        let abi = Abi::AAPCS32;
+        let parsed = c::parse(
+            "struct dev { int id; int flags; };",
+            &abi,
+            &c::NoTypes,
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let def_value = store::def_to_json(
+            &parsed.types[0],
+            store::DEBUG_INFO,
+            &abi,
+            &c::NoTypes,
+            Some("debug"),
+        );
+        set.insert_for_tests(store::STRUCT, "dev", entry(store::pack(def_value)));
+
+        let mut header = tokened(
+            "uint32_t sum(uint32_t arm_r0) {",
+            &[
+                (0, 8, TokenKind::Type),
+                (9, 3, TokenKind::Function),
+                (13, 8, TokenKind::Type),
+                (22, 6, TokenKind::Param),
+            ],
+        );
+        header.tokens[1].entity = Some(EntityRef::Address { address: 0x1000 });
+        let body = tokened(
+            "    return *(uint32_t*)(arm_r0 + 4) + *(uint32_t*)arm_r0;",
+            &[
+                (11, 12, TokenKind::Operator),
+                (24, 6, TokenKind::Param),
+                (31, 1, TokenKind::Operator),
+                (33, 1, TokenKind::Literal),
+                (36, 1, TokenKind::Operator),
+                (38, 11, TokenKind::Operator),
+                (50, 6, TokenKind::Param),
+            ],
+        );
+        let lines = [header, body];
+        let (whole, summary) = shown_lines(&set, &lines, true);
+        assert_eq!(whole[0], "int sum(struct dev *d) {");
+        assert_eq!(whole[1], "    return d->flags + d->id;");
+        assert_eq!(summary["signature"]["source"], store::DEBUG_INFO);
+        assert_eq!(summary["substitution_count"], 3);
+        let (header_page, _) = shown_lines(&set, &lines[..1], false);
+        let (body_page, _) = shown_lines(&set, &lines[1..], false);
+        assert_eq!([header_page, body_page].concat(), whole);
     }
 
     fn entry_word_header() -> SourceLine {
