@@ -900,7 +900,8 @@ fn the_labels_of_copied_blocks_are_not_repeated_labels() {
 /// ```
 /// A chain of links whose second test does something first, as a call
 /// would, so that no two tests make one condition of the layout.
-fn chain_of_three_links(delphi: bool) -> FunctionIr {
+/// Without `stores` the second tests do nothing else.
+fn chain_of_three_links(delphi: bool, stores: bool) -> FunctionIr {
     let first = |start: u64, root: &str, to| {
         block(
             start,
@@ -918,7 +919,11 @@ fn chain_of_three_links(delphi: bool) -> FunctionIr {
             &[to, start + 4],
             vec![
                 masked(root, 7),
-                store(absolute(0xb000 + slot * 8), read(root)),
+                if stores {
+                    store(absolute(0xb000 + slot * 8), read(root))
+                } else {
+                    masked(root, 7)
+                },
                 compare(read(root), constant(4)),
                 branch(to, Some(flag)),
             ],
@@ -955,9 +960,26 @@ fn chain_of_three_links(delphi: bool) -> FunctionIr {
 
 #[test]
 fn a_chain_of_links_prints_without_jumps_between_them() {
-    let (_, other) = checked_structured("chain_of_three_links", &chain_of_three_links(false));
-    let (_, printed) = checked_structured("chain_of_three_links", &chain_of_three_links(true));
+    let (_, other) = checked_structured("chain_of_three_links", &chain_of_three_links(false, true));
+    let (_, printed) =
+        checked_structured("chain_of_three_links", &chain_of_three_links(true, true));
     // The two jumps to the next link go; the others are as they were.
     let jumps = |text: &str| text.matches("goto ").count();
     assert_eq!(jumps(&printed) + 2, jumps(&other), "{printed}\n{other}");
+}
+
+/// Links that only test print as one condition over the one body they
+/// share, and no label is left that nothing jumps to.
+#[test]
+fn a_chain_of_plain_links_is_one_condition() {
+    let ir = chain_of_three_links(true, false);
+    let (_, printed) = checked_structured("chain_of_three_links", &ir);
+    assert_eq!(printed.matches(" = 3;").count(), 1, "{printed}");
+    assert_eq!(printed.matches(" || ").count(), 3, "{printed}");
+    assert_eq!(printed.matches(" && ").count(), 2, "{printed}");
+    for line in printed.lines() {
+        if let Some(label) = line.trim().strip_suffix(':') {
+            assert!(printed.contains(&format!("goto {label};")), "{printed}");
+        }
+    }
 }

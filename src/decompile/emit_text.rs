@@ -7381,6 +7381,13 @@ impl Printer<'_> {
         )
     }
 
+    /// Whether tests of several `if`s join into one condition (`decide`): in
+    /// unoptimized code, and in Delphi's, which lays out an `or` of `and`s
+    /// as one body all of them jump to.
+    fn joins_links(&self) -> bool {
+        self.source_shape || self.function.delphi
+    }
+
     /// Whether a label prints: a jump names it, and not only jumps that
     /// merged into a condition (`Decision::jumps`).
     fn label_shown(&self, block: BlockId) -> bool {
@@ -7404,7 +7411,7 @@ impl Printer<'_> {
         deep: bool,
         and: bool,
     ) -> Option<Decision<'n>> {
-        if !self.source_shape || depth > MAX_DECISION_DEPTH || self.decisions == 0 {
+        if !self.joins_links() || depth > MAX_DECISION_DEPTH || self.decisions == 0 {
             return None;
         }
         self.decisions -= 1;
@@ -7873,10 +7880,11 @@ impl Printer<'_> {
                     cond,
                     then_,
                     else_,
-                } if self.source_shape => {
+                } if self.joins_links() => {
                     // `if (a) X; if (b) X;` where X never falls through is
                     // `if (a || b) X;`, each test with the `if`s of its arms
-                    // merged into it (`decide`).
+                    // merged into it (`decide`). A Delphi `or` of `and`s is
+                    // laid out so in optimized code too.
                     self.decisions = MAX_DECISIONS;
                     self.follow_label = self.label_at(&nodes[index..]);
                     let mut decision = self
@@ -7899,7 +7907,9 @@ impl Printer<'_> {
                         let mut between = Vec::new();
                         let mut shown_between: Vec<Stmt> = Vec::new();
                         loop {
-                            while let Some(Node::Stmt(statement)) = nodes.get(next) {
+                            while let Some(Node::Stmt(statement)) = nodes.get(next)
+                                && (self.silent(statement) || self.source_shape)
+                            {
                                 next += 1;
                                 if self.silent(statement) {
                                     between.push(statement.clone());
@@ -7952,7 +7962,14 @@ impl Printer<'_> {
                         }
                     }
                     self.follow_label = self.label_at(&nodes[index..]);
-                    self.if_decided(indent, decision);
+                    if !self.source_shape {
+                        self.extend(&mut decision, 0);
+                    }
+                    if self.source_shape || decision.conds.len() > 1 {
+                        self.if_decided(indent, decision);
+                    } else {
+                        self.if_(indent, *block, *cond, then_, else_);
+                    }
                 }
                 Node::If {
                     block,
@@ -10773,7 +10790,7 @@ fn emit_with(
                 merged_jumps: Vec::new(),
                 entered: Vec::new(),
             };
-            if printer.source_shape {
+            if printer.joins_links() {
                 printer.count_gotos();
             }
             printer.number_all(&tree.nodes);
