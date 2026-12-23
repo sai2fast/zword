@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -312,7 +312,167 @@ fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
             Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
+    if file.kind() == object::ObjectKind::Relocatable {
+        relocate_relocatable_dwarf(data, &file, &mut out);
+    }
     Ok(out)
+}
+
+/// Apply static relocations to DWARF sections of a relocatable ELF (`.o`,
+/// `.ko`) using the synthetic section addresses from [`crate::elf_rel::layout`],
+/// so function addresses (`DW_AT_low_pc`, `.debug_addr` entries) match the
+/// laid-out image. Explicit RELA addends targeting other `.debug_*` sections
+/// (such as DWARF 5 `DW_AT_addr_base`) are applied relative to offset 0.
+fn relocate_relocatable_dwarf<'a>(
+    data: &CachedFile,
+    file: &object::File<'a, &'a CachedFile>,
+    out: &mut ElfDwarf<'_>,
+) {
+    use object::{Architecture, ReadRef, RelocationFlags, RelocationTarget};
+    let Ok(length) = data.len() else {
+        return;
+    };
+    if length == 0 || length > crate::elf_rel::MAX_OBJECT_BYTES {
+        return;
+    }
+    let Ok(raw) = data.read_bytes_at(0, length) else {
+        return;
+    };
+    let Ok(layout) = crate::elf_rel::layout(raw, "") else {
+        return;
+    };
+    if layout.report.sections_omitted > 0 {
+        return;
+    }
+    let section_addresses: HashMap<u32, u64> = layout
+        .report
+        .sections
+        .iter()
+        .map(|section| (section.object_index, section.address))
+        .collect();
+    let little = out.little_endian;
+    let arch = file.architecture();
+    for name in [
+        ".debug_info",
+        ".debug_addr",
+        ".debug_str_offsets",
+        ".debug_ranges",
+        ".debug_rnglists",
+        ".debug_types",
+    ] {
+        let Some(section) = file.section_by_name(name) else {
+            continue;
+        };
+        if !out.sections.contains_key(name) {
+            continue;
+        }
+        let mut owned: Option<Vec<u8>> = None;
+        for (offset, rel) in section.relocations() {
+            let RelocationTarget::Symbol(sym_index) = rel.target() else {
+                continue;
+            };
+            let Ok(symbol) = file.symbol_by_index(sym_index) else {
+                continue;
+            };
+            let Some(target_index) = symbol.section_index() else {
+                continue;
+            };
+            let base = if let Some(&address) = section_addresses.get(&(target_index.0 as u32)) {
+                address
+            } else if !rel.has_implicit_addend()
+                && file
+                    .section_by_index(target_index)
+                    .ok()
+                    .and_then(|sec| sec.name().ok())
+                    .is_some_and(|target_name| target_name.starts_with(".debug_"))
+            {
+                0
+            } else {
+                continue;
+            };
+            let RelocationFlags::Elf { r_type } = rel.flags() else {
+                continue;
+            };
+            let (width, signed) = match (arch, r_type.0) {
+                (Architecture::Arm, 2) // R_ARM_ABS32
+                | (Architecture::I386, 1) // R_386_32
+                | (Architecture::X86_64, 10) // R_X86_64_32
+                | (Architecture::Aarch64, 258) => (4usize, false), // R_AARCH64_ABS32
+                (Architecture::X86_64, 11) => (4usize, true), // R_X86_64_32S
+                (Architecture::X86_64, 1) // R_X86_64_64
+                | (Architecture::Aarch64, 257) => (8usize, false), // R_AARCH64_ABS64
+                _ => continue,
+            };
+            let Ok(at) = usize::try_from(offset) else {
+                continue;
+            };
+            let Some(end) = at.checked_add(width) else {
+                continue;
+            };
+            let buf = owned.get_or_insert_with(|| {
+                out.sections
+                    .get(name)
+                    .map(|cow| cow.as_ref().to_vec())
+                    .unwrap_or_default()
+            });
+            let Some(slot) = buf.get_mut(at..end) else {
+                continue;
+            };
+            let Some(sym_addr) = base.checked_add(symbol.address()) else {
+                continue;
+            };
+            let value = if rel.has_implicit_addend() {
+                if width != 4 {
+                    continue;
+                }
+                let bytes: [u8; 4] = [slot[0], slot[1], slot[2], slot[3]];
+                let addend = u64::from(if little {
+                    u32::from_le_bytes(bytes)
+                } else {
+                    u32::from_be_bytes(bytes)
+                });
+                let Some(sum) = sym_addr.checked_add(addend) else {
+                    continue;
+                };
+                sum
+            } else {
+                let Some(sum) = sym_addr.checked_add_signed(rel.addend()) else {
+                    continue;
+                };
+                sum
+            };
+            if width == 4 {
+                if signed {
+                    let Ok(word) = i32::try_from(value as i64) else {
+                        continue;
+                    };
+                    slot.copy_from_slice(&if little {
+                        word.to_le_bytes()
+                    } else {
+                        word.to_be_bytes()
+                    });
+                } else {
+                    let Ok(word) = u32::try_from(value) else {
+                        continue;
+                    };
+                    slot.copy_from_slice(&if little {
+                        word.to_le_bytes()
+                    } else {
+                        word.to_be_bytes()
+                    });
+                }
+            } else {
+                slot.copy_from_slice(&if little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                });
+            }
+        }
+        if let Some(buf) = owned {
+            out.sections.insert(name, std::borrow::Cow::Owned(buf));
+        }
+    }
 }
 
 /// The most bytes `stored` compressed bytes can expand to. Deflate reaches
