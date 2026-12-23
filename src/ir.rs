@@ -4588,7 +4588,7 @@ pub struct FunctionIr {
     pub float_args: u64,
 }
 
-fn is_zero_floats(value: &u64) -> bool {
+pub(crate) fn is_zero_floats(value: &u64) -> bool {
     *value == 0
 }
 

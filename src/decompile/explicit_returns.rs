@@ -510,6 +510,26 @@ mod tests {
         assert_eq!(serde_json::to_string(&sketch.function).unwrap(), plain);
     }
 
+    /// The code-number and float-argument fields are written only where
+    /// set, and an older file without them reads back as unset.
+    #[test]
+    fn code_numbers_and_float_args_are_optional_in_serde() {
+        let (mut sketch, rax, entry) = sketch();
+        ret(&mut sketch, rax, entry);
+        let plain = serde_json::to_string(&sketch.function).unwrap();
+        assert!(!plain.contains("code_numbers"));
+        assert!(!plain.contains("float_args"));
+        let read: Function = serde_json::from_str(&plain).unwrap();
+        assert!(!read.code_numbers && read.float_args == 0);
+        sketch.function.code_numbers = true;
+        sketch.function.float_args = 5;
+        let set = serde_json::to_string(&sketch.function).unwrap();
+        assert!(set.contains("\"code_numbers\":true"));
+        assert!(set.contains("\"float_args\":5"));
+        let read: Function = serde_json::from_str(&set).unwrap();
+        assert!(read.code_numbers && read.float_args == 5);
+    }
+
     /// Where the return register is no argument register (RAX), a return
     /// that leaves it as the function received it, alone or joined with a
     /// value, stays `return;`: no caller set that value. An unknown is

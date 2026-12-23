@@ -1405,17 +1405,23 @@ fn summarize_with_kept(
         summary.pops = Err("depth-unknown".to_owned());
     }
     // Float arguments count only for a plain Delphi return: a tail jump,
-    // a conflict, an escaped argument address or an unknown depth gives none.
+    // a conflict, a block no path reached, an escaped argument address or
+    // an unknown depth gives none.
     let plain = report
         .exits
         .iter()
         .all(|exit| matches!(exit.kind, ExitKind::Return(_)));
-    summary.floats =
-        if delphi && summary.pops.is_ok() && !report.conflict && !summary.escapes && plain {
-            summary.float_seen & !summary.float_other
-        } else {
-            0
-        };
+    summary.floats = if delphi
+        && summary.pops.is_ok()
+        && !report.conflict
+        && !report.unreached
+        && !summary.escapes
+        && plain
+    {
+        summary.float_seen & !summary.float_other
+    } else {
+        0
+    };
     summary.float_seen = 0;
     summary.float_other = 0;
     summary
@@ -1790,12 +1796,26 @@ fn observe_body(
                 && !matches!(instruction.op0_register(), Register::ESP | Register::EBP) =>
         {
             summary.escapes = true;
+            if instruction.op1_register() == Register::EBP {
+                // A nested routine may read this frame's arguments
+                // through the copy.
+                summary.float_other = u64::MAX;
+            }
         }
         Mnemonic::Push
             if instruction.op0_kind() == OpKind::Register
                 && instruction.op0_register() == Register::ESP =>
         {
             summary.escapes = true;
+        }
+        Mnemonic::Push
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::EBP
+                && state.ebp.is_some() =>
+        {
+            // Pushing this frame's pointer: a nested routine may read the
+            // arguments through it. The prologue's push is the caller's.
+            summary.float_other = u64::MAX;
         }
         _ => {}
     }
@@ -2041,6 +2061,8 @@ struct Report {
     conflict: bool,
     /// The depth became unknown at something other than a call.
     lost: bool,
+    /// A block no path reached: its reads were never seen.
+    unreached: bool,
     /// Returns found, by address, with the stack pointer there.
     returns: BTreeMap<u64, Option<i64>>,
 }
@@ -2266,6 +2288,7 @@ fn walk(
             }
         }
     }
+    report.unreached = states.iter().any(Option::is_none);
     report.exits = exits.into_values().collect();
     report
 }

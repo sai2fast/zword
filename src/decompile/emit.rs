@@ -300,6 +300,9 @@ pub struct Tree {
     /// frame (`source_returns`): the text prints the statements a test runs
     /// first in its condition.
     pub source_returns: bool,
+    /// Some label a jump names stands in two copies of a region. The text
+    /// is right only if both print as one.
+    pub twins: bool,
 }
 
 impl Tree {
@@ -5366,7 +5369,7 @@ pub fn build_declared(
 ) -> Result<Tree, EmitError> {
     build_shaped(
         function, calls, convention, switches, budget, readable, structured, declared, use_types,
-        false, false, false, false, None, false,
+        false, false, false, false, None, false, true,
     )
 }
 
@@ -5398,6 +5401,9 @@ pub fn build_declared(
 /// (`PassSet::FRAME_INDEX_ALIASES`): a load or store through a frame
 /// address plus an index may touch any byte of the frame
 /// (`condense_alias`).
+///
+/// `twins`: a Delphi layout may keep two copies of a region that holds a
+/// named label, which the printer joins into one (`Tree::twins`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_shaped(
     function: &Function,
@@ -5415,6 +5421,7 @@ pub fn build_shaped(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    twins: bool,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
@@ -5435,6 +5442,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         );
     }
     if source_returns {
@@ -5455,6 +5463,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5480,6 +5489,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5505,6 +5515,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5531,6 +5542,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5552,6 +5564,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5573,6 +5586,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     )
 }
 
@@ -5594,6 +5608,7 @@ fn build_inner(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    twins: bool,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
     let mut budget = budget;
@@ -5728,6 +5743,7 @@ fn build_inner(
     // that region, the text would hold its label twice: the tree is then
     // built again without such conditions.
     let mut compound_ok = true;
+    let mut kept_twins = false;
     let mut compound_refused: BTreeSet<BlockId> = BTreeSet::new();
     let mut compound_rounds = 0;
     // Half the statements the function prints once, and at least one
@@ -5804,7 +5820,7 @@ fn build_inner(
             // Delphi: only the conditions that copy such a label, or the
             // one past the bound, are laid out apart.
             let before = compound_refused.len();
-            if function.delphi && compound_rounds < MAX_COMPOUND_ROUNDS {
+            if function.delphi && twins && compound_rounds < MAX_COMPOUND_ROUNDS {
                 compound_rounds += 1;
                 if builder.compound_overflow {
                     compound_refused.extend(builder.compounds.last().map(|(block, ..)| *block));
@@ -5830,6 +5846,7 @@ fn build_inner(
                         }
                     }
                     if compound_refused.len() == before {
+                        kept_twins = true;
                         break (builder, nodes);
                     }
                 }
@@ -5905,6 +5922,7 @@ fn build_inner(
         hidden_pushes: builder.plan.hidden_pushes,
         stats,
         source_returns,
+        twins: kept_twins,
     })
 }
 

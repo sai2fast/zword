@@ -983,3 +983,20 @@ fn a_chain_of_plain_links_is_one_condition() {
         }
     }
 }
+
+/// Only a label that stands on two lines counts, wherever it is indented.
+#[test]
+fn a_label_on_two_lines_is_found() {
+    use crate::decompile::emit_text::label_printed_twice;
+    let twice = ["  L_10:", "goto L_10;", "    L_10:"];
+    assert!(label_printed_twice(twice.into_iter()));
+    let once = [
+        "L_10:",
+        "goto L_10;",
+        "goto L_10;",
+        "L_10_from_8:",
+        "default:",
+        "default:",
+    ];
+    assert!(!label_printed_twice(once.into_iter()));
+}

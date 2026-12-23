@@ -7597,7 +7597,9 @@ impl Printer<'_> {
     ) -> Option<(Decision<'n>, Option<BlockId>)> {
         for deep in [true, false] {
             let other = self.decide(nodes, 0, deep, false)?;
-            if self.same_arm(then_, other.then_) && self.same_origin(then_, other.then_) {
+            // Unoptimized code joins only copies of one block.
+            let origin = !self.source_shape || self.same_origin(then_, other.then_);
+            if self.same_arm(then_, other.then_) && origin {
                 return Some((other, None));
             }
             if let Some(jump) = self.same_or_jump(then_, other.then_, None) {
@@ -10006,6 +10008,7 @@ pub(super) fn emit_pending(
         budget,
         false,
         types,
+        true,
     )
     .map(|(emitted, _, scalar_inputs)| (emitted, scalar_inputs))
 }
@@ -10033,6 +10036,7 @@ pub fn emit_recorded(
         budget,
         true,
         types,
+        true,
     )?;
     scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
     Ok((
@@ -10134,6 +10138,17 @@ fn frame_names_available(
         })
 }
 
+/// Whether two of the lines are the same label.
+pub(super) fn label_printed_twice<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    lines
+        .map(str::trim)
+        .filter(|text| text.starts_with("L_") && text.ends_with(':'))
+        .any(|label| !seen.insert(label))
+}
+
+/// `twins` is `emit::build_shaped`'s: when the printer does not join the
+/// two copies, the function is laid out and printed again without them.
 #[allow(clippy::too_many_arguments)]
 fn emit_with(
     ir: &FunctionIr,
@@ -10145,6 +10160,7 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
+    twins: bool,
 ) -> Result<(Emitted, Option<Recorded>, ScalarInputs), EmitError> {
     // A caller can reprint an approved summary with an earlier profile.
     // Hide the words from both the header and the type report in that
@@ -10203,7 +10219,7 @@ fn emit_with(
         calls,
         summary.convention,
         &switches,
-        budget,
+        budget.clone(),
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
@@ -10214,6 +10230,7 @@ fn emit_with(
         profile.has_lane_loads(),
         saves.as_ref(),
         profile.has_frame_index_aliases(),
+        twins,
     )?;
     // The source-conditions layer: a rotated loop of an optimized frame
     // whose test holds where it is entered is the `while` it runs as. An
@@ -10872,6 +10889,21 @@ fn emit_with(
             (first.hoisted, first.condensed)
         };
         printer = print(hoisted, plan, float_names);
+    }
+    if tree.twins && label_printed_twice(printer.lines.iter().map(|line| line.text.as_str())) {
+        drop(printer);
+        return emit_with(
+            ir,
+            function,
+            calls,
+            summary,
+            profile,
+            jump_tables,
+            budget,
+            record,
+            types,
+            false,
+        );
     }
     let Printer {
         mut lines,

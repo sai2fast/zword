@@ -1789,6 +1789,53 @@ fn of_two_arguments_only_the_float_one_has_its_bit() {
     assert_eq!(summary.floats, 0b10);
 }
 
+/// A nested routine reads its parent's arguments through a pushed frame
+/// pointer, so the dword read as a float is no float argument.
+#[test]
+fn a_pushed_frame_pointer_makes_the_floats_unknown() {
+    // fld dword [ebp+8]; push ebp; pop eax; fstp st(0)
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x55, 0x58, 0xdd, 0xd8]);
+    assert_eq!(summary.floats, 0);
+    // Control: the same float read with a push of EAX keeps its bit.
+    // fld dword [ebp+8]; push eax; pop eax; fstp st(0)
+    let control = float_summary(&[0xd9, 0x45, 0x08, 0x50, 0x58, 0xdd, 0xd8]);
+    assert_eq!(control.floats, 0b1);
+}
+
+/// A copy of the frame pointer to another register also makes the floats
+/// unknown, while the same read with another copy keeps its bit.
+#[test]
+fn a_copied_frame_pointer_makes_the_floats_unknown() {
+    // fld dword [ebp+8]; mov eax, ebp; fstp st(0)
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8b, 0xc5, 0xdd, 0xd8]);
+    assert_eq!(summary.floats, 0);
+    // Control: fld dword [ebp+8]; xor eax, eax; fstp st(0)
+    let control = float_summary(&[0xd9, 0x45, 0x08, 0x31, 0xc0, 0xdd, 0xd8]);
+    assert_eq!(control.floats, 0b1);
+}
+
+/// A block no path reaches, such as an exception handler, may read an
+/// argument as an integer, so no argument is a float.
+#[test]
+fn an_unreached_block_makes_the_floats_unknown() {
+    // Entry: fld dword [ebp+8]; fstp st(0); pop ebp; ret 8.
+    let entry = [
+        0x55, 0x8b, 0xec, 0xd9, 0x45, 0x08, 0xdd, 0xd8, 0x5d, 0xc2, 0x08, 0x00,
+    ];
+    let floats = |blocks: Vec<Block>| {
+        let graph = graph(blocks);
+        summarize_with_kept(&graph, true, &|_| false, &|_| None, &mut |_| {
+            CalleeStack::default()
+        })
+        .floats
+    };
+    // Control: the entry alone keeps the float bit.
+    assert_eq!(floats(vec![block(0x1000, &entry, &[])]), 0b1);
+    // mov eax, [ebp+8] in a block that no path enters.
+    let unreached = block(0x1020, &[0x8b, 0x45, 0x08, 0xc3], &[]);
+    assert_eq!(floats(vec![block(0x1000, &entry, &[]), unreached]), 0);
+}
+
 /// The float mask is a summary word and parses back, and is omitted at 0.
 #[test]
 fn the_float_mask_is_a_summary_word_that_round_trips() {
