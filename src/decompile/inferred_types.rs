@@ -169,6 +169,10 @@ pub struct Inferred {
     /// Whether naming the frame rests on the assumption that a callee
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
+    /// Whether a frame object's name rests on an index staying inside it.
+    pub indexed_assumed: bool,
+    /// Whether a Delphi function gives a callee its frame pointer.
+    pub frame_passed: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
     /// The address values of their field accesses: the pointer the field
@@ -200,6 +204,11 @@ pub struct Inferred {
     /// The address values of their field accesses: the slot and the
     /// field's offset in the object.
     pub object_at: HashMap<ValueId, (usize, u64)>,
+    /// The frame addresses of a Delphi function that print as an integer,
+    /// `(uint32_t)&local_24 + 4`: the slot of the object and the offset in it.
+    /// The function computes with them, or accesses there bytes that are no
+    /// field.
+    pub object_base: HashMap<ValueId, frame::ObjectBase>,
     /// The use-types layer: stores of 0 that write several fields or
     /// objects of the frame (`frame::split_zero_stores`), by store, with
     /// what each piece is printed as: a taken slot, or a field of an

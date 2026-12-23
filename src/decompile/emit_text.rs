@@ -2682,6 +2682,35 @@ impl Printer<'_> {
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
+        // An address in a frame object as an integer.
+        if self.inferred()
+            && let Some(&base) = self.decls.object_base.get(&id)
+            && let Some(named) = self.decls.named.get(base.slot)
+        {
+            let name = format!("&{}", named.name());
+            let parens = (base.within != 0 || base.index.is_some()) && min > ADD;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, &type_name(bits));
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            match base.within {
+                0 => {}
+                within if within > 0 => line.text.push_str(&format!(" + {within:#x}")),
+                within => line
+                    .text
+                    .push_str(&format!(" - {:#x}", within.unsigned_abs())),
+            }
+            if let Some(index) = base.index {
+                line.text.push_str(" + ");
+                self.operand(line, index, MULTIPLY);
+            }
+            if parens {
+                line.text.push(')');
+            }
+            self.named_used[base.slot] = true;
+            return;
+        }
         // The address of a named frame slot passed to a call.
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
@@ -8399,6 +8428,15 @@ impl Printer<'_> {
                 || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty())
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
+            if self.decls.indexed_assumed {
+                parts.push("an indexed frame address stays in the object there".to_owned());
+            }
+            if self.decls.frame_passed {
+                parts.push(
+                    "a callee given this function's frame pointer is nested in it and may use every local"
+                        .to_owned(),
+                );
+            }
         }
         // Callees named from their code by a library rule rather than by a
         // table: each name once, with the address it stands for.

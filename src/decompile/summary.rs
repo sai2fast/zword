@@ -124,7 +124,7 @@ impl FunctionSummary {
     }
 }
 
-fn register(function: &Function, root: &str) -> Option<VarId> {
+pub(super) fn register(function: &Function, root: &str) -> Option<VarId> {
     function
         .vars
         .iter()
