@@ -732,3 +732,68 @@ fn a_goto_right_before_its_label_is_dropped() {
     assert_eq!(fold_delphi_chains(&mut alone, &mut used, &[true; 8]), 0);
     assert_eq!(alone.len(), 2);
 }
+
+/// `if (a) { 1; if (b) goto L; 2; } else { goto L; } BEFORE; L: 3; AFTER`.
+fn shared_arm(swap: bool, before: Vec<Node>, after: Vec<Node>) -> Vec<Node> {
+    let jump = |block| Node::Goto { block, target: 5 };
+    let first = vec![
+        effect(1),
+        if_else(1, 11, false, vec![jump(1)], Vec::new()),
+        effect(2),
+    ];
+    let other = vec![Node::Label(6), jump(0)];
+    let (then_, else_) = if swap { (other, first) } else { (first, other) };
+    let mut nodes = vec![if_else(0, 10, swap, then_, else_)];
+    nodes.extend(before);
+    nodes.extend([Node::Label(5), effect(3)]);
+    nodes.extend(after);
+    nodes
+}
+
+/// Code only this run of `if`s jumps to moves into the arm that is one
+/// jump to it.
+#[test]
+fn shared_code_moves_into_the_arm_that_only_jumps_to_it() {
+    for swap in [false, true] {
+        let exit = |block| vec![Node::Exit { block }];
+        let before = shared_arm(swap, exit(3), exit(7));
+        let mut nodes = before.clone();
+        let mut used = vec![false; 8];
+        used[5] = true;
+        assert_eq!(settle_shared_arms(&mut nodes, &mut used, &[false; 8]), 1);
+        assert_eq!(jumps_in(&nodes, 5), 1);
+        assert!(used[5], "one jump still names it");
+        for (outer, inner) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(trace(&nodes, outer, inner), trace(&before, outer, inner));
+        }
+    }
+}
+
+/// Code that something falls into, that falls out, that an indirect jump
+/// reaches, or that a jump elsewhere names, stays where it is.
+#[test]
+fn shared_code_that_other_ways_reach_or_leave_stays() {
+    let exit = |block| vec![Node::Exit { block }];
+    let elsewhere = vec![
+        branch(2, 12, vec![Node::Exit { block: 3 }]),
+        effect(4),
+        Node::Goto {
+            block: 2,
+            target: 5,
+        },
+    ];
+    let mut kept = [false; 8];
+    kept[5] = true;
+    for (nodes, kept) in [
+        (shared_arm(false, vec![effect(4)], exit(7)), [false; 8]),
+        (shared_arm(false, exit(3), Vec::new()), [false; 8]),
+        (shared_arm(false, exit(3), exit(7)), kept),
+        (shared_arm(false, elsewhere, exit(7)), [false; 8]),
+    ] {
+        let mut after = nodes.clone();
+        let mut used = vec![false; 8];
+        used[5] = true;
+        assert_eq!(settle_shared_arms(&mut after, &mut used, &kept), 0);
+        assert_eq!(after, nodes);
+    }
+}

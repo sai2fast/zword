@@ -218,11 +218,174 @@ fn delphi_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: 
     }
     let mut at = 0;
     while at < list.len() {
-        if sibling_jump(list, at, label_used) || drop_goto_to_label(list, at) {
+        *folded += sibling_jump(list, at, label_used);
+        if drop_goto_to_label(list, at) {
             *folded += 1;
         }
         at += 1;
     }
+}
+
+/// Delphi jumps from several tests to one body it lays out further on. When
+/// one arm of the last test is just `goto L`, and `L`'s other jumps stand
+/// in the same run of `if`s, the arm takes the code at `L`: `if (a) goto L;
+/// if (b) { goto L; }` is `if (a) goto L; if (b) { L: REST }`. The code may
+/// stand anywhere, since nothing falls into it and it never falls out (as
+/// for `inline_single_jump`), and there the tests read as one condition.
+/// Returns the `goto`s dropped.
+pub(super) fn settle_shared_arms(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    kept: &[bool],
+) -> u32 {
+    let mut settled = 0;
+    // Each round drops a `goto` and adds none, so this ends.
+    loop {
+        let mut count = vec![0u32; label_used.len()];
+        count_gotos(nodes, &mut count);
+        let repeated = repeated_labels(nodes, label_used);
+        let mut arms = Vec::new();
+        shared_arms(nodes, &mut Vec::new(), label_used, &count, &mut arms);
+        let found = arms.into_iter().find_map(|(arm, label)| {
+            if kept.get(label as usize).copied().unwrap_or(true) || repeated.contains(&label) {
+                return None;
+            }
+            let (path, at) = find_node(
+                nodes,
+                &mut Vec::new(),
+                &|node| matches!(node, Node::Label(block) if *block == label),
+            )?;
+            let list = list_at(nodes, &path);
+            (at > 0
+                && never_falls_through(&list[..at])
+                && never_falls_through(&list[at..])
+                && !escapes(&list[at..], 0)
+                && !jumps_to(&list[at..], label))
+            .then_some((arm, path, at))
+        });
+        let Some((arm, path, at)) = found else {
+            break;
+        };
+        // The arm is not in what moves, which holds no jump to the label,
+        // and only the end of a list goes: the arm's path still leads there.
+        let moved: Vec<Node> = list_at_mut(nodes, &path).drain(at..).collect();
+        let list = list_at_mut(nodes, &arm);
+        let jump = list
+            .iter()
+            .position(|node| matches!(node, Node::Goto { .. }))
+            .expect("the arm is one jump");
+        list.splice(jump..=jump, moved);
+        settled += 1;
+    }
+    if settled > 0 {
+        unname_unjumped(nodes, label_used, kept);
+    }
+    settled
+}
+
+/// The arms that are one `goto` whose label is only jumped to, more than
+/// once, from the run of `if`s the arm's `if` ends.
+fn shared_arms(
+    list: &[Node],
+    path: &mut Path,
+    label_used: &[bool],
+    count: &[u32],
+    found: &mut Vec<(Path, BlockId)>,
+) {
+    if path.len() > MAX_FOLD_DEPTH {
+        return;
+    }
+    let mut run = 0;
+    for (index, node) in list.iter().enumerate() {
+        if matches!(node, Node::If { .. }) {
+            let mut arms = Vec::new();
+            path.push((index, 0));
+            lone_arms(node, path, label_used, &mut arms);
+            path.pop();
+            // The least nested, then the last: the end of the chain.
+            arms.sort_by_key(|(arm, _)| arm.len());
+            let shortest = arms.first().map_or(0, |(arm, _)| arm.len());
+            for (arm, label) in arms.into_iter().rev() {
+                let all = count.get(label as usize).copied().unwrap_or(0);
+                if arm.len() == shortest && all > 1 && jumps_in(&list[run..=index], label) == all {
+                    found.push((arm, label));
+                }
+            }
+        } else if shown(std::slice::from_ref(node)) {
+            run = index + 1;
+        }
+        for (slot, inner) in lists_of(node) {
+            path.push((index, slot));
+            shared_arms(inner, path, label_used, count, found);
+            path.pop();
+        }
+    }
+}
+
+/// The arms of `node`, an `if` whose place is the end of `path`, that are
+/// one `goto`, and those of the `if`s its arms are. A test the layout
+/// copied is left out: its copies print once only while they are alike.
+fn lone_arms(node: &Node, path: &mut Path, label_used: &[bool], found: &mut Vec<(Path, BlockId)>) {
+    let Node::If { then_, else_, .. } = node else {
+        return;
+    };
+    if path.len() > MAX_FOLD_DEPTH {
+        return;
+    }
+    for (slot, arm, other) in [(0, then_, else_), (1, else_, then_)] {
+        path.last_mut().expect("the place of the `if`").1 = slot;
+        if let Some(label) = lone_goto(arm, label_used) {
+            found.push((path.clone(), label));
+            continue;
+        }
+        let mut inner = arm
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| shown(std::slice::from_ref(*node)));
+        if let (Some((index, only @ Node::If { block, .. })), None) = (inner.next(), inner.next())
+            && !tests(other, *block)
+        {
+            path.push((index, 0));
+            lone_arms(only, path, label_used, found);
+            path.pop();
+        }
+    }
+}
+
+/// Whether a list holds the test of `block`.
+fn tests(nodes: &[Node], block: BlockId) -> bool {
+    nodes.iter().any(|node| {
+        matches!(node, Node::If { block: at, .. } if *at == block)
+            || lists_of(node)
+                .into_iter()
+                .any(|(_, list)| tests(list, block))
+    })
+}
+
+/// The target of every `goto` a list holds.
+pub(super) fn list_gotos(nodes: &[Node], targets: &mut Vec<BlockId>) {
+    for node in nodes {
+        if let Node::Goto { target, .. } = node {
+            targets.push(*target);
+        }
+        for (_, inner) in lists_of(node) {
+            list_gotos(inner, targets);
+        }
+    }
+}
+
+/// How many `goto`s to `label` a list holds.
+fn jumps_in(nodes: &[Node], label: BlockId) -> u32 {
+    nodes
+        .iter()
+        .map(|node| {
+            let here = matches!(node, Node::Goto { target, .. } if *target == label);
+            let inner = lists_of(node)
+                .into_iter()
+                .map(|(_, list)| jumps_in(list, label));
+            u32::from(here) + inner.sum::<u32>()
+        })
+        .sum()
 }
 
 /// Labels at the top of a `loop` or `do` body move in front of the loop.
@@ -319,43 +482,66 @@ fn lone_goto(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
     target
 }
 
-/// `L`, for an arm `P; if (d) { X } else { goto L; }` (or with the inner
-/// arms swapped). `X` must print something and never fall through: what
-/// runs on after it would run the rest of the other arm too.
-fn goto_arm(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
-    let Some(Node::If { then_, else_, .. }) = arm.last() else {
-        return None;
-    };
-    let (target, body) = match (lone_goto(then_, label_used), lone_goto(else_, label_used)) {
-        (Some(to), None) => (to, else_),
-        (None, Some(to)) => (to, then_),
-        _ => return None,
-    };
-    (shown(body) && never_falls_through(body)).then_some(target)
+/// Whether some way through an arm ends in `goto label`, when every other
+/// way never falls out of the arm: what runs on after it would run the code
+/// at the label too. The ways of an arm are those of its last `if`, or the
+/// arm itself. `None` when a way falls out.
+fn way_out(arm: &[Node], label: BlockId) -> Option<bool> {
+    let last = arm
+        .iter()
+        .rposition(|node| shown(std::slice::from_ref(node)))?;
+    match &arm[last] {
+        Node::Goto { target, .. } if *target == label => Some(true),
+        Node::If { then_, else_, .. } if last + 1 == arm.len() => {
+            Some(way_out(then_, label)? | way_out(else_, label)?)
+        }
+        _ => never_falls_through(arm).then_some(false),
+    }
 }
 
-/// Rewrites the `if` at `at` as a sibling jump when it has that shape; the
-/// rest of it moves after the `if`. Returns whether it did.
-fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
-    let Node::If { then_, else_, .. } = &list[at] else {
-        return false;
-    };
-    let mut found = None;
-    for in_then in [true, false] {
-        let (rest, p) = if in_then {
-            (then_, else_)
-        } else {
-            (else_, then_)
-        };
-        if let (Some(label), Some(to)) = (named_head(rest, label_used), goto_arm(p, label_used))
-            && label == to
-        {
-            found = Some(in_then);
-            break;
-        }
+/// Drops the `goto label` each way through an arm ends in (`way_out`).
+fn drop_way_out(arm: &mut Vec<Node>, label: BlockId, dropped: &mut u32) {
+    if let Some(at) = arm
+        .iter()
+        .rposition(|node| matches!(node, Node::Goto { .. }))
+        && matches!(&arm[at], Node::Goto { target, .. } if *target == label)
+        && !shown(&arm[at + 1..])
+    {
+        arm.remove(at);
+        *dropped += 1;
+        return;
     }
-    let Some(rest_in_then) = found else {
-        return false;
+    if let Some(Node::If { .. }) = arm.last() {
+        let Some(Node::If {
+            block,
+            cond,
+            mut then_,
+            mut else_,
+        }) = arm.pop()
+        else {
+            unreachable!("an `if` stands here");
+        };
+        drop_way_out(&mut then_, label, dropped);
+        drop_way_out(&mut else_, label, dropped);
+        arm.push(oriented(block, cond, then_, else_));
+    }
+}
+
+/// Rewrites the `if` at `at` as a sibling jump when it has that shape: its
+/// arm that starts at the label moves after it, and the jumps there from
+/// the other arm go. Returns how many.
+fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> u32 {
+    let Node::If { then_, else_, .. } = &list[at] else {
+        return 0;
+    };
+    let leads_to = |rest: &[Node], p: &[Node]| {
+        named_head(rest, label_used)
+            .filter(|&label| way_out(p, label) == Some(true) && lone_goto(p, label_used).is_none())
+    };
+    let (rest_in_then, label) = match (leads_to(then_, else_), leads_to(else_, then_)) {
+        (Some(label), _) => (true, label),
+        (None, Some(label)) => (false, label),
+        (None, None) => return 0,
     };
     let Node::If {
         block,
@@ -371,38 +557,8 @@ fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
     } else {
         (else_, then_)
     };
-    let Some(Node::If {
-        block: inner_block,
-        cond: inner_cond,
-        then_: inner_then,
-        else_: inner_else,
-    }) = p.pop()
-    else {
-        unreachable!("the arm ends in an `if`");
-    };
-    // The arm that is not the goto runs as the inner `if`'s body; what
-    // else the goto arm holds falls out of the new `if`, where the jump
-    // used to go.
-    let goto_in_then = lone_goto(&inner_then, label_used).is_some();
-    let (body, goto_arm, negate) = if goto_in_then {
-        (inner_else, inner_then, !inner_cond.negate)
-    } else {
-        (inner_then, inner_else, inner_cond.negate)
-    };
-    p.push(Node::If {
-        block: inner_block,
-        cond: super::emit::Cond {
-            value: inner_cond.value,
-            negate,
-        },
-        then_: body,
-        else_: Vec::new(),
-    });
-    p.extend(
-        goto_arm
-            .into_iter()
-            .filter(|node| !matches!(node, Node::Goto { .. })),
-    );
+    let mut dropped = 0;
+    drop_way_out(&mut p, label, &mut dropped);
     // The rest runs when the `if` is not taken into `p`.
     let outer = super::emit::Cond {
         value: cond.value,
@@ -416,7 +572,7 @@ fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
     }];
     after.extend(rest);
     list.splice(at..at, after);
-    true
+    dropped
 }
 
 fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &mut u32) {
@@ -1060,36 +1216,53 @@ fn jumps_to(nodes: &[Node], label: BlockId) -> bool {
 
 /// Where the `goto` to `label` stands.
 fn find_goto(list: &[Node], path: &mut Path, label: BlockId) -> Option<(Path, usize)> {
+    find_node(
+        list,
+        path,
+        &|node| matches!(node, Node::Goto { target, .. } if *target == label),
+    )
+}
+
+/// Where the first node that `wanted` accepts stands.
+fn find_node(
+    list: &[Node],
+    path: &mut Path,
+    wanted: &dyn Fn(&Node) -> bool,
+) -> Option<(Path, usize)> {
     for (index, node) in list.iter().enumerate() {
-        if matches!(node, Node::Goto { target, .. } if *target == label) {
+        if wanted(node) {
             return Some((path.clone(), index));
         }
-        let lists: Vec<(usize, &[Node])> = match node {
-            Node::If { then_, else_, .. } => vec![(0, then_), (1, else_)],
-            Node::While { prelude, body, .. } => vec![(0, prelude), (1, body)],
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } => vec![(0, body)],
-            Node::Switch { cases, default, .. } => {
-                let mut lists: Vec<(usize, &[Node])> = cases
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, case)| (slot, case.body.as_slice()))
-                    .collect();
-                if let Some(body) = default {
-                    lists.push((cases.len(), body.as_slice()));
-                }
-                lists
-            }
-            _ => Vec::new(),
-        };
-        for (slot, inner) in lists {
+        for (slot, inner) in lists_of(node) {
             path.push((index, slot));
-            if let Some(found) = find_goto(inner, path, label) {
+            if let Some(found) = find_node(inner, path, wanted) {
                 return Some(found);
             }
             path.pop();
         }
     }
     None
+}
+
+/// The lists a node holds, with the slot a path names each by.
+fn lists_of(node: &Node) -> Vec<(usize, &[Node])> {
+    match node {
+        Node::If { then_, else_, .. } => vec![(0, then_), (1, else_)],
+        Node::While { prelude, body, .. } => vec![(0, prelude), (1, body)],
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } => vec![(0, body)],
+        Node::Switch { cases, default, .. } => {
+            let mut lists: Vec<(usize, &[Node])> = cases
+                .iter()
+                .enumerate()
+                .map(|(slot, case)| (slot, case.body.as_slice()))
+                .collect();
+            if let Some(body) = default {
+                lists.push((cases.len(), body.as_slice()));
+            }
+            lists
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Deepest list `fold_forward_jumps` rewrites.

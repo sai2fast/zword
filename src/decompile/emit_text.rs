@@ -6559,7 +6559,13 @@ impl Printer<'_> {
         then_: &[Node],
         else_: &[Node],
     ) {
-        let (mut then_, mut else_) = (then_, else_);
+        let (mut then_, mut else_, mut logic) = (then_, else_, logic);
+        // Merged tests can leave the first arm empty: `if (a && b) {} else
+        // X` is `if (!a || !b) X`.
+        if self.function.delphi && self.none_shown(then_) && !self.none_shown(else_) {
+            logic = logic.negated(&mut conds);
+            (then_, else_) = (else_, then_);
+        }
         // `if (c) X else Y` where only Y never falls through prints as
         // `if (!c) Y` followed by X.
         if let [(block, cond)] = conds[..]
@@ -7696,7 +7702,21 @@ impl Printer<'_> {
         for orphan in &decision.orphans {
             self.orphan(orphan);
         }
-        for &label in &decision.jumps {
+        // An arm that prints once for several tests can hold jumps itself:
+        // in Delphi code those of its other copies print nowhere either.
+        // The merged jumps are among them.
+        let mut dropped = Vec::new();
+        if self.function.delphi {
+            for orphan in &decision.orphans {
+                super::structure_merge::list_gotos(orphan, &mut dropped);
+            }
+        }
+        let jumps = if self.function.delphi {
+            &dropped
+        } else {
+            &decision.jumps
+        };
+        for &label in jumps {
             if let Some(merged) = self.merged_jumps.get_mut(label as usize) {
                 *merged += 1;
             }

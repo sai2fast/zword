@@ -489,7 +489,9 @@ mod tests {
     /// floating-point instruction uses keep their stores.
     #[test]
     fn what_is_no_plain_number_keeps_its_stores() {
-        let cases: [(&[(i32, u128, u16)], u16); 4] = [
+        // Offset, value and width of each piece.
+        type Pieces = [(i32, u128, u16)];
+        let cases: [(&Pieces, u16); 4] = [
             (&[(-0x20, 0, 32), (-0x1c, 0, 32), (-0x18, 1, 16)], 80),
             (&[(-0x20, 0, 32), (-0x1c, 0x7ff8_0000, 32)], 64),
             (&[(-0x20, 0, 32), (-0x1c, 0, 32)], 80),

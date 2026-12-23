@@ -5884,9 +5884,28 @@ fn build_inner(
         }
         let mut folded =
             super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        // Each of these can leave jumps for the others. A round without a
+        // dropped `goto` is the last, so there are at most as many rounds
+        // as `goto`s.
         if function.delphi {
-            folded +=
-                super::structure_merge::fold_delphi_chains(&mut nodes, &mut label_used, &kept);
+            loop {
+                let dropped =
+                    super::structure_merge::fold_delphi_chains(&mut nodes, &mut label_used, &kept)
+                        + super::structure_merge::settle_shared_arms(
+                            &mut nodes,
+                            &mut label_used,
+                            &kept,
+                        );
+                if dropped == 0 {
+                    break;
+                }
+                folded += dropped
+                    + super::structure_merge::fold_forward_jumps(
+                        &mut nodes,
+                        &mut label_used,
+                        &kept,
+                    );
+            }
         }
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;

@@ -1000,3 +1000,165 @@ fn a_label_on_two_lines_is_found() {
     ];
     assert!(!label_printed_twice(once.into_iter()));
 }
+
+/// Branches as the `and`s and `or`s of Delphi code leave them, made from
+/// `seed`: a block tests a register and jumps ahead, or just jumps, and
+/// about half of them add their own power of two to `rax` first. With `cycle`, one block near
+/// the end counts `rbx` down and jumps back.
+fn tangle(seed: u64, blocks: usize, cycle: bool) -> FunctionIr {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % below
+    };
+    let last = blocks - 1;
+    let back = (cycle && blocks > 4).then(|| (last - 1, 1 + random(last - 2)));
+    // Three of four tests jump to one of two places, as shared bodies are.
+    let shared = [last / 2 + 1, last];
+    // The statements of each block: a test, a jump, or a count.
+    let kinds: Vec<(usize, usize, bool)> = (0..last)
+        .map(|at| {
+            let near = shared[random(2)];
+            let target = if random(4) > 0 && near > at {
+                near
+            } else {
+                at + 1 + random(last - at)
+            };
+            (
+                usize::from(at > 0 && random(5) == 0),
+                target,
+                random(2) == 0,
+            )
+        })
+        .collect();
+    let size = |at: usize| match back {
+        _ if at == 0 => 6,
+        Some((from, _)) if from == at => 4,
+        _ if kinds[at].0 == 1 => 2,
+        _ if kinds[at].2 => 3,
+        _ => 2,
+    };
+    let mut starts = vec![0u64];
+    for at in 0..last {
+        starts.push(starts[at] + size(at));
+    }
+    let mut out = Vec::new();
+    for at in 0..last {
+        let (jumps, target, marked) = kinds[at];
+        let mark = write("rax", add(read("rax"), constant(1 << at)));
+        let mut effects = Vec::new();
+        if at == 0 {
+            effects.extend([
+                masked("rcx", 7),
+                masked("rdx", 7),
+                write("rbx", constant(3)),
+            ]);
+        }
+        let mut next = vec![starts[at + 1]];
+        if let Some((from, to)) = back
+            && from == at
+        {
+            effects.extend([
+                mark,
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(starts[to], Some("ne")),
+            ]);
+            next.insert(0, starts[to]);
+        } else if jumps == 1 {
+            effects.extend([mark, branch(starts[target], None)]);
+            next = vec![starts[target]];
+        } else {
+            let register = ["rcx", "rdx"][random(2)];
+            let test = ["b", "e", "ne", "ae"][random(4)];
+            if at > 0 && marked {
+                effects.push(mark);
+            }
+            effects.extend([
+                compare(read(register), constant(1 + random(6) as u64)),
+                branch(starts[target], Some(test)),
+            ]);
+            if at == 0 {
+                effects.insert(3, mark_first());
+            }
+            if target != at + 1 {
+                next.insert(0, starts[target]);
+            }
+        }
+        out.push(block(starts[at], &next, effects));
+    }
+    out.push(block(starts[last], &[], long_return()));
+    let mut ir = function(out);
+    ir.delphi = Some(0);
+    ir
+}
+
+fn mark_first() -> Effect {
+    write("rax", constant(1))
+}
+
+/// Whatever the jumps are, the printed text runs what the code runs: the
+/// passes that move code to the jumps that lead to it lose and add nothing.
+#[test]
+fn tangled_delphi_branches_print_what_they_run() {
+    for seed in 1..=240 {
+        let (blocks, cycle) = (5 + seed as usize % 9, seed % 3 == 0);
+        let name = format!("tangle {seed}");
+        let (_, printed) = checked_structured(&name, &tangle(seed, blocks, cycle));
+        for line in printed.lines() {
+            if let Some(label) = line.trim().strip_suffix(':')
+                && label.starts_with("L_")
+            {
+                assert!(
+                    printed.contains(&format!("goto {label};")),
+                    "{name}: {label} is idle\n{printed}"
+                );
+            }
+        }
+    }
+}
+
+/// ```c
+/// if (rcx != 0 && rdx == 3) goto L; // 0, 5
+/// if (rdx != 5) goto out;           // 7
+/// L: *0x9000 = 7;                   // 9
+/// out:                              // 10
+/// ```
+/// Merged tests never leave an empty arm before an `else`: the condition
+/// is negated instead.
+#[test]
+fn merged_tests_with_an_empty_arm_are_negated() {
+    for (first, second, third) in [("e", "e", "ne"), ("ne", "e", "ne"), ("e", "ne", "e")] {
+        let mut ir = function(vec![
+            block(
+                0,
+                &[7, 5],
+                vec![
+                    masked("rcx", 1),
+                    masked("rdx", 7),
+                    write("rax", constant(1)),
+                    compare(read("rcx"), constant(0)),
+                    branch(7, Some(first)),
+                ],
+            ),
+            block(
+                5,
+                &[9, 7],
+                vec![compare(read("rdx"), constant(3)), branch(9, Some(second))],
+            ),
+            block(
+                7,
+                &[10, 9],
+                vec![compare(read("rdx"), constant(5)), branch(10, Some(third))],
+            ),
+            block(9, &[10], vec![store(absolute(0x9000), constant(7))]),
+            block(10, &[], long_return()),
+        ]);
+        ir.delphi = Some(0);
+        let (_, printed) = checked_structured("empty_arm", &ir);
+        assert!(!printed.contains("goto"), "{printed}");
+        assert!(!printed.contains("{\n    } else"), "{printed}");
+    }
+}
