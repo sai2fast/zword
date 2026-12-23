@@ -29,8 +29,9 @@ the DOS loader adjusts, and Zword infers the segments from those numbers:
    a code segment leads to is code too.
 3. A far call to a jump slot does not count: a `jmp far`, or zero bytes, in the
    segment the startup code loads first into `ds` or `ss`. Programs fill in
-   such slots when they load an overlay. The functions behind them are unknown,
-   and the call keeps the address of the slot.
+   such slots when they load an overlay. The functions behind an empty slot are
+   unknown. A slot whose jump is relocated is followed to its target. The call
+   keeps the address of the slot in both cases.
 4. Every other segment is data. It is mapped, but not executable.
 
 A data table is therefore never decoded as a function because its bytes look

@@ -145,6 +145,30 @@ fn far_calls_to_jump_slots_do_not_make_the_data_segment_code() {
 }
 
 #[test]
+fn a_filled_jump_slot_leads_to_its_function() {
+    let mut image = vec![0; 0x60];
+    // mov di, 4; mov ss, di; call far 4:0000; ret
+    image[..11].copy_from_slice(&[
+        0xbf, 0x04, 0x00, 0x8e, 0xd7, 0x9a, 0x00, 0x00, 0x04, 0x00, 0xc3,
+    ]);
+    // retf
+    image[0x22] = 0xcb;
+    // jmp far 2:0002, called; jmp far 5:0000, not called
+    image[0x40..0x4a]
+        .copy_from_slice(&[0xea, 0x02, 0x00, 0x02, 0x00, 0xea, 0x00, 0x00, 0x05, 0x00]);
+    let file = program(&image, &[(0, 1), (0, 8), (4, 3), (4, 8)], (0, 0));
+
+    let image = open(&file).unwrap();
+    let found = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let starts: Vec<_> = found.candidates.iter().map(|found| found.address).collect();
+
+    // Only the slot leads to the second function.
+    assert_eq!(starts, [0x1000_0000, 0x1002_0002]);
+    assert!(!image.is_executable_address(0x1004_0000));
+    assert!(!image.is_executable_address(0x1005_0000));
+}
+
+#[test]
 fn a_table_in_a_data_segment_is_never_a_function() {
     let image = open(&three_segments()).unwrap();
     let found = crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());

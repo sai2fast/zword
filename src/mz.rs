@@ -419,12 +419,14 @@ struct FarTransfer {
 }
 
 /// Mark the code segments: the entry's, then each one that a far transfer in
-/// a code segment leads to. Returns the far transfers of the code segments.
+/// a code segment leads to. Returns the far transfers of the code segments,
+/// and the jumps of the slots they call through.
 ///
 /// A far-call byte pattern in a data segment proves nothing, so it marks
 /// nothing. Neither does a transfer to a jump slot in the segment the startup
 /// code loads into `ds` or `ss`. Other code can lie there too, so that segment
-/// is not data in every program.
+/// is not data in every program. A slot whose jump is relocated leads on to
+/// the target of that jump.
 fn classify_code(
     segments: &mut [Segment],
     header: &Header,
@@ -437,11 +439,12 @@ fn classify_code(
         .collect();
     let mut outgoing = vec![Vec::new(); segments.len()];
     let data = startup_data_segments(segments, header, image, places);
-    for transfer in &transfers {
+    let ends = transfer_ends(&transfers, |transfer| {
         let target = &segments[transfer.target];
-        if !(data.contains(&target.paragraph) && is_jump_slot(image, target, transfer.address)) {
-            outgoing[transfer.owner].push(transfer.target);
-        }
+        data.contains(&target.paragraph) && is_jump_slot(image, target, transfer.address)
+    });
+    for (transfer, end) in transfers.iter().zip(&ends) {
+        outgoing[transfer.owner].extend(end.map(|end| end.target));
     }
 
     let entry = LOAD_PARAGRAPH.wrapping_add(header.entry_segment);
@@ -455,13 +458,43 @@ fn classify_code(
     }
 
     transfers
-        .into_iter()
-        .filter(|transfer| segments[transfer.owner].is_code && segments[transfer.source].is_code)
+        .iter()
+        .zip(ends)
+        .filter(|(transfer, _)| {
+            segments[transfer.owner].is_code && segments[transfer.source].is_code
+        })
+        .flat_map(|(transfer, end)| [Some(transfer), end])
+        .flatten()
         .map(|transfer| {
             let target = NeRelocation::Internal {
                 address: transfer.address,
             };
             (transfer.pointer, target)
+        })
+        .collect()
+}
+
+/// The transfer that leads to code, for each one of `transfers`: itself, or the
+/// relocated jump of the slot it calls. `None` for a slot the program has yet
+/// to fill in, and for one that jumps to another slot.
+fn transfer_ends(
+    transfers: &[FarTransfer],
+    is_slot_call: impl Fn(&FarTransfer) -> bool,
+) -> Vec<Option<&FarTransfer>> {
+    let by_pointer: BTreeMap<u64, &FarTransfer> = transfers
+        .iter()
+        .map(|transfer| (transfer.pointer, transfer))
+        .collect();
+
+    transfers
+        .iter()
+        .map(|transfer| {
+            if !is_slot_call(transfer) {
+                return Some(transfer);
+            }
+
+            let jump = by_pointer.get(&(transfer.address + 1)).copied()?;
+            (!is_slot_call(jump)).then_some(jump)
         })
         .collect()
 }
