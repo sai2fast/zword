@@ -167,6 +167,10 @@ pub enum I386Basis {
     /// the callee removes, because nothing else says it. For a call through a
     /// pointer also the registers written for it ([`prepared_registers`]).
     PendingPushes,
+    /// The code of every method a virtual or dynamic call of a Delphi image
+    /// may reach, from the class its object is found to have
+    /// (`crate::delphi_classes`). The class is inferred.
+    ClassMethods,
 }
 
 impl I386Basis {
@@ -181,6 +185,7 @@ impl I386Basis {
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
+            Self::ClassMethods => "methods of the object's class",
         }
     }
 }
@@ -369,6 +374,9 @@ pub(crate) struct CalleeStack {
     /// The address is a pointer routines are called through, and this many
     /// stack words are pushed for most of its calls ([`pointer_words`]).
     through: Option<u8>,
+    /// The address is a method call of the function, and the methods it may
+    /// reach are summarised under this one ([`method_calls`]).
+    method: Option<u64>,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -402,6 +410,7 @@ impl Default for CalleeStack {
             floats: 0,
             result_read: false,
             through: None,
+            method: None,
             float_seen: 0,
             float_other: 0,
             straight: None,
@@ -415,6 +424,8 @@ mod inline;
 
 /// Distinct callees summarized per function.
 const MAX_SUMMARIZED_CALLEES: usize = 128;
+/// Methods one method call may reach that are looked at.
+const MAX_METHODS: usize = 256;
 /// Numbers of the code section recorded per function.
 const MAX_NUMBERS: usize = 256;
 /// The warnings that list them, by address ([`code_numbers`]).
@@ -479,6 +490,10 @@ impl CalleeStack {
         }
         if let Some(count) = self.through {
             words.push(format!("through={count}"));
+            return words;
+        }
+        if let Some(method) = self.method {
+            words.push(format!("method={method:x}"));
             return words;
         }
         match &self.pops {
@@ -589,6 +604,8 @@ impl CalleeStack {
                             return None;
                         }
                         summary.through = Some(count);
+                    } else if let Some(hex) = word.strip_prefix("method=") {
+                        summary.method = Some(u64::from_str_radix(hex, 16).ok()?);
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -794,6 +811,7 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
                 .words()
             });
         }
+        summaries.extend(method_calls(image, graph, profile));
         for warning in
             crate::callee_effects::warnings(CODE_NUMBER_WARNING_PREFIX, &code_numbers(image, graph))
         {
@@ -856,6 +874,107 @@ pub(crate) fn delphi_result_read(graph: &FunctionGraph) -> bool {
         && callee_summaries(graph)
             .remove(&DELPHI_MARKER)
             .is_some_and(|own| own.result_read)
+}
+
+/// The classes of a Delphi image and the objects its method calls go to.
+pub(crate) fn read_delphi_classes(image: &Image) -> crate::delphi_classes::Model {
+    let called: Vec<u64> = call_sites(image).into_keys().collect();
+    crate::delphi_classes::Model::build(image, code_bytes(image), &called, &|entry| {
+        summarize(image, entry, NESTED_DEPTH, AnalysisProfile::Current).kept & VOLATILE
+    })
+}
+
+/// The lines for the method calls of a Delphi function whose object has a
+/// known class: one per call that names the methods it may reach, and one
+/// for those methods together.
+fn method_calls(
+    image: &Image,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+) -> BTreeMap<u64, Vec<String>> {
+    let mut lines = BTreeMap::new();
+    let Some(model) = image.delphi_classes() else {
+        return lines;
+    };
+    for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
+        let Some(&site) = model.sites.get(&record.address) else {
+            continue;
+        };
+        if !matches!(record.flow.as_str(), "call" | "indirect_call") {
+            continue;
+        }
+        // Outside the 32-bit addresses, so that it is no callee's.
+        let key = site.key();
+        if let std::collections::btree_map::Entry::Vacant(line) = lines.entry(key) {
+            let methods: Vec<CalleeStack> = model
+                .classes
+                .implementations(site)
+                .into_iter()
+                .take(MAX_METHODS)
+                .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
+                .collect();
+            let Some(together) = methods_together(&methods) else {
+                continue;
+            };
+            line.insert(together.words());
+        }
+        lines.insert(
+            record.address,
+            CalleeStack {
+                method: Some(key),
+                ..CalleeStack::default()
+            }
+            .words(),
+        );
+    }
+    lines
+}
+
+/// What a caller may count on for a call that reaches one of these methods.
+/// They were declared alike: a register or stack word one of them reads is an
+/// argument of all, and all remove the same words. `None` when the returns
+/// of none are understood, or two disagree.
+fn methods_together(methods: &[CalleeStack]) -> Option<CalleeStack> {
+    // A body that seems to read another register at its entry is not
+    // understood.
+    let methods: Vec<&CalleeStack> = methods
+        .iter()
+        .filter(|method| method.other.is_none())
+        .collect();
+    // The `N` of a return is observed also where the depth at it is not
+    // proven, as for a direct call.
+    let mut pops = methods
+        .iter()
+        .filter_map(|method| method.pops.clone().ok().or(method.inferred_pops));
+    let removed = pops.next()?;
+    if pops.any(|other| other != removed) {
+        return None;
+    }
+    let mut together = CalleeStack {
+        pops: Ok(removed),
+        delphi: true,
+        ..CalleeStack::default()
+    };
+    for method in &methods {
+        for (index, taken) in [method.eax, method.ecx, method.edx].into_iter().enumerate() {
+            if taken {
+                together.bytes[index] |= method.bytes_read(index);
+            }
+        }
+        together.eax |= method.eax;
+        together.ecx |= method.ecx;
+        together.edx |= method.edx;
+        together.kept |= method.kept & SPOILED;
+        // More than it removes is no argument: one body reads too far.
+        together.stack_read = together.stack_read.max(method.stack_read.min(removed));
+        together.floats |= method.floats;
+    }
+    let mut x87 = methods.iter().filter_map(|method| method.x87);
+    together.x87 = x87.next();
+    if x87.any(|other| Some(other) != together.x87) {
+        return None;
+    }
+    Some(together)
 }
 
 /// Where the direct calls (`call rel32`) of each address in the image's code
@@ -3338,16 +3457,17 @@ pub(crate) fn model_calls(
     blocks: &mut [IrBlock],
     schema_version: u32,
 ) -> usize {
-    model_calls_without(graph, blocks, schema_version, &HashSet::new())
+    model_calls_without(graph, blocks, schema_version, &HashSet::new(), true)
 }
 
 /// [`model_calls`], with the calls at `opaque` not composed from the code of
-/// their callee.
+/// their callee, and with or without the classes objects are found to have.
 fn model_calls_without(
     graph: &FunctionGraph,
     blocks: &mut [IrBlock],
     schema_version: u32,
     opaque: &HashSet<u64>,
+    methods: bool,
 ) -> usize {
     if graph.format != "pe" || graph.blocks.len() != blocks.len() {
         return 0;
@@ -3403,6 +3523,33 @@ fn model_calls_without(
                 }
                 _ => None,
             };
+            let methods = callees
+                .get(&record.address)
+                .and_then(|call| call.method)
+                .filter(|_| delphi && methods)
+                .and_then(|key| Some((key, callees.get(&key)?)));
+            if let Some((address, reached)) = methods
+                && let Ok(call) = decide(
+                    &ControlTarget::Direct { address },
+                    record,
+                    &callees,
+                    None,
+                    true,
+                )
+            {
+                decisions.insert(
+                    record.address,
+                    Ok(Decision::Call(I386Call {
+                        keeps: reached.kept & SPOILED,
+                        narrow: reached.narrow(),
+                        x87: reached.x87,
+                        floats: reached.floats,
+                        basis: I386Basis::ClassMethods,
+                        ..call
+                    })),
+                );
+                continue;
+            }
             let decision = match straight {
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
                 _ => match counted_words(target, &callees, block, index) {
@@ -3666,7 +3813,7 @@ fn model_calls_without(
             })
             .collect();
         if !failed.is_empty() {
-            return model_calls_without(graph, blocks, schema_version, &failed);
+            return model_calls_without(graph, blocks, schema_version, &failed, methods);
         }
     }
     let unbalanced = report
@@ -3682,6 +3829,14 @@ fn model_calls_without(
     } else {
         None
     };
+    // The stack says that some object has another class.
+    if failure.is_some()
+        && decisions.values().any(|decision| {
+            matches!(decision, Ok(Decision::Call(call)) if call.basis == I386Basis::ClassMethods)
+        })
+    {
+        return model_calls_without(graph, blocks, schema_version, opaque, false);
+    }
     let mut exact = 0;
     for lifted in blocks.iter_mut() {
         for instruction in &mut lifted.instructions {

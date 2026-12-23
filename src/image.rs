@@ -593,6 +593,7 @@ pub(crate) struct Pe32Evidence {
     imports: OnceLock<Option<Arc<PeImportIndex>>>,
     guard_check_slot: OnceLock<Option<u64>>,
     delphi: OnceLock<bool>,
+    delphi_classes: OnceLock<Option<Arc<crate::delphi_classes::Model>>>,
 }
 
 impl Default for Pe32Evidence {
@@ -603,6 +604,7 @@ impl Default for Pe32Evidence {
             imports: OnceLock::new(),
             guard_check_slot: OnceLock::new(),
             delphi: OnceLock::new(),
+            delphi_classes: OnceLock::new(),
         }
     }
 }
@@ -4309,6 +4311,18 @@ impl Image {
             .pe32_evidence()
             .delphi
             .get_or_init(|| self.read_pe32_delphi().unwrap_or(false))
+    }
+
+    /// The classes of a Delphi image and the objects its virtual calls go to
+    /// (see `crate::delphi_classes`). Read once.
+    pub(crate) fn delphi_classes(&self) -> Option<&Arc<crate::delphi_classes::Model>> {
+        self.pe32_evidence()
+            .delphi_classes
+            .get_or_init(|| {
+                self.pe32_delphi()
+                    .then(|| Arc::new(crate::x86_32_abi::read_delphi_classes(self)))
+            })
+            .as_ref()
     }
 
     fn read_pe32_delphi(&self) -> Result<bool> {

@@ -1,0 +1,1103 @@
+//! The classes of a Delphi program, and which class a virtual call's object
+//! has.
+//!
+//! The run-time library keeps a table for every class (the VMT) in the code
+//! section: its name, size and parent, its virtual and dynamic methods and,
+//! for forms, its published fields with their classes and its published
+//! methods with their names. A pointer to a table is the class itself, and
+//! the first word of each of its objects. The table is found by the pointer
+//! to itself it starts with, 76 bytes before the address everyone uses.
+//!
+//! From these tables come
+//!
+//! - functions nothing calls directly ([`Classes::methods`]);
+//! - the class of the object of a virtual call ([`Classes::sites`]), and with
+//!   it the methods that call may reach: those of the class and of every
+//!   class derived from it.
+//!
+//! The class of an object is followed from where it is sure: the first
+//! argument of a method, a published field, a constructor called with a class
+//! the program names. It goes through registers, frame slots, global
+//! variables, fields and direct calls, over the whole program, until nothing
+//! changes. Pascal is typed: a variable, field, parameter or result has one
+//! declared class, and so has a register that holds the same expression on
+//! every way to its use. A value nothing is known about therefore takes
+//! nothing back, and a place that gets objects of several classes has the
+//! nearest class all of them derive from. That is the declared class or one
+//! derived from it. A type cast can break the rule, so the class of a call's
+//! object is inferred, not proven.
+//!
+//! What a call passes does not depend on finding the declared class itself:
+//! a method is declared once, where its slot first appears, and every class
+//! below overrides it with the same parameters ([`Classes::declared`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
+};
+
+use crate::image::Image;
+
+/// From the pointer to itself a class table starts with to the address that
+/// stands for the class.
+const SELF_POINTER: u32 = 76;
+/// The most a table's own name lies behind it.
+const MAX_TABLE: u32 = 0x4000;
+/// Rounds in which the classes of variables, fields, arguments and results
+/// are followed through the program; after them nothing is kept.
+const MAX_ROUNDS: usize = 24;
+/// Visits of one function's instructions in a round.
+const MAX_VISITS: usize = 200_000;
+/// Parents of one class.
+const MAX_PARENTS: usize = 64;
+
+/// One class table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Class {
+    pub(crate) name: String,
+    /// Bytes of an object.
+    size: u32,
+    parent: Option<u32>,
+    /// Virtual methods by their offset in the table. Those every class has
+    /// are at negative ones.
+    virtuals: BTreeMap<i32, u32>,
+    /// Methods called by number (`message` and `dynamic` ones).
+    dynamics: BTreeMap<u16, u32>,
+    /// The classes of the published fields by their offset in the object.
+    fields: BTreeMap<u32, u32>,
+    /// Published methods and their names.
+    published: Vec<(u32, String)>,
+}
+
+/// The object a method call goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Site {
+    pub(crate) class: u32,
+    pub(crate) slot: Slot,
+}
+
+impl Site {
+    /// A number for the class and slot that no address of the image is.
+    pub(crate) fn key(self) -> u64 {
+        let (kind, slot) = match self.slot {
+            Slot::Virtual(offset) => (1, offset as u16),
+            Slot::Dynamic(number) => (2, number),
+        };
+        kind << 48 | u64::from(slot) << 32 | u64::from(self.class)
+    }
+}
+
+/// Which method of the class is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Slot {
+    /// By its offset in the class table.
+    Virtual(i32),
+    /// By its number.
+    Dynamic(u16),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Classes {
+    by_address: BTreeMap<u32, Class>,
+    derived: HashMap<u32, Vec<u32>>,
+    /// Routines in virtual slots at different offsets.
+    shared: HashSet<u32>,
+}
+
+/// The mapped bytes of the image that classes and code are read from.
+struct Memory {
+    code: Vec<(u64, Vec<u8>)>,
+    data: Vec<(u32, u32)>,
+}
+
+impl Memory {
+    fn at(&self, address: u32) -> Option<&[u8]> {
+        self.code.iter().find_map(|(start, bytes)| {
+            let at = u64::from(address).checked_sub(*start)?;
+            bytes.get(usize::try_from(at).ok()?..)
+        })
+    }
+
+    fn word(&self, address: u32) -> Option<u32> {
+        let bytes = self.at(address)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*bytes))
+    }
+
+    fn half(&self, address: u32) -> Option<u16> {
+        let bytes = self.at(address)?.first_chunk::<2>()?;
+        Some(u16::from_le_bytes(*bytes))
+    }
+
+    /// A string of one length byte and that many bytes: an identifier, with
+    /// the generic and nested names of later compilers.
+    fn name(&self, address: u32) -> Option<String> {
+        let bytes = self.at(address)?;
+        let length = usize::from(*bytes.first()?);
+        let text = bytes.get(1..1 + length)?;
+        let first = *text.first()?;
+        ((first.is_ascii_alphabetic() || first == b'_')
+            && text
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.<>,".contains(byte)))
+        .then(|| String::from_utf8_lossy(text).into_owned())
+    }
+
+    /// Whether the address is in a writable segment.
+    fn is_data(&self, address: u32) -> bool {
+        self.data
+            .iter()
+            .any(|&(start, size)| address >= start && address - start < size)
+    }
+}
+
+impl Classes {
+    /// The class tables of the image's code.
+    fn read(memory: &Memory) -> Self {
+        let mut by_address = BTreeMap::new();
+        for (start, bytes) in &memory.code {
+            for (at, word) in bytes.chunks_exact(4).enumerate() {
+                let address = (*start as u32).wrapping_add(at as u32 * 4);
+                let class = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                if class == address.wrapping_add(SELF_POINTER)
+                    && let Some(table) = read_class(memory, class)
+                {
+                    by_address.insert(class, table);
+                }
+            }
+        }
+        let mut classes = Self {
+            by_address,
+            derived: HashMap::new(),
+            shared: HashSet::new(),
+        };
+        let mut offsets: HashMap<u32, i32> = HashMap::new();
+        for table in classes.by_address.values() {
+            for (&offset, &method) in &table.virtuals {
+                if *offsets.entry(method).or_insert(offset) != offset {
+                    classes.shared.insert(method);
+                }
+            }
+        }
+        let all: Vec<u32> = classes.by_address.keys().copied().collect();
+        for class in all {
+            for parent in classes.line(class) {
+                classes.derived.entry(parent).or_default().push(class);
+            }
+        }
+        classes
+    }
+
+    pub(crate) fn get(&self, class: u32) -> Option<&Class> {
+        self.by_address.get(&class)
+    }
+
+    /// A class and its parents, itself first.
+    fn line(&self, class: u32) -> Vec<u32> {
+        let mut line = Vec::new();
+        let mut next = Some(class);
+        while let Some(class) = next
+            && line.len() < MAX_PARENTS
+            && !line.contains(&class)
+            && let Some(table) = self.by_address.get(&class)
+        {
+            line.push(class);
+            next = table.parent;
+        }
+        line
+    }
+
+    /// The nearest class both derive from.
+    fn nearest(&self, one: u32, other: u32) -> Option<u32> {
+        let others = self.line(other);
+        self.line(one)
+            .into_iter()
+            .find(|class| others.contains(class))
+    }
+
+    /// Every method a class table points at, with the address of a pointer
+    /// to it. The lowest class that has a method names it.
+    pub(crate) fn methods(&self) -> BTreeMap<u32, u32> {
+        let mut methods = BTreeMap::new();
+        for (&class, table) in &self.by_address {
+            for (&offset, &method) in &table.virtuals {
+                methods
+                    .entry(method)
+                    .or_insert_with(|| class.wrapping_add_signed(offset));
+            }
+            for &method in table.dynamics.values() {
+                methods.entry(method).or_insert(class);
+            }
+            for (method, _) in &table.published {
+                methods.entry(*method).or_insert(class);
+            }
+        }
+        methods
+    }
+
+    /// The class each method belongs to: the highest one that has it.
+    fn owners(&self) -> HashMap<u32, u32> {
+        let mut owners: HashMap<u32, (usize, u32)> = HashMap::new();
+        for (&class, table) in &self.by_address {
+            let depth = self.line(class).len();
+            let published = table.published.iter().map(|(method, _)| method);
+            for &method in table
+                .virtuals
+                .values()
+                .chain(table.dynamics.values())
+                .chain(published)
+            {
+                let owner = owners.entry(method).or_insert((depth, class));
+                if depth < owner.0 {
+                    *owner = (depth, class);
+                }
+            }
+        }
+        owners
+            .into_iter()
+            .map(|(method, (_, class))| (method, class))
+            .collect()
+    }
+
+    /// The methods a call may reach: that of the class, or the one it
+    /// inherits, and those of the classes derived from it.
+    pub(crate) fn reached(&self, site: Site) -> BTreeSet<u32> {
+        let mut reached = BTreeSet::new();
+        for class in self.derived.get(&site.class).into_iter().flatten() {
+            let method = match site.slot {
+                Slot::Virtual(offset) => self.by_address[class].virtuals.get(&offset).copied(),
+                Slot::Dynamic(number) => self
+                    .line(*class)
+                    .iter()
+                    .find_map(|class| self.by_address[class].dynamics.get(&number).copied()),
+            };
+            reached.extend(method);
+        }
+        reached
+    }
+
+    /// The same method of the highest class that has it, which declares it.
+    fn declared(&self, site: Site) -> Site {
+        let has = |class: &u32| match site.slot {
+            Slot::Virtual(offset) => self.by_address[class].virtuals.contains_key(&offset),
+            Slot::Dynamic(number) => self.by_address[class].dynamics.contains_key(&number),
+        };
+        Site {
+            class: self
+                .line(site.class)
+                .into_iter()
+                .rfind(has)
+                .unwrap_or(site.class),
+            ..site
+        }
+    }
+
+    /// The methods with the declaration of the called one that have a body: an abstract method's
+    /// slot holds the run-time library's error routine, which is in slots of
+    /// different places.
+    pub(crate) fn implementations(&self, site: Site) -> BTreeSet<u32> {
+        let mut reached = self.reached(self.declared(site));
+        reached.retain(|method| !self.shared.contains(method));
+        reached
+    }
+
+    fn published_field(&self, class: u32, offset: u32) -> Option<u32> {
+        self.line(class)
+            .iter()
+            .find_map(|class| self.by_address[class].fields.get(&offset).copied())
+    }
+
+    /// The class of the line that added the field at `offset`.
+    fn field_owner(&self, class: u32, offset: u32) -> u32 {
+        self.line(class)
+            .into_iter()
+            .rev()
+            .find(|class| self.by_address[class].size > offset)
+            .unwrap_or(class)
+    }
+}
+
+fn read_class(memory: &Memory, class: u32) -> Option<Class> {
+    let entry = |back: u32| {
+        memory
+            .word(class.wrapping_sub(back))
+            .filter(|&word| word != 0)
+    };
+    let name_at = entry(44).filter(|&at| at > class && at - class < MAX_TABLE)?;
+    let name = memory.name(name_at)?;
+    let size = entry(40)?;
+    let parent = match entry(36) {
+        Some(at) => Some(memory.word(at)?),
+        None => None,
+    };
+    // The virtual methods reach to the first of the tables behind them.
+    let end = [72, 68, 64, 60, 56, 52, 48, 44]
+        .into_iter()
+        .filter_map(entry)
+        .filter(|&at| at > class)
+        .min()?;
+    let is_code = |address: &u32| memory.at(*address).is_some();
+    let mut virtuals = BTreeMap::new();
+    for offset in (-32..(end - class).min(MAX_TABLE) as i32).step_by(4) {
+        if let Some(method) = memory
+            .word(class.wrapping_add_signed(offset))
+            .filter(is_code)
+        {
+            virtuals.insert(offset, method);
+        }
+    }
+    let mut fields = BTreeMap::new();
+    if let Some(table) = entry(56) {
+        let classes = memory.word(table + 2)?;
+        let mut at = table + 6;
+        for _ in 0..memory.half(table)? {
+            let (offset, index) = (memory.word(at)?, memory.half(at + 4)?);
+            // An unused class (never linked) has a pointer to nothing.
+            if let Some(of) = memory
+                .word(classes + 2 + 4 * u32::from(index))
+                .and_then(|pointer| memory.word(pointer))
+            {
+                fields.insert(offset, of);
+            }
+            at += 7 + u32::from(*memory.at(at + 6)?.first()?);
+        }
+    }
+    let mut published = Vec::new();
+    if let Some(table) = entry(52) {
+        let mut at = table + 2;
+        for _ in 0..memory.half(table)? {
+            let (length, method) = (memory.half(at)?, memory.word(at + 2)?);
+            if let Some(name) = memory.name(at + 6).filter(|_| is_code(&method)) {
+                published.push((method, name));
+            }
+            at += u32::from(length.max(7));
+        }
+    }
+    let mut dynamics = BTreeMap::new();
+    if let Some(table) = entry(48) {
+        let count = u32::from(memory.half(table)?);
+        for index in 0..count {
+            let number = memory.half(table + 2 + 2 * index)?;
+            let method = memory.word(table + 2 + 2 * count + 4 * index)?;
+            if is_code(&method) {
+                dynamics.insert(number, method);
+            }
+        }
+    }
+    Some(Class {
+        name,
+        size,
+        parent,
+        virtuals,
+        dynamics,
+        fields,
+        published,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The class of an object
+// ---------------------------------------------------------------------------
+
+/// What is known about a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// Nothing gave one yet.
+    Unseen,
+    /// `nil`.
+    Nil,
+    /// An object of this class or one derived from it.
+    Object(u32),
+    /// This class or one derived from it: what an object starts with.
+    Class(u32),
+    /// The address of a global variable.
+    Address(u32),
+    /// The number of a dynamic method.
+    Number(u16),
+    /// A value nothing is known about.
+    Other,
+    /// Values that are no objects of related classes.
+    Mixed,
+}
+
+/// The places whose class holds for the whole program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Global(u32),
+    /// A field, by the class that added it.
+    Field(u32, u32),
+    /// EAX, ECX or EDX at a function's entry.
+    Argument(u32, usize),
+    Result(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    registers: [Known; 8],
+    /// Frame slots by their distance from EBP.
+    frame: BTreeMap<i32, Known>,
+}
+
+const EAX: usize = 0;
+const ECX: usize = 1;
+const EDX: usize = 2;
+const ESI: usize = 6;
+
+fn index_of(register: Register) -> Option<usize> {
+    [
+        Register::EAX,
+        Register::ECX,
+        Register::EDX,
+        Register::EBX,
+        Register::ESP,
+        Register::EBP,
+        Register::ESI,
+        Register::EDI,
+    ]
+    .iter()
+    .position(|known| register.is_gpr() && *known == register.full_register32())
+}
+
+struct Function {
+    entry: u32,
+    code: Vec<Instruction>,
+    /// The instructions control goes to after each, by index.
+    next: Vec<Vec<u32>>,
+    /// Whether EBP is the frame pointer.
+    framed: bool,
+    /// The call of a constructor that makes the object when EAX is a class:
+    /// `test dl, dl; je L; add esp, -16; call @ClassCreate`.
+    creates: Option<u64>,
+}
+
+struct Program<'a> {
+    classes: &'a Classes,
+    memory: &'a Memory,
+    owners: HashMap<u32, u32>,
+    functions: Vec<Function>,
+    /// By entry address, the index in `functions`.
+    by_entry: HashMap<u32, usize>,
+    places: HashMap<Place, Known>,
+    changed: bool,
+    sites: HashMap<u64, Site>,
+    /// `@CallDynaInst` and the like: the method's number is in SI.
+    by_number: HashSet<u32>,
+    /// `@AsClass`, the `as` operator.
+    casts: HashSet<u32>,
+    /// The registers (EAX, ECX and EDX, bits 0 to 2) routines hand back as
+    /// they were.
+    kept: HashMap<u32, u8>,
+}
+
+impl Program<'_> {
+    fn join(&self, one: Known, other: Known) -> Known {
+        use Known::{Class, Mixed, Nil, Object, Other, Unseen};
+        match (one, other) {
+            (Unseen, known) | (known, Unseen) => known,
+            (Other, known) | (known, Other) => known,
+            (one, other) if one == other => one,
+            (Nil, known @ (Object(_) | Class(_))) | (known @ (Object(_) | Class(_)), Nil) => known,
+            (Object(one), Object(other)) => self.classes.nearest(one, other).map_or(Mixed, Object),
+            (Class(one), Class(other)) => self.classes.nearest(one, other).map_or(Mixed, Class),
+            _ => Mixed,
+        }
+    }
+
+    fn give(&mut self, place: Place, known: Known) {
+        let before = self.places.get(&place).copied().unwrap_or(Known::Unseen);
+        // A variable's address or a method's number is of no use elsewhere.
+        let known = match known {
+            Known::Address(_) | Known::Number(_) => Known::Other,
+            known => known,
+        };
+        let after = self.join(before, known);
+        if after != before {
+            self.places.insert(place, after);
+            self.changed = true;
+        }
+    }
+
+    fn place(&self, place: Place) -> Known {
+        self.places.get(&place).copied().unwrap_or(Known::Unseen)
+    }
+
+    /// The word a load from a fixed address gives.
+    fn global(&self, address: u32) -> Known {
+        if let Some(word) = self.memory.word(address) {
+            // The code section holds the classes the code names.
+            return if self.classes.get(word).is_some() {
+                Known::Class(word)
+            } else {
+                Known::Other
+            };
+        }
+        self.place(Place::Global(address))
+    }
+
+    fn field(&self, class: u32, offset: u32) -> Known {
+        if let Some(of) = self.classes.published_field(class, offset) {
+            return Known::Object(of);
+        }
+        self.place(Place::Field(
+            self.classes.field_owner(class, offset),
+            offset,
+        ))
+    }
+
+    /// The place outside the function a memory operand names, and what a load
+    /// from it gives.
+    fn load(&self, function: &Function, state: &State, instruction: &Instruction) -> Known {
+        if instruction.memory_index() != Register::None
+            || instruction.segment_prefix() != Register::None
+        {
+            return Known::Other;
+        }
+        let displacement = instruction.memory_displacement32();
+        let Some(base) = index_of(instruction.memory_base()) else {
+            return self.global(displacement);
+        };
+        if function.framed && instruction.memory_base() == Register::EBP {
+            return state
+                .frame
+                .get(&(displacement as i32))
+                .copied()
+                .unwrap_or(Known::Other);
+        }
+        match state.registers[base] {
+            Known::Unseen => Known::Unseen,
+            Known::Object(class) if displacement == 0 => Known::Class(class),
+            Known::Object(class) => self.field(class, displacement),
+            Known::Address(at) => self.global(at.wrapping_add(displacement)),
+            _ => Known::Other,
+        }
+    }
+
+    fn store(
+        &mut self,
+        function: &Function,
+        state: &mut State,
+        instruction: &Instruction,
+        known: Known,
+    ) {
+        if instruction.memory_index() != Register::None
+            || instruction.segment_prefix() != Register::None
+        {
+            return;
+        }
+        let displacement = instruction.memory_displacement32();
+        // Part of a word is no object.
+        let known = if instruction.memory_size().size() == 4 {
+            known
+        } else {
+            Known::Other
+        };
+        let Some(base) = index_of(instruction.memory_base()) else {
+            self.give(Place::Global(displacement), known);
+            return;
+        };
+        if function.framed && instruction.memory_base() == Register::EBP {
+            let slot = displacement as i32;
+            state.frame.insert(slot, known);
+            return;
+        }
+        match state.registers[base] {
+            Known::Object(class) if displacement != 0 => {
+                let owner = self.classes.field_owner(class, displacement);
+                self.give(Place::Field(owner, displacement), known);
+            }
+            Known::Address(at) => {
+                self.give(Place::Global(at.wrapping_add(displacement)), known);
+            }
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, function: &Function, state: &mut State, instruction: &Instruction) {
+        if function.creates == Some(instruction.ip()) {
+            // EAX is the new object now, of the class it was; the other two
+            // are handed back.
+            return;
+        }
+        use Known::{Class, Nil, Number, Object, Other, Unseen};
+        let registers = state.registers;
+        let mut result = Other;
+        // `Application.CreateForm(TMain, Main)` makes the object itself.
+        if let (Class(class), Known::Address(at)) = (registers[EDX], registers[ECX])
+            && self
+                .classes
+                .line(class)
+                .iter()
+                .any(|class| self.classes.by_address[class].name == "TComponent")
+        {
+            self.give(Place::Global(at), Object(class));
+        }
+        let mut site = None;
+        if instruction.op0_kind() == OpKind::NearBranch32 {
+            let target = instruction.near_branch32();
+            if self.by_number.contains(&target) {
+                site = match (registers[EAX], registers[ESI]) {
+                    (Object(class), Number(number)) => Some(Site {
+                        class,
+                        slot: Slot::Dynamic(number),
+                    }),
+                    _ => None,
+                };
+            } else if self.casts.contains(&target) {
+                // `Sender as TButton`.
+                result = match registers[EDX] {
+                    Class(class) => Object(class),
+                    _ => registers[EAX],
+                };
+            } else if let Some(&callee) = self.by_entry.get(&target) {
+                let creates = self.functions[callee].creates.is_some();
+                for index in [EAX, ECX, EDX] {
+                    let known = match registers[index] {
+                        // It goes on with an object of the class.
+                        Class(class) if creates && index == EAX => Object(class),
+                        known => known,
+                    };
+                    self.give(Place::Argument(target, index), known);
+                }
+                result = match registers[EAX] {
+                    Class(class) | Object(class) if creates => Object(class),
+                    Unseen if creates => Unseen,
+                    _ => self.place(Place::Result(target)),
+                };
+            }
+        } else if instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_index() == Register::None
+            && let Some(base) = index_of(instruction.memory_base())
+        {
+            match registers[base] {
+                Class(class) => {
+                    site = Some(Site {
+                        class,
+                        slot: Slot::Virtual(instruction.memory_displacement32() as i32),
+                    });
+                    // A virtual constructor gets the class, not an object.
+                    if registers[EAX] == Class(class) {
+                        result = Object(class);
+                    }
+                }
+                Unseen => result = Unseen,
+                _ => {}
+            }
+        }
+        if let Some(site) = site {
+            let reached = self.classes.reached(site);
+            if !reached.is_empty() {
+                self.sites.insert(instruction.ip(), site);
+                for &method in &reached {
+                    for index in [ECX, EDX] {
+                        self.give(Place::Argument(method, index), registers[index]);
+                    }
+                }
+                if result == Other {
+                    result = reached.iter().fold(Unseen, |result, &method| {
+                        self.join(result, self.place(Place::Result(method)))
+                    });
+                    if result == Nil {
+                        result = Other;
+                    }
+                }
+            }
+        } else {
+            self.sites.remove(&instruction.ip());
+        }
+        let kept = if instruction.op0_kind() == OpKind::NearBranch32 {
+            self.kept
+                .get(&instruction.near_branch32())
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        for index in [EAX, ECX, EDX] {
+            if kept & (1 << index) == 0 {
+                state.registers[index] = if index == EAX { result } else { Other };
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        factory: &mut InstructionInfoFactory,
+        function: &Function,
+        state: &mut State,
+        instruction: &Instruction,
+    ) {
+        match instruction.flow_control() {
+            FlowControl::Call | FlowControl::IndirectCall => {
+                self.call(function, state, instruction);
+                return;
+            }
+            FlowControl::Return => {
+                self.give(Place::Result(function.entry), state.registers[EAX]);
+                return;
+            }
+            _ => {}
+        }
+        let register = (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register)
+            .then(|| index_of(instruction.op0_register()))
+            .flatten();
+        let whole = instruction.op0_register().size() == 4;
+        match (instruction.mnemonic(), instruction.op1_kind()) {
+            (Mnemonic::Mov, from) => {
+                let known = match from {
+                    OpKind::Register => index_of(instruction.op1_register())
+                        .filter(|_| instruction.op1_register().size() == 4)
+                        .map_or(Known::Other, |index| state.registers[index]),
+                    OpKind::Memory => self.load(function, state, instruction),
+                    OpKind::Immediate32 => {
+                        let value = instruction.immediate32();
+                        if self.classes.get(value).is_some() {
+                            Known::Class(value)
+                        } else if value == 0 {
+                            Known::Nil
+                        } else if self.memory.is_data(value) {
+                            Known::Address(value)
+                        } else {
+                            Known::Other
+                        }
+                    }
+                    OpKind::Immediate16 if instruction.op0_register() == Register::SI => {
+                        Known::Number(instruction.immediate16())
+                    }
+                    OpKind::Immediate32to64 | OpKind::Immediate8to32 => Known::Other,
+                    _ => Known::Other,
+                };
+                if let Some(index) = register {
+                    state.registers[index] = if whole || matches!(known, Known::Number(_)) {
+                        known
+                    } else {
+                        Known::Other
+                    };
+                } else if instruction.op0_kind() == OpKind::Memory {
+                    self.store(function, state, instruction, known);
+                }
+                return;
+            }
+            (Mnemonic::Xor, OpKind::Register)
+                if register.is_some()
+                    && whole
+                    && instruction.op0_register() == instruction.op1_register() =>
+            {
+                state.registers[register.unwrap_or(0)] = Known::Nil;
+                return;
+            }
+            (Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test, _) => return,
+            _ => {}
+        }
+        for used in factory.info(instruction).used_registers() {
+            if let Some(index) = index_of(used.register())
+                && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+            {
+                state.registers[index] = Known::Other;
+            }
+        }
+        if instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Memory {
+            self.store(function, state, instruction, Known::Other);
+        }
+    }
+
+    fn follow(&mut self, factory: &mut InstructionInfoFactory, function: &Function) {
+        let mut registers = [Known::Other; 8];
+        for (index, known) in registers.iter_mut().enumerate().take(3) {
+            *known = self.place(Place::Argument(function.entry, index));
+        }
+        if let Some(&class) = self.owners.get(&function.entry) {
+            registers[EAX] = Known::Object(class);
+        }
+        let mut states: Vec<Option<State>> = vec![None; function.code.len()];
+        if states.is_empty() {
+            return;
+        }
+        states[0] = Some(State {
+            registers,
+            frame: BTreeMap::new(),
+        });
+        let mut work = vec![0usize];
+        let mut visits = 0;
+        while let Some(at) = work.pop() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                return;
+            }
+            let Some(mut state) = states[at].clone() else {
+                continue;
+            };
+            self.step(factory, function, &mut state, &function.code[at]);
+            for &next in &function.next[at] {
+                let next = next as usize;
+                let joined = match &states[next] {
+                    None => state.clone(),
+                    Some(old) => {
+                        let mut joined = old.clone();
+                        for (known, other) in joined.registers.iter_mut().zip(state.registers) {
+                            *known = self.join(*known, other);
+                        }
+                        joined
+                            .frame
+                            .retain(|slot, _| state.frame.contains_key(slot));
+                        for (slot, known) in &mut joined.frame {
+                            *known = self.join(*known, state.frame[slot]);
+                        }
+                        joined
+                    }
+                };
+                if states[next].as_ref() != Some(&joined) {
+                    states[next] = Some(joined);
+                    work.push(next);
+                }
+            }
+        }
+    }
+}
+
+/// The instructions of the function at `entry`, and how control goes between
+/// them. A jump through a table goes to every entry of it that lies in the
+/// function: `end` is where the next function starts.
+fn read_function(memory: &Memory, entry: u32, end: u32) -> Option<Function> {
+    let mut found: BTreeMap<u32, (Instruction, Vec<u32>)> = BTreeMap::new();
+    let mut work = vec![entry];
+    while let Some(at) = work.pop() {
+        if found.contains_key(&at) || at < entry || at >= end {
+            continue;
+        }
+        let bytes = memory.at(at)?;
+        let bytes = &bytes[..bytes.len().min(15)];
+        let instruction = Decoder::with_ip(32, bytes, u64::from(at), DecoderOptions::NONE).decode();
+        if instruction.is_invalid() {
+            continue;
+        }
+        let after = instruction.next_ip32();
+        let next = match instruction.flow_control() {
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => vec![after],
+            FlowControl::ConditionalBranch => vec![after, instruction.near_branch32()],
+            FlowControl::UnconditionalBranch => vec![instruction.near_branch32()],
+            FlowControl::IndirectBranch
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_index_scale() == 4
+                    && instruction.memory_base() == Register::None =>
+            {
+                let table = instruction.memory_displacement32();
+                (0..1024)
+                    .map_while(|row| memory.word(table.wrapping_add(4 * row)))
+                    .take_while(|&target| target >= entry && target < end)
+                    .collect()
+            }
+            // `push L; ...; ret` of a `finally`: control goes on at L.
+            FlowControl::Return => found
+                .range(..at)
+                .rev()
+                .take(24)
+                .find(|(_, (instruction, _))| instruction.code() == Code::Pushd_imm32)
+                .map(|(_, (instruction, _))| instruction.immediate32())
+                .filter(|&target| target > at && target < end)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        // The handler a `try` installs is reached from anywhere in it.
+        if instruction.code() == Code::Pushd_imm32 {
+            let target = instruction.immediate32();
+            if target > at && target < end {
+                work.push(target);
+            }
+        }
+        work.extend(&next);
+        found.insert(at, (instruction, next));
+    }
+    let places: HashMap<u32, u32> = found
+        .keys()
+        .enumerate()
+        .map(|(index, &at)| (at, index as u32))
+        .collect();
+    let mut code = Vec::with_capacity(found.len());
+    let mut next = Vec::with_capacity(found.len());
+    for (instruction, targets) in found.into_values() {
+        code.push(instruction);
+        next.push(
+            targets
+                .iter()
+                .filter_map(|target| places.get(target).copied())
+                .collect(),
+        );
+    }
+    let framed = matches!(code.as_slice(), [push, set, ..]
+        if push.code() == Code::Push_r32
+            && push.op0_register() == Register::EBP
+            && set.mnemonic() == Mnemonic::Mov
+            && set.op0_register() == Register::EBP
+            && set.op1_register() == Register::ESP);
+    let start = &code[..code.len().min(16)];
+    let creates = start
+        .windows(4)
+        .find(|code| {
+            code[0].mnemonic() == Mnemonic::Test
+                && code[0].op0_register() == Register::DL
+                && code[0].op1_register() == Register::DL
+                && code[2].mnemonic() == Mnemonic::Add
+                && code[2].op0_register() == Register::ESP
+                && code[2].immediate(1) as i64 == -16
+                && code[3].flow_control() == FlowControl::Call
+        })
+        .map(|code| code[3].ip());
+    Some(Function {
+        entry,
+        code,
+        next,
+        framed,
+        creates,
+    })
+}
+
+/// Whether the code at `entry` is `@CallDynaInst` or `@CallDynaClass`: it
+/// looks the method numbered SI up and jumps to it with EAX, EDX and ECX as
+/// they came.
+fn calls_by_number(memory: &Memory, entry: u32) -> bool {
+    let Some(code) = memory.at(entry) else {
+        return false;
+    };
+    let found = |code: &[u8]| {
+        code.len() >= 9
+            && code[0] == 0xe8
+            && code[5..9] == [0x59, 0x58, 0x74, 0x02]
+            && code.get(9..11) == Some(&[0xff, 0xe6])
+    };
+    match code {
+        // push eax; push ecx; mov eax, [eax]; call find; pop ecx; pop eax;
+        // je L; jmp esi
+        [0x50, 0x51, 0x8b, 0x00, rest @ ..] => found(rest),
+        _ => false,
+    }
+}
+
+/// Whether the code at `entry` is `@AsClass`: it looks for the class in EDX
+/// among those of the object in EAX and returns the object.
+fn is_cast(memory: &Memory, entry: u32) -> bool {
+    // test eax, eax; je L; mov ecx, eax; mov ecx, [ecx]; cmp ecx, edx
+    memory.at(entry).is_some_and(|code| {
+        code.starts_with(&[0x85, 0xc0, 0x74])
+            && code
+                .get(4..)
+                .is_some_and(|code| code.starts_with(&[0x89, 0xc1, 0x8b, 0x09, 0x39, 0xd1]))
+    })
+}
+
+/// The classes of a Delphi image, and the calls whose object has a known one.
+pub(crate) struct Model {
+    pub(crate) classes: Classes,
+    pub(crate) sites: HashMap<u64, Site>,
+}
+
+impl Model {
+    /// `code` are the bytes of the executable segments, `called` the targets
+    /// of the direct calls in them; `kept` tells which of EAX, ECX and EDX
+    /// (bits 0 to 2) a routine hands back as they were.
+    pub(crate) fn build(
+        image: &Image,
+        code: Vec<(u64, Vec<u8>)>,
+        called: &[u64],
+        kept: &dyn Fn(u64) -> u8,
+    ) -> Self {
+        let data = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| !segment.executable && segment.writable)
+            .map(|segment| (segment.address as u32, segment.memory_size as u32))
+            .collect();
+        let entry = image.info.entry.map(|entry| entry as u32);
+        Self::of(&Memory { code, data }, entry, called, kept)
+    }
+
+    fn of(memory: &Memory, entry: Option<u32>, called: &[u64], kept: &dyn Fn(u64) -> u8) -> Self {
+        let classes = Classes::read(memory);
+        if classes.by_address.is_empty() {
+            return Self {
+                classes,
+                sites: HashMap::new(),
+            };
+        }
+        let mut entries: BTreeSet<u32> = called.iter().map(|&entry| entry as u32).collect();
+        entries.extend(classes.methods().into_keys());
+        entries.extend(entry);
+        let entries: Vec<u32> = entries.into_iter().collect();
+        let functions: Vec<Function> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &entry)| {
+                let end = entries.get(index + 1).copied().unwrap_or(u32::MAX);
+                read_function(memory, entry, end)
+            })
+            .collect();
+        let by_entry: HashMap<u32, usize> = functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.entry, index))
+            .collect();
+        let mut program = Program {
+            owners: classes.owners(),
+            by_number: entries
+                .iter()
+                .copied()
+                .filter(|&entry| calls_by_number(memory, entry))
+                .collect(),
+            casts: entries
+                .iter()
+                .copied()
+                .filter(|&entry| is_cast(memory, entry))
+                .collect(),
+            kept: called
+                .iter()
+                .map(|&entry| (entry as u32, kept(entry)))
+                .filter(|&(_, kept)| kept != 0)
+                .collect(),
+            classes: &classes,
+            memory,
+            by_entry,
+            functions: Vec::new(),
+            places: HashMap::new(),
+            changed: false,
+            sites: HashMap::new(),
+        };
+        program.functions = functions;
+        let mut factory = InstructionInfoFactory::new();
+        let mut settled = false;
+        for _ in 0..MAX_ROUNDS {
+            program.changed = false;
+            for index in 0..program.functions.len() {
+                let function = std::mem::replace(
+                    &mut program.functions[index],
+                    Function {
+                        entry: 0,
+                        code: Vec::new(),
+                        next: Vec::new(),
+                        framed: false,
+                        creates: None,
+                    },
+                );
+                // A call to itself asks whether it is a constructor.
+                program.functions[index].creates = function.creates;
+                program.follow(&mut factory, &function);
+                program.functions[index] = function;
+            }
+            if !program.changed {
+                settled = true;
+                break;
+            }
+        }
+        let sites = if settled {
+            std::mem::take(&mut program.sites)
+        } else {
+            HashMap::new()
+        };
+        Self { classes, sites }
+    }
+}
+
+#[cfg(test)]
+#[path = "delphi_classes_tests.rs"]
+mod tests;

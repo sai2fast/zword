@@ -1,0 +1,307 @@
+//! Tests of the Delphi class model on hand-made tables and code.
+
+use super::*;
+
+const BASE: u32 = 0x40_1000;
+const VARIABLE: u32 = 0x50_0000;
+/// Where the classes stand, what the table's own address is.
+const PARENT: u32 = BASE + 0x100;
+const CHILD: u32 = BASE + 0x200;
+const SIBLING: u32 = BASE + 0x300;
+const STRANGER: u32 = BASE + 0x400;
+/// Cells that hold the address of each, as the parent links use.
+const CELLS: u32 = BASE + 0x20;
+/// Methods, all of `ret`.
+const DRAW: u32 = BASE + 0x500;
+const DRAW_CHILD: u32 = BASE + 0x510;
+const DRAW_SIBLING: u32 = BASE + 0x520;
+const ABSTRACT: u32 = BASE + 0x530;
+const NUMBERED: u32 = BASE + 0x540;
+const CLICK: u32 = BASE + 0x550;
+/// The function under test, and more code.
+const MAIN: u32 = BASE + 0x600;
+const MORE: u32 = BASE + 0x700;
+const NEW: u32 = BASE + 0x800;
+const HELPER: u32 = BASE + 0x900;
+
+struct Code(Vec<u8>);
+
+impl Code {
+    /// Four classes: a parent with the methods `Draw` and an abstract one, a
+    /// child and a sibling that override `Draw`, and one unrelated to them.
+    fn new() -> Self {
+        let mut code = Self(vec![0; 0xa00]);
+        for (index, class) in [PARENT, CHILD, SIBLING, STRANGER].into_iter().enumerate() {
+            code.word(CELLS + 4 * index as u32, class);
+        }
+        for method in [DRAW, DRAW_CHILD, DRAW_SIBLING, ABSTRACT, NUMBERED, CLICK] {
+            code.put(method, &[0xc3]);
+        }
+        code.class(PARENT, b"TParent", 8, None, &[DRAW, ABSTRACT, ABSTRACT]);
+        let parent = Some(CELLS);
+        code.class(
+            CHILD,
+            b"TChild",
+            16,
+            parent,
+            &[DRAW_CHILD, ABSTRACT, ABSTRACT],
+        );
+        code.class(
+            SIBLING,
+            b"TSibling",
+            16,
+            parent,
+            &[DRAW_SIBLING, CLICK, ABSTRACT],
+        );
+        code.class(STRANGER, b"TStranger", 8, None, &[DRAW]);
+        code
+    }
+
+    fn put(&mut self, at: u32, bytes: &[u8]) {
+        let at = (at - BASE) as usize;
+        self.0[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn word(&mut self, at: u32, word: u32) {
+        self.put(at, &word.to_le_bytes());
+    }
+
+    fn class(&mut self, class: u32, name: &[u8], size: u32, parent: Option<u32>, methods: &[u32]) {
+        self.word(class - SELF_POINTER, class);
+        let text = class + 4 * methods.len() as u32;
+        self.word(class - 44, text);
+        self.word(class - 40, size);
+        self.word(class - 36, parent.unwrap_or(0));
+        for (index, &method) in methods.iter().enumerate() {
+            self.word(class + 4 * index as u32, method);
+        }
+        self.put(text, &[name.len() as u8]);
+        self.put(text + 1, name);
+    }
+
+    /// Published fields: `(offset, cell of its class)`, one class each.
+    fn fields(&mut self, class: u32, fields: &[(u32, u32)]) {
+        let (table, classes) = (class + 0x30, class + 0x70);
+        self.word(class - 56, table);
+        self.put(table, &(fields.len() as u16).to_le_bytes());
+        self.word(table + 2, classes);
+        self.put(classes, &(fields.len() as u16).to_le_bytes());
+        let mut at = table + 6;
+        for (index, &(offset, cell)) in fields.iter().enumerate() {
+            self.word(at, offset);
+            self.put(at + 4, &(index as u16).to_le_bytes());
+            self.put(at + 6, b"\x02Ok");
+            self.word(classes + 2 + 4 * index as u32, cell);
+            at += 9;
+        }
+    }
+
+    fn call(&mut self, at: u32, target: u32) {
+        self.put(at, &[0xe8]);
+        self.word(at + 1, target.wrapping_sub(at + 5));
+    }
+
+    fn model(self, called: &[u32]) -> Model {
+        let memory = Memory {
+            code: vec![(u64::from(BASE), self.0)],
+            data: vec![(VARIABLE, 0x1000)],
+        };
+        let called: Vec<u64> = called.iter().map(|&at| u64::from(at)).collect();
+        Model::of(&memory, Some(MAIN), &called, &|_| 0)
+    }
+}
+
+/// `mov ecx, [eax]; call [ecx+slot]; ret` at `at`; the call's address.
+fn call_method(code: &mut Code, at: u32, slot: u8) -> u64 {
+    code.put(at, &[0x8b, 0x08, 0xff, 0x51, slot, 0xc3]);
+    u64::from(at) + 2
+}
+
+/// `mov dl, 1; mov eax, [cell]; call NEW` at `at`, 12 bytes.
+fn create(code: &mut Code, at: u32, cell: u32) -> u32 {
+    code.put(at, &[0xb2, 1, 0xa1]);
+    code.word(at + 3, cell);
+    code.call(at + 7, NEW);
+    at + 12
+}
+
+/// A constructor at `NEW`: `test dl, dl; je +8; add esp, -16; call HELPER;
+/// push ebx; mov ebx, eax; mov eax, ebx; pop ebx; ret`.
+fn constructor(code: &mut Code) {
+    code.put(NEW, &[0x84, 0xd2, 0x74, 8, 0x83, 0xc4, 0xf0]);
+    code.call(NEW + 7, HELPER);
+    code.put(NEW + 12, &[0x53, 0x8b, 0xd8, 0x8b, 0xc3, 0x5b, 0xc3]);
+    code.put(HELPER, &[0xc3]);
+}
+
+fn virtual_site(class: u32, offset: i32) -> Site {
+    Site {
+        class,
+        slot: Slot::Virtual(offset),
+    }
+}
+
+#[test]
+fn class_tables_are_read() {
+    let mut code = Code::new();
+    code.fields(CHILD, &[(4, CELLS + 8), (8, CELLS + 12)]);
+    // Published methods and those called by number.
+    let (methods, dynamics) = (CHILD + 0x90, CHILD + 0xa0);
+    code.word(CHILD - 52, methods);
+    code.put(methods, &[1, 0, 12, 0]);
+    code.word(methods + 4, CLICK);
+    code.put(methods + 8, b"\x05Click");
+    code.word(CHILD - 48, dynamics);
+    code.put(dynamics, &[1, 0, 0x12, 0xb0]);
+    code.word(dynamics + 4, NUMBERED);
+    // A word that names itself, but no table.
+    code.word(BASE + 0x980, BASE + 0x980 + SELF_POINTER);
+    let classes = code.model(&[]).classes;
+    assert_eq!(classes.by_address.len(), 4);
+    let child = classes.get(CHILD).unwrap();
+    assert_eq!((child.name.as_str(), child.size), ("TChild", 16));
+    assert_eq!(child.parent, Some(PARENT));
+    assert_eq!(child.fields, BTreeMap::from([(4, SIBLING), (8, STRANGER)]));
+    assert_eq!(child.published, [(CLICK, "Click".to_owned())]);
+    assert_eq!(child.dynamics, BTreeMap::from([(0xb012, NUMBERED)]));
+    // The virtual methods end where the first other table starts.
+    assert_eq!(
+        child.virtuals,
+        BTreeMap::from([(0, DRAW_CHILD), (4, ABSTRACT), (8, ABSTRACT)])
+    );
+    let methods = classes.methods();
+    assert_eq!(methods[&DRAW_CHILD], CHILD);
+    for method in [DRAW, DRAW_SIBLING, NUMBERED, CLICK] {
+        assert!(methods.contains_key(&method), "{method:x}");
+    }
+}
+
+#[test]
+fn a_call_reaches_the_overrides_below_the_declaration() {
+    let classes = Code::new().model(&[]).classes;
+    // Found as a child, but declared by the parent: the sibling's too.
+    assert_eq!(
+        classes.implementations(virtual_site(CHILD, 0)),
+        BTreeSet::from([DRAW, DRAW_CHILD, DRAW_SIBLING])
+    );
+    assert_eq!(
+        classes.implementations(virtual_site(STRANGER, 0)),
+        BTreeSet::from([DRAW])
+    );
+    // The routine two slots share is no body of either.
+    assert_eq!(
+        classes.implementations(virtual_site(PARENT, 4)),
+        BTreeSet::from([CLICK])
+    );
+}
+
+#[test]
+fn the_first_argument_of_a_method_is_an_object_of_its_class() {
+    let mut code = Code::new();
+    // mov eax, [eax+4]; then the call.
+    code.put(DRAW_CHILD, &[0x8b, 0x40, 4]);
+    let call = call_method(&mut code, DRAW_CHILD + 3, 0);
+    code.fields(CHILD, &[(4, CELLS + 8)]);
+    let model = code.model(&[]);
+    assert_eq!(
+        model.sites,
+        HashMap::from([(call, virtual_site(SIBLING, 0))])
+    );
+}
+
+#[test]
+fn objects_are_followed_through_variables_and_calls() {
+    let mut code = Code::new();
+    constructor(&mut code);
+    // Main: a new child in a variable; MORE(variable).
+    let mut at = create(&mut code, MAIN, CELLS + 4);
+    code.put(at, &[0xa3]);
+    code.word(at + 1, VARIABLE);
+    code.put(at + 5, &[0x33, 0xc0, 0xa1]);
+    code.word(at + 8, VARIABLE);
+    code.call(at + 12, MORE);
+    at += 17;
+    // MORE(something unknown) takes nothing back.
+    code.put(at, &[0x8b, 0x06]);
+    code.call(at + 2, MORE);
+    code.put(at + 7, &[0xc3]);
+    let call = call_method(&mut code, MORE, 0);
+    let model = code.model(&[MORE, NEW, HELPER]);
+    assert_eq!(model.sites, HashMap::from([(call, virtual_site(CHILD, 0))]));
+}
+
+/// The class of the object `MORE` gets from two calls, one with a new object
+/// of each class.
+fn joined(one: u32, other: u32) -> Option<Site> {
+    let mut code = Code::new();
+    constructor(&mut code);
+    let mut at = MAIN;
+    for cell in [one, other] {
+        at = create(&mut code, at, cell);
+        code.call(at, MORE);
+        at += 5;
+    }
+    code.put(at, &[0xc3]);
+    let call = call_method(&mut code, MORE, 0);
+    code.model(&[MORE, NEW, HELPER]).sites.get(&call).copied()
+}
+
+#[test]
+fn objects_of_two_classes_have_the_nearest_common_one() {
+    let [parent, child, sibling, stranger] = [CELLS, CELLS + 4, CELLS + 8, CELLS + 12];
+    assert_eq!(joined(child, child), Some(virtual_site(CHILD, 0)));
+    assert_eq!(joined(child, sibling), Some(virtual_site(PARENT, 0)));
+    assert_eq!(joined(child, parent), Some(virtual_site(PARENT, 0)));
+    assert_eq!(joined(child, stranger), None);
+}
+
+#[test]
+fn a_cast_gives_its_class() {
+    let mut code = Code::new();
+    // mov edx, [cell]; mov eax, esi; call @AsClass; then the call.
+    code.put(MAIN, &[0x8b, 0x15]);
+    code.word(MAIN + 2, CELLS + 8);
+    code.put(MAIN + 6, &[0x8b, 0xc6]);
+    code.call(MAIN + 8, HELPER);
+    let call = call_method(&mut code, MAIN + 13, 0);
+    let cast = [
+        0x85, 0xc0, 0x74, 9, 0x89, 0xc1, 0x8b, 0x09, 0x39, 0xd1, 0x74, 1, 0xcc, 0xc3,
+    ];
+    code.put(HELPER, &cast);
+    let model = code.model(&[HELPER]);
+    assert_eq!(
+        model.sites,
+        HashMap::from([(call, virtual_site(SIBLING, 0))])
+    );
+}
+
+#[test]
+fn a_method_is_called_by_number() {
+    let mut code = Code::new();
+    let dynamics = PARENT + 0xa0;
+    code.word(PARENT - 48, dynamics);
+    code.put(dynamics, &[1, 0, 0x12, 0xb0]);
+    code.word(dynamics + 4, NUMBERED);
+    // In a method of the child: mov si, 0xb012; call @CallDynaInst; ret.
+    code.put(DRAW_CHILD, &[0x66, 0xbe, 0x12, 0xb0]);
+    code.call(DRAW_CHILD + 4, HELPER);
+    code.put(DRAW_CHILD + 9, &[0xc3]);
+    code.put(HELPER, &[0x50, 0x51, 0x8b, 0x00]);
+    code.call(HELPER + 4, MORE);
+    code.put(HELPER + 9, &[0x59, 0x58, 0x74, 2, 0xff, 0xe6, 0xc3]);
+    code.put(MORE, &[0xc3]);
+    let model = code.model(&[HELPER, MORE]);
+    let site = Site {
+        class: CHILD,
+        slot: Slot::Dynamic(0xb012),
+    };
+    assert_eq!(
+        model.sites,
+        HashMap::from([(u64::from(DRAW_CHILD) + 4, site)])
+    );
+    assert_eq!(
+        model.classes.implementations(site),
+        BTreeSet::from([NUMBERED])
+    );
+    assert_ne!(site.key(), virtual_site(CHILD, 0xb012).key());
+}

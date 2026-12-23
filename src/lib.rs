@@ -249,6 +249,7 @@ pub mod wasm_store;
 pub mod wasm_sweep;
 // The principal rules and the operator override compile everywhere; the
 // checks themselves are Windows only.
+mod delphi_classes;
 pub mod windows_path_trust;
 pub mod x86_32_abi;
 mod x87_stack;

@@ -1530,6 +1530,19 @@ fn discover_core(
         state.seed_cortex_m_vector_tables();
         state.seed_arm32_pointer_tables();
     }
+    // The methods a Delphi class table points at. Most are only ever called
+    // through it, so no direct call shows them.
+    if let Some(model) = image.delphi_classes() {
+        for (method, slot) in model.classes.methods() {
+            state.candidate(
+                u64::from(method),
+                CandidateConfidence::Inferred,
+                CandidateEvidence::DataPointer {
+                    slot: u64::from(slot),
+                },
+            );
+        }
+    }
     // The user's starts, after every seed the image gives: callers
     // validated each one against the image (crate::function_definitions);
     // one this image does not decode is dropped here with a warning, as

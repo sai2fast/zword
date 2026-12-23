@@ -1,7 +1,7 @@
 //! Whole Delphi functions, from the bytes to the text: results that callers
 //! read, and constructors.
 
-use super::x87_values::tests::{text, text_importing};
+use super::x87_values::tests::{text, text_at, text_importing};
 
 /// `code` at each offset, with `nop` between.
 fn image(parts: &[(usize, &[u8])]) -> Vec<u8> {
@@ -540,4 +540,55 @@ fn a_call_that_ends_the_program_changes_no_register() {
     let caught = [0x64, 0x89, 0x25, 0, 0, 0, 0];
     let shown = text_importing("ExitProcess", &range_check(&caught), true);
     assert!(shown.contains("unknown_ecx"), "{shown}");
+}
+
+/// A class at 0x4010b0 whose only method, at 0x401020, calls itself through
+/// the table (`mov edx, 7; mov ecx, [eax]; call [ecx]; ret`), and one derived
+/// from it at 0x401118 that overrides the method with `second`, at 0x401040.
+fn overridden(second: &[u8]) -> Vec<u8> {
+    let table = |class: u32, parent: u32, method: u32| {
+        let mut table = vec![0; 76 + 8];
+        for (at, word) in [
+            (0, class),
+            (76 - 44, class + 4),
+            (76 - 40, 8),
+            (76 - 36, parent),
+            (76, method),
+        ] {
+            table[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        table[80..].copy_from_slice(b"\x03TIt");
+        table
+    };
+    let mut start = call(0, 0x20).to_vec();
+    start.push(0xc3);
+    image(&[
+        (0, &start),
+        (0x10, &0x40_10b0u32.to_le_bytes()),
+        (0x20, &[0xba, 7, 0, 0, 0, 0x8b, 0x08, 0xff, 0x11, 0xc3]),
+        (0x40, second),
+        (0x64, &table(0x40_10b0, 0, 0x40_1020)),
+        (0xcc, &table(0x40_1118, 0x40_1010, 0x40_1040)),
+    ])
+}
+
+#[test]
+fn a_method_call_takes_what_the_methods_of_the_class_take() {
+    // The override reads EDX, so the call passes it: mov [eax+4], edx; ret.
+    let shown = text_at(&overridden(&[0x89, 0x50, 4, 0xc3]), true, 0x40_1020);
+    assert!(shown.contains("methods of the object's class 1"), "{shown}");
+    assert!(!shown.contains("/*?*/"), "{shown}");
+    assert!(shown.contains("(eax, 7)"), "{shown}");
+    // None of them reads EDX: it is no argument.
+    let shown = text_at(&overridden(&[0x89, 0x40, 4, 0xc3]), true, 0x40_1020);
+    assert!(shown.contains("(eax)"), "{shown}");
+}
+
+#[test]
+fn methods_that_remove_different_words_say_nothing() {
+    // The method returns with `ret`, its override with `ret 4`.
+    let code = overridden(&[0x89, 0x50, 4, 0xc2, 4, 0]);
+    let shown = text_at(&code, true, 0x40_1020);
+    assert!(!shown.contains("methods of the object's class"), "{shown}");
+    assert!(shown.contains("/*?*/"), "{shown}");
 }

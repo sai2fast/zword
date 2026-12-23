@@ -11,7 +11,7 @@ pub(crate) fn text(code: &[u8], delphi: bool) -> String {
 }
 
 /// The text of the function at `address` in the image of `code` (see `text`).
-fn text_at(code: &[u8], delphi: bool, address: u64) -> String {
+pub(crate) fn text_at(code: &[u8], delphi: bool, address: u64) -> String {
     let bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
     text_in(bytes, code, delphi, address)
 }
