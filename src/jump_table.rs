@@ -360,6 +360,8 @@ mod bounds;
 mod constant;
 #[path = "jump_table_general.rs"]
 mod general;
+#[path = "jump_table_i386.rs"]
+pub(crate) mod i386;
 #[path = "jump_table_reentry.rs"]
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]

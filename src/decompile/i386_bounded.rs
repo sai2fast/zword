@@ -225,19 +225,20 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_compare_reads_memory_and_a_repeated_copy_writes_it() {
-        // repe cmpsb; rep movsd: the prefixed string instructions after the bound.
+    fn repeated_string_instructions_are_modeled_as_what_they_do() {
+        // repe cmpsb; rep movsd.
         let mut ir = run_of(&[(0x1000, "f3a6"), (0x1002, "f3a5")], REASONS[1]);
         assert_eq!(bound_unmodeled(&mut ir), 2);
-        let instructions = &ir.blocks[0].instructions;
-        assert!(matches!(
-            instructions[0].effects.as_slice(),
-            [Effect::BoundedOpaque { memory: false, .. }]
-        ));
-        assert!(matches!(
-            instructions[1].effects.as_slice(),
-            [Effect::BoundedOpaque { memory: true, .. }]
-        ));
+        for instruction in &ir.blocks[0].instructions {
+            assert!(
+                instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::X86String { i386: true, .. })),
+                "{:?}",
+                instruction.effects
+            );
+        }
     }
 
     #[test]

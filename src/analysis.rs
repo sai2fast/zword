@@ -5678,6 +5678,7 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        ("pe", "i386") if image.pe32_delphi() => crate::jump_table::i386::infer_all(image, graph),
         _ => Vec::new(),
     }
 }
