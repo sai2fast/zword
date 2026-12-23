@@ -1175,3 +1175,70 @@ fn a_clamped_arm64e_table_behind_a_guard_is_a_switch() {
         assert!(!printed.contains("switch ("), "{printed}");
     }
 }
+
+/// ```text
+/// 0x00: rax = rcx - 17; if (rax > 3) goto 0x100
+/// 0x03: jmp [0x5000 - 17 * 8 + rcx * 8]
+/// ```
+/// Delphi's `case` from 17 on, after the 17 went into the table's address:
+/// the target reads `rcx` and the guard `rcx - 17`.
+#[test]
+fn a_selector_that_starts_past_zero_is_a_switch_in_delphi_code() {
+    let shifted = |delphi: bool, added: u64| {
+        let mut ir = table_dispatch();
+        ir.delphi = delphi.then_some(0);
+        let first = Value::Binary {
+            op: BinaryOp::Subtract,
+            left: Box::new(read("rcx")),
+            right: Box::new(constant(17)),
+            bits: 64,
+        };
+        ir.blocks[0] = block(
+            0,
+            &[0x100, 3],
+            vec![
+                write("rax", first),
+                compare(read("rax"), constant(3)),
+                branch(0x100, Some("a")),
+            ],
+        );
+        let mut jump = dispatch("rcx");
+        let Effect::Branch { target, .. } = &mut jump else {
+            unreachable!()
+        };
+        let ControlTarget::Indirect { value } = target else {
+            unreachable!()
+        };
+        *value = Value::Read {
+            location: Box::new(Location::Memory {
+                address: EffectiveAddress::from(EffectiveAddressParts {
+                    segment: None,
+                    linear_bits: None,
+                    base: None,
+                    index: Some(slice("rcx", 0, 64)),
+                    index_signed: false,
+                    scale: 8,
+                    displacement: (TABLE - 8 * added) as i64,
+                    address_bits: 64,
+                    absolute: None,
+                }),
+                bits: 64,
+            }),
+        };
+        ir.blocks[1] = block(3, &[0x10, 0x20, 0x30], vec![jump]);
+        let output = run(&ir, Some(table_side()));
+        if delphi && added == 17 {
+            traces(&ir, &output);
+        }
+        text(&output)
+    };
+    let switched = shifted(true, 17);
+    assert!(switched.contains("switch ("), "{switched}");
+    assert!(switched.contains("case 0: case 2:"), "{switched}");
+    assert!(!switched.contains("__jump_indirect"), "{switched}");
+    // Another shift reads other rows, and other code is as before.
+    for (delphi, added) in [(true, 16), (false, 17)] {
+        let text = shifted(delphi, added);
+        assert!(text.contains("__jump_indirect"), "{text}");
+    }
+}

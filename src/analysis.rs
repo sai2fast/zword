@@ -6504,6 +6504,24 @@ impl FunctionGraph {
     }
 }
 
+/// The target of the branch into the middle of an instruction that `warning`
+/// is of, for a Delphi table whose guarded dispatch it does not enter. The
+/// code a patch added to an image has such branches. Where they go on is as
+/// unknown as where an unresolved indirect branch goes, and says as little
+/// about the table.
+fn enters_elsewhere(warning: &str, dispatch: &crate::jump_table::Dispatch) -> Option<u64> {
+    if dispatch.evidence.encoding != crate::jump_table::i386::ENCODING {
+        return None;
+    }
+    let (target, _) = warning
+        .strip_prefix("branch target 0x")?
+        .split_once(" enters instruction at ")?;
+    let target = u64::from_str_radix(target, 16).ok()?;
+    // No instruction is longer than 15 bytes.
+    let end = dispatch.jump_address.saturating_add(15);
+    (!(dispatch.compare_address..end).contains(&target)).then_some(target)
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
 /// that is partial only because other indirect transfers stay unresolved.
@@ -6521,6 +6539,7 @@ fn verified_dispatch(
                     || warning.starts_with("unresolved indirect call at")
                     || warning.starts_with("unresolved indirect branch at")
                     || warning.starts_with("interrupt or exception at")
+                    || enters_elsewhere(warning, dispatch).is_some()
             }));
     if !acceptable {
         return None;
@@ -6559,10 +6578,19 @@ fn verified_dispatch(
     {
         return None;
     }
+    let elsewhere: Vec<u64> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| enters_elsewhere(warning, dispatch))
+        .collect();
     let mut reentries = Vec::new();
     let mut owner = None;
     for block in &graph.blocks {
-        if !block.successors.iter().copied().all(is_block_start) {
+        if !block
+            .successors
+            .iter()
+            .all(|&next| is_block_start(next) || elsewhere.contains(&next))
+        {
             return None;
         }
         for record in &block.instructions {
@@ -10067,6 +10095,56 @@ mod tests {
                 .decode();
         assert_eq!(decoded.direct_target(0xffff_fffe), Some(0x0e));
         assert_eq!(decoded.next_ip(0xffff_fffe), 0);
+    }
+
+    /// Only a Delphi table outlives a branch into the middle of an
+    /// instruction, and only one that lands outside its own dispatch.
+    #[test]
+    fn a_branch_into_an_instruction_elsewhere_leaves_a_delphi_table() {
+        use crate::jump_table::{Dispatch, JumpTableEvidence};
+
+        let dispatch = |encoding: &str| Dispatch {
+            jump_address: 0x1010,
+            protected_start: 0x1001,
+            compare_address: 0x1000,
+            evidence: JumpTableEvidence {
+                encoding: encoding.to_owned(),
+                selector: "eax".to_owned(),
+                guard_address: 0x1003,
+                alternate_guard_address: None,
+                index_remap: None,
+                selector_proof: None,
+                reentry_guards: Vec::new(),
+                default_address: Some(0x1100),
+                table_address: 0x1017,
+                table_file_offset: 0x1017,
+                target_base: None,
+                entries: Vec::new(),
+                assumptions: Vec::new(),
+            },
+        };
+        let delphi = dispatch(crate::jump_table::i386::ENCODING);
+        let warning = |target: u64| {
+            format!(
+                "branch target 0x{target:x} enters instruction at 0x{:x}",
+                target - 1
+            )
+        };
+        for target in [0xfff, 0x5000] {
+            assert_eq!(enters_elsewhere(&warning(target), &delphi), Some(target));
+        }
+        for target in [0x1000, 0x1008, 0x1012] {
+            assert_eq!(enters_elsewhere(&warning(target), &delphi), None);
+        }
+        assert_eq!(
+            enters_elsewhere(
+                "control flow at 0x5000 enters instruction at 0x4fff",
+                &delphi
+            ),
+            None
+        );
+        let other = dispatch("x86_64_rip_relative_i32");
+        assert_eq!(enters_elsewhere(&warning(0x5000), &other), None);
     }
 
     #[test]
