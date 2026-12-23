@@ -30,6 +30,8 @@
 //! writes on its way to a return; the graph lists those. A read of one of
 //! them after a call to it is the callee's output and is named the same
 //! way. Any other register the call leaves unknown stays unknown.
+//!
+//! On a Delphi image the flags are such a result too, `__result_flags()`.
 
 use std::collections::BTreeMap;
 
@@ -139,6 +141,12 @@ pub(super) fn name_extra_results_with_objc_arc(
                 && let Some((_, written)) = outputs.iter().find(|(callee, _)| *callee == address)
             {
                 registers.extend(written.iter().map(String::as_str));
+            }
+            // Delphi's run-time library answers in the flags (its string
+            // comparison, its constructor helper): what a branch after a
+            // call tests is what the callee left.
+            if function.delphi {
+                registers.push("flags");
             }
             if registers.is_empty() {
                 continue;

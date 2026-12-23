@@ -164,7 +164,8 @@ pub enum I386Basis {
     /// ECX and removing nothing.
     GuardCheck,
     /// The words pushed for the call, on a Delphi image: assumed to be what
-    /// the callee removes, because nothing else says it.
+    /// the callee removes, because nothing else says it. For a call through a
+    /// pointer also the registers written for it ([`prepared_registers`]).
     PendingPushes,
 }
 
@@ -175,7 +176,7 @@ impl I386Basis {
             Self::CalleeReturns => "callee ret, depth unproven",
             Self::Decoration => "decorated name",
             Self::ImportPrototype => "import prototype",
-            Self::PendingPushes => "pushes before the call",
+            Self::PendingPushes => "set up before the call",
             Self::CallerCleanup => "caller cleanup",
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
@@ -2393,6 +2394,7 @@ pub(crate) fn model_calls(
     if delphi {
         let mut cleaned: HashMap<u64, u32> = HashMap::new();
         let mut direct: HashMap<u64, u64> = HashMap::new();
+        let mut prepared: HashMap<u64, u8> = HashMap::new();
         for block in &graph.blocks {
             for (index, record) in block.instructions.iter().enumerate() {
                 if matches!(decisions.get(&record.address), Some(Err(_))) {
@@ -2400,6 +2402,8 @@ pub(crate) fn model_calls(
                         && call.op0_kind() == OpKind::NearBranch32
                     {
                         direct.insert(record.address, call.near_branch_target());
+                    } else {
+                        prepared.insert(record.address, prepared_registers(block, index));
                     }
                     let pushed = pending_pushes(block, index, block.start == graph.entry);
                     let removed = caller_cleanup(graph, block, index)
@@ -2445,7 +2449,16 @@ pub(crate) fn model_calls(
                 Some(callee) if callee.ecx => I386Kind::Register3,
                 Some(callee) if callee.edx => I386Kind::Register2,
                 Some(callee) if callee.eax => I386Kind::Register1,
-                _ => I386Kind::Unresolved,
+                Some(_) => I386Kind::Unresolved,
+                None => match prepared.get(&address) {
+                    Some(3) => I386Kind::Register3,
+                    Some(2) => I386Kind::Register2,
+                    Some(1) => I386Kind::Register1,
+                    // No register is set up: a call through a pointer to a
+                    // Windows function, or one without arguments.
+                    Some(_) => I386Kind::Stdcall,
+                    None => I386Kind::Unresolved,
+                },
             };
             decisions.insert(
                 address,
@@ -2608,6 +2621,80 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
         }
     }
     bytes
+}
+
+/// How many of EAX, EDX and ECX, in that order, the code before the indirect
+/// call at `index` sets up for it: the register is written after the previous
+/// call of the block and nothing uses the value but the load of the callee's
+/// address, which goes through the object in EAX:
+///
+/// ```text
+/// mov edx, [ebp-8]    second argument
+/// mov eax, [ebp-4]    the object, first argument
+/// mov ecx, [eax]      its method table: no argument
+/// call [ecx+0x18]
+/// ```
+fn prepared_registers(block: &crate::analysis::Block, index: usize) -> u8 {
+    let Some(call) = block.instructions.get(index).and_then(decode) else {
+        return 0;
+    };
+    let mut factory = InstructionInfoFactory::new();
+    // Registers the callee's address comes from, still to be found.
+    let mut address: u8 = 0;
+    for used in factory.info(&call).used_registers() {
+        if let Some(register) = index_of(used.register()).filter(|register| *register != ESP) {
+            address |= 1 << register;
+        }
+    }
+    let target = address;
+    // Registers whose last write was seen, those of them set up for the call,
+    // and those something read after that write.
+    let (mut seen, mut ready, mut read) = (target, 0u8, 0u8);
+    for record in block.instructions[..index].iter().rev() {
+        let Some(instruction) = decode(record) else {
+            break;
+        };
+        if instruction.flow_control() != FlowControl::Next {
+            break;
+        }
+        let (mut reads, mut writes) = (0u8, 0u8);
+        for used in factory.info(&instruction).used_registers() {
+            let Some(register) = index_of(used.register()) else {
+                continue;
+            };
+            let bit = 1 << register;
+            match used.access() {
+                OpAccess::Read | OpAccess::CondRead => reads |= bit,
+                OpAccess::Write | OpAccess::CondWrite => writes |= bit,
+                OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                    reads |= bit;
+                    writes |= bit;
+                }
+                _ => {}
+            }
+        }
+        // `xor edx, edx` reads nothing.
+        if reads_not_counted(&instruction).is_some() {
+            reads &= !writes;
+        }
+        ready |= writes & !seen & !read;
+        seen |= writes;
+        if writes & address != 0 {
+            // One step of the callee's address: what it reads is no other
+            // use of the object.
+            address = address & !writes | reads;
+        } else {
+            read |= reads & !writes;
+        }
+    }
+    // The object may come from before the block: `test eax, eax; jz`.
+    if address & 1 != 0 && target & 1 == 0 {
+        ready |= 1;
+    }
+    [0b001, 0b100, 0b010]
+        .iter()
+        .take_while(|bit| ready & **bit != 0)
+        .count() as u8
 }
 
 /// Give the stack moves of a Delphi function that are not one plain push or

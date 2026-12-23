@@ -1545,3 +1545,53 @@ fn pending_pushes_count_back_to_the_call_and_stop_at_saves_and_fs_stores() {
     );
     assert_eq!(pending_pushes(&guarded, 4, false), 8);
 }
+
+/// What is set up for the indirect call that ends `code`.
+fn prepared(code: &[u8]) -> u8 {
+    let block = block(0x1000, code, &[]);
+    prepared_registers(&block, block.instructions.len() - 1)
+}
+
+#[test]
+fn a_method_call_takes_the_registers_set_up_for_it() {
+    // mov edx, [ebp-8]; mov eax, [ebp-4]; mov ecx, [eax]; call [ecx+0x18]
+    let method = [
+        0x8b, 0x55, 0xf8, 0x8b, 0x45, 0xfc, 0x8b, 0x08, 0xff, 0x51, 0x18,
+    ];
+    assert_eq!(prepared(&method), 2);
+    // xor ecx, ecx; mov edx, [ebp-8]; mov eax, [ebp-4]; mov ebx, [eax]; call [ebx+4]
+    let three = [
+        0x33, 0xc9, 0x8b, 0x55, 0xf8, 0x8b, 0x45, 0xfc, 0x8b, 0x18, 0xff, 0x53, 0x04,
+    ];
+    assert_eq!(prepared(&three), 3);
+    // mov edx, [eax]; call [edx+4]: the object was loaded before the block.
+    assert_eq!(prepared(&[0x8b, 0x10, 0xff, 0x52, 0x04]), 1);
+}
+
+#[test]
+fn a_register_used_for_something_else_is_not_set_up() {
+    // mov eax, [ebp-4]; mov [0x4ec000], eax; call [0x4f1c2c]
+    let stored = [
+        0x8b, 0x45, 0xfc, 0xa3, 0x00, 0xc0, 0x4e, 0x00, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    assert_eq!(prepared(&stored), 0);
+    // mov eax, [ebp-4]; push eax; call [0x4f1c2c]
+    assert_eq!(
+        prepared(&[0x8b, 0x45, 0xfc, 0x50, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00]),
+        0
+    );
+    // mov eax, 1; call 0x2000; call [0x4f1c2c]: the first call took it.
+    assert_eq!(
+        prepared(&[
+            0xb8, 1, 0, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00
+        ]),
+        0
+    );
+    // mov ecx, 1; mov eax, 1; call [0x4f1c2c]: without EDX, ECX is a leftover.
+    assert_eq!(
+        prepared(&[
+            0xb9, 1, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00
+        ]),
+        1
+    );
+}
