@@ -157,7 +157,7 @@ pub(crate) fn names(variant: Variant) -> &'static Names {
 pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {
         Variant::Ppc32 => CallConvention::Ppc32Sysv,
-        Variant::Ppc64 => CallConvention::Ppc64ElfV1,
+        Variant::Ppc64 | Variant::CellPpu => CallConvention::Ppc64ElfV1,
         Variant::Ppc64Le => CallConvention::Ppc64ElfV2,
     }
 }
@@ -635,7 +635,12 @@ impl Lifter {
             // ELFv2 global entry: `addis r2,r12,hi` as the function's first
             // instruction. The ABI has the caller put the global entry
             // address in r12, so the TOC pointer is a constant.
-            15 if pc == self.entry && self.bits == 64 && ra(word) == 12 && rt(word) == 2 => {
+            15 if pc == self.entry
+                && self.bits == 64
+                && self.variant != Variant::CellPpu
+                && ra(word) == 12
+                && rt(word) == 2 =>
+            {
                 let simm = i64::from(word as u16 as i16);
                 return exact(vec![
                     self.write(2, self.c(pc.wrapping_add_signed(simm << 16))),
@@ -938,19 +943,34 @@ impl Lifter {
         let _ = compared;
         let lr = || reg(self.names.lr, 0, self.names.bits);
         let ctr = || reg(self.names.ctr, 0, self.names.bits);
-        let aligned = |location: Location| self.bin(BinaryOp::And, read_loc(location), self.c(!3));
+        // Cell PPU runs with 32-bit effective addresses: the branch target is
+        // the low 32 bits of LR/CTR with the two low bits cleared.
+        let align_mask = if self.variant == Variant::CellPpu {
+            0xffff_fffc
+        } else {
+            !3
+        };
+        let aligned =
+            |location: Location| self.bin(BinaryOp::And, read_loc(location), self.c(align_mask));
         match instruction.mnemonic {
             "blr" => exact(vec![Effect::RegisterReturn {
                 target: aligned(lr()),
             }]),
-            "bctr" => exact(vec![Effect::Branch {
-                target: ControlTarget::Indirect {
-                    value: aligned(ctr()),
-                },
-                condition: None,
-            }]),
-            "bctrl" | "blrl" => {
-                let source = if instruction.mnemonic == "bctrl" {
+            // `bcctr 20,BI` with a nonzero BI (a compiler's CR-bit hint) is the
+            // same unconditional transfer as `bctr`.
+            "bctr" | "bcctr" if crate::power::decode::bo_always(rt(word)) => {
+                exact(vec![Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: aligned(ctr()),
+                    },
+                    condition: None,
+                }])
+            }
+            "bctrl" | "blrl" | "bcctrl"
+                if instruction.mnemonic != "bcctrl"
+                    || crate::power::decode::bo_always(rt(word)) =>
+            {
+                let source = if matches!(instruction.mnemonic, "bctrl" | "bcctrl") {
                     ctr()
                 } else {
                     lr()
@@ -1720,6 +1740,32 @@ impl Lifter {
                     write_loc(reg(CA, 0, 1), flag(XER_CA_BIT)),
                 ])
             }
+            "stwcx." | "stdcx." | "stbcx." | "sthcx." => {
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: format!("PowerPC {m} store-conditional is not modelled"),
+                        registers: CR_BITS[..4].iter().map(|&r| r.to_owned()).collect(),
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: true,
+                    }],
+                ));
+            }
+            "mftb" | "mftbu" | "mfocrf" => {
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: format!("PowerPC {m} read is not modelled"),
+                        registers: vec![self.names.gpr[usize::from(t)].to_owned()],
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: false,
+                    }],
+                ));
+            }
             _ => None,
         };
         if lifted.is_some() {
@@ -2052,5 +2098,86 @@ mod tests {
                 reason: "PowerPC fadd is not modelled".into()
             }]
         );
+    }
+
+    #[test]
+    fn cell_ppu_lifts_fixed_point_memory_mulhw_compares_and_elfv1_calls() {
+        // li r3, 2 ; blr
+        let ret = lift_words(
+            Variant::CellPpu,
+            &[(0x3860_0002, "next"), (0x4e80_0020, "return")],
+        );
+        assert_eq!(ret[0].status, LiftStatus::Exact);
+        assert_eq!(
+            ret[0].effects,
+            [write_loc(reg("ppc_r3", 0, 64), constant(2, 64))]
+        );
+        assert!(matches!(ret[1].effects[0], Effect::RegisterReturn { .. }));
+
+        // lwz r3, 0xb34(r3) ; blr (big-endian swap + zero-extend to 64-bit)
+        let load_ret = lift_words(
+            Variant::CellPpu,
+            &[(0x8063_0b34, "next"), (0x4e80_0020, "return")],
+        );
+        assert_eq!(load_ret[0].status, LiftStatus::Exact);
+        let Effect::Write {
+            value:
+                Value::Extend {
+                    signed: false,
+                    value,
+                    ..
+                },
+            ..
+        } = &load_ret[0].effects[0]
+        else {
+            panic!("expected zero-extended lwz: {:?}", load_ret[0].effects);
+        };
+        assert!(matches!(value.as_ref(), Value::ByteSwap { bits: 32, .. }));
+
+        // stdu r1, -112(r1) ; mulhw r4, r3, r5 ; bl +0x100
+        let lifted = lift_words(
+            Variant::CellPpu,
+            &[
+                (0xf821_ff91, "next"),
+                (0x7c83_2896, "next"),
+                (0x4800_0101, "call"),
+            ],
+        );
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert_eq!(lifted[0].effects.len(), 2);
+        assert_eq!(lifted[1].status, LiftStatus::Partial);
+        assert_eq!(lifted[2].status, LiftStatus::Partial);
+        assert!(matches!(
+            lifted[2].effects[0],
+            Effect::AbiCall {
+                convention: CallConvention::Ppc64ElfV1,
+                ..
+            }
+        ));
+
+        // bcctrl 20,30 (0x4e9e0421): an indirect call with a CR-bit hint.
+        let lifted = lift_words(Variant::CellPpu, &[(0x4e9e_0421, "indirect_call")]);
+        assert_eq!(lifted[0].status, LiftStatus::Partial);
+        assert!(matches!(
+            lifted[0].effects[0],
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { .. },
+                convention: CallConvention::Ppc64ElfV1,
+                ..
+            }
+        ));
+
+        // addis r2, r12, 1 at entry is NOT rewritten as an ELFv2 TOC constant.
+        let toc = lift_words(Variant::CellPpu, &[(0x3c4c_0001, "next")]);
+        assert!(matches!(
+            &toc[0].effects[0],
+            Effect::Write {
+                value: Value::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }
