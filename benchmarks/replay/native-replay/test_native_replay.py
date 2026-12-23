@@ -1447,6 +1447,67 @@ int main(int argc, char **argv) {
 
 
 @unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderWideResults(unittest.TestCase):
+    """What a one-operand multiply or divide leaves besides a full-width
+    result: CF and OF of the multiply (`__builtin_mul_overflow` compiles to
+    `mul; jo`), the 8- and 16-bit forms in AX and DX, and value intrinsics
+    whose C arithmetic wraps at their own width. Expected values are worked
+    by hand from the Intel SDM (MUL, IMUL, DIV, IDIV: Operation)."""
+
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+#define RUN(name, a, d, m) zw_effect(name, (zw_state){.rax = (zr_u64)(a), .rdx = (zr_u64)(d), .src = (zr_u64)(m), \
+                                                     .set = ZW_HAS(rax) | ZW_HAS(rdx) | ZW_HAS(src)})
+static void overflow(zw_state o) { printf("%d%d ", (int)zw_x86_cond(ZW_CC_O, o.flags), (int)zw_x86_cond(ZW_CC_B, o.flags)); }
+static void show(zw_state o) { printf("%llx/%llx ", (unsigned long long)o.rax, (unsigned long long)o.rdx); }
+@MACROS@
+int main(void) {
+    overflow(RUN("x86_wide_multiply_bits64", 1ULL << 32, 0, (1ULL << 32) - 1));
+    overflow(RUN("x86_wide_multiply_bits64", 1ULL << 32, 0, 1ULL << 32));
+    overflow(RUN("x86_wide_multiply_bits64_signed", -3LL, 0, 5));
+    overflow(RUN("x86_wide_multiply_bits64_signed", 1ULL << 62, 0, 2));
+    overflow(RUN("x86_wide_multiply_bits32", 0x10000, 0, 0x10000));
+    overflow(RUN("x86_wide_multiply_bits8", 16, 0, 16));
+    show(RUN("x86_wide_multiply_bits8", 0xabcd00ffULL, 7, 0xff));
+    show(RUN("x86_wide_multiply_bits8_signed", 0xff, 7, 2));
+    show(RUN("x86_wide_multiply_bits16", 0xabcdffffULL, 0x12340000ULL, 2));
+    show(RUN("x86_divide_bits8", 0x107, 9, 0x10));
+    show(RUN("x86_divide_bits16_signed", 0xfff9, 0xffff, 2));
+    /* 0 - 1 + high(...) is 0 at 64 bits, not 2^64 */
+    printf("%d\n", (uint64_t)0 - 1 + __multiply_high_64(1ULL << 63, 2) == 0);
+    return 0;
+}
+"""
+
+    def test_flags_narrow_widths_and_wrapping(self):
+        macro = next(rule(pattern.match("__multiply_high_64")) for pattern, rule in T.ZW_FAMILIES
+                     if pattern.match("__multiply_high_64"))
+        tmp = Path(tempfile.mkdtemp(prefix="zword-wide-result-test-"))
+        try:
+            (tmp / "t.c").write_text(self.PROGRAM.replace("@MACROS@", f"#define __multiply_high_64{macro}"))
+            repo = HERE.parents[2]
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(repo / "include"), "-I", str(HERE / "harness"),
+                            str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(out.stdout.split(), [
+                "00", "11", "00", "11", "11", "11",
+                "abcdfe01/7",           # 0xff * 0xff = 0xfe01 in AX, the rest of RAX kept
+                "fffe/7",               # -1 * 2 = -2 in AX
+                "abcdfffe/12340001",    # 0xffff * 2 = 0x1_fffe in DX:AX
+                "710/9",                # 0x107 / 0x10: AL = 0x10, AH = 7
+                "fffd/ffff",            # -7 / 2 = -3 remainder -1
+                "1"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
 class ZwordHeaderWideOperands(unittest.TestCase):
     """The x86 one-operand multiplies and divides (MUL, IMUL, DIV, IDIV) as
     zword prints them from the explicit-operands layer (issue #15):

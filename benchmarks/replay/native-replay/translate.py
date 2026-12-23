@@ -505,6 +505,15 @@ def identifiers(text):
 
 
 # -------------------------------------------------------------------- zword
+def zw_result(bits, call):
+    """`call`, a zw_* helper that computes in 128 bits, as the N-bit value the
+    text's intrinsic is. Without the conversion, C arithmetic on the result
+    runs in 128 bits and never wraps at the width the text means:
+    `__multiply_high_64(a, b) - c + d` compared with 0, for one."""
+    bits = int(bits)
+    return f"((uint{bits}_t){call})" if bits in (8, 16, 32, 64) else call
+
+
 ZW_FAMILIES = [
     # The variadic prologue's save of xmm0..xmm7 (source-expressions layer).
     (re.compile(r"__x86_save_vector_arguments$"),
@@ -512,11 +521,11 @@ ZW_FAMILIES = [
     (re.compile(r"__(add|subtract|multiply|xor|and|or|shift_left|shift_right|shift_arithmetic_right|rotate_right|"
                 r"rotate_left|x86_shift_left|x86_shift_right|x86_shift_arithmetic_right|x86_bit_field_extract|"
                 r"x86_zero_high_bits|bit_deposit|bit_extract)(\d+)$"),
-     lambda m: f"(a, b) zw_bin(ZW_OP_{m.group(1).upper()}, {m.group(2)}, (a), (b))"),
+     lambda m: "(a, b) " + zw_result(m.group(2), f"zw_bin(ZW_OP_{m.group(1).upper()}, {m.group(2)}, (a), (b))")),
     (re.compile(r"__(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)(\d+)$"),
      lambda m: f"(a, b) zw_cmp(ZW_PRED_{m.group(1).upper()}, {m.group(2)}, (a), (b))"),
-    (re.compile(r"__(not|neg)(\d+)$"), lambda m: f"(a) zw_{m.group(1)}({m.group(2)}, (a))"),
-    (re.compile(r"__(sext|zext)(\d+)_(\d+)$"), lambda m: f"(a) zw_{m.group(1)}({m.group(2)}, {m.group(3)}, (a))"),
+    (re.compile(r"__(not|neg)(\d+)$"), lambda m: "(a) " + zw_result(m.group(2), f"zw_{m.group(1)}({m.group(2)}, (a))")),
+    (re.compile(r"__(sext|zext)(\d+)_(\d+)$"), lambda m: "(a) " + zw_result(m.group(3), f"zw_{m.group(1)}({m.group(2)}, {m.group(3)}, (a))")),
     (re.compile(r"__extract(\d+)_(\d+)_at(\d+)$"),
      lambda m: f"(a) zw_extract({m.group(1)}, {m.group(2)}, {m.group(3)}, (a))"),
     (re.compile(r"__insert(\d+)_into(\d+)_at(\d+)$"),
@@ -534,11 +543,11 @@ ZW_FAMILIES = [
      lambda m: f"(f) zw_x86_cond(ZW_CC_{m.group(1).upper()}, (f))"),
     (re.compile(r"__(a64|arm)_cond_(eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)$"),
      lambda m: f"(f) zw_arm_cond(ZW_ACC_{m.group(2).upper()}, (f))"),
-    (re.compile(r"__byte_swap_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_bswap({m.group(1)}, {m.group(2)}, (a))"),
-    (re.compile(r"__count_leading_zeros_(\d+)$"), lambda m: f"(a) zw_clz({m.group(1)}, (a))"),
+    (re.compile(r"__byte_swap_lane_bits(\d+)_(\d+)$"), lambda m: "(a) " + zw_result(m.group(2), f"zw_bswap({m.group(1)}, {m.group(2)}, (a))")),
+    (re.compile(r"__count_leading_zeros_(\d+)$"), lambda m: "(a) " + zw_result(m.group(1), f"zw_clz({m.group(1)}, (a))")),
     (re.compile(r"__multiply_high(_signed)?_(\d+)$"),
-     lambda m: f"(a, b) zw_mulh({1 if m.group(1) else 0}, {m.group(2)}, (a), (b))"),
-    (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"), lambda m: f"(a) zw_repeat({m.group(1)}, {m.group(2)}, (a))"),
+     lambda m: "(a, b) " + zw_result(m.group(2), f"zw_mulh({1 if m.group(1) else 0}, {m.group(2)}, (a), (b))")),
+    (re.compile(r"__repeat_lane_lane_bits(\d+)_(\d+)$"), lambda m: "(a) " + zw_result(m.group(2), f"zw_repeat({m.group(1)}, {m.group(2)}, (a))")),
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
 # AArch64 effects without an architecture prefix (src/aarch64_system_ir.rs).
