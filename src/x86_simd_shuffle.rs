@@ -564,6 +564,7 @@ mod tests {
             "{bytes:02x?}"
         );
         let ir = FunctionIr {
+            delphi: false,
             schema_version: NATIVE_COVERAGE_IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,

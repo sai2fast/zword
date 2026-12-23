@@ -1014,6 +1014,7 @@ fn write(destination: Location, value: Value, zero_extend_upper: bool) -> Effect
 
 fn straight_line(instructions: Vec<(LiftStatus, Vec<Effect>)>) -> FunctionIr {
     FunctionIr {
+        delphi: false,
         schema_version: crate::ir::IR_SCHEMA_VERSION,
         source_schema_version: 1,
         entry: 0x100,

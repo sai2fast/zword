@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{CallConvention, I386Basis, I386Call};
+use crate::ir::{CallConvention, I386Basis, I386Call, I386Kind};
 
 use super::super::hir::{ArgLoc, CallSite, Function, Op};
 use super::super::origin::InsnIx;
@@ -110,7 +110,17 @@ pub(super) fn arguments(
         Some(_) => confidence,
         None => Confidence::Low,
     };
-    for (index, slot) in slots.iter().enumerate() {
+    // A Delphi register convention lists its stack words from the highest
+    // offset down; the offsets themselves are the same.
+    let mut listed: Vec<(usize, &Option<Option<crate::decompile::hir::ValueId>>)> =
+        slots.iter().enumerate().collect();
+    if matches!(
+        call.kind,
+        I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
+    ) {
+        listed.reverse();
+    }
+    for (index, slot) in listed {
         let Some(Some(value)) = slot else {
             break;
         };

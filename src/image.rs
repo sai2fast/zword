@@ -592,6 +592,7 @@ pub(crate) struct Pe32Evidence {
     id: u64,
     imports: OnceLock<Option<Arc<PeImportIndex>>>,
     guard_check_slot: OnceLock<Option<u64>>,
+    delphi: OnceLock<bool>,
 }
 
 impl Default for Pe32Evidence {
@@ -601,6 +602,7 @@ impl Default for Pe32Evidence {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             imports: OnceLock::new(),
             guard_check_slot: OnceLock::new(),
+            delphi: OnceLock::new(),
         }
     }
 }
@@ -4294,6 +4296,40 @@ impl Image {
             .pe32_evidence()
             .guard_check_slot
             .get_or_init(|| self.read_pe32_guard_check_slot().ok().flatten())
+    }
+
+    /// Whether this PE32 i386 image was linked by Borland's Delphi compiler:
+    /// linker version 2.25 and the sections `CODE`, `DATA` and `BSS`. Its
+    /// procedures pass their first three integer arguments in EAX, EDX and
+    /// ECX (see `crate::x86_32_abi`). Read once; a read error means no.
+    pub(crate) fn pe32_delphi(&self) -> bool {
+        *self
+            .pe32_evidence()
+            .delphi
+            .get_or_init(|| self.read_pe32_delphi().unwrap_or(false))
+    }
+
+    fn read_pe32_delphi(&self) -> Result<bool> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let mut input = file.try_clone()?;
+        let report = crate::pe_header::parse(&mut InputReadAt(&mut input))?;
+        let is_pe32_i386 = report
+            .optional
+            .as_ref()
+            .is_some_and(|optional| optional.magic == "pe32")
+            && report
+                .coff
+                .as_ref()
+                .is_some_and(|coff| coff.machine_name == "i386");
+        let linker = report
+            .versions
+            .as_ref()
+            .is_some_and(|versions| versions.linker == "2.25");
+        let has = |name: &str| report.sections.iter().any(|section| section.name == name);
+        Ok(is_pe32_i386 && linker && has("CODE") && has("DATA") && has("BSS"))
     }
 
     /// Share a sweep's PE32 evidence with this handle on the sweep's
@@ -13691,3 +13727,16 @@ mod tests {
 
 #[cfg(test)]
 mod import_slot_tests;
+
+/// Reads an image's bytes through its [`ImageInput`] for the PE header parser.
+struct InputReadAt<'a>(&'a mut ImageInput);
+
+impl crate::pe_resources::ReadAt for InputReadAt<'_> {
+    fn size(&self) -> u64 {
+        self.0.len().unwrap_or(0)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_exact_at(offset, buffer)
+    }
+}

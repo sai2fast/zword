@@ -4420,6 +4420,10 @@ pub struct FunctionIr {
     /// Present from the x86-64 core schema onwards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_coverage: Vec<MnemonicLiftCoverage>,
+    /// The function comes from a Delphi PE32 image, whose routines take
+    /// their first arguments in EAX, EDX and ECX (`crate::x86_32_abi`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delphi: bool,
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5272,6 +5276,10 @@ fn lift_function_with_layers(
                 },
             )
             .collect(),
+        delphi: graph.architecture == "i386"
+            && crate::x86_32_abi::callee_summaries(graph)
+                .get(&0)
+                .is_some_and(|callee| callee.delphi),
     }
 }
 

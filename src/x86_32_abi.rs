@@ -82,6 +82,14 @@ pub enum I386Kind {
     /// The MSVC stack probe (`_alloca_probe`, `__chkstk`): it moves the
     /// stack pointer down by EAX bytes and returns.
     StackProbe,
+    /// Delphi register convention, one register argument: EAX, the rest
+    /// on the stack, removed by the callee.
+    Register1,
+    /// Delphi register convention, two register arguments: EAX and EDX.
+    Register2,
+    /// Delphi register convention, three register arguments: EAX, EDX
+    /// and ECX.
+    Register3,
 }
 
 impl I386Kind {
@@ -92,6 +100,9 @@ impl I386Kind {
             Self::Fastcall => "i386_fastcall",
             Self::Thiscall => "i386_thiscall",
             Self::StackProbe => "i386_stack_probe",
+            Self::Register1 => "i386_register1",
+            Self::Register2 => "i386_register2",
+            Self::Register3 => "i386_register3",
         }
     }
 
@@ -103,6 +114,9 @@ impl I386Kind {
             Self::Fastcall => &["esp", "ecx", "edx"],
             Self::Thiscall => &["esp", "ecx"],
             Self::StackProbe => &["esp", "eax"],
+            Self::Register1 => &["esp", "eax"],
+            Self::Register2 => &["esp", "eax", "edx"],
+            Self::Register3 => &["esp", "eax", "edx", "ecx"],
         }
     }
 
@@ -112,6 +126,9 @@ impl I386Kind {
             Self::Cdecl | Self::Stdcall | Self::StackProbe => &[],
             Self::Fastcall => &["ecx", "edx"],
             Self::Thiscall => &["ecx"],
+            Self::Register1 => &["eax"],
+            Self::Register2 => &["eax", "edx"],
+            Self::Register3 => &["eax", "edx", "ecx"],
         }
     }
 }
@@ -209,6 +226,13 @@ pub(crate) struct CalleeStack {
     pub escapes: bool,
     /// The callee is the MSVC stack probe.
     pub probe: bool,
+    /// EAX read before the callee writes it. Only shown and parsed for a
+    /// Delphi callee ([`Self::delphi`]), where EAX is the first argument.
+    pub eax: bool,
+    /// The callee is a Delphi register-convention routine (the PE32 image
+    /// is a Delphi binary and the callee's code takes its arguments in
+    /// registers).
+    pub delphi: bool,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -232,6 +256,8 @@ impl Default for CalleeStack {
             stack_read: 0,
             escapes: false,
             probe: false,
+            eax: false,
+            delphi: false,
             straight: None,
             guard: false,
         }
@@ -306,6 +332,12 @@ impl CalleeStack {
         if self.edx {
             words.push("edx".to_owned());
         }
+        if self.delphi {
+            words.push("delphi".to_owned());
+            if self.eax {
+                words.push("eax".to_owned());
+            }
+        }
         if let Some(other) = self.other {
             words.push(format!("in={other}"));
         }
@@ -334,6 +366,8 @@ impl CalleeStack {
                 "guard" => summary.guard = true,
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
+                "delphi" => summary.delphi = true,
+                "eax" => summary.eax = true,
                 "escapes" => summary.escapes = true,
                 "caller-cleanup-first" => summary.caller_cleanup_first = true,
                 word => {
@@ -369,6 +403,9 @@ impl CalleeStack {
         if summary.inferred_pops.is_some()
             && !matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
         {
+            return None;
+        }
+        if summary.eax && !summary.delphi {
             return None;
         }
         Some(summary)
@@ -458,7 +495,8 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             guarded = true;
         }
     }
-    if targets.is_empty() && !guarded {
+    let delphi = image.pe32_delphi();
+    if targets.is_empty() && !guarded && !delphi {
         return;
     }
     let mut summaries: BTreeMap<u64, Vec<String>> = targets
@@ -480,6 +518,11 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             }
             .words(),
         );
+    }
+    if delphi {
+        // Address 0 is no callee: its line marks the image as a Delphi
+        // register-convention binary ([`callee_summaries`] reads it back).
+        summaries.insert(0, vec!["delphi".to_owned()]);
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
         if !graph.warnings.contains(&warning) {
@@ -769,6 +812,23 @@ fn summarize_uncached(
             },
         )
     };
+    if image.pe32_delphi() {
+        // A Delphi routine takes its first arguments in EAX, EDX and ECX,
+        // so those reads are its inputs, not unknown registers.
+        summary.delphi = true;
+        summary.others &= !1;
+        if summary.other == Some("eax") {
+            summary.other = (0..REGISTERS.len())
+                .find(|index| summary.others & (1 << index) != 0)
+                .map(|index| REGISTERS[index].1);
+        }
+        if summary.ecx {
+            summary.edx = true;
+        }
+        if summary.ecx || summary.edx {
+            summary.eax = true;
+        }
+    }
     if summary.pops.is_err() || summary.other.is_some() {
         summary.straight = straight_code(&graph);
     }
@@ -836,8 +896,10 @@ pub(crate) fn summarize_graph(
                     return CallStep::Pops(-4);
                 }
                 let callee = nested_of(address);
-                if callee.ecx || callee.edx {
-                    let mask = u8::from(callee.ecx) << 1 | u8::from(callee.edx) << 2;
+                let mask = u8::from(callee.ecx) << 1
+                    | u8::from(callee.edx) << 2
+                    | u8::from(callee.delphi && callee.eax);
+                if mask != 0 {
                     forwarded.push((mask & state.entry, address));
                 }
                 if callee.probe {
@@ -859,6 +921,7 @@ pub(crate) fn summarize_graph(
     for (mask, _) in forwarded {
         summary.ecx |= mask & 0b010 != 0;
         summary.edx |= mask & 0b100 != 0;
+        summary.eax |= mask & 0b001 != 0;
     }
     let mut pops: Option<u16> = None;
     let mut problem: Option<&str> = None;
@@ -881,6 +944,7 @@ pub(crate) fn summarize_graph(
                 summary.escapes |= tail.escapes || tail.pops.is_err();
                 summary.ecx |= tail.ecx;
                 summary.edx |= tail.edx;
+                summary.eax |= tail.eax;
                 if summary.other.is_none() {
                     summary.other = tail.other;
                 }
@@ -1102,6 +1166,9 @@ fn observe_body(
         let read = byte_mask(used.register());
         if (read & !state.written_bytes[index]) == 0 {
             continue;
+        }
+        if index == 0 {
+            summary.eax = true;
         }
         match index {
             1 => summary.ecx = true,
@@ -2154,6 +2221,9 @@ fn decide(
             ));
         }
         let kind_for = |pops: u16| match (callee.ecx, callee.edx) {
+            _ if callee.delphi && callee.ecx => I386Kind::Register3,
+            _ if callee.delphi && callee.edx => I386Kind::Register2,
+            _ if callee.delphi && callee.eax => I386Kind::Register1,
             (true, true) => I386Kind::Fastcall,
             (true, false) => I386Kind::Thiscall,
             (false, true) => I386Kind::Fastcall,
@@ -2194,7 +2264,8 @@ fn decide(
                 // A plain return and independently observed caller cleanup
                 // describe the same stack effect. The caller's evidence
                 // suffices unless the convention needs register arguments.
-                let caller_cleanup = cleanup.filter(|_| !callee.ecx && !callee.edx);
+                let caller_cleanup = cleanup
+                    .filter(|_| !callee.ecx && !callee.edx && !(callee.delphi && callee.eax));
                 let use_cleanup = callee.caller_cleanup_first && caller_cleanup.is_some();
                 if let Some(bytes) = callee.inferred_pops
                     && !use_cleanup
@@ -2349,12 +2420,17 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         I386Kind::Cdecl
     };
     let (kind, basis) = match entry_registers(ir) {
-        Some((true, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((true, false)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
+        // A Delphi entry takes its arguments in EAX, EDX and ECX (see
+        // `decide`'s `kind_for`).
+        Some((true, _, _)) if ir.delphi => (I386Kind::Register3, I386Basis::OwnEntry),
+        Some((_, true, _)) if ir.delphi => (I386Kind::Register2, I386Basis::OwnEntry),
+        Some((_, _, true)) if ir.delphi => (I386Kind::Register1, I386Basis::OwnEntry),
+        Some((true, true, _)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        Some((true, false, _)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
         // EDX without ECX: the second register argument is read, as a
         // callee's summary reads it (see `decide`'s `kind_for`).
-        Some((false, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((false, false)) | None => (by_returns, I386Basis::OwnReturns),
+        Some((false, true, _)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        Some((false, false, _)) | None => (by_returns, I386Basis::OwnReturns),
     };
     CallConvention::I386(I386Call {
         kind,
@@ -2364,6 +2440,48 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     })
 }
 
+/// The direct callees of a Delphi function, as its modeled calls show them:
+/// the register arguments each convention takes, and what the callee pops.
+/// Other callees are unknown to the walk, as for any other function.
+fn delphi_callees(ir: &crate::ir::FunctionIr) -> HashMap<u64, CalleeStack> {
+    let mut callees = HashMap::new();
+    for effect in ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+    {
+        let Effect::AbiCall {
+            target: ControlTarget::Direct { address },
+            convention: CallConvention::I386(call),
+            ..
+        } = effect
+        else {
+            continue;
+        };
+        if call.basis != I386Basis::CalleeCode {
+            continue;
+        }
+        let (ecx, edx, eax, delphi) = match call.kind {
+            I386Kind::Register1 => (false, false, true, true),
+            I386Kind::Register2 => (false, true, true, true),
+            I386Kind::Register3 => (true, true, true, true),
+            I386Kind::Fastcall => (true, true, false, false),
+            I386Kind::Thiscall => (true, false, false, false),
+            _ => continue,
+        };
+        callees.entry(*address).or_insert(CalleeStack {
+            pops: Ok(call.callee_pops),
+            ecx,
+            edx,
+            eax,
+            delphi,
+            ..CalleeStack::default()
+        });
+    }
+    callees
+}
+
 /// The entry values of ECX and EDX that the function's own body reads,
 /// followed exactly as a callee's interface is (see [`summarize_graph`]): a
 /// push or zeroing idiom only saves a register, a write of some of the
@@ -2371,20 +2489,43 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
 /// the volatile registers. `None` when the body reads another register at
 /// entry, or an instruction does not decode: its interface is then not one
 /// the model understands. EBP alone is no such register (see below).
-fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool)> {
+/// On a Delphi image EAX is an argument too, and is the third value.
+fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool, bool)> {
     let graph = own_graph(ir)?;
-    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |_| CalleeStack {
-        pops: Err("depth".to_owned()),
-        ..CalleeStack::default()
+    let nested = if ir.delphi {
+        delphi_callees(ir)
+    } else {
+        HashMap::new()
+    };
+    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |address| {
+        nested
+            .get(&address)
+            .cloned()
+            .unwrap_or_else(|| CalleeStack {
+                pops: Err("depth".to_owned()),
+                ..CalleeStack::default()
+            })
     });
     // EBP is the frame pointer. A prologue helper (MSVC's __SEH_prolog4,
     // __EH_prolog3) sets it with a call the walk does not model, so a read
     // of EBP is no evidence against the register arguments. Any other
-    // register read at entry is outside every 32-bit convention here.
-    if (summary.others & !(1 << EBP)) != 0 {
+    // register read at entry is outside every 32-bit convention here, but
+    // a Delphi function's EAX is one of its arguments.
+    let mut ignored = 1 << EBP;
+    if ir.delphi {
+        ignored |= 1;
+    }
+    if (summary.others & !ignored) != 0 {
         return None;
     }
-    Some((summary.ecx, summary.edx))
+    if !ir.delphi {
+        return Some((summary.ecx, summary.edx, false));
+    }
+    // A Delphi routine that reads ECX takes EDX and EAX too.
+    let ecx = summary.ecx;
+    let edx = summary.edx || ecx;
+    let eax = summary.eax || edx;
+    Some((ecx, edx, eax))
 }
 
 /// The instructions of a lifted function as the graph the summary walk
