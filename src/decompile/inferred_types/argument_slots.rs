@@ -10,6 +10,14 @@
 //! or indexed, and the function has no instruction whose effects are not
 //! modeled. Any other slot stays memory below the same header.
 //!
+//! A Delphi function passes on addresses all the time: strings and records
+//! it was given by value, and those of its locals. There a slot whose
+//! address is given away is named too, and the address prints as `&stack_c`:
+//! the name is the memory, whoever writes it. This rests on what the header
+//! already says of locals, that a callee touches only the object it is
+//! given and that an index or a moving pointer stays in its object
+//! (`Inferred::arguments_assumed`, `Inferred::indexed_assumed`).
+//!
 //! Types:
 //! - the width of the accesses, or of the widest low part read when nothing
 //!   stores to the slot (`char c` read as `mov al, [esp + 4]` or as
@@ -172,6 +180,10 @@ impl Pass<'_> {
         let mut uses: Vec<SlotUse> = inputs.slots.iter().map(|_| SlotUse::default()).collect();
         // The lowest argument address something else may reach memory from.
         let mut reached = i64::MAX;
+        // Delphi: the argument addresses given to a call or stored, and
+        // whether a name rests on a pointer staying among the locals.
+        let mut given: Vec<(i64, ValueId, bool)> = Vec::new();
+        let mut moving = false;
         for (index, _) in function.values.iter().enumerate() {
             let id = index as ValueId;
             let Some((sp, offset)) = inputs
@@ -184,7 +196,9 @@ impl Pass<'_> {
                 let reader = match user {
                     User::Value(reader) => reader,
                     User::Argument => {
-                        if offset >= base {
+                        if offset >= base && function.delphi {
+                            given.push((offset, id, true));
+                        } else if offset >= base {
                             reached = reached.min(offset);
                         }
                         continue;
@@ -216,28 +230,45 @@ impl Pass<'_> {
                     }
                     continue;
                 }
+                // Below the return address: a local of the function.
+                let local = function.delphi && offset < 0;
                 match function.value(reader).op {
                     Op::Bin(..) if calls::entry_stack_offset(function, reader, sp).is_some() => {}
                     Op::Cmp { .. } | Op::Flags { .. } => {}
                     // A value that may be this address or another: what is
                     // read through it is not known by its offset.
+                    Op::Phi { .. } if local => moving = true,
                     Op::Phi { .. } => reached = i64::MIN,
                     Op::Bin(BinaryOp::Add | BinaryOp::Subtract, ..) => {
-                        if self.highest(reader, offset, 0) >= base {
+                        let highest = self.highest(reader, offset, 0);
+                        if highest >= base {
+                            // A pointer that moves has no highest place. An
+                            // index whose constant part is among the
+                            // arguments is into them.
+                            if local && highest == i64::MAX {
+                                moving = true;
+                                continue;
+                            }
                             reached = i64::MIN;
                         }
                     }
                     Op::Bin(..) if offset < base => {}
                     Op::Store { addr, v, .. } if v == id && addr != id => {
-                        if offset >= base {
+                        if offset >= base && function.delphi {
+                            given.push((offset, id, false));
+                        } else if offset >= base {
                             reached = reached.min(offset);
                         }
                     }
                     Op::Call(_) if self.passes(reader, id) => {
-                        if offset >= base {
+                        if offset >= base && function.delphi {
+                            given.push((offset, id, true));
+                        } else if offset >= base {
                             reached = reached.min(offset);
                         }
                     }
+                    // A string instruction over a local, for one.
+                    _ if local => moving = true,
                     _ => reached = i64::MIN,
                 }
             }
@@ -248,8 +279,27 @@ impl Pass<'_> {
             Op::OpaqueEffect { .. } => !function.delphi,
             _ => false,
         });
+        // An address given away prints by name only where the slot does, as
+        // a whole word: the callee may write all of it.
+        given.retain(|&(offset, ..)| {
+            let whole = inputs.slots.iter().zip(&uses).any(|(slot, used)| {
+                slot.0 == offset
+                    && !used.refused
+                    && used
+                        .accesses
+                        .iter()
+                        .all(|&(bits, store, ..)| bits == 32 || (!store && bits < 32))
+                    && (used.accesses.is_empty() || used.accesses.iter().any(|a| a.0 == 32))
+            });
+            if !whole {
+                reached = reached.min(offset);
+            }
+            whole
+        });
+        given.retain(|&(offset, ..)| !opaque && offset + inputs.word <= reached);
         for (index, (offset, name)) in inputs.slots.iter().enumerate() {
             let used = &uses[index];
+            let is_given = given.iter().any(|&(at, ..)| at == *offset);
             let widest = used.accesses.iter().map(|access| access.0).max();
             let stored = used.accesses.iter().any(|access| access.1);
             let one_width = !used.refused
@@ -269,7 +319,7 @@ impl Pass<'_> {
                 named,
                 decl: None,
             };
-            if one_width && !stored && slot.bits == word {
+            if one_width && !stored && !is_given && slot.bits == word {
                 let loads: Vec<ValueId> = used.accesses.iter().map(|access| access.3).collect();
                 let (whole, narrow): (Vec<ValueId>, Vec<ValueId>) = loads
                     .into_iter()
@@ -282,6 +332,24 @@ impl Pass<'_> {
                         .map(|bits| part.map_or(bits, |part| bits.max(part)))
                 };
                 slot.decl = width.map(Decl::Uint);
+            }
+            if is_given {
+                let slot = inferred.argument_slots.len();
+                for &(at, address, passed) in &given {
+                    if at == *offset {
+                        // Every use of the address prints alike: with the
+                        // cast unless all of them are arguments.
+                        let known = inferred
+                            .argument_addresses
+                            .entry(address)
+                            .or_insert((slot, passed));
+                        known.1 &= passed;
+                    }
+                }
+            }
+            if named && function.delphi {
+                inferred.indexed_assumed |= moving;
+                inferred.arguments_assumed |= moving || given.iter().any(|&(at, ..)| at <= *offset);
             }
             if named {
                 for &(_, _, address, _) in &used.accesses {
@@ -412,7 +480,13 @@ impl Pass<'_> {
         let mut node_of: IdMap<ValueId, usize> = IdMap::default();
         for (cell, loads) in loads_of.iter().enumerate() {
             if let Some(known) = inferred.argument_slots.get(cell) {
-                uses[cell].refused = !known.named || known.bits != 32 || known.decl.is_some();
+                uses[cell].refused = !known.named
+                    || known.bits != 32
+                    || known.decl.is_some()
+                    || inferred
+                        .argument_addresses
+                        .values()
+                        .any(|&(slot, _)| slot == cell);
             }
             for &load in loads {
                 if self.tree.var(load).is_none() && function.value(load).bits == 32 {

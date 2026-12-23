@@ -2724,6 +2724,18 @@ impl Printer<'_> {
             self.named_used[base.slot] = true;
             return;
         }
+        // The address of a stack argument of a Delphi function.
+        if self.inferred()
+            && let Some(&(slot, passed)) = self.decls.argument_addresses.get(&id)
+            && let Some(slot) = self.decls.argument_slots.get(slot)
+        {
+            let name = format!("&{}", slot.name);
+            if !passed {
+                self.cast(line, id, &type_name(bits));
+            }
+            self.token(line, &name, TokenKind::Param, value.origin, value.basis);
+            return;
+        }
         // The address of a named frame slot passed to a call.
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
@@ -8492,15 +8504,16 @@ impl Printer<'_> {
         // The inferred-types layer names frame slots although frame
         // addresses are passed to calls: what that rests on.
         if self.inferred()
-            && self.decls.escapes_assumed
-            && (self
-                .decls
-                .named
-                .iter()
-                .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
-                // A spill read as the value it holds, beside an object of a
-                // library type that a callee is given.
-                || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty())
+            && (self.decls.arguments_assumed
+                || self.decls.escapes_assumed
+                    && (self
+                        .decls
+                        .named
+                        .iter()
+                        .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
+                        // A spill read as the value it holds, beside an
+                        // object of a library type that a callee is given.
+                        || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty()))
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
             if self.decls.indexed_assumed {

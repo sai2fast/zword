@@ -226,6 +226,13 @@ pub struct Inferred {
     pub argument_slots: Vec<ArgumentSlot>,
     /// The address values of the accesses of the named ones, with the slot.
     pub argument_at: IdMap<ValueId, usize>,
+    /// Delphi: the addresses of stack arguments the body gives away, with
+    /// the slot and whether every use is a call's argument (`&stack_c`, or
+    /// `(uint32_t)&stack_c`).
+    pub argument_addresses: IdMap<ValueId, (usize, bool)>,
+    /// Whether the name of a stack argument rests on what
+    /// `escapes_assumed` or `indexed_assumed` says.
+    pub arguments_assumed: bool,
     /// The argument-slots layer: whether addresses have 32 bits, so that a
     /// typed pointer read as an integer is `(uint32_t)p`.
     pub word32: bool,

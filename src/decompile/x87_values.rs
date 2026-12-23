@@ -373,4 +373,4 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
 
 #[cfg(test)]
 #[path = "x87_values_tests.rs"]
-mod tests;
+pub(crate) mod tests;

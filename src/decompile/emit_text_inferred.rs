@@ -449,6 +449,10 @@ impl Printer<'_> {
         if !self.in_place(id, top) || self.readable_idiom(id) {
             return plain;
         }
+        // The address of a Delphi function's stack argument is its name.
+        if self.decls.argument_addresses.contains_key(&id) {
+            return plain;
+        }
         // The exact-casts layer: the address of a named frame slot and a
         // step of a typed pointer print as themselves.
         if self.exact_casts

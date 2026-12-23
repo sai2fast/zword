@@ -6,7 +6,7 @@ use crate::image::Image;
 
 /// The text of a function made of `code`, in an image with the linker
 /// version and section names of Borland Delphi, or without them.
-fn text(code: &[u8], delphi: bool) -> String {
+pub(crate) fn text(code: &[u8], delphi: bool) -> String {
     text_at(code, delphi, 0x401000)
 }
 
