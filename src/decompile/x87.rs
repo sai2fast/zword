@@ -140,7 +140,7 @@ mod tests {
             .filter(|insn| insn.status == LiftStatus::Opaque)
             .count();
         FunctionIr {
-            delphi: false,
+            delphi: None,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 0,
             entry: 0x1000,

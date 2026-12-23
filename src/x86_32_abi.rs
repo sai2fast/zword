@@ -233,6 +233,10 @@ pub(crate) struct CalleeStack {
     /// is a Delphi binary and the callee's code takes its arguments in
     /// registers).
     pub delphi: bool,
+    /// EAX, ECX and EDX (by [`REGISTERS`] bit) that may still hold their
+    /// entry value at a return of a Delphi routine: the run-time library's
+    /// constructor helper saves the arguments of the constructor calling it.
+    kept: u8,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -258,6 +262,7 @@ impl Default for CalleeStack {
             probe: false,
             eax: false,
             delphi: false,
+            kept: 0,
             straight: None,
             guard: false,
         }
@@ -520,15 +525,42 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         );
     }
     if delphi {
-        // Address 0 is no callee: its line marks the image as a Delphi
-        // register-convention binary ([`callee_summaries`] reads it back).
-        summaries.insert(0, vec!["delphi".to_owned()]);
+        // Address 0 is no callee: its line marks the image as a Delphi one
+        // and says which registers this function itself takes, found as a
+        // caller finds them ([`delphi_registers`] reads it back).
+        let own = summarize(image, graph.entry, NESTED_DEPTH, profile);
+        let mut words = vec!["delphi".to_owned()];
+        for (taken, name) in [(own.ecx, "ecx"), (own.edx, "edx"), (own.eax, "eax")] {
+            if taken {
+                words.push(name.to_owned());
+            }
+        }
+        summaries.insert(DELPHI_MARKER, words);
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
         if !graph.warnings.contains(&warning) {
             graph.warnings.push(warning);
         }
     }
+}
+
+/// The address under which [`annotate`] records the function's own registers
+/// on a Delphi image. No code is mapped there.
+const DELPHI_MARKER: u64 = 0;
+
+/// How many register arguments (EAX, EDX, ECX in that order) the function of
+/// this graph takes, when it comes from a Delphi image.
+pub(crate) fn delphi_registers(graph: &FunctionGraph) -> Option<u8> {
+    if graph.architecture != "i386" {
+        return None;
+    }
+    let own = callee_summaries(graph).remove(&DELPHI_MARKER)?;
+    own.delphi.then_some(match (own.ecx, own.edx, own.eax) {
+        (true, _, _) => 3,
+        (_, true, _) => 2,
+        (_, _, true) => 1,
+        _ => 0,
+    })
 }
 
 /// The callee summaries a graph's warnings record.
@@ -828,6 +860,14 @@ fn summarize_uncached(
         if summary.ecx || summary.edx {
             summary.eax = true;
         }
+        if summary.inferred_pops.is_none()
+            && !summary.noreturn_import
+            && matches!(&summary.pops, Err(reason) if reason == "depth-unknown" || reason == "tail")
+            && let Some(pops) = delphi_return_pops(&graph, &is_slot, &import_pops, &mut nested_of)
+        {
+            summary.pops = Err("depth-unknown".to_owned());
+            summary.inferred_pops = Some(pops);
+        }
     }
     if summary.pops.is_err() || summary.other.is_some() {
         summary.straight = straight_code(&graph);
@@ -905,6 +945,12 @@ pub(crate) fn summarize_graph(
                 if callee.probe {
                     return CallStep::Unknown;
                 }
+                if callee.delphi && callee.kept != 0 {
+                    return CallStep::Keeps {
+                        pops: callee.pops.ok().map(i64::from),
+                        registers: callee.kept,
+                    };
+                }
                 if let Ok(pops) = callee.pops {
                     return CallStep::Pops(i64::from(pops));
                 }
@@ -929,6 +975,9 @@ pub(crate) fn summarize_graph(
         problem = Some("join");
     }
     for exit in &report.exits {
+        if matches!(exit.kind, ExitKind::Return(_)) {
+            summary.kept |= exit.entry & VOLATILE;
+        }
         let found = match exit.kind {
             ExitKind::Return(bytes) => Some(bytes),
             ExitKind::TailImport(slot) => {
@@ -1138,6 +1187,77 @@ fn infer_return_pops(
     pops
 }
 
+/// What the returns of a Delphi routine remove when a call hides its stack
+/// depth: the immediate all of them share. A compiled routine that returns
+/// at all returns with its frame removed, so the depth is assumed and not
+/// proven, as for [`infer_return_pops`] whose label the result shares. The
+/// idea is Ghidra's (`FunctionPurgeAnalysisCmd`, Apache-2.0), which takes the
+/// purge from a return without following the stack.
+///
+/// Refused when the paths contradict each other, when a return is seen at a
+/// wrong depth, or when something other than a call loses the depth (a
+/// routine that pops by a computed amount).
+fn delphi_return_pops(
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+) -> Option<u16> {
+    let report = walk(
+        graph,
+        &mut |_, instruction, state| {
+            if let Some(pops) = call_slot(instruction, state).and_then(import_pops) {
+                return CallStep::Pops(i64::from(pops));
+            }
+            if instruction.op0_kind() != OpKind::NearBranch32 {
+                return CallStep::Unknown;
+            }
+            let target = instruction.near_branch_target();
+            if target == instruction.next_ip() {
+                return CallStep::Pops(-4);
+            }
+            let nested = nested_of(target);
+            match (&nested.pops, nested.inferred_pops) {
+                _ if nested.probe => CallStep::Unknown,
+                (Ok(pops), _) => CallStep::Pops(i64::from(*pops)),
+                (_, Some(pops)) => CallStep::Pops(i64::from(pops)),
+                _ => CallStep::Unknown,
+            }
+        },
+        &mut |_, _, _| {},
+        is_slot,
+    );
+    if report.conflict || report.lost {
+        return None;
+    }
+    let mut pops = None;
+    for exit in report.exits {
+        let bytes = match exit.kind {
+            ExitKind::Return(bytes) => bytes,
+            ExitKind::TailDirect(address) => {
+                let tail = nested_of(address);
+                match tail.pops.ok().or(tail.inferred_pops) {
+                    Some(bytes) => bytes,
+                    // A jump into code that is not understood (a patch, an
+                    // unresolved switch): the routine's own returns decide.
+                    None => continue,
+                }
+            }
+            ExitKind::TailImport(slot) => import_pops(slot)?,
+            ExitKind::Unresolved => continue,
+        };
+        if exit.esp.is_some_and(|esp| esp != 0)
+            || bytes % 4 != 0
+            || bytes > MAX_STACK_WORDS * 4
+            || pops.is_some_and(|known| known != bytes)
+        {
+            return None;
+        }
+        pops = Some(bytes);
+    }
+    pops
+}
+
 /// What one instruction of a summarized body reads.
 fn observe_body(
     summary: &mut CalleeStack,
@@ -1150,10 +1270,13 @@ fn observe_body(
     // Registers read before any write on some path.
     let skipped = reads_not_counted(instruction);
     for used in info.used_registers() {
-        if !matches!(
-            used.access(),
-            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        ) {
+        // PUSHAD saves every register: it takes none as an argument.
+        if instruction.code() == Code::Pushad
+            || !matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+        {
             continue;
         }
         let Some(index) = index_of(used.register()) else {
@@ -1325,6 +1448,9 @@ pub(crate) struct State {
     esp: Option<i64>,
     /// The frame pointer, when it holds an entry-relative stack address.
     ebp: Option<i64>,
+    /// The frame pointer the last PUSHAD saved, which POPAD restores
+    /// (`None` when no PUSHAD is open on every path).
+    pushad_ebp: Option<Option<i64>>,
     /// Registers that may still hold their value from entry (bit per
     /// [`REGISTERS`] entry).
     entry: u8,
@@ -1342,6 +1468,7 @@ impl State {
         Self {
             esp: Some(0),
             ebp: None,
+            pushad_ebp: None,
             entry: 0xff,
             written_bytes: [0; 8],
             slots: [None; 8],
@@ -1365,6 +1492,11 @@ impl State {
             Self {
                 esp: same(self.esp, other.esp),
                 ebp: same(self.ebp, other.ebp),
+                pushad_ebp: if self.pushad_ebp == other.pushad_ebp {
+                    self.pushad_ebp
+                } else {
+                    None
+                },
                 entry: self.entry | other.entry,
                 written_bytes,
                 slots,
@@ -1380,6 +1512,9 @@ pub(crate) enum CallStep {
     /// The stack pointer after the call is the one before it plus this
     /// (the bytes the callee pops; -4 for a call to the next instruction).
     Pops(i64),
+    /// As `Pops`, for a callee that leaves these volatile registers (by
+    /// [`REGISTERS`] bit) as they were on some path to its return.
+    Keeps { pops: Option<i64>, registers: u8 },
     /// A frame helper: the stack pointer after the call is the one before
     /// it plus `esp`, the frame pointer that plus `ebp` (unknown for `None`).
     Frame { esp: i64, ebp: Option<i64> },
@@ -1399,6 +1534,8 @@ enum ExitKind {
 struct Exit {
     kind: ExitKind,
     esp: Option<i64>,
+    /// [`State::entry`] at the exit.
+    entry: u8,
 }
 
 #[derive(Debug, Default)]
@@ -1406,8 +1543,68 @@ struct Report {
     exits: Vec<Exit>,
     /// Paths that join disagree about a known stack pointer.
     conflict: bool,
+    /// The depth became unknown at something other than a call.
+    lost: bool,
     /// Returns found, by address, with the stack pointer there.
     returns: BTreeMap<u64, Option<i64>>,
+}
+
+/// A prologue loop that moves the stack pointer a fixed number of times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClearingLoop {
+    /// Bytes one turn pushes.
+    pub bytes: u32,
+    /// Turns, at least one.
+    pub count: u32,
+}
+
+/// The loops with which Delphi's prologue clears its locals (`mov ecx, N`,
+/// then `push 0; push 0; dec ecx; jnz`, or one push a turn) or touches the
+/// pages of a large frame (`mov eax, N`, then `add esp, -0xffc; push eax;
+/// dec eax; jnz`), by the address of the loop's block. The bytes of the
+/// block are exactly those, and its only other predecessor ends with the
+/// `mov` that sets the count.
+pub(crate) fn clearing_loops(graph: &FunctionGraph) -> HashMap<u64, ClearingLoop> {
+    let mut loops = HashMap::new();
+    for block in &graph.blocks {
+        if !matches!(block.instructions.len(), 3 | 4) {
+            continue;
+        }
+        let code: String = block
+            .instructions
+            .iter()
+            .map(|record| record.bytes.as_str().to_owned())
+            .collect();
+        let (bytes, counter) = match code.as_str() {
+            "6a006a004975f9" => (8, Code::Mov_r32_imm32),
+            "6a004975fb" => (4, Code::Mov_r32_imm32),
+            "81c404f0ffff504875f6" => (0x1000, Code::Mov_r32_imm32),
+            _ => continue,
+        };
+        let register = if bytes == 0x1000 {
+            Register::EAX
+        } else {
+            Register::ECX
+        };
+        let mut before = graph
+            .blocks
+            .iter()
+            .filter(|other| other.start != block.start && other.successors.contains(&block.start));
+        let (Some(previous), None) = (before.next(), before.next()) else {
+            continue;
+        };
+        let Some(set) = previous.instructions.last().and_then(decode) else {
+            continue;
+        };
+        let count = set.immediate32();
+        if set.code() == counter
+            && set.op0_register() == register
+            && (1..=0x1_0000).contains(&count)
+        {
+            loops.insert(block.start, ClearingLoop { bytes, count });
+        }
+    }
+    loops
 }
 
 /// Follow the stack pointer, the frame pointer, entry values and loaded
@@ -1436,6 +1633,7 @@ fn walk(
         .iter()
         .map(|block| block.instructions.iter().map(decode).collect())
         .collect();
+    let loops = clearing_loops(graph);
     let mut factory = InstructionInfoFactory::new();
     let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
     states[entry] = Some(State::entry());
@@ -1459,6 +1657,7 @@ fn walk(
             let Some(instruction) = instruction else {
                 // An instruction that does not decode: nothing is known
                 // after it.
+                report.lost = true;
                 state.esp = None;
                 state.ebp = None;
                 state.slots = [None; 8];
@@ -1485,10 +1684,12 @@ fn walk(
                     Exit {
                         kind,
                         esp: state.esp,
+                        entry: state.entry,
                     },
                 );
                 report.returns.insert(record.address, state.esp);
             }
+            let known = state.esp.is_some();
             transfer(
                 &mut factory,
                 &mut state,
@@ -1497,6 +1698,7 @@ fn walk(
                 is_slot,
                 record.address,
             );
+            report.lost |= known && step.is_none() && state.esp.is_none();
             last = Some((record, *instruction));
         }
         // A jump that leaves the graph: a tail call.
@@ -1530,10 +1732,21 @@ fn walk(
                 Exit {
                     kind,
                     esp: state.esp,
+                    entry: state.entry,
                 },
             );
         }
+        // A clearing loop is followed once, with what all its turns push.
+        let turns = loops.get(&block.start);
+        if let Some(clearing) = turns {
+            state.esp = state
+                .esp
+                .map(|esp| esp - i64::from(clearing.bytes) * i64::from(clearing.count - 1));
+        }
         for successor in &block.successors {
+            if turns.is_some() && *successor == block.start {
+                continue;
+            }
             let Some(&next) = starts.get(successor) else {
                 continue;
             };
@@ -1591,8 +1804,11 @@ fn transfer(
         // `mov edi, edi` changes nothing.
         written &= !(1 << index);
     }
-    if step.is_some() {
+    if let Some(step) = step {
         written |= VOLATILE;
+        if let CallStep::Keeps { registers, .. } = step {
+            written &= !(VOLATILE & registers);
+        }
     }
     state.entry &= !written;
     for index in 0..8 {
@@ -1624,6 +1840,7 @@ fn transfer(
     if let Some(step) = step {
         state.esp = match step {
             CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
+            CallStep::Keeps { pops, .. } => esp_before.zip(pops).map(|(esp, pops)| esp + pops),
             CallStep::Frame { esp, ebp } => {
                 state.ebp = ebp.and_then(|ebp| esp_before.map(|before| before + ebp));
                 esp_before.map(|before| before + esp)
@@ -1704,6 +1921,11 @@ fn transfer(
         };
     } else if writes_ebp {
         state.ebp = None;
+    }
+    match instruction.code() {
+        Code::Pushad => state.pushad_ebp = Some(ebp_before),
+        Code::Popad => state.ebp = state.pushad_ebp.take().flatten(),
+        _ => {}
     }
 }
 
@@ -2230,12 +2452,21 @@ fn decide(
             (false, false) if pops > 0 => I386Kind::Stdcall,
             (false, false) => I386Kind::Cdecl,
         };
+        // A Delphi nested procedure takes its parent's frame as one more
+        // stack word, which the caller removes itself: it reads more words
+        // than its returns pop.
+        let read = callee.stack_read.div_ceil(4) * 4;
+        let frame_word = callee.delphi && read > 0;
         match &callee.pops {
             Ok(pops) => {
                 let kind = kind_for(*pops);
                 // Stack words: what the callee pops, or for a caller-clean
                 // callee what it reads.
-                let stack_words = if *pops > 0 {
+                let stack_words = if callee.delphi {
+                    // `escapes` says nothing here: every try block stores
+                    // the stack pointer.
+                    words(read.max(*pops))
+                } else if *pops > 0 {
                     words(*pops)
                 } else if !callee.escapes {
                     words(callee.stack_read.div_ceil(4) * 4)
@@ -2272,7 +2503,7 @@ fn decide(
                 {
                     // As for a decorated import, do not count the same
                     // cleanup twice, even if a frame reset would hide it.
-                    if bytes > 0 && cleanup == Some(bytes) {
+                    if bytes > 0 && cleanup == Some(bytes) && !(frame_word && read > bytes) {
                         return Err(format!(
                             "the callee 0x{address:x}'s ret {bytes} (depth unproven) conflicts with caller cleanup"
                         ));
@@ -2282,7 +2513,9 @@ fn decide(
                     return Ok(I386Call {
                         kind: kind_for(bytes),
                         callee_pops: bytes,
-                        stack_words: if bytes == 0 {
+                        stack_words: if callee.delphi {
+                            words(read.max(bytes))
+                        } else if bytes == 0 {
                             cleanup.and_then(words)
                         } else {
                             words(bytes)
@@ -2419,18 +2652,18 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     } else {
         I386Kind::Cdecl
     };
-    let (kind, basis) = match entry_registers(ir) {
-        // A Delphi entry takes its arguments in EAX, EDX and ECX (see
-        // `decide`'s `kind_for`).
-        Some((true, _, _)) if ir.delphi => (I386Kind::Register3, I386Basis::OwnEntry),
-        Some((_, true, _)) if ir.delphi => (I386Kind::Register2, I386Basis::OwnEntry),
-        Some((_, _, true)) if ir.delphi => (I386Kind::Register1, I386Basis::OwnEntry),
-        Some((true, true, _)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((true, false, _)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
+    let (kind, basis) = match (ir.delphi, entry_registers(ir)) {
+        // A Delphi routine: what its callers see (`decide`'s `kind_for`).
+        (Some(3..), _) => (I386Kind::Register3, I386Basis::OwnEntry),
+        (Some(2), _) => (I386Kind::Register2, I386Basis::OwnEntry),
+        (Some(1), _) => (I386Kind::Register1, I386Basis::OwnEntry),
+        (Some(0), _) => (by_returns, I386Basis::OwnReturns),
+        (None, Some((true, true))) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        (None, Some((true, false))) => (I386Kind::Thiscall, I386Basis::OwnEntry),
         // EDX without ECX: the second register argument is read, as a
         // callee's summary reads it (see `decide`'s `kind_for`).
-        Some((false, true, _)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
-        Some((false, false, _)) | None => (by_returns, I386Basis::OwnReturns),
+        (None, Some((false, true))) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        (None, Some((false, false)) | None) => (by_returns, I386Basis::OwnReturns),
     };
     CallConvention::I386(I386Call {
         kind,
@@ -2440,48 +2673,6 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     })
 }
 
-/// The direct callees of a Delphi function, as its modeled calls show them:
-/// the register arguments each convention takes, and what the callee pops.
-/// Other callees are unknown to the walk, as for any other function.
-fn delphi_callees(ir: &crate::ir::FunctionIr) -> HashMap<u64, CalleeStack> {
-    let mut callees = HashMap::new();
-    for effect in ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .flat_map(|instruction| &instruction.effects)
-    {
-        let Effect::AbiCall {
-            target: ControlTarget::Direct { address },
-            convention: CallConvention::I386(call),
-            ..
-        } = effect
-        else {
-            continue;
-        };
-        if call.basis != I386Basis::CalleeCode {
-            continue;
-        }
-        let (ecx, edx, eax, delphi) = match call.kind {
-            I386Kind::Register1 => (false, false, true, true),
-            I386Kind::Register2 => (false, true, true, true),
-            I386Kind::Register3 => (true, true, true, true),
-            I386Kind::Fastcall => (true, true, false, false),
-            I386Kind::Thiscall => (true, false, false, false),
-            _ => continue,
-        };
-        callees.entry(*address).or_insert(CalleeStack {
-            pops: Ok(call.callee_pops),
-            ecx,
-            edx,
-            eax,
-            delphi,
-            ..CalleeStack::default()
-        });
-    }
-    callees
-}
-
 /// The entry values of ECX and EDX that the function's own body reads,
 /// followed exactly as a callee's interface is (see [`summarize_graph`]): a
 /// push or zeroing idiom only saves a register, a write of some of the
@@ -2489,43 +2680,20 @@ fn delphi_callees(ir: &crate::ir::FunctionIr) -> HashMap<u64, CalleeStack> {
 /// the volatile registers. `None` when the body reads another register at
 /// entry, or an instruction does not decode: its interface is then not one
 /// the model understands. EBP alone is no such register (see below).
-/// On a Delphi image EAX is an argument too, and is the third value.
-fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool, bool)> {
+fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool)> {
     let graph = own_graph(ir)?;
-    let nested = if ir.delphi {
-        delphi_callees(ir)
-    } else {
-        HashMap::new()
-    };
-    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |address| {
-        nested
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| CalleeStack {
-                pops: Err("depth".to_owned()),
-                ..CalleeStack::default()
-            })
+    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |_| CalleeStack {
+        pops: Err("depth".to_owned()),
+        ..CalleeStack::default()
     });
     // EBP is the frame pointer. A prologue helper (MSVC's __SEH_prolog4,
     // __EH_prolog3) sets it with a call the walk does not model, so a read
     // of EBP is no evidence against the register arguments. Any other
-    // register read at entry is outside every 32-bit convention here, but
-    // a Delphi function's EAX is one of its arguments.
-    let mut ignored = 1 << EBP;
-    if ir.delphi {
-        ignored |= 1;
-    }
-    if (summary.others & !ignored) != 0 {
+    // register read at entry is outside every 32-bit convention here.
+    if (summary.others & !(1 << EBP)) != 0 {
         return None;
     }
-    if !ir.delphi {
-        return Some((summary.ecx, summary.edx, false));
-    }
-    // A Delphi routine that reads ECX takes EDX and EAX too.
-    let ecx = summary.ecx;
-    let edx = summary.edx || ecx;
-    let eax = summary.eax || edx;
-    Some((ecx, edx, eax))
+    Some((summary.ecx, summary.edx))
 }
 
 /// The instructions of a lifted function as the graph the summary walk

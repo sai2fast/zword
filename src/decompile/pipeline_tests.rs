@@ -980,7 +980,7 @@ fn only_a_bare_assumed_call_leaves_the_function_exact() {
             go_evidence: None,
         });
         FunctionIr {
-            delphi: false,
+            delphi: None,
             schema_version: IR_SCHEMA_VERSION,
             source_schema_version: 2,
             entry: 0x1000,

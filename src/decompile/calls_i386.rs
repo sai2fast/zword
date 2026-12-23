@@ -110,10 +110,14 @@ pub(super) fn arguments(
         Some(_) => confidence,
         None => Confidence::Low,
     };
-    // A Delphi register convention lists its stack words from the highest
-    // offset down; the offsets themselves are the same.
-    let mut listed: Vec<(usize, &Option<Option<crate::decompile::hir::ValueId>>)> =
-        slots.iter().enumerate().collect();
+    // The words found without a gap from the stack pointer up. A Delphi
+    // register convention lists them from the highest offset down, because
+    // it pushes its arguments left to right; the offsets are the same.
+    let mut listed: Vec<(usize, &Option<Option<crate::decompile::hir::ValueId>>)> = slots
+        .iter()
+        .enumerate()
+        .take_while(|(_, slot)| matches!(slot, Some(Some(_))))
+        .collect();
     if matches!(
         call.kind,
         I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
