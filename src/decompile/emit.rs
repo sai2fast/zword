@@ -822,6 +822,19 @@ fn is_trivial(function: &Function, id: ValueId) -> bool {
     }
 }
 
+/// Whether the value is an x87 number in the format of a store.
+fn is_x87_conversion(function: &Function, id: ValueId) -> bool {
+    let Op::Intrinsic { name, .. } = function.value(id).op else {
+        return false;
+    };
+    matches!(
+        function.intrinsics.get(name as usize),
+        Some(IntrinsicDef::Value {
+            op: super::hir::ValueOp::X87To { .. },
+        })
+    )
+}
+
 /// A floating-point constant of x87 code: a literal at each use.
 fn is_x87_constant(function: &Function, id: ValueId) -> bool {
     use super::hir::ValueOp;
@@ -2342,6 +2355,8 @@ struct Builder<'a> {
     stats: TreeStats,
     budget: Budget,
     scratch: Vec<ValueId>,
+    /// The size of tree the statement being formed may have.
+    room: u32,
     goto_causes: Vec<GotoCause>,
     /// The readability layer of the profile.
     readable: bool,
@@ -2480,7 +2495,7 @@ impl Builder<'_> {
                     return Err(EmitError::Internal("a folded value is read out of place"));
                 };
                 let entry = self.pending.remove(position);
-                if reads.size + entry.size <= MAX_TREE_NODES {
+                if reads.size + entry.size <= self.room {
                     reads.size += entry.size;
                     reads.loads.extend(entry.loads);
                     for var in entry.reads {
@@ -2539,6 +2554,12 @@ impl Builder<'_> {
             }
             let mut operands = std::mem::take(&mut self.scratch);
             printed_operands(function, self.calls, id, &mut operands);
+            // An x87 number stored in memory is one assignment: its
+            // conversion says nothing on a line of its own.
+            self.room = match function.value(id).op {
+                Op::Store { v, .. } if is_x87_conversion(function, v) => 2 * MAX_TREE_NODES,
+                _ => MAX_TREE_NODES,
+            };
             let mut reads = Reads {
                 size: 1,
                 loads: TreeLoads::new(),
@@ -5743,6 +5764,7 @@ fn build_inner(
             stats: TreeStats::default(),
             budget: budget.clone(),
             scratch: Vec::new(),
+            room: MAX_TREE_NODES,
             goto_causes: Vec::new(),
             readable,
             extra_copied: 0,

@@ -213,3 +213,17 @@ fn a_negated_float_is_still_a_float() {
     );
     assert!(shown.contains("(long double)-*(float*)"), "{shown}");
 }
+
+/// Eight numbers of `[eax + 4 * n]` added up and stored at `[edx]`: longer
+/// than a statement usually gets, and still one assignment.
+#[test]
+fn a_long_expression_and_its_store_are_one_assignment() {
+    let mut code = vec![0xd9, 0x00];
+    for index in 1..8 {
+        code.extend([0xd8, 0x40, 4 * index]);
+    }
+    code.extend([0xd9, 0x1a, 0xc3]);
+    let shown = text(&code, true);
+    assert!(!shown.contains("__f32_bits"), "{shown}");
+    assert!(shown.contains("= (float)("), "{shown}");
+}
