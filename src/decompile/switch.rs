@@ -390,6 +390,12 @@ impl Evaluate<'_> {
                 }
             }
             Op::Extract { lo, v } => self.eval(*v)?.checked_shr(u32::from(*lo))?,
+            // Delphi loads a row number into the low byte of the selector.
+            Op::Insert { lo, into, v } if self.function.delphi => {
+                let part = mask(self.function.value(*v).bits).checked_shl(u32::from(*lo))?;
+                let v = self.eval(*v)?.checked_shl(u32::from(*lo))?;
+                (self.eval(*into)? & !part) | (v & part)
+            }
             Op::Cmp { pred, a, b } if self.selects => {
                 let (a, b) = (self.eval(*a)?, self.eval(*b)?);
                 u128::from(match pred {

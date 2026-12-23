@@ -4438,6 +4438,10 @@ impl Builder<'_> {
                 .map(|&(next, _)| next)
                 .filter(|&next| {
                     exit != Some(next)
+                        // Only the dispatch leads there: no case falls into
+                        // it, and what this case nests must not end at it.
+                        && !(self.function.delphi
+                            && self.function.blocks[next as usize].preds.as_slice() == [block])
                         && self.reserved[next as usize] == 1
                         && !self.emitted[next as usize]
                         && self.dominated_child(block, next)
