@@ -193,6 +193,7 @@ mod use_types_tests;
 #[cfg(test)]
 mod wide_operand_text_tests;
 mod x87;
+mod x87_split_stores;
 mod x87_values;
 mod xmm_results;
 #[cfg(test)]

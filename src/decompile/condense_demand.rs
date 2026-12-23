@@ -80,7 +80,7 @@ pub fn run(function: &mut Function, float_slices: bool) -> bool {
             replaced = true;
         }
     }
-    replaced
+    replaced | (function.delphi && super::x87_split_stores::run(function))
 }
 
 /// Turn each merge into the low part of a value nothing demands the rest of
