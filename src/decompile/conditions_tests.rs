@@ -51,7 +51,7 @@ const X86_RULES: [FlagRule; 17] = [
     FlagRule::X86StoreAh,
 ];
 
-const NZCV_RULES: [FlagRule; 10] = [
+const NZCV_RULES: [FlagRule; 11] = [
     FlagRule::Aarch64Add,
     FlagRule::Aarch64Subtract,
     FlagRule::Aarch64AddCarry,
@@ -62,6 +62,7 @@ const NZCV_RULES: [FlagRule; 10] = [
     FlagRule::Arm32LogicKeepCv,
     FlagRule::Arm32LogicClearC,
     FlagRule::Arm32LogicSetC,
+    FlagRule::Arm32LogicUnknownC,
 ];
 
 const X86_CODES: [X86Cc; 16] = [
@@ -102,7 +103,8 @@ fn operators(rule: FlagRule) -> Vec<BinaryOp> {
         | FlagRule::Aarch64Logic
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
-        | FlagRule::Arm32LogicSetC => OPS.to_vec(),
+        | FlagRule::Arm32LogicSetC
+        | FlagRule::Arm32LogicUnknownC => OPS.to_vec(),
         FlagRule::X86Rotate => vec![BinaryOp::RotateLeft, BinaryOp::RotateRight],
         FlagRule::X86Shift => vec![
             BinaryOp::X86ShiftLeft,
@@ -337,9 +339,9 @@ fn every_nzcv_recipe_equals_the_flag_formula_on_all_8_bit_operands() {
         }
     }
     // Two encodings of: Subtract 12 and Add 6 for A64 and for Arm, A64
-    // logic 14, and 8, 10 and 10 codes of the three Arm logic rules, each
-    // for 18 operators.
-    assert_eq!(rows, 2 * (2 * 12 + 2 * 6 + 18 * (14 + 8 + 10 + 10)));
+    // logic 14, and 8, 10, 10 and 6 codes of the four Arm logic rules,
+    // each for 18 operators.
+    assert_eq!(rows, 2 * (2 * 12 + 2 * 6 + 18 * (14 + 8 + 10 + 10 + 6)));
     assert!(compared > 10_000_000 / (RIGHT_STEP as u64), "{compared}");
     // Codes 14 and 15 are not conditions on the flags.
     assert_eq!(nzcv_recipe(FlagRule::Aarch64Subtract, 14), None);

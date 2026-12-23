@@ -502,7 +502,10 @@ pub fn flags(
                 ..FlagsValue::default()
             }
         }
-        FlagRule::Arm32LogicKeepCv | FlagRule::Arm32LogicClearC | FlagRule::Arm32LogicSetC => {
+        FlagRule::Arm32LogicKeepCv
+        | FlagRule::Arm32LogicClearC
+        | FlagRule::Arm32LogicSetC
+        | FlagRule::Arm32LogicUnknownC => {
             let result = binary(op, left, right, bits);
             FlagsValue {
                 n: Some(msb(result, bits)),
@@ -510,7 +513,8 @@ pub fn flags(
                 c: match rule {
                     FlagRule::Arm32LogicKeepCv => previous.c,
                     FlagRule::Arm32LogicClearC => Some(false),
-                    _ => Some(true),
+                    FlagRule::Arm32LogicSetC => Some(true),
+                    _ => None,
                 },
                 v: previous.v,
                 ..FlagsValue::default()

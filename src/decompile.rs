@@ -962,6 +962,7 @@ fn render_instructions(
                         FlagRule::Arm32LogicClearC => "arm32_logic_clear_c",
                         FlagRule::Arm32LogicSetC => "arm32_logic_set_c",
                         FlagRule::Arm32ShiftCarry => "arm32_shift_carry",
+                        FlagRule::Arm32LogicUnknownC => "arm32_logic_unknown_c",
                         FlagRule::X86Add => "x86_add_flags",
                         FlagRule::X86Subtract => "x86_sub_flags",
                         FlagRule::X86AddCarry => "x86_adc_flags",

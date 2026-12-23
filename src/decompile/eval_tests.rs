@@ -885,6 +885,27 @@ fn nzcv_flag_rules_match_hand_computed_tuples() {
             "{rule:?} {op:?}({left:#x}, {right:#x}) at {bits} bits"
         );
     }
+    // Arm32LogicUnknownC sets N/Z, preserves V, and leaves C unmodeled (`None`).
+    assert!(Arm32LogicUnknownC.reads_previous());
+    let actual = flags(
+        Arm32LogicUnknownC,
+        And,
+        Some(0x8000_0000),
+        Some(0xffff_ffff),
+        32,
+        Some(&c_set_v_set),
+    )
+    .unwrap();
+    assert_eq!(
+        actual,
+        FlagsValue {
+            n: Some(true),
+            z: Some(false),
+            c: None,
+            v: Some(true),
+            ..FlagsValue::default()
+        }
+    );
 }
 
 #[test]

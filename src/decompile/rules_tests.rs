@@ -1249,7 +1249,7 @@ const X86_RULES: [FlagRule; 16] = [
     FlagRule::X86StoreAh,
 ];
 
-const NZCV_RULES: [FlagRule; 10] = [
+const NZCV_RULES: [FlagRule; 11] = [
     FlagRule::Aarch64Add,
     FlagRule::Aarch64Subtract,
     FlagRule::Aarch64AddCarry,
@@ -1260,6 +1260,7 @@ const NZCV_RULES: [FlagRule; 10] = [
     FlagRule::Arm32LogicKeepCv,
     FlagRule::Arm32LogicClearC,
     FlagRule::Arm32LogicSetC,
+    FlagRule::Arm32LogicUnknownC,
 ];
 
 const X86_CODES: [X86Cc; 16] = [
@@ -1297,7 +1298,8 @@ fn rule_operators(rule: FlagRule) -> Vec<BinaryOp> {
         | FlagRule::Aarch64Logic
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
-        | FlagRule::Arm32LogicSetC => LOGIC_OPS.to_vec(),
+        | FlagRule::Arm32LogicSetC
+        | FlagRule::Arm32LogicUnknownC => LOGIC_OPS.to_vec(),
         FlagRule::X86Rotate => vec![BinaryOp::RotateLeft, BinaryOp::RotateRight],
         FlagRule::X86Subtract
         | FlagRule::X86SubtractBorrow

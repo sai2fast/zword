@@ -63,7 +63,8 @@ pub fn result_op(rule: FlagRule, op: BinaryOp) -> Option<BinaryOp> {
         | FlagRule::Aarch64Logic
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
-        | FlagRule::Arm32LogicSetC => Some(op),
+        | FlagRule::Arm32LogicSetC
+        | FlagRule::Arm32LogicUnknownC => Some(op),
         // N and Z describe the shifted value; C, the last bit out, is no
         // relation of it.
         FlagRule::Arm32ShiftCarry => matches!(
@@ -280,6 +281,16 @@ pub fn nzcv_recipe(rule: FlagRule, code: u8) -> Option<Form> {
             6 | 7 => Previous,
             _ => return None,
         },
+        // C is not modeled for this rule: conditions that read it stay
+        // flag tests.
+        FlagRule::Arm32LogicUnknownC => match code {
+            0 => ResultZero(Pred::Eq),
+            1 => ResultZero(Pred::Ne),
+            4 => ResultZero(Pred::Slt),
+            5 => ResultZero(Pred::Sge),
+            6 | 7 => Previous,
+            _ => return None,
+        },
         // C is a bit of the operand: the conditions that read it stay
         // flag tests.
         FlagRule::Arm32ShiftCarry => match code {
@@ -360,6 +371,7 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
                 | FlagRule::Arm32LogicKeepCv
                 | FlagRule::Arm32LogicClearC
                 | FlagRule::Arm32LogicSetC
+                | FlagRule::Arm32LogicUnknownC
                 | FlagRule::Arm32ShiftCarry,
                 Flag::Negative,
             ) => ResultZero(Pred::Slt),
@@ -370,6 +382,7 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
                 | FlagRule::Arm32LogicKeepCv
                 | FlagRule::Arm32LogicClearC
                 | FlagRule::Arm32LogicSetC
+                | FlagRule::Arm32LogicUnknownC
                 | FlagRule::Arm32ShiftCarry,
                 Flag::Zero,
             ) => ResultZero(Pred::Eq),
@@ -378,7 +391,10 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
             (FlagRule::Arm32LogicClearC, Flag::Carry) => Constant(false),
             (FlagRule::Arm32LogicSetC, Flag::Carry) => Constant(true),
             (
-                FlagRule::Arm32LogicClearC | FlagRule::Arm32LogicSetC | FlagRule::Arm32ShiftCarry,
+                FlagRule::Arm32LogicClearC
+                | FlagRule::Arm32LogicSetC
+                | FlagRule::Arm32LogicUnknownC
+                | FlagRule::Arm32ShiftCarry,
                 Flag::Overflow,
             ) => Previous,
             _ => return None,

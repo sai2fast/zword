@@ -4230,3 +4230,217 @@ fn unapplied_data_sites_are_followed_over_blocks_and_offsets() {
         "{reason}"
     );
 }
+
+/// Issue #126: A32 conditional compares (`cmpgt`, `cmpge`) and
+/// register-shifted logical flag updates (`ands`, `tst` with `lsl r2`)
+/// decompile without losing registers to `ARM32 scalar effect is unsupported`,
+/// while a carry-reading condition after `Arm32LogicUnknownC` stays an
+/// explicit flag test rather than folding to an unsound comparison.
+#[test]
+fn a32_conditional_compare_and_register_shifted_ops_decompile() {
+    let functions: &[(&str, &[u32])] = &[
+        (
+            "both_gcc",
+            &[
+                0xe351_0003, // cmp r1, #3
+                0xc352_0003, // cmpgt r2, #3
+                0xda00_0004, // ble .Lfalse
+                0xe590_3000, // ldr r3, [r0]
+                0xe153_0001, // cmp r3, r1
+                0x13a0_0001, // movne r0, #1
+                0x03a0_0000, // moveq r0, #0
+                0xe12f_ff1e, // bx lr
+                0xe3a0_0000, // mov r0, #0
+                0xe12f_ff1e, // bx lr
+            ],
+        ),
+        (
+            "both_clang",
+            &[
+                0xe351_0004, // cmp r1, #4
+                0xa352_0004, // cmpge r2, #4
+                0xaa00_0001, // bge .Lcheck
+                0xe3a0_0000, // mov r0, #0
+                0xe12f_ff1e, // bx lr
+                0xe590_2000, // ldr r2, [r0]
+                0xe3a0_0001, // mov r0, #1
+                0xe152_0001, // cmp r2, r1
+                0x03a0_0000, // moveq r0, #0
+                0xe12f_ff1e, // bx lr
+            ],
+        ),
+        (
+            "ands_shift_branch",
+            &[
+                0xe590_3004, // ldr r3, [r0, #4]
+                0xe013_3211, // ands r3, r3, r1, lsl r2
+                0x1a00_0001, // bne .Lhit
+                0xe3e0_0000, // mvn r0, #0
+                0xe12f_ff1e, // bx lr
+                0xe590_0000, // ldr r0, [r0]
+                0xe12f_ff1e, // bx lr
+            ],
+        ),
+        (
+            "tst_shift_branch",
+            &[
+                0xe590_3004, // ldr r3, [r0, #4]
+                0xe113_0211, // tst r3, r1, lsl r2
+                0x1a00_0001, // bne .Lhit
+                0xe3e0_0000, // mvn r0, #0
+                0xe12f_ff1e, // bx lr
+                0xe590_0000, // ldr r0, [r0]
+                0xe12f_ff1e, // bx lr
+            ],
+        ),
+        (
+            "unknown_carry",
+            &[
+                0xe013_3211, // ands r3, r3, r1, lsl r2
+                0x23a0_0001, // movhs r0, #1
+                0x33a0_0000, // movlo r0, #0
+                0xe12f_ff1e, // bx lr
+            ],
+        ),
+    ];
+
+    let mut text = Vec::new();
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 16]; // STN_UNDEF
+    for &(name, words) in functions {
+        let start = text.len() as u32;
+        for &word in words {
+            text.extend_from_slice(&word.to_le_bytes());
+        }
+        let size = (words.len() * 4) as u32;
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        let mut sym = [0u8; 16];
+        sym[0..4].copy_from_slice(&name_off.to_le_bytes());
+        sym[4..8].copy_from_slice(&start.to_le_bytes());
+        sym[8..12].copy_from_slice(&size.to_le_bytes());
+        sym[12] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        sym[14..16].copy_from_slice(&1u16.to_le_bytes()); // .text
+        symtab.extend_from_slice(&sym);
+    }
+
+    let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let mut payload = Vec::new();
+    let text_off = 52u32;
+    payload.extend_from_slice(&text);
+    let sym_off = 52u32 + payload.len() as u32;
+    payload.extend_from_slice(&symtab);
+    let str_off = 52u32 + payload.len() as u32;
+    payload.extend_from_slice(&strtab);
+    let shstr_off = 52u32 + payload.len() as u32;
+    payload.extend_from_slice(shstrtab);
+
+    let mut object = vec![0u8; 52];
+    object[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+    object[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+    object[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    object[20..24].copy_from_slice(&1u32.to_le_bytes());
+    object[40..42].copy_from_slice(&52u16.to_le_bytes());
+    object[46..48].copy_from_slice(&40u16.to_le_bytes());
+    object[48..50].copy_from_slice(&5u16.to_le_bytes());
+    object[50..52].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx = 4
+    object.extend_from_slice(&payload);
+    object.resize(object.len().next_multiple_of(4), 0);
+    let shoff = object.len() as u32;
+    object[32..36].copy_from_slice(&shoff.to_le_bytes());
+    object.extend_from_slice(&[0u8; 40]); // SHT_NULL
+    for (name, kind, flags, offset, size, link, info, align, entsize) in [
+        (
+            1u32,
+            1u32,
+            ALLOC_EXEC,
+            text_off,
+            text.len() as u32,
+            0u32,
+            0u32,
+            4u32,
+            0u32,
+        ),
+        (7, 2, 0, sym_off, symtab.len() as u32, 3, 1, 4, 16),
+        (15, 3, 0, str_off, strtab.len() as u32, 0, 0, 1, 0),
+        (23, 3, 0, shstr_off, shstrtab.len() as u32, 0, 0, 1, 0),
+    ] {
+        let mut header = [0u8; 40];
+        header[0..4].copy_from_slice(&name.to_le_bytes());
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        header[8..12].copy_from_slice(&flags.to_le_bytes());
+        header[16..20].copy_from_slice(&offset.to_le_bytes());
+        header[20..24].copy_from_slice(&size.to_le_bytes());
+        header[24..28].copy_from_slice(&link.to_le_bytes());
+        header[28..32].copy_from_slice(&info.to_le_bytes());
+        header[32..36].copy_from_slice(&align.to_le_bytes());
+        header[36..40].copy_from_slice(&entsize.to_le_bytes());
+        object.extend_from_slice(&header);
+    }
+
+    let scratch = Scratch::new("cond-cmp-reg-shift");
+    let obj_path = scratch.file("cond_shift.o", &object);
+    let store = scratch.0.join("store");
+    let decompile = |name: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args([
+                "decompile",
+                obj_path.to_str().unwrap(),
+                name,
+                "--store",
+                store.to_str().unwrap(),
+                "--detail",
+                "full",
+            ])
+            .output()
+            .expect("running zword");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "zword decompile {name} failed: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap()
+    };
+
+    for (name, needles) in [
+        ("both_gcc", &["arm_r1 > 3", "arm_r2 <= 3"][..]),
+        ("both_clang", &["arm_r1 >= 4", "arm_r2 >= 4"][..]),
+        (
+            "ands_shift_branch",
+            &[
+                "*(uint32_t*)(arm_r0 + 4)",
+                "__shift_left32(arm_r1, arm_r2 & 0xff)",
+            ][..],
+        ),
+        (
+            "tst_shift_branch",
+            &[
+                "*(uint32_t*)(arm_r0 + 4)",
+                "__shift_left32(arm_r1, arm_r2 & 0xff)",
+            ][..],
+        ),
+    ] {
+        let reply = decompile(name);
+        let text = reply["pseudocode"].as_str().unwrap();
+        assert_eq!(reply["status"], "complete", "{name}: {text}");
+        assert!(!text.contains("__opaque"), "{name}: {text}");
+        assert!(!text.contains("unknown_arm_"), "{name}: {text}");
+        for needle in needles {
+            assert!(
+                text.contains(needle),
+                "{name}: missing {needle:?} in:\n{text}"
+            );
+        }
+    }
+
+    let carry = decompile("unknown_carry");
+    let carry_text = carry["pseudocode"].as_str().unwrap();
+    assert!(
+        carry_text.contains("__flags_arm32_logic_unknown_c_and32")
+            && carry_text.contains("__arm_cond_lo")
+            && carry_text.contains("__arm_cond_hs"),
+        "expected unmodeled carry conditions to stay flag tests:\n{carry_text}"
+    );
+}
