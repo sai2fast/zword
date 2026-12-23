@@ -98,6 +98,52 @@ fn far_calls_of_known_code_tell_code_from_data() {
     assert_eq!(program.trailing_bytes, 0);
 }
 
+/// Three segments. Code at 0 loads the number of the segment at paragraph 4
+/// with `load` and then calls far to its start, which holds `target`.
+fn calls_into_its_data(load: [u8; 5], target: &[u8]) -> Vec<u8> {
+    let mut image = vec![0; 0x60];
+    image[..5].copy_from_slice(&load);
+    // call far 4:0000; call far 2:0000; ret
+    image[5..16].copy_from_slice(&[
+        0x9a, 0x00, 0x00, 0x04, 0x00, 0x9a, 0x00, 0x00, 0x02, 0x00, 0xc3,
+    ]);
+    // retf
+    image[0x20] = 0xcb;
+    image[0x40..0x40 + target.len()].copy_from_slice(target);
+
+    program(&image, &[(0, 1), (0, 8), (0, 13)], (0, 0))
+}
+
+#[test]
+fn far_calls_to_jump_slots_do_not_make_the_data_segment_code() {
+    /// mov di, 4; mov ds, di
+    const LOAD_DS: [u8; 5] = [0xbf, 0x04, 0x00, 0x8e, 0xdf];
+    /// mov di, 4; mov ss, di
+    const LOAD_SS: [u8; 5] = [0xbf, 0x04, 0x00, 0x8e, 0xd7];
+    /// mov di, 4; mov es, di
+    const LOAD_ES: [u8; 5] = [0xbf, 0x04, 0x00, 0x8e, 0xc7];
+    /// jmp far 0:0, not relocated
+    const JUMP: &[u8] = &[0xea, 0, 0, 0, 0];
+
+    for (load, slot) in [(LOAD_DS, JUMP), (LOAD_SS, JUMP), (LOAD_SS, &[0; 5])] {
+        let image = open(&calls_into_its_data(load, slot)).unwrap();
+        let found =
+            crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+        let starts: Vec<_> = found.candidates.iter().map(|found| found.address).collect();
+
+        assert!(!image.is_executable_address(0x1004_0000));
+        assert_eq!(starts, [0x1000_0000, 0x1002_0000]);
+        // The call still names its target.
+        assert_eq!(image.dos_far_target(0x1000_0005), Some(0x1004_0000));
+    }
+
+    // A function in the data segment (push bp; retf), or a jump elsewhere.
+    for (load, target) in [(LOAD_SS, [0x55, 0xcb].as_slice()), (LOAD_ES, JUMP)] {
+        let image = open(&calls_into_its_data(load, target)).unwrap();
+        assert!(image.is_executable_address(0x1004_0000));
+    }
+}
+
 #[test]
 fn a_table_in_a_data_segment_is_never_a_function() {
     let image = open(&three_segments()).unwrap();

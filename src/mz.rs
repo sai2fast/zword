@@ -4,6 +4,8 @@
 //! segment number the loader adjusts. Those numbers are the program's
 //! segments, and how each is used tells code from data: a segment that known
 //! code reaches with a far call or jump is code, and every other one is data.
+//! A call to a jump slot, which the program fills in at run time in its data
+//! segment, does not count.
 //! Data is not executable, so a table there is never decoded as instructions.
 //!
 //! The program is addressed as if DOS had loaded it at paragraph
@@ -24,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::{Context, Result, ensure};
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
 
 use crate::ne::NeRelocation;
 
@@ -56,6 +59,12 @@ const SHARED_BYTES: u32 = 15;
 /// Windows accepts no new-style header at this file offset or later. A larger
 /// value at 0x3c is other data, such as the text a packer leaves there.
 const NEW_HEADER_LIMIT: u32 = 0x1000_0000;
+
+/// Instructions read from the entry point for the first load of `ds` and `ss`.
+const STARTUP_INSTRUCTIONS: usize = 64;
+
+/// The most bytes of one x86 instruction.
+const MAX_INSTRUCTION_BYTES: usize = 15;
 
 /// The opcode of `call far ptr16:16`.
 const FAR_CALL: u8 = 0x9a;
@@ -97,7 +106,8 @@ pub struct Segment {
     pub file_size: u32,
     /// Bytes of the segment in memory, never less than [`Self::file_size`].
     pub memory_size: u32,
-    /// Whether the program's entry or a far transfer of known code leads here.
+    /// Whether the program's entry or a far transfer of known code leads here,
+    /// other than to a jump slot in the program's data segment.
     pub is_code: bool,
 }
 
@@ -412,7 +422,9 @@ struct FarTransfer {
 /// a code segment leads to. Returns the far transfers of the code segments.
 ///
 /// A far-call byte pattern in a data segment proves nothing, so it marks
-/// nothing.
+/// nothing. Neither does a transfer to a jump slot in the segment the startup
+/// code loads into `ds` or `ss`. Other code can lie there too, so that segment
+/// is not data in every program.
 fn classify_code(
     segments: &mut [Segment],
     header: &Header,
@@ -424,8 +436,12 @@ fn classify_code(
         .flat_map(|&place| far_transfers(segments, image, place))
         .collect();
     let mut outgoing = vec![Vec::new(); segments.len()];
+    let data = startup_data_segments(segments, header, image, places);
     for transfer in &transfers {
-        outgoing[transfer.owner].push(transfer.target);
+        let target = &segments[transfer.target];
+        if !(data.contains(&target.paragraph) && is_jump_slot(image, target, transfer.address)) {
+            outgoing[transfer.owner].push(transfer.target);
+        }
     }
 
     let entry = LOAD_PARAGRAPH.wrapping_add(header.entry_segment);
@@ -448,6 +464,82 @@ fn classify_code(
             (transfer.pointer, target)
         })
         .collect()
+}
+
+/// Whether the bytes at `address` of `segment` are a far jump the program can
+/// fill in, or room for one. Overlay managers call through such slots.
+fn is_jump_slot(image: &[u8], segment: &Segment, address: u64) -> bool {
+    let distance = usize::try_from(address - segment.address());
+    let target = distance
+        .ok()
+        .and_then(|distance| image.get(segment.image_offset as usize + distance..));
+
+    matches!(target, Some([FAR_JUMP, ..] | [0, 0, ..]))
+}
+
+/// The segments the startup code loads first into `ds` and into `ss`. The
+/// entry's own segment is not one: a small program uses it for everything.
+fn startup_data_segments(
+    segments: &[Segment],
+    header: &Header,
+    image: &[u8],
+    places: &[usize],
+) -> Vec<u16> {
+    let entry = LOAD_PARAGRAPH.wrapping_add(header.entry_segment);
+    let Some(index) = segment_index(segments, entry, header.entry_offset) else {
+        return Vec::new();
+    };
+    let segment = &segments[index];
+    let start = segment.image_offset as usize + usize::from(header.entry_offset - segment.offset);
+
+    [Register::DS, Register::SS]
+        .into_iter()
+        .filter_map(|register| startup_segment(image, places, start, register))
+        .filter(|&paragraph| paragraph != entry)
+        .collect()
+}
+
+/// The relocated segment number that the first load of `register` takes, in
+/// the instructions from `start` of the image, read in address order.
+fn startup_segment(
+    image: &[u8],
+    places: &[usize],
+    start: usize,
+    register: Register,
+) -> Option<u16> {
+    let end = image
+        .len()
+        .min(start + STARTUP_INSTRUCTIONS * MAX_INSTRUCTION_BYTES);
+    let mut decoder = Decoder::with_ip(
+        16,
+        image.get(start..end)?,
+        start as u64,
+        DecoderOptions::NONE,
+    );
+    let mut loaded = BTreeMap::new();
+    for instruction in decoder.iter().take(STARTUP_INSTRUCTIONS) {
+        if instruction.mnemonic() != Mnemonic::Mov {
+            continue;
+        }
+        if instruction.op0_register() == register {
+            return loaded.get(&instruction.op1_register()).copied();
+        }
+
+        // `mov reg, imm16`: the opcode, then the segment word.
+        let place = usize::try_from(instruction.ip()).ok()? + 1;
+        loaded.remove(&instruction.op0_register());
+        if instruction.op0_register().is_gpr16()
+            && instruction.len() == 3
+            && places.binary_search(&place).is_ok()
+        {
+            loaded.insert(
+                instruction.op0_register(),
+                LOAD_PARAGRAPH.wrapping_add(word(image, place)?),
+            );
+        }
+    }
+
+    None
 }
 
 /// The far call or jump whose segment word is at `place`, once for each

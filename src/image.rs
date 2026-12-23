@@ -948,7 +948,7 @@ fn mz_open_warnings(program: &crate::mz::Program) -> Vec<String> {
             .to_owned(),
         "MZ files declare no segments: segment bases are inferred from the relocated segment \
          words, and a segment is code only when the entry point or a far call or jump of known \
-         code leads to it. Code reached only through a pointer is mapped as data"
+         code leads to it, other than through a jump slot in the data segment. Code reached only through a pointer is mapped as data"
             .to_owned(),
     ];
     if program.relocation_count < MIN_MZ_RELOCATIONS {
