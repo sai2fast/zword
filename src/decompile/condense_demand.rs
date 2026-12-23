@@ -87,7 +87,7 @@ pub fn run(function: &mut Function, float_slices: bool) -> bool {
 /// into a zero extension of that part.
 fn drop_merges(function: &mut Function, demand: &[u128]) -> bool {
     let mut changed = false;
-    for index in 0..function.values.len() {
+    for (index, &demanded) in demand.iter().enumerate() {
         let value = &function.values[index];
         let Op::Insert { lo: 0, v, .. } = value.op else {
             continue;
@@ -97,7 +97,7 @@ fn drop_merges(function: &mut Function, demand: &[u128]) -> bool {
             && value.class == Class::Int
             && part.class == Class::Int
             && part.bits < value.bits
-            && demand[index] & !mask(part.bits) == 0
+            && demanded & !mask(part.bits) == 0
         {
             function.values[index].op = Op::Ext { signed: false, v };
             changed = true;

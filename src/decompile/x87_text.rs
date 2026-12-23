@@ -275,10 +275,11 @@ impl Printer<'_> {
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             return;
         }
-        if inline && let Op::Load { addr, .. } = self.function.value(arg).op {
-            if self.float_place(line, arg, format, addr) {
-                return;
-            }
+        if inline
+            && let Op::Load { addr, .. } = self.function.value(arg).op
+            && self.float_place(line, arg, format, addr)
+        {
+            return;
         }
         let name = if format == X87Format::F32 {
             "__f32_from_bits"
@@ -471,7 +472,7 @@ pub(super) fn may_print_float(mask: u64, name: &str) -> bool {
 /// pointer at the call, so the callee's entry offset is `offset + 4`) is
 /// one the callee reads as a float under `mask` (`I386Call::floats`).
 pub(super) fn stack_float_arg(mask: u64, offset: u32) -> bool {
-    offset % 4 == 0 && offset / 4 < 64 && (mask >> (offset / 4)) & 1 == 1
+    offset.is_multiple_of(4) && offset / 4 < 64 && (mask >> (offset / 4)) & 1 == 1
 }
 
 impl Printer<'_> {

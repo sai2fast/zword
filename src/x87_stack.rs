@@ -234,7 +234,7 @@ pub(crate) fn summary(
     let gives = exit - low;
     let height = high - low;
     let fits = |count: i32| (0..=8).contains(&count);
-    (fits(takes) && fits(gives) && fits(height)).then(|| (takes as u8, gives as u8))
+    (fits(takes) && fits(gives) && fits(height)).then_some((takes as u8, gives as u8))
 }
 
 #[cfg(test)]
@@ -250,9 +250,12 @@ mod tests {
             .map(|found| found.map(|effect| (effect.reads, effect.pops, effect.pushes)))
     }
 
+    /// An instruction's bytes and what it reads, pops and pushes.
+    type Form = (&'static [u8], (u8, u8, u8));
+
     #[test]
     fn each_x87_form_reads_and_changes_the_stack_as_its_table_says() {
-        let table: &[(&[u8], (u8, u8, u8))] = &[
+        let table: &[Form] = &[
             (&[0xd9, 0x45, 0x08], (0, 0, 1)), // fld dword [ebp+8]
             (&[0xdb, 0x45, 0x08], (0, 0, 1)), // fild dword [ebp+8]
             (&[0xdd, 0x45, 0x08], (0, 0, 1)), // fld qword [ebp+8]
