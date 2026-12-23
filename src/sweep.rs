@@ -6797,6 +6797,7 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::PsxExe
         | ArtifactKind::Xbe
         | ArtifactKind::MachO

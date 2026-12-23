@@ -530,7 +530,7 @@ fn mutated_modules_never_panic_from_parse_to_pseudocode() {
             continue;
         };
         opened += 1;
-        let _ = image.ne_relocation_index();
+        let _ = image.far_relocation_index();
         let starts = image
             .info
             .entry
