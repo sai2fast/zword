@@ -1039,6 +1039,10 @@ pub struct Function {
     /// `FunctionIr::float_args` has them.
     #[serde(default, skip_serializing_if = "crate::ir::is_zero_floats")]
     pub float_args: u64,
+    /// `FunctionIr::result_read`: EAX as the function received it is a
+    /// result too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_read: bool,
     /// The width of a Delphi function's result when every return sets only
     /// the low byte or word of EAX (`condense_demand`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

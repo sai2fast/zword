@@ -41,6 +41,7 @@ impl Sketch {
                 delphi: false,
                 code_numbers: false,
                 float_args: 0,
+                result_read: false,
                 result_bits: None,
                 source_schema_version: IR_SCHEMA_VERSION,
                 status: Status::Complete,

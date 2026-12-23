@@ -1018,6 +1018,7 @@ fn straight_line(instructions: Vec<(LiftStatus, Vec<Effect>)>) -> FunctionIr {
         x87: None,
         x87_numbers: Vec::new(),
         float_args: 0,
+        result_read: false,
         schema_version: crate::ir::IR_SCHEMA_VERSION,
         source_schema_version: 1,
         entry: 0x100,

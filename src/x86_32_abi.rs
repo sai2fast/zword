@@ -353,6 +353,9 @@ pub(crate) struct CalleeStack {
     /// single-float operands, and dwords used in any other way.
     float_seen: u64,
     float_other: u64,
+    /// Some direct caller reads what the function, a Delphi one, leaves in
+    /// EAX: only in the line for the function itself.
+    pub(crate) result_read: bool,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -384,6 +387,7 @@ impl Default for CalleeStack {
             counted: false,
             x87: None,
             floats: 0,
+            result_read: false,
             float_seen: 0,
             float_other: 0,
             straight: None,
@@ -411,6 +415,12 @@ const SUMMARY_LIMITS: Limits = Limits {
 };
 /// Summaries one thread keeps per image.
 const MAX_CACHED: usize = 1 << 16;
+/// Bytes of code the calls are looked for in; a larger image has none.
+const MAX_CALL_SITE_BYTES: u64 = 64 << 20;
+/// Calls of one function whose following code is read.
+const MAX_CALL_SITES: usize = 256;
+/// Instructions read after one call, on all paths together.
+const MAX_RESULT_STEPS: usize = 48;
 /// Most stack argument words a call is shown with.
 const MAX_STACK_WORDS: u16 = 64;
 
@@ -424,6 +434,8 @@ struct SummaryCache {
     image: u64,
     summaries: HashMap<(u64, u32, AnalysisProfile), CalleeStack>,
     noreturn_slots: HashMap<u64, bool>,
+    /// Where the direct calls of each address return to ([`call_sites`]).
+    call_sites: Option<HashMap<u64, Vec<u64>>>,
 }
 
 thread_local! {
@@ -473,6 +485,9 @@ impl CalleeStack {
             if self.counted {
                 words.push("counted".to_owned());
             }
+            if self.result_read {
+                words.push("result".to_owned());
+            }
             if self.kept != 0 {
                 words.push(format!("keeps={}", self.kept));
             }
@@ -516,6 +531,7 @@ impl CalleeStack {
                 "edx" => summary.edx = true,
                 "delphi" => summary.delphi = true,
                 "counted" => summary.counted = true,
+                "result" => summary.result_read = true,
                 "eax" => summary.eax = true,
                 "escapes" => summary.escapes = true,
                 "caller-cleanup-first" => summary.caller_cleanup_first = true,
@@ -729,6 +745,9 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
         if own.floats != 0 {
             words.push(format!("float={:x}", own.floats));
         }
+        if result_is_read(image, graph.entry, profile) {
+            words.push("result".to_owned());
+        }
         summaries.insert(DELPHI_MARKER, words);
         for warning in
             crate::callee_effects::warnings(CODE_NUMBER_WARNING_PREFIX, &code_numbers(image, graph))
@@ -783,6 +802,140 @@ pub(crate) fn delphi_floats(graph: &FunctionGraph) -> u64 {
     callee_summaries(graph)
         .remove(&DELPHI_MARKER)
         .map_or(0, |own| own.floats)
+}
+
+/// Whether some direct caller of the function of this graph, one of a Delphi
+/// image, reads what it leaves in EAX.
+pub(crate) fn delphi_result_read(graph: &FunctionGraph) -> bool {
+    graph.architecture == "i386"
+        && callee_summaries(graph)
+            .remove(&DELPHI_MARKER)
+            .is_some_and(|own| own.result_read)
+}
+
+/// Where the direct calls (`call rel32`) of each address in the image's code
+/// return to. Bytes that only look like a call add a site to look at.
+fn call_sites(image: &Image) -> HashMap<u64, Vec<u64>> {
+    let code: Vec<(u64, u64)> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
+        .collect();
+    let mut sites: HashMap<u64, Vec<u64>> = HashMap::new();
+    if code.iter().map(|&(_, size)| size).sum::<u64>() > MAX_CALL_SITE_BYTES {
+        return sites;
+    }
+    let inside = |address: u64| {
+        code.iter()
+            .any(|&(start, size)| address >= start && address - start < size)
+    };
+    for &(start, size) in &code {
+        let mut bytes = Vec::with_capacity(size as usize);
+        while (bytes.len() as u64) < size {
+            let want = (size - bytes.len() as u64).min(64 * 1024) as usize;
+            match image.read_code(start + bytes.len() as u64, want) {
+                Ok(read) if !read.is_empty() => bytes.extend(read),
+                _ => break,
+            }
+        }
+        for (at, call) in bytes.windows(5).enumerate() {
+            if call[0] != 0xe8 {
+                continue;
+            }
+            let next = start + at as u64 + 5;
+            let distance = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
+            let target = u64::from((next as u32).wrapping_add_signed(distance));
+            if inside(target) {
+                sites.entry(target).or_default().push(next);
+            }
+        }
+    }
+    sites
+}
+
+/// Whether some direct call of the Delphi function at `entry` is followed by
+/// a read of what it left in EAX. EAX is the first argument register too, so
+/// a routine that returns it as it came (`if s <> nil then Length := ...`)
+/// looks from inside like one without a result.
+fn result_is_read(image: &Image, entry: u64, profile: AnalysisProfile) -> bool {
+    let sites = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache
+            .call_sites
+            .get_or_insert_with(|| call_sites(image))
+            .get(&entry)
+            .cloned()
+    });
+    sites.is_some_and(|sites| {
+        sites
+            .into_iter()
+            .take(MAX_CALL_SITES)
+            .any(|next| reads_result(image, next, profile))
+    })
+}
+
+/// Whether the code at `next`, just after a call, reads EAX before writing
+/// it. So does another call whose callee takes EAX. Any other call, a return
+/// or a jump that is not followed ends the path: what they take is not known
+/// here.
+fn reads_result(image: &Image, next: u64, profile: AnalysisProfile) -> bool {
+    let mut factory = InstructionInfoFactory::new();
+    // The address, and the bytes of EAX overwritten since the call.
+    let mut work = vec![(next, 0u8)];
+    let mut steps = MAX_RESULT_STEPS;
+    while let Some((mut address, mut written)) = work.pop() {
+        while steps > 0 && written != 0b1111 {
+            steps -= 1;
+            let Ok(bytes) = image.read_code(address, 15) else {
+                break;
+            };
+            let mut decoder = Decoder::with_ip(32, &bytes, address, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            let cleared = instruction.mnemonic() != Mnemonic::Push
+                && reads_not_counted(&instruction) == Some(0);
+            let mut overwritten = 0;
+            for used in factory.info(&instruction).used_registers() {
+                if index_of(used.register()) != Some(0) {
+                    continue;
+                }
+                let mask = byte_mask(used.register());
+                let reads = !matches!(used.access(), OpAccess::Write | OpAccess::CondWrite);
+                if reads && !cleared && mask & !written != 0 {
+                    return true;
+                }
+                if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                    overwritten |= mask;
+                }
+            }
+            written |= overwritten;
+            if instruction.flow_control() == FlowControl::Call
+                && written == 0
+                && instruction.op0_kind() == OpKind::NearBranch32
+            {
+                let target = instruction.near_branch_target();
+                if image.is_executable_address(target)
+                    && summarize(image, target, NESTED_DEPTH, profile).eax
+                {
+                    return true;
+                }
+            }
+            address = match instruction.flow_control() {
+                FlowControl::Next => instruction.next_ip(),
+                FlowControl::ConditionalBranch => {
+                    work.push((instruction.near_branch_target(), written));
+                    instruction.next_ip()
+                }
+                FlowControl::UnconditionalBranch => instruction.near_branch_target(),
+                _ => break,
+            };
+        }
+    }
+    false
 }
 
 /// The callee summaries a graph's warnings record.
@@ -1017,6 +1170,7 @@ fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -
             cache.image = key;
             cache.summaries.clear();
             cache.noreturn_slots.clear();
+            cache.call_sites = None;
         }
         cache.summaries.get(&cache_key).cloned()
     });
@@ -1483,6 +1637,11 @@ fn summarize_image_with_returns(
         },
     );
     summary.noreturn_import = blocked.get();
+    if delphi && is_class_create(graph) {
+        summary.other = None;
+        summary.kept |= 0b110;
+        summary.pops = Ok(0);
+    }
     if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
     {
         summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_pops, nested_of);
@@ -2125,6 +2284,120 @@ pub(crate) fn clearing_loops(graph: &FunctionGraph) -> HashMap<u64, ClearingLoop
     loops
 }
 
+/// Where a Delphi constructor's stack moves are taken to happen, so that its
+/// paths agree about the depth.
+///
+/// A constructor called with DL set creates the object itself, under an
+/// exception frame of 16 bytes only that path has:
+///
+/// ```text
+///     test dl, dl; je L; add esp, -16; call @ClassCreate
+/// L:  ...
+///     test bl, bl; je M; call @AfterConstruction; pop fs:[0]; add esp, 12
+/// M:  ...
+/// ```
+///
+/// Reserving the 16 bytes before the first `je`, and releasing them at `M`,
+/// on both paths gives each access the place it has on the path that made
+/// the frame. The other path finds the same words 16 bytes higher, and
+/// between `L` and `M` it reads only what it pushed there itself.
+#[derive(Debug, Default)]
+struct ConstructorFrame {
+    /// The `test` before the first `je`: 16 bytes are reserved after it.
+    reserve: HashSet<u64>,
+    /// `M`: they are released before its first instruction. With the
+    /// `add esp, 12` that did it.
+    release: HashMap<u64, u64>,
+    /// The three instructions that no longer move the stack pointer.
+    still: HashSet<u64>,
+}
+
+const CONSTRUCTOR_FRAME: i64 = 16;
+
+/// The exception frame of a constructor, when both its ends are there and no
+/// other path leads between a branch and where its two ways meet.
+fn constructor_frame(graph: &FunctionGraph) -> ConstructorFrame {
+    let mut frame = ConstructorFrame::default();
+    let into = |start: u64| -> Vec<u64> {
+        graph
+            .blocks
+            .iter()
+            .filter(|block| block.successors.contains(&start))
+            .map(|block| block.start)
+            .collect()
+    };
+    // The block that skips `arm`, and where the two meet again.
+    let around = |arm: &crate::analysis::Block| {
+        let &[meet] = arm.successors.as_slice() else {
+            return None;
+        };
+        let &[before] = into(arm.start).as_slice() else {
+            return None;
+        };
+        let before = graph.blocks.iter().find(|block| block.start == before)?;
+        let mut ways = into(meet);
+        ways.sort_unstable();
+        let mut expected = vec![arm.start, before.start];
+        expected.sort_unstable();
+        (before.successors.len() == 2 && before.successors.contains(&meet) && ways == expected)
+            .then_some((before, meet))
+    };
+    for block in &graph.blocks {
+        let texts: Vec<_> = block
+            .instructions
+            .iter()
+            .map(|record| record.bytes.as_str())
+            .collect();
+        let code: Vec<&str> = texts.iter().map(|text| &**text).collect();
+        match code.as_slice() {
+            ["83c4f0", call] if call.starts_with("e8") => {
+                let Some((before, _)) = around(block) else {
+                    continue;
+                };
+                if let [.., test, _] = before.instructions.as_slice()
+                    && &*test.bytes.as_str() == "84d2"
+                {
+                    frame.reserve.insert(test.address);
+                    frame.still.insert(block.instructions[0].address);
+                }
+            }
+            [.., "648f0500000000", "83c40c"] => {
+                let Some((_, meet)) = around(block) else {
+                    continue;
+                };
+                let count = block.instructions.len();
+                frame
+                    .release
+                    .insert(meet, block.instructions[count - 1].address);
+                for record in &block.instructions[count - 2..] {
+                    frame.still.insert(record.address);
+                }
+            }
+            _ => {}
+        }
+    }
+    if frame.reserve.len() != 1 || frame.release.is_empty() {
+        return ConstructorFrame::default();
+    }
+    frame
+}
+
+/// Whether the function is `@ClassCreate`, by the code that fills the
+/// exception frame its caller, a constructor, made room for: it keeps ECX and
+/// EDX, and reads EBP only to save it there.
+fn is_class_create(graph: &FunctionGraph) -> bool {
+    let code: String = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|record| record.bytes.as_str().to_owned())
+        .collect();
+    code.starts_with("52515384d2")
+        && code
+            .split_once("31d28d4c2410648b1a8919896908c74104")
+            .is_some_and(|(_, rest)| rest.get(8..) == Some("89410c64890a5b595ac3"))
+}
+
 /// Follow the stack pointer, the frame pointer, entry values and loaded
 /// import slots over the graph from its entry. `call_step` says what each
 /// call does to the stack pointer; `visit` sees every instruction with the
@@ -2157,6 +2430,11 @@ fn walk(
     } else {
         HashMap::new()
     };
+    let constructor = if delphi {
+        constructor_frame(graph)
+    } else {
+        ConstructorFrame::default()
+    };
     let mut factory = InstructionInfoFactory::new();
     let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
     states[entry] = Some(State::entry(delphi));
@@ -2187,6 +2465,9 @@ fn walk(
                 last = None;
                 continue;
             };
+            if constructor.release.contains_key(&record.address) {
+                state.esp = state.esp.map(|esp| esp + CONSTRUCTOR_FRAME);
+            }
             visit(record, instruction, &state);
             let step = if matches!(
                 instruction.flow_control(),
@@ -2213,6 +2494,10 @@ fn walk(
                 report.returns.insert(record.address, state.esp);
             }
             let known = state.esp.is_some();
+            let still = constructor
+                .still
+                .contains(&record.address)
+                .then_some(state.esp);
             transfer(
                 &mut factory,
                 &mut state,
@@ -2221,6 +2506,12 @@ fn walk(
                 is_slot,
                 record.address,
             );
+            if let Some(esp) = still {
+                state.esp = esp;
+            }
+            if constructor.reserve.contains(&record.address) {
+                state.esp = state.esp.map(|esp| esp - CONSTRUCTOR_FRAME);
+            }
             report.lost |= known && step.is_none() && state.esp.is_none();
             report.used |= state.used;
             last = Some((record, *instruction));
@@ -3253,6 +3544,7 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
         return;
     };
     let loops = clearing_loops(&graph);
+    let constructor = constructor_frame(&graph);
     let mut keeps_frame: BTreeMap<u64, bool> = BTreeMap::new();
     walk(
         &graph,
@@ -3267,6 +3559,23 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
         },
         &|_| false,
     );
+    // An instruction reads the state before it, so the release is one of its
+    // own: the `add esp, 12`, moved to where the two ways meet.
+    for (&meet, &address) in &constructor.release {
+        let released = ir.blocks.iter_mut().find_map(|block| {
+            let at = block
+                .instructions
+                .iter()
+                .position(|instruction| instruction.address == address)?;
+            Some(block.instructions.remove(at))
+        });
+        if let Some(mut released) = released
+            && let Some(block) = ir.blocks.iter_mut().find(|block| block.start == meet)
+        {
+            released.effects = vec![stack_pop(CONSTRUCTOR_FRAME as u16)];
+            block.instructions.insert(0, released);
+        }
+    }
     for block in &mut ir.blocks {
         if let Some(clearing) = loops.get(&block.start) {
             let start = block.start;
@@ -3287,6 +3596,21 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
             continue;
         }
         for instruction in &mut block.instructions {
+            let address = instruction.address;
+            if constructor.still.contains(&address)
+                && !constructor.release.values().any(|&moved| moved == address)
+            {
+                instruction.effects.retain(|effect| {
+                    !matches!(effect, Effect::Write { destination: Location::Register { slice }, .. }
+                        if slice.root == "esp")
+                });
+                if instruction.effects.is_empty() {
+                    instruction.effects.push(Effect::Nop);
+                }
+            }
+            if constructor.reserve.contains(&address) {
+                instruction.effects.push(stack_move(-CONSTRUCTOR_FRAME));
+            }
             instruction.effects = match instruction.bytes.as_str() {
                 "9c" => crate::ir::i386_stack_move("saves the flags", &[], -4),
                 "9d" => {
@@ -3389,6 +3713,11 @@ fn modeled(target: ControlTarget, call: I386Call) -> Vec<Effect> {
 
 /// `esp = esp + bytes`: the bytes a callee removes from the stack.
 pub(crate) fn stack_pop(bytes: u16) -> Effect {
+    stack_move(i64::from(bytes))
+}
+
+/// `esp = esp + bytes`.
+fn stack_move(bytes: i64) -> Effect {
     let esp = Location::Register {
         slice: RegisterSlice {
             root: "esp".into(),
@@ -3404,7 +3733,7 @@ pub(crate) fn stack_pop(bytes: u16) -> Effect {
                 location: Box::new(esp),
             }),
             right: Box::new(Value::Constant {
-                value: u64::from(bytes),
+                value: u64::from(bytes as u32),
                 bits: 32,
             }),
             bits: 32,

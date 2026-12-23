@@ -4586,6 +4586,10 @@ pub struct FunctionIr {
     /// as x87 single floats (bit 0 is the first stack argument).
     #[serde(default, skip_serializing_if = "is_zero_floats")]
     pub float_args: u64,
+    /// For a Delphi function, whether some direct caller reads what it leaves
+    /// in EAX, also where that is its first argument as it came.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_read: bool,
 }
 
 pub(crate) fn is_zero_floats(value: &u64) -> bool {
@@ -5445,6 +5449,7 @@ fn lift_function_with_layers(
         delphi: crate::x86_32_abi::delphi_registers(graph),
         x87: crate::x86_32_abi::delphi_x87(graph),
         float_args: crate::x86_32_abi::delphi_floats(graph),
+        result_read: crate::x86_32_abi::delphi_result_read(graph),
         x87_numbers: crate::x86_32_abi::delphi_numbers(graph),
     }
 }

@@ -66,6 +66,8 @@ pub mod dce;
 mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
+#[cfg(test)]
+mod delphi_functions_tests;
 mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
@@ -2772,6 +2774,7 @@ mod tests {
             x87: None,
             x87_numbers: Vec::new(),
             float_args: 0,
+            result_read: false,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,
