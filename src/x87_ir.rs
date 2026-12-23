@@ -203,6 +203,24 @@ impl Stack {
             M::Fchs => unary(X87Op::Negate),
             M::Fabs => unary(X87Op::Absolute),
             M::Fsqrt => unary(X87Op::SquareRoot),
+            M::F2xm1 => unary(X87Op::PowerMinusOne),
+            M::Fsin | M::Fcos => {
+                let op = if mnemonic == M::Fsin {
+                    X87Op::Sine
+                } else {
+                    X87Op::Cosine
+                };
+                let top = self.read(0)?;
+                Some(vec![
+                    computed(X87Op::OutOfRange, vec![top.clone()], status()),
+                    computed(op, vec![top], self.slot(0)?),
+                ])
+            }
+            M::Fscale => Some(vec![computed(
+                X87Op::Scale,
+                vec![self.read(0)?, self.read(1)?],
+                self.slot(0)?,
+            )]),
             M::Frndint if self.truncate => unary(X87Op::Truncate),
             M::Frndint => unary(X87Op::RoundInteger),
             // The compares that trap on a NaN: the run-time library leaves

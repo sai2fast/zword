@@ -89,6 +89,22 @@ impl Printer<'_> {
             }
             (ValueOp::X87 { op }, &[left, right]) => {
                 let (sign, level) = match op {
+                    X87Op::Scale => {
+                        self.token(
+                            line,
+                            "ldexpl",
+                            TokenKind::Intrinsic,
+                            value.origin,
+                            value.basis,
+                        );
+                        line.text.push('(');
+                        self.operand(line, left, TERNARY);
+                        line.text.push_str(", ");
+                        self.cast(line, id, "int32_t");
+                        self.operand(line, right, UNARY);
+                        line.text.push(')');
+                        return true;
+                    }
                     X87Op::Add => ("+", ADD),
                     X87Op::Subtract => ("-", ADD),
                     X87Op::Multiply => ("*", MULTIPLY),
@@ -120,6 +136,21 @@ impl Printer<'_> {
             }
             (ValueOp::X87 { op }, &[arg]) => {
                 let name = match op {
+                    X87Op::PowerMinusOne => {
+                        let parens = ADD < min;
+                        if parens {
+                            line.text.push('(');
+                        }
+                        self.call_like(line, id, "exp2l", args);
+                        line.text.push_str(" - 1.0L");
+                        if parens {
+                            line.text.push(')');
+                        }
+                        return true;
+                    }
+                    X87Op::Sine => "sinl",
+                    X87Op::Cosine => "cosl",
+                    X87Op::OutOfRange => "__x87_out_of_range",
                     X87Op::Negate => {
                         let parens = UNARY < min;
                         if parens {
@@ -324,14 +355,38 @@ impl Printer<'_> {
         let Op::FloatCmp { pred, compare } = self.function.value(id).op else {
             return false;
         };
-        let Some((ValueOp::X87 { op: X87Op::Compare }, &[left, right])) =
-            operation(self.function, compare)
-        else {
-            return false;
-        };
         if self.tree.var(compare).is_some() {
             return false;
         }
+        let (left, right) = match operation(self.function, compare) {
+            Some((ValueOp::X87 { op: X87Op::Compare }, &[left, right])) => (left, right),
+            Some((
+                ValueOp::X87 {
+                    op: X87Op::OutOfRange,
+                },
+                &[number],
+            )) => {
+                let out = match pred {
+                    FloatPred::Uno => !negate,
+                    FloatPred::Ord => negate,
+                    _ => return false,
+                };
+                let parens = RELATION < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cite(line, compare);
+                self.call_like(line, id, "fabsl", &[number]);
+                let sign = if out { " >= " } else { " < " };
+                line.text.push_str(sign);
+                line.text.push_str("9223372036854775808.0L");
+                if parens {
+                    line.text.push(')');
+                }
+                return true;
+            }
+            _ => return false,
+        };
         let (plain, inverted, level) = match pred {
             FloatPred::Olt => ("<", ">=", RELATION),
             FloatPred::Oge => (">=", "<", RELATION),

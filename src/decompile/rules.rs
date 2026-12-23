@@ -1640,16 +1640,23 @@ fn cond_x87_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Intrinsic { name, .. } = cx.op(status) else {
         return None;
     };
-    matches!(
-        cx.intrinsic(name)?,
-        IntrinsicDef::Value {
-            op: ValueOp::X87 {
-                op: crate::ir::X87Op::Compare
-            }
-        }
-    )
-    .then_some(())?;
+    let IntrinsicDef::Value {
+        op: ValueOp::X87 { op },
+    } = cx.intrinsic(name)?
+    else {
+        return None;
+    };
+    // After a sine or cosine only C2 says something: the operand was out of
+    // range.
+    let ranged = match op {
+        crate::ir::X87Op::Compare => false,
+        crate::ir::X87Op::OutOfRange => true,
+        _ => return None,
+    };
     let pred = match cc {
+        X86Cc::P if ranged => FloatPred::Uno,
+        X86Cc::Np if ranged => FloatPred::Ord,
+        _ if ranged => return None,
         X86Cc::B => FloatPred::Olt,
         X86Cc::Ae => FloatPred::Oge,
         X86Cc::Be => FloatPred::Ole,

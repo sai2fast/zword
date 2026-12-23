@@ -2945,6 +2945,15 @@ pub enum X87Op {
     RoundInteger,
     /// Rounded to an integer toward zero, as the control word then says.
     Truncate,
+    Sine,
+    Cosine,
+    /// The status word after a sine or cosine of the operand: C2 is set, and
+    /// the operand left as it is, when it is 2^63 or more either way.
+    OutOfRange,
+    /// `2^x - 1`.
+    PowerMinusOne,
+    /// The first operand times two to the second, cut to an integer.
+    Scale,
     Pi,
     Log2E,
     Log2Ten,
@@ -2963,8 +2972,17 @@ impl X87Op {
             | Self::Absolute
             | Self::SquareRoot
             | Self::RoundInteger
-            | Self::Truncate => 1,
-            Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Compare => 2,
+            | Self::Truncate
+            | Self::Sine
+            | Self::Cosine
+            | Self::OutOfRange
+            | Self::PowerMinusOne => 1,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::Compare
+            | Self::Scale => 2,
         }
     }
 }

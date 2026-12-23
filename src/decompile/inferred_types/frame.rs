@@ -391,7 +391,7 @@ fn delphi_frame_object(
         reach = reach.max(last);
         if clear
             && !mixed
-            && matches!(bits, 8 | 16 | 32 | 64 | 128)
+            && matches!(bits, 8 | 16 | 32 | 64 | 80 | 128)
             && fields.len() < MAX_DELPHI_FIELDS
         {
             fields.push(StructField {
@@ -455,7 +455,7 @@ fn frame_object(
         if access.silent {
             continue;
         }
-        if !matches!(access.bits, 8 | 16 | 32 | 64 | 128) {
+        if !matches!(access.bits, 8 | 16 | 32 | 64 | 80 | 128) {
             return None;
         }
         let at = (access.offset - offset) as u64;
@@ -1401,7 +1401,7 @@ impl Pass<'_> {
             // The use-types layer: a slot of 128 bits (a spilled vector
             // register) is a `uint128_t` local by the same rules.
             below
-                && (matches!(candidate.bits, 8 | 16 | 32 | 64)
+                && (matches!(candidate.bits, 8 | 16 | 32 | 64 | 80)
                     || (use_types && candidate.bits == 128))
                 && !refused.iter().any(|&other| overlaps(bytes, other))
                 && !all.iter().any(|other| {
@@ -2068,13 +2068,13 @@ impl Pass<'_> {
             return Vec::new();
         };
         let function = self.function;
-        // Filtering above kept only power-of-two widths through 128.
+        // Filtering above kept only widths `width_bit` tells apart.
         let mut places: Vec<(i64, u16)> = Vec::new();
         for candidate in named.iter().filter(|candidate| !candidate.taken) {
             if let Place::Frame(offset) = candidate.place {
                 match places.iter_mut().find(|(at, _)| *at == offset) {
-                    Some((_, widths)) => *widths |= candidate.bits,
-                    None => places.push((offset, candidate.bits)),
+                    Some((_, widths)) => *widths |= width_bit(candidate.bits),
+                    None => places.push((offset, width_bit(candidate.bits))),
                 }
             }
         }
@@ -2082,6 +2082,7 @@ impl Pass<'_> {
             return Vec::new();
         }
         let place_of = |address: ValueId, bits: u16| {
+            let bits = width_bit(bits);
             if !bits.is_power_of_two() {
                 return None;
             }
@@ -2361,5 +2362,14 @@ impl Pass<'_> {
             .filter(|(_, bad)| *bad)
             .map(|(&(offset, _), _)| Place::Frame(offset))
             .collect()
+    }
+}
+
+/// A width as one bit of a set: a power of two through 128 is its own, the
+/// 80 bits of an x87 number are the next.
+fn width_bit(bits: u16) -> u16 {
+    match bits {
+        80 => 256,
+        bits => bits,
     }
 }

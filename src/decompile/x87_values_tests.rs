@@ -107,3 +107,46 @@ fn another_control_word_keeps_the_opaque_statements() {
     assert!(!shown.contains("(int64_t)fp0"), "{shown}");
     assert!(shown.contains("__opaque"), "{shown}");
 }
+
+/// `fsin; fnstsw ax; sahf; jp L; ret; L: fstp st0; fldz; ret`, the run-time
+/// library's sine: 0 for a number the instruction cannot take.
+#[test]
+fn a_sine_and_the_test_of_its_range_are_c() {
+    let shown = text(
+        &[
+            0xd9, 0xfe, 0xdf, 0xe0, 0x9e, 0x7a, 0x01, 0xc3, 0xdd, 0xd8, 0xd9, 0xee, 0xc3,
+        ],
+        true,
+    );
+    assert!(
+        shown.contains("if (fabsl(fp0) >= 9223372036854775808.0L) return 0.0L;"),
+        "{shown}"
+    );
+    assert!(shown.contains("v1 = sinl(fp0);"), "{shown}");
+    assert!(shown.contains("return v1;"), "{shown}");
+}
+
+/// `fld1; fldz; fxch; fsubp; ret`: both halves of the exchange read what
+/// was there before it.
+#[test]
+fn an_exchange_swaps_two_numbers() {
+    let shown = text(
+        &[0xd9, 0xe8, 0xd9, 0xee, 0xd9, 0xc9, 0xde, 0xe9, 0xc3],
+        true,
+    );
+    assert!(shown.contains("return 0.0L - 1.0L;"), "{shown}");
+}
+
+/// `sub esp,12; fstp xword [esp]; fld xword [esp]; add esp,12; ret`: ten
+/// bytes of the frame are one variable.
+#[test]
+fn an_extended_number_in_the_frame_is_a_local() {
+    let shown = text(
+        &[
+            0x83, 0xec, 0x0c, 0xdb, 0x3c, 0x24, 0xdb, 0x2c, 0x24, 0x83, 0xc4, 0x0c, 0xc3,
+        ],
+        true,
+    );
+    assert!(shown.contains("long double local_c;"), "{shown}");
+    assert!(shown.contains("local_c = fp0;"), "{shown}");
+}

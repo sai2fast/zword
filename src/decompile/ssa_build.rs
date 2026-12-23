@@ -2729,7 +2729,9 @@ impl<S: Sink> Lower<'_, S> {
         }
         let result = match (op, &args[..]) {
             (X87Op::Move, [value]) => *value,
-            (X87Op::Compare, _) => self.value_op(ValueOp::X87 { op }, &args, 16)?,
+            (X87Op::Compare | X87Op::OutOfRange, _) => {
+                self.value_op(ValueOp::X87 { op }, &args, 16)?
+            }
             _ => self.value_op(ValueOp::X87 { op }, &args, 80)?,
         };
         let result = match format {
