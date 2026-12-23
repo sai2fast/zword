@@ -100,6 +100,7 @@ mod globals_protos_tests;
 pub mod go_recovery;
 pub(crate) mod graph_facts;
 pub mod hir;
+mod i386_bounded;
 pub mod id_hash;
 pub mod inferred_types;
 pub(crate) mod itanium_names;
