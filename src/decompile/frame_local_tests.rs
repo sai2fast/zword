@@ -180,3 +180,43 @@ fn an_integer_pointer_that_may_start_an_array_declares_nothing() {
     assert_eq!(before, after);
     assert!(after.contains("pipe(rsp - 0x10)"), "{after}");
 }
+
+#[test]
+fn a_reused_slot_with_one_width_in_memory_names_no_width() {
+    // GCC -Os reads a 16-bit spill back at 32 bits, together with the two
+    // bytes of the next slot. The 32-bit width overlaps that slot, so it
+    // stays memory; the 16-bit store it reads must then stay memory too,
+    // not become a `local_4` the load never sees.
+    let text = text(
+        &[
+            &[0x66, 0x89, 0x7c, 0x24, 0xfc], // mov word [rsp-4], di
+            &[0x66, 0x89, 0x74, 0x24, 0xfe], // mov word [rsp-2], si
+            &[0x66, 0x8b, 0x54, 0x24, 0xfe], // mov dx, word [rsp-2]
+            &[0x8b, 0x44, 0x24, 0xfc],       // mov eax, dword [rsp-4]
+            &[0x01, 0xd0],                   // add eax, edx
+            RET,
+        ],
+        profile::current(),
+    );
+    has(&text, "*(uint16_t*)(rsp - 4) = rdi;");
+    assert!(text.contains("return *(uint32_t*)(rsp - 4) + "), "{text}");
+    assert!(!text.contains("local_4"), "{text}");
+}
+
+#[test]
+fn a_reused_slot_whose_widths_all_stand_alone_keeps_its_names() {
+    // The widths hold separate values and overlap no other slot.
+    let text = text(
+        &[
+            &[0x66, 0x89, 0x7c, 0x24, 0xf8], // mov word [rsp-8], di
+            &[0x0f, 0xb7, 0x44, 0x24, 0xf8], // movzx eax, word [rsp-8]
+            &[0x89, 0x74, 0x24, 0xf8],       // mov dword [rsp-8], esi
+            &[0x03, 0x44, 0x24, 0xf8],       // add eax, dword [rsp-8]
+            RET,
+        ],
+        profile::current(),
+    );
+    has(&text, "local_8_16 = rdi;");
+    has(&text, "local_8_32 = rsi;");
+    assert!(!text.contains("rsp"), "{text}");
+}

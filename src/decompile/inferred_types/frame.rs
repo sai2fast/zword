@@ -1195,6 +1195,15 @@ impl Pass<'_> {
                         && overlaps(bytes, other.bytes())
                 })
         });
+        // The widths of a reused slot are separate objects only together: a
+        // width left as memory (a wider one that overlaps the next slot) may
+        // read or write the bytes of the others, so none of them is named.
+        let partly_named: Vec<Place> = all
+            .iter()
+            .filter(|width| width.split && !named.contains(width))
+            .map(|width| width.place)
+            .collect();
+        named.retain(|slot| !partly_named.contains(&slot.place));
         drop(all);
         // Every load of a slot whose address is not taken is preceded on
         // every path by a store to it.
