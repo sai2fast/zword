@@ -18,7 +18,7 @@
 //! (whose meaning depends on where it stands), or when it is the arm of one
 //! of two consecutive `if`s the text prints as one `if (a || b)`.
 
-use super::emit::{Node, Stmt};
+use super::emit::{Node, Stmt, repeated_labels};
 use super::hir::BlockId;
 
 /// Set on the block of the label the layout puts at the start of each
@@ -218,11 +218,72 @@ fn delphi_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: 
     }
     let mut at = 0;
     while at < list.len() {
-        if sibling_jump(list, at, label_used) {
+        if sibling_jump(list, at, label_used) || drop_goto_to_label(list, at) {
             *folded += 1;
         }
         at += 1;
     }
+}
+
+/// Labels at the top of a `loop` or `do` body move in front of the loop.
+/// Entering the loop still runs the body from its top, and so does a jump
+/// from inside the body to the label. A `while` is left alone: its test
+/// runs first. A label stays where it is when `kept` holds it, when it is
+/// past the end of `label_used` (a copy's label), or when it stands in the
+/// tree more than once. Returns the labels moved.
+pub(super) fn lift_loop_labels(nodes: &mut Vec<Node>, label_used: &[bool], kept: &[bool]) -> u32 {
+    let repeated = repeated_labels(nodes, label_used);
+    let movable = |block: BlockId| {
+        is_named(block, label_used)
+            && !kept.get(block as usize).copied().unwrap_or(true)
+            && !repeated.contains(&block)
+    };
+    lift_list(nodes, &movable, 0)
+}
+
+fn lift_list(list: &mut Vec<Node>, movable: &dyn Fn(BlockId) -> bool, depth: usize) -> u32 {
+    if depth > MAX_FOLD_DEPTH {
+        return 0;
+    }
+    // Inner lists first, so a label lifted out of an inner loop can be
+    // lifted again out of the outer one.
+    let mut lifted = 0;
+    for node in list.iter_mut() {
+        for_each_list(node, |_, inner| {
+            lifted += lift_list(inner, movable, depth + 1);
+        });
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for mut node in list.drain(..) {
+        if let Node::Loop { body, .. } | Node::DoWhile { body, .. } = &mut node {
+            while let Some(Node::Label(block)) = body.first() {
+                if !movable(*block) {
+                    break;
+                }
+                out.push(body.remove(0));
+                lifted += 1;
+            }
+        }
+        out.push(node);
+    }
+    *list = out;
+    lifted
+}
+
+/// A `goto` right before its own label does nothing. It is dropped, unless
+/// it is the only thing its list holds.
+fn drop_goto_to_label(list: &mut Vec<Node>, at: usize) -> bool {
+    let Some(Node::Goto { target, .. }) = list.get(at) else {
+        return false;
+    };
+    let Some(Node::Label(next)) = list.get(at + 1) else {
+        return false;
+    };
+    if target != next || !(shown(&list[..at]) || shown(&list[at + 1..])) {
+        return false;
+    }
+    list.remove(at);
+    true
 }
 
 fn is_named(block: BlockId, label_used: &[bool]) -> bool {

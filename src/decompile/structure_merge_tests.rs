@@ -391,6 +391,8 @@ enum Step {
     Unless(u32, bool, usize),
     Skip(usize),
     Mark(usize),
+    /// Back to the mark at the top of a loop.
+    Back(usize),
     Exit(u32),
 }
 
@@ -412,6 +414,13 @@ fn flatten(nodes: &[Node], steps: &mut Vec<Step>, marks: &mut usize) {
                 steps.push(Step::Mark(other));
                 flatten(else_, steps, marks);
                 steps.push(Step::Mark(end));
+            }
+            Node::Loop { body, .. } => {
+                let top = *marks;
+                *marks += 1;
+                steps.push(Step::Mark(top));
+                flatten(body, steps, marks);
+                steps.push(Step::Back(top));
             }
             other => panic!("{other:?}"),
         }
@@ -444,6 +453,7 @@ fn trace(nodes: &[Node], outer: bool, inner: bool) -> Vec<u32> {
             Step::Label(_) | Step::Mark(_) => {}
             Step::Goto(block) => at = label(*block),
             Step::Skip(id) => at = mark(*id),
+            Step::Back(id) => at = mark(*id),
             Step::Unless(value, negate, id) => {
                 let holds = if *value == 10 { outer } else { inner };
                 if holds == *negate {
@@ -522,4 +532,203 @@ fn a_jump_beside_a_body_that_runs_on_stays() {
         assert_eq!(nodes, before);
         assert!(used[5]);
     }
+}
+
+/// `goto 7; while (true) { 7: 1; exit }`: the label at the loop's top
+/// moves in front of the loop, and the `goto` before it goes.
+#[test]
+fn a_label_at_a_loop_top_moves_in_front_of_the_loop() {
+    let before = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        Node::Loop {
+            header: 1,
+            body: vec![Node::Label(7), effect(1), Node::Exit { block: 2 }],
+        },
+    ];
+    let mut nodes = before.clone();
+    let mut used = vec![false; 8];
+    used[7] = true;
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 1);
+    assert_eq!(
+        nodes,
+        vec![
+            Node::Goto {
+                block: 0,
+                target: 7
+            },
+            Node::Label(7),
+            Node::Loop {
+                header: 1,
+                body: vec![effect(1), Node::Exit { block: 2 }],
+            },
+        ]
+    );
+    assert_eq!(fold_delphi_chains(&mut nodes, &mut used, &[false; 8]), 1);
+    assert!(!format!("{nodes:?}").contains("Goto"), "{nodes:?}");
+    assert_eq!(trace(&nodes, false, false), trace(&before, false, false));
+    assert_eq!(trace(&nodes, true, true), trace(&before, true, true));
+}
+
+/// A `do` loop lifts its top label the same way.
+#[test]
+fn a_label_at_a_do_loop_top_moves_in_front_of_the_loop() {
+    let mut nodes = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        Node::DoWhile {
+            latch: 1,
+            body: vec![Node::Label(7), effect(1)],
+            cond: Cond {
+                value: 10,
+                negate: false,
+            },
+        },
+    ];
+    let mut used = vec![false; 8];
+    used[7] = true;
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 1);
+    assert!(matches!(nodes[1], Node::Label(7)), "{nodes:?}");
+    assert!(
+        matches!(&nodes[2], Node::DoWhile { body, .. } if *body == [effect(1)]),
+        "{nodes:?}"
+    );
+}
+
+/// A jump from inside the body to the label still runs the body from
+/// its top: the label is only moved in front of the loop.
+#[test]
+fn a_goto_from_inside_the_body_still_reaches_the_lifted_label() {
+    let before = vec![Node::Loop {
+        header: 1,
+        body: vec![
+            Node::Label(7),
+            effect(1),
+            Node::If {
+                block: 2,
+                cond: Cond {
+                    value: 11,
+                    negate: false,
+                },
+                then_: vec![Node::Goto {
+                    block: 3,
+                    target: 7,
+                }],
+                else_: vec![effect(2), Node::Exit { block: 4 }],
+            },
+        ],
+    }];
+    let mut nodes = before.clone();
+    let mut used = vec![false; 8];
+    used[7] = true;
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 1);
+    assert!(matches!(nodes[0], Node::Label(7)), "{nodes:?}");
+    assert!(format!("{nodes:?}").contains("Goto { block: 3, target: 7 }"));
+    // Only the path that never jumps back is run: the loop would not end
+    // on the other one.
+    for outer in [false, true] {
+        assert_eq!(trace(&nodes, outer, false), trace(&before, outer, false));
+    }
+}
+
+/// A `while` runs its test first, so its label stays in the body.
+#[test]
+fn a_while_loop_keeps_its_label() {
+    let before = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        Node::While {
+            header: 1,
+            prelude: Vec::new(),
+            cond: Cond {
+                value: 10,
+                negate: false,
+            },
+            body: vec![Node::Label(7), effect(1)],
+        },
+    ];
+    let mut nodes = before.clone();
+    let mut used = vec![false; 8];
+    used[7] = true;
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 0);
+    assert_eq!(nodes, before);
+}
+
+/// A label that stands in the tree twice, or that an indirect jump may
+/// reach (`kept`), or that is past the end of `label_used`, stays put.
+#[test]
+fn a_repeated_kept_or_copied_label_keeps_its_place() {
+    let looped = || Node::Loop {
+        header: 1,
+        body: vec![Node::Label(7), effect(1), Node::Exit { block: 2 }],
+    };
+    let repeated = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        looped(),
+        Node::Label(7),
+        effect(3),
+    ];
+    let mut used = vec![false; 8];
+    used[7] = true;
+    let mut nodes = repeated.clone();
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 0);
+    assert_eq!(nodes, repeated);
+
+    let plain = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        looped(),
+    ];
+    let mut kept = vec![false; 8];
+    kept[7] = true;
+    let mut nodes = plain.clone();
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &kept), 0);
+    assert_eq!(nodes, plain);
+
+    // Block 9 is past the end of `label_used`: a copy's label.
+    let copied = vec![Node::Loop {
+        header: 1,
+        body: vec![Node::Label(9), effect(1)],
+    }];
+    let mut nodes = copied.clone();
+    assert_eq!(lift_loop_labels(&mut nodes, &used, &[false; 8]), 0);
+    assert_eq!(nodes, copied);
+}
+
+/// A `goto` right before its own label goes in Delphi (the label stays).
+#[test]
+fn a_goto_right_before_its_label_is_dropped() {
+    let mut nodes = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        Node::Label(7),
+        effect(1),
+    ];
+    let mut used = vec![false; 8];
+    used[7] = true;
+    assert_eq!(fold_delphi_chains(&mut nodes, &mut used, &[true; 8]), 1);
+    assert_eq!(nodes, vec![Node::Label(7), effect(1)]);
+    // Alone in its list, it would leave an empty arm: it stays.
+    let mut alone = vec![
+        Node::Goto {
+            block: 0,
+            target: 7,
+        },
+        Node::Label(7),
+    ];
+    assert_eq!(fold_delphi_chains(&mut alone, &mut used, &[true; 8]), 0);
+    assert_eq!(alone.len(), 2);
 }

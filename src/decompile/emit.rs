@@ -5878,6 +5878,10 @@ fn build_inner(
                 }
             }
         }
+        // Delphi: a loop's top label moves out, so a `goto` to it can fold.
+        if function.delphi {
+            super::structure_merge::lift_loop_labels(&mut nodes, &label_used, &kept);
+        }
         let mut folded =
             super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
         if function.delphi {
@@ -5992,7 +5996,7 @@ fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>, jumps: &mut Vec<BlockId>) {
 
 /// The labels some jump names that stand in the tree more than once. The
 /// label of a copied block is past the end of `label_used`: none names it.
-fn repeated_labels(nodes: &[Node], label_used: &[bool]) -> BTreeSet<BlockId> {
+pub(super) fn repeated_labels(nodes: &[Node], label_used: &[bool]) -> BTreeSet<BlockId> {
     let mut seen = Vec::new();
     labels_in(nodes, &mut seen, &mut Vec::new());
     seen.retain(|&block| label_used.get(block as usize).copied().unwrap_or(false));
