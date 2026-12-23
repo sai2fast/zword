@@ -1855,3 +1855,30 @@ fn the_float_mask_is_a_summary_word_that_round_trips() {
     };
     assert!(!none.words().iter().any(|word| word.starts_with("float=")));
 }
+
+#[test]
+fn dword_bits_has_no_bit_past_the_sixty_fourth_dword() {
+    // Argument dword 63 is at entry + 256 and has bit 63. Dword 64 at
+    // entry + 260 has no bit, and an access far past it has none either.
+    assert_eq!(dword_bits(256, 4), 1 << 63);
+    assert_eq!(dword_bits(260, 4), 0);
+    assert_eq!(dword_bits(4000, 4), 0);
+    // A span that runs from dword 62 into dword 64 keeps bits 62 and 63.
+    assert_eq!(dword_bits(252, 12), 0b11 << 62);
+}
+
+#[test]
+fn eax_and_float_arguments_only_count_on_delphi_helpers() {
+    // A callee that takes an argument in EAX, or a float, is a summary
+    // only when the image is Delphi.
+    let parse = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        CalleeStack::parse(&words)
+    };
+    assert!(parse(&["ret=4", "eax"]).is_none());
+    assert!(parse(&["ret=4", "float=1"]).is_none());
+    let helper = parse(&["ret=4", "delphi", "eax"]).expect("a Delphi helper parses");
+    assert!(helper.eax);
+    let float = parse(&["ret=4", "delphi", "float=1"]).expect("a Delphi float parses");
+    assert_eq!(float.floats, 1);
+}
