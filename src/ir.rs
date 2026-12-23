@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
@@ -6633,6 +6635,40 @@ fn decode_address(
     }))
 }
 
+/// What an unmodeled 32-bit x86 instruction may write, as a
+/// [`Effect::BoundedOpaque`] over the i386 register roots (`eax`, not the
+/// `rax` the x86-64 roots use). `None` keeps it unbounded: the bytes do not
+/// decode to one instruction, it changes control flow, or it writes the
+/// stack pointer or a register with no i386 root.
+pub(crate) fn i386_bounded_opaque(bytes: &[u8], address: u64, reason: &str) -> Option<Effect> {
+    let mut decoder = Decoder::with_ip(32, bytes, address, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    if instruction.is_invalid() || instruction.len() != bytes.len() {
+        return None;
+    }
+    let (_, effects) = x86_core::bounded_opaque(&instruction, reason);
+    let [mut effect] = <[Effect; 1]>::try_from(effects).ok()?;
+    let Effect::BoundedOpaque { registers, .. } = &mut effect else {
+        return None;
+    };
+    for register in registers.iter_mut() {
+        let root = match register.as_str() {
+            "rax" => "eax",
+            "rcx" => "ecx",
+            "rdx" => "edx",
+            "rbx" => "ebx",
+            "rbp" => "ebp",
+            "rsi" => "esi",
+            "rdi" => "edi",
+            xmm if xmm.starts_with("xmm") => continue,
+            // The stack pointer included.
+            _ => return None,
+        };
+        *register = root.to_owned();
+    }
+    Some(effect)
+}
+
 fn register_slice(register: Register) -> Option<RegisterSlice> {
     let root = match register.full_register() {
         Register::RAX => "rax",
@@ -8258,6 +8294,74 @@ mod tests {
             crate::analysis::RecordBytes::from_hex(&format!("c4e37916c0{}", "90".repeat(11)))
                 .unwrap();
         assert!(!graph_has_x86_vex_extract(&graph(&record)));
+    }
+
+    /// `(registers, flags, memory)` of the bounded effect for `bytes` at
+    /// 0x1000, or `None` when it stays unbounded. No register may be an
+    /// x86-64 root (`r...`).
+    fn i386_bounded_parts(bytes: &[u8]) -> Option<(Vec<String>, bool, bool)> {
+        let reason = "instruction or operand form is not modeled for 32-bit x86";
+        let Effect::BoundedOpaque {
+            registers,
+            segment_bases,
+            flags,
+            direction_flag,
+            memory,
+            reason: effect_reason,
+        } = i386_bounded_opaque(bytes, 0x1000, reason)?
+        else {
+            panic!("bounded effect expected for {bytes:02x?}");
+        };
+        assert_eq!(effect_reason, reason);
+        assert!(segment_bases.is_empty() && !direction_flag);
+        assert!(
+            registers.iter().all(|name| !name.starts_with('r')),
+            "{registers:?}"
+        );
+        Some((registers, flags, memory))
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn i386_bounded_opaque_limits_effects_to_what_the_decoder_writes() {
+        // idiv ecx: eax and edx written, ecx only read, flags undefined.
+        assert_eq!(
+            i386_bounded_parts(&[0xf7, 0xf9]),
+            Some((names(&["eax", "edx"]), true, false))
+        );
+        // fnstsw ax: AX is the i386 root eax; no arithmetic flags.
+        assert_eq!(
+            i386_bounded_parts(&[0xdf, 0xe0]),
+            Some((names(&["eax"]), false, false))
+        );
+        // fistp dword [eax]: the store is memory, the address register is read.
+        assert_eq!(
+            i386_bounded_parts(&[0xdb, 0x18]),
+            Some((names(&[]), false, true))
+        );
+        // rep movsd: ecx counts, esi and edi advance; memory is written.
+        assert_eq!(
+            i386_bounded_parts(&[0xf3, 0xa5]),
+            Some((names(&["ecx", "edi", "esi"]), false, true))
+        );
+        // sahf: writes the arithmetic flags from ah, no register.
+        assert_eq!(i386_bounded_parts(&[0x9e]), Some((names(&[]), true, false)));
+        // fldz: only x87 state, which is not tracked.
+        assert_eq!(
+            i386_bounded_parts(&[0xd9, 0xee]),
+            Some((names(&[]), false, false))
+        );
+        // Stack-pointer writers and frame setup stay unbounded.
+        assert_eq!(i386_bounded_parts(&[0x60]), None);
+        assert_eq!(i386_bounded_parts(&[0x61]), None);
+        assert_eq!(i386_bounded_parts(&[0xc8, 0x10, 0x00, 0x00]), None);
+        // Two instructions in the bytes, or bytes that do not decode: no bound.
+        assert_eq!(i386_bounded_parts(&[0xf7, 0xf9, 0x90]), None);
+        assert_eq!(i386_bounded_parts(&[0xf7]), None);
+        assert_eq!(i386_bounded_parts(&[0x0f, 0x04]), None);
     }
 }
 

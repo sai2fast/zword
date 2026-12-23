@@ -1789,6 +1789,9 @@ fn native_forked(
     {
         super::x87::model_clearing(&mut ir);
     }
+    // Delphi images: an unmodeled instruction changes only what the decoder
+    // says it may write (`i386_bounded`).
+    super::i386_bounded::bound_unmodeled(&mut ir);
     // The slot-call layer: a call through a slot its chained fixup rebases
     // to the image's own code calls that code, before anything reads the
     // calls (`calls::resolve_slot_calls`).
