@@ -23,13 +23,13 @@ const REASONS: [&str; 2] = [
 ];
 
 /// Bound every unmodeled instruction of a Delphi function, and model its
-/// 32-bit multiplies and divides. Returns how many effects changed; the lift
-/// counts stay as they are.
+/// 32-bit multiplies, divides and string instructions. Returns how many
+/// effects changed; the lift counts follow only the exact ones.
 pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
     if ir.delphi.is_none() {
         return 0;
     }
-    let mut bounded = 0;
+    let (mut bounded, mut exact) = (0, 0);
     let mut factory = InstructionInfoFactory::new();
     for block in &mut ir.blocks {
         // What the block has made EDX hold, for the divide it prepares.
@@ -51,6 +51,13 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
                 continue;
             };
             if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
+                continue;
+            }
+            if let Some(effects) = crate::ir::i386_string(&decoded) {
+                instruction.effects = effects;
+                instruction.status = LiftStatus::Exact;
+                exact += 1;
+                bounded += 1;
                 continue;
             }
             // The text says which instruction it could not express.
@@ -79,6 +86,8 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
             }
         }
     }
+    ir.exact_count += exact;
+    ir.opaque_count = ir.opaque_count.saturating_sub(exact);
     bounded
 }
 

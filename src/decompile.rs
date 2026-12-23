@@ -1434,6 +1434,7 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
+                    ..
                 } => expression.x86_string(*op, *element_bits, *repeat),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {

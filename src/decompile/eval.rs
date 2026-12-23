@@ -1967,10 +1967,12 @@ impl Machine {
                 };
                 self.stage_register(staged, index, &slice, ah, false)?;
             }
+            Effect::X86String { i386: true, .. } => return unmodeled("32-bit string instruction"),
             Effect::X86String {
                 op,
                 element_bits,
                 repeat,
+                ..
             } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat)?,
             Effect::Aarch64PointerAuth {
                 pointer,

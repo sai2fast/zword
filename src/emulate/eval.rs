@@ -1160,10 +1160,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     self.control = Control::Jump(*target);
                 }
             }
+            Effect::X86String { i386: true, .. } => {
+                return Err(Stop::Unmodeled("32-bit string instruction".to_owned()));
+            }
             Effect::X86String {
                 op,
                 element_bits,
                 repeat,
+                ..
             } => self.string(*op, *element_bits, *repeat)?,
             Effect::X86System { op } => {
                 return Err(match op {

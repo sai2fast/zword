@@ -1436,10 +1436,12 @@ fn x86_core_access(
                 access.reads.insert(Variable::Flags);
             }
         }
+        Effect::X86String { i386: true, .. } => return Err(SsaIssue::SourceSchema),
         Effect::X86String {
             op,
             element_bits,
             repeat,
+            ..
         } => {
             if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
                 return Err(SsaIssue::SourceSchema);
@@ -2681,16 +2683,19 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::Count,
+                i386: false,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
+                i386: false,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
+                i386: false,
             },
             Effect::X86System {
                 op: X86SystemOp::Cpuid,
@@ -2733,6 +2738,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                i386: false,
             },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
@@ -2795,6 +2801,7 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
+                i386: false,
             }],
         )]));
         assert!(invalid.issues.contains(&SsaIssue::SourceSchema));

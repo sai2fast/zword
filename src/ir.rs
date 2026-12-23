@@ -3463,6 +3463,10 @@ pub enum Effect {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        /// The 32-bit form: ESI, EDI, ECX and EAX in place of the 64-bit
+        /// registers named above.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        i386: bool,
     },
     X86System {
         op: X86SystemOp,
@@ -6651,6 +6655,11 @@ pub(crate) const I386_WIDE_FLAGS: &str = "the flags of a wide multiply or divide
 /// (`x86_32_ir`).
 pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
     x86_32_ir::fpu_effects(instruction, bounded)
+}
+
+/// A 32-bit string instruction (`x86_32_ir`).
+pub(crate) fn i386_string(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::string(instruction)
 }
 
 /// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).

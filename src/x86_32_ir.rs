@@ -350,6 +350,67 @@ pub(super) fn wide_arithmetic(
     ])
 }
 
+/// A move, store, load, compare or scan of a string, by EDI and ESI. One
+/// plain move or store is a load and a store; its direction is up, which
+/// every Delphi routine finds and leaves.
+pub(super) fn string(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use super::{X86Repeat, X86StringOp};
+    let (op, bits) = x86_core::string_form(instruction.code())?;
+    if instruction.has_lock_prefix()
+        || matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+        || (0..instruction.op_count()).any(|operand| {
+            !matches!(
+                instruction.op_kind(operand),
+                OpKind::Register | OpKind::MemorySegESI | OpKind::MemoryESEDI
+            )
+        })
+    {
+        return None;
+    }
+    let repeat = match (instruction.has_rep_prefix(), instruction.has_repne_prefix()) {
+        (false, false) => X86Repeat::None,
+        (true, false) if op.compares() => X86Repeat::WhileEqual,
+        (true, false) => X86Repeat::Count,
+        (false, true) if op.compares() => X86Repeat::WhileNotEqual,
+        _ => return None,
+    };
+    if repeat == X86Repeat::None && op.writes_memory() {
+        let advance = |root: &str| {
+            let register = Location::Register {
+                slice: full_register(root),
+            };
+            let next = binary_constant(
+                BinaryOp::Add,
+                read(register.clone()),
+                u64::from(bits / 8),
+                32,
+            );
+            write(register, next)
+        };
+        let mut effects = Vec::new();
+        let value = if op == X86StringOp::Move {
+            effects.push(advance("esi"));
+            read(stack_memory("esi", bits, 0))
+        } else {
+            read(Location::Register {
+                slice: RegisterSlice {
+                    bits: bits as u8,
+                    ..full_register("eax")
+                },
+            })
+        };
+        effects.push(advance("edi"));
+        effects.push(write(stack_memory("edi", bits, 0), value));
+        return Some(effects);
+    }
+    Some(vec![Effect::X86String {
+        op,
+        element_bits: bits,
+        repeat,
+        i386: true,
+    }])
+}
+
 /// The register that stands for the x87 state. Its value is never known.
 const FPU: &str = "fpu";
 

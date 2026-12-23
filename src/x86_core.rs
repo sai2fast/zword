@@ -28,7 +28,7 @@ const ARITHMETIC_FLAGS: u32 = RflagsBits::OF
     | RflagsBits::PF;
 
 pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if let Some((op, element_bits)) = string_operation(instruction.code()) {
+    if let Some((op, element_bits)) = string_form(instruction.code()) {
         return match lift_string(instruction, op, element_bits) {
             Some(effect) => (LiftStatus::Exact, vec![effect]),
             None => bounded_opaque(instruction, "string instruction form is not modeled"),
@@ -783,7 +783,7 @@ fn lift_syscall() -> (LiftStatus, Vec<Effect>) {
     )
 }
 
-fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
+pub(super) fn string_form(code: Code) -> Option<(X86StringOp, u16)> {
     use Code::*;
     use X86StringOp::*;
     Some(match code {
@@ -841,6 +841,7 @@ fn lift_string(instruction: &Instruction, op: X86StringOp, element_bits: u16) ->
         op,
         element_bits,
         repeat,
+        i386: false,
     })
 }
 
@@ -1959,6 +1960,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                i386: false,
             }]
         );
     }

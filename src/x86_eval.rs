@@ -430,6 +430,7 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
+                ..
             } => self.string(after, *op, *element_bits, *repeat),
             other => panic!("effect is not evaluated: {other:?}"),
         }

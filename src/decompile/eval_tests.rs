@@ -1690,6 +1690,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
             op: crate::ir::X86StringOp::Move,
             element_bits: 8,
             repeat: crate::ir::X86Repeat::Count,
+            i386: false,
         }],
     )]);
     assert_eq!(
@@ -2000,6 +2001,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Store,
             element_bits: 8,
             repeat: X86Repeat::Count,
+            i386: false,
         }]),
     ]);
     assert_eq!(
@@ -2032,6 +2034,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Compare,
             element_bits: 8,
             repeat: X86Repeat::WhileEqual,
+            i386: false,
         }]),
     ]);
     assert_eq!(trace.machine.register("rcx"), Some(1));

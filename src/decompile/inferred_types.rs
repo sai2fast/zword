@@ -48,7 +48,7 @@ use super::id_hash::{IdMap, IdSet};
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
-use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
+use super::hir::{Class, Function, IntrinsicDef, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use argument_slots::{ArgumentInputs, ArgumentSlot};
 pub use frame::{FrameInputs, Named, Place};
@@ -940,6 +940,15 @@ impl Pass<'_> {
 
     /// Whether `reader` passes `value` to a call, other than as the target.
     fn passes(&self, reader: ValueId, value: ValueId) -> bool {
+        // A Delphi block copy or fill is given the address of its object as
+        // a routine that copies would be.
+        if self.function.delphi
+            && let Op::Intrinsic { name, .. } = self.function.value(reader).op
+            && let Some(IntrinsicDef::Effect { effect, .. }) =
+                self.function.intrinsics.get(name as usize)
+        {
+            return matches!(**effect, crate::ir::Effect::X86String { .. });
+        }
         matches!(&self.function.value(reader).op, Op::Call(site)
             if !matches!(site.target, Target::Indirect { value: target } if target == value))
     }

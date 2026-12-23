@@ -3439,32 +3439,42 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            i386,
         } => {
             if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
                 return Err(Stop::Malformed);
             }
+            let [rsi, rdi, rcx, rax] = if *i386 {
+                ["esi", "edi", "ecx", "eax"]
+            } else {
+                ["rsi", "rdi", "rcx", "rax"]
+            };
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
             };
-            reads.insert(Variable::DirectionFlag);
+            // The 32-bit form is only used where the direction is known to be
+            // up (`x86_32_ir::string`).
+            if !*i386 {
+                reads.insert(Variable::DirectionFlag);
+            }
             if op.compares() {
                 reads.insert(Variable::Flags);
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(rsi, &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(rdi, &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(rcx, &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(rax, &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(rax));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);

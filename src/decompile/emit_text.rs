@@ -438,6 +438,20 @@ fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, bool)> {
     }
 }
 
+/// The name of an effect's statement: `rep_movs32` for a 32-bit string
+/// instruction, whose operands are named beside it, else [`label`].
+fn effect_label(effect: &Effect) -> String {
+    match effect {
+        Effect::X86String {
+            op,
+            element_bits,
+            repeat,
+            i386: true,
+        } => format!("{}{}{element_bits}", repeat.prefix(), op.name()),
+        effect => label(effect),
+    }
+}
+
 /// A short name for an operation from the scalar fields of its serialized
 /// form: the variant, then each flag that is set, number and unit choice.
 fn label<T: Serialize>(value: &T) -> String {
@@ -4549,7 +4563,7 @@ impl Printer<'_> {
             if self.scalar_arithmetic(line, id, source, reads, args) {
                 return;
             }
-            let text = format!("__{}{suffix}", label(effect.as_ref()));
+            let text = format!("__{}{suffix}", effect_label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The XMM register whose low lane is the left operand and keeps
@@ -4583,7 +4597,7 @@ impl Printer<'_> {
             // multiplicand's destination), then its explicit operand as the
             // value it reads, `src=`. Naming every register read printed
             // `mul rdx` and `mul qword ptr [rdx]` alike (issue #15).
-            let text = format!("__{}{suffix}", label(effect.as_ref()));
+            let text = format!("__{}{suffix}", effect_label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             for (&var, &arg) in reads.iter().zip(args.iter()) {
