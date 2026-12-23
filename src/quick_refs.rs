@@ -12,6 +12,7 @@
 //! - x86 immediates that equal a mapped address, in images that are not
 //!   position independent;
 //! - AArch64 `adr`, literal loads, and `adrp` paired with `add` or a load;
+//! - ARM32/Thumb `adr` and literal-pool loads paired with `add rX, pc`;
 //! - pointer-sized values in data that equal a function start.
 //!
 //! Everything here is inferred from bytes. A linear decode can misread data
@@ -2346,18 +2347,22 @@ fn scan_mips(
     true
 }
 
-/// The address of the word read by an ARM32 LDR (literal). The caller supplies
-/// the bytes of the decoded instruction and resolves the word in its image.
-pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<u64> {
+/// The destination register and word address of an ARM32 LDR (literal).
+fn arm32_literal_pool_load(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<(usize, u64)> {
     let pc = u32::try_from(pc).ok()?;
-    let (base, offset, add) = match (mode, bytes) {
+    let (rd, base, offset, add) = match (mode, bytes) {
         (ArmMode::Thumb, &[a, b]) => {
             let half = u16::from_le_bytes([a, b]);
             // T1: imm8 scaled by the word size.
             if half & 0xf800 != 0x4800 {
                 return None;
             }
-            (pc.wrapping_add(4) & !3, u32::from(half & 0xff) << 2, true)
+            (
+                ((half >> 8) & 7) as usize,
+                pc.wrapping_add(4) & !3,
+                u32::from(half & 0xff) << 2,
+                true,
+            )
         }
         (ArmMode::Thumb, &[a, b, c, d]) => {
             let first = u16::from_le_bytes([a, b]);
@@ -2367,6 +2372,7 @@ pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option
                 return None;
             }
             (
+                ((second >> 12) & 0xf) as usize,
                 pc.wrapping_add(4) & !3,
                 u32::from(second & 0xfff),
                 first & 0x80 != 0,
@@ -2379,6 +2385,7 @@ pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option
                 return None;
             }
             (
+                ((word >> 12) & 0xf) as usize,
                 pc.wrapping_add(8) & !3,
                 word & 0xfff,
                 word & 0x0080_0000 != 0,
@@ -2386,14 +2393,133 @@ pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option
         }
         _ => return None,
     };
-    Some(u64::from(if add {
+    let slot = u64::from(if add {
         base.wrapping_add(offset)
     } else {
         base.wrapping_sub(offset)
-    }))
+    });
+    Some((rd, slot))
 }
 
-fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
+/// The address of the word read by an ARM32 LDR (literal). The caller supplies
+/// the bytes of the decoded instruction and resolves the word in its image.
+pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<u64> {
+    arm32_literal_pool_load(mode, bytes, pc).map(|(_, slot)| slot)
+}
+
+/// An ARM32/Thumb PIC `add rD, pc` (or `add rD, pc, rM` / `add rD, rN, pc`):
+/// returns `(rd, source_register, pc_value)`.
+fn arm32_add_pc(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<(usize, usize, u32)> {
+    let pc = u32::try_from(pc).ok()?;
+    match (mode, bytes) {
+        (ArmMode::Thumb, &[a, b]) => {
+            let half = u16::from_le_bytes([a, b]);
+            // T2: `add <Rdn>, pc` (0100 0100 DN 1111 Rd3).
+            if half & 0xff78 != 0x4478 {
+                return None;
+            }
+            let rd = (((half >> 4) & 8) | (half & 7)) as usize;
+            (rd < 15).then_some((rd, rd, pc.wrapping_add(4)))
+        }
+        (ArmMode::Arm, &[a, b, c, d]) => {
+            let word = u32::from_le_bytes([a, b, c, d]);
+            if word >> 28 == 0xf {
+                return None;
+            }
+            let rd = ((word >> 12) & 0xf) as usize;
+            if rd >= 15 {
+                return None;
+            }
+            if word & 0x0fef_0ff0 == 0x008f_0000 {
+                let rm = (word & 0xf) as usize;
+                (rm < 15).then_some((rd, rm, pc.wrapping_add(8)))
+            } else if word & 0x0fe0_0fff == 0x0080_000f {
+                let rn = ((word >> 16) & 0xf) as usize;
+                (rn < 15).then_some((rd, rn, pc.wrapping_add(8)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An ARM32/Thumb `adr rD, #imm` instruction: returns `(rd, target)`.
+fn arm32_adr(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<(usize, u64)> {
+    let pc = u32::try_from(pc).ok()?;
+    match (mode, bytes) {
+        (ArmMode::Thumb, &[a, b]) => {
+            let half = u16::from_le_bytes([a, b]);
+            // T1: `adr rD, #imm8` (1010 0 Rd3 imm8).
+            if half & 0xf800 != 0xa000 {
+                return None;
+            }
+            let rd = ((half >> 8) & 7) as usize;
+            let base = pc.wrapping_add(4) & !3;
+            let target = base.wrapping_add(u32::from(half & 0xff) << 2);
+            Some((rd, u64::from(target)))
+        }
+        (ArmMode::Thumb, &[a, b, c, d]) => {
+            let first = u16::from_le_bytes([a, b]);
+            let second = u16::from_le_bytes([c, d]);
+            // T2 (sub: 0xf2af) and T3 (add: 0xf20f) with bit 15 of second halfword clear.
+            let is_sub = first & 0xfbff == 0xf2af;
+            let is_add = first & 0xfbff == 0xf20f;
+            if (!is_sub && !is_add) || second & 0x8000 != 0 {
+                return None;
+            }
+            let rd = ((second >> 8) & 0xf) as usize;
+            if rd >= 15 {
+                return None;
+            }
+            let imm12 = (u32::from(first & 0x0400) << 1)
+                | (u32::from(second & 0x7000) >> 4)
+                | u32::from(second & 0xff);
+            let base = pc.wrapping_add(4) & !3;
+            let target = if is_sub {
+                base.wrapping_sub(imm12)
+            } else {
+                base.wrapping_add(imm12)
+            };
+            Some((rd, u64::from(target)))
+        }
+        (ArmMode::Arm, &[a, b, c, d]) => {
+            let word = u32::from_le_bytes([a, b, c, d]);
+            if word >> 28 == 0xf {
+                return None;
+            }
+            let is_add = word & 0x0fff_0000 == 0x028f_0000;
+            let is_sub = word & 0x0fff_0000 == 0x024f_0000;
+            if !is_add && !is_sub {
+                return None;
+            }
+            let rd = ((word >> 12) & 0xf) as usize;
+            // Exclude r15 (PC) and r12 (IP, used by ARM32 PLT stubs).
+            if rd >= 15 || rd == 12 {
+                return None;
+            }
+            let imm = (word & 0xff).rotate_right(((word >> 8) & 0xf) * 2);
+            let base = pc.wrapping_add(8);
+            let target = if is_add {
+                base.wrapping_add(imm)
+            } else {
+                base.wrapping_sub(imm)
+            };
+            Some((rd, u64::from(target)))
+        }
+        _ => None,
+    }
+}
+
+fn scan_arm32(
+    scan: &mut Scan<'_>,
+    window: &mut CodeWindow<'_>,
+    mode: ArmMode,
+    read_u32: &dyn Fn(u64) -> Option<u32>,
+) -> bool {
+    const ARM32_LITERAL_WINDOW: u32 = 16;
+    let mut literals: [Option<(u32, u32)>; 16] = [None; 16];
+    let mut count = 0_u32;
     let mut cursor = scan.start;
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
@@ -2411,6 +2537,7 @@ fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -
                 break;
             }
             let pc = cursor;
+            let at_before = at;
             let decoded = decoder.decode();
             let size = decoded.len();
             if size == 0 {
@@ -2418,24 +2545,65 @@ fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -
                 scan.coverage.bytes_decoded += cursor - before;
                 return true;
             }
+            count += 1;
             scan.coverage.instructions_decoded += 1;
             at += size;
             cursor += size as u64;
-            let Some(target) = decoded.direct_target(pc) else {
-                if decoded.flow().is_none() {
-                    scan.coverage.invalid_instructions += 1;
+            let insn_bytes = &chunk[at_before..at];
+            if let Some(target) = decoded.direct_target(pc) {
+                match decoded.flow() {
+                    Some(FlowControl::Call) => {
+                        scan.transfer(RefKind::Call, pc, target, size);
+                        for slot in &mut literals[0..=3] {
+                            *slot = None;
+                        }
+                        literals[12] = None;
+                    }
+                    Some(FlowControl::UnconditionalBranch) => {
+                        scan.transfer(RefKind::Jump, pc, target, size);
+                        literals = [None; 16];
+                    }
+                    Some(FlowControl::ConditionalBranch) => {
+                        scan.transfer(RefKind::ConditionalBranch, pc, target, size);
+                    }
+                    _ => {}
                 }
                 continue;
-            };
+            }
             match decoded.flow() {
-                Some(FlowControl::Call) => scan.transfer(RefKind::Call, pc, target, size),
-                Some(FlowControl::UnconditionalBranch) => {
-                    scan.transfer(RefKind::Jump, pc, target, size)
+                None => {
+                    scan.coverage.invalid_instructions += 1;
+                    literals = [None; 16];
+                    continue;
                 }
-                Some(FlowControl::ConditionalBranch) => {
-                    scan.transfer(RefKind::ConditionalBranch, pc, target, size)
+                Some(FlowControl::IndirectCall) => {
+                    for slot in &mut literals[0..=3] {
+                        *slot = None;
+                    }
+                    literals[12] = None;
+                    continue;
+                }
+                Some(FlowControl::Return | FlowControl::IndirectBranch) => {
+                    literals = [None; 16];
+                    continue;
                 }
                 _ => {}
+            }
+            if let Some((rd, pool)) = arm32_literal_pool_load(mode, insn_bytes, pc) {
+                if rd < 15 {
+                    literals[rd] = read_u32(pool).map(|value| (value, count));
+                }
+            } else if let Some((rd, src, pc_val)) = arm32_add_pc(mode, insn_bytes, pc) {
+                if let Some((offset, loaded_at)) = literals[src]
+                    && count - loaded_at <= ARM32_LITERAL_WINDOW
+                {
+                    let target = u64::from(pc_val.wrapping_add(offset));
+                    scan.data(RefKind::DataAddress, pc, target, size);
+                }
+                literals[rd] = None;
+            } else if let Some((rd, target)) = arm32_adr(mode, insn_bytes, pc) {
+                scan.data(RefKind::DataAddress, pc, target, size);
+                literals[rd] = None;
             }
         }
         scan.coverage.bytes_decoded += cursor - before;
@@ -2770,6 +2938,12 @@ pub fn build(
                     &mut scan,
                     &mut window,
                     function.arm_mode().unwrap_or(default),
+                    &|address| {
+                        image
+                            .read_mapped_bytes(address, 4)
+                            .ok()
+                            .and_then(|read| read.bytes.try_into().ok().map(u32::from_le_bytes))
+                    },
                 ),
                 Some(InstructionSet::Riscv(xlen)) => scan_riscv(&mut scan, &mut window, xlen),
                 Some(InstructionSet::Power(variant)) => scan_power(
@@ -3009,6 +3183,57 @@ pub(crate) mod tests {
         ] {
             assert_eq!(arm32_literal_pool(mode, bytes, pc), slot);
         }
+    }
+
+    #[test]
+    fn arm32_pic_add_pc_and_adr_decode_targets() {
+        // Thumb T2: `add r0, pc` (0x4478) at 0x14c8 -> pc_val = 0x14cc.
+        assert_eq!(
+            arm32_add_pc(ArmMode::Thumb, &[0x78, 0x44], 0x14c8),
+            Some((0, 0, 0x14cc))
+        );
+        // Thumb T2 high register: `add r9, pc` (0x44f9) at 0x2000 -> rd=9, pc_val=0x2004.
+        assert_eq!(
+            arm32_add_pc(ArmMode::Thumb, &[0xf9, 0x44], 0x2000),
+            Some((9, 9, 0x2004))
+        );
+        // Thumb T2 `add pc, pc` (0x44ff) is rejected.
+        assert_eq!(arm32_add_pc(ArmMode::Thumb, &[0xff, 0x44], 0x2000), None);
+        // ARM A1: `add r1, pc, r1` (0xe08f1001) at 0x1000 -> pc_val = 0x1008.
+        assert_eq!(
+            arm32_add_pc(ArmMode::Arm, &0xe08f_1001_u32.to_le_bytes(), 0x1000),
+            Some((1, 1, 0x1008))
+        );
+        // ARM A1: `add r2, r3, pc` (0xe083200f) at 0x1000 -> rd=2, src=3, pc_val=0x1008.
+        assert_eq!(
+            arm32_add_pc(ArmMode::Arm, &0xe083_200f_u32.to_le_bytes(), 0x1000),
+            Some((2, 3, 0x1008))
+        );
+        // Thumb T1 `adr r2, #0x60` (0xa218 -> 18 a2) at 0x242e -> Align(0x2432, 4) + 0x60 = 0x2490.
+        assert_eq!(
+            arm32_adr(ArmMode::Thumb, &[0x18, 0xa2], 0x242e),
+            Some((2, 0x2490))
+        );
+        // Thumb T3 `adr.w r1, #0x123` (first=0xf20f, second=0x1123) at 0x1000 -> 0x1004 + 0x123.
+        let mut t3 = [0_u8; 4];
+        t3[..2].copy_from_slice(&0xf20f_u16.to_le_bytes());
+        t3[2..].copy_from_slice(&0x1123_u16.to_le_bytes());
+        assert_eq!(arm32_adr(ArmMode::Thumb, &t3, 0x1000), Some((1, 0x1127)));
+        // Thumb T2 `adr.w r1, #-0x10` (first=0xf2af, second=0x0110) at 0x1020 -> 0x1024 - 0x10.
+        let mut t2 = [0_u8; 4];
+        t2[..2].copy_from_slice(&0xf2af_u16.to_le_bytes());
+        t2[2..].copy_from_slice(&0x0110_u16.to_le_bytes());
+        assert_eq!(arm32_adr(ArmMode::Thumb, &t2, 0x1020), Some((1, 0x1014)));
+        // ARM A1 `add r0, pc, #0x40` (0xe28f0040) at 0x1000 -> 0x1048.
+        assert_eq!(
+            arm32_adr(ArmMode::Arm, &0xe28f_0040_u32.to_le_bytes(), 0x1000),
+            Some((0, 0x1048))
+        );
+        // ARM A1 PLT `add ip, pc, #0` (0xe28fc600) is excluded.
+        assert_eq!(
+            arm32_adr(ArmMode::Arm, &0xe28f_c600_u32.to_le_bytes(), 0x1000),
+            None
+        );
     }
 
     struct Built {
