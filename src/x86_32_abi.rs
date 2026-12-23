@@ -199,6 +199,12 @@ pub struct I386Call {
     /// they were: Delphi's constructor helper does.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub keeps: u8,
+    /// EAX, ECX and EDX (bits 0 to 2) of which the callee's code reads at
+    /// most the low 8 bits, and (bits 4 to 6) at most the low 16: a Delphi
+    /// Byte, Boolean or Word argument. The caller leaves the rest of the
+    /// register as it happens to be.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub narrow: u8,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -206,6 +212,24 @@ fn is_zero(value: &u8) -> bool {
 }
 
 impl I386Call {
+    /// The bits of a register argument the callee reads, when it reads only
+    /// the low ones.
+    pub(crate) fn narrow_bits(self, root: &str) -> Option<u16> {
+        let bit = match root {
+            "eax" => 1,
+            "ecx" => 2,
+            "edx" => 4,
+            _ => return None,
+        };
+        if self.narrow & bit != 0 {
+            Some(8)
+        } else if self.narrow & (bit << 4) != 0 {
+            Some(16)
+        } else {
+            None
+        }
+    }
+
     /// Whether the callee hands back this register, which its convention
     /// does not promise.
     pub(crate) fn keeps_register(self, root: &str) -> bool {
@@ -267,6 +291,10 @@ pub(crate) struct CalleeStack {
     /// every return of a Delphi routine: the run-time library's constructor
     /// helper saves the arguments of the constructor calling it.
     kept: u8,
+    /// Which bytes of the entry values of EAX, ECX and EDX are read, by
+    /// [`byte_mask`]. Only shown and parsed for a Delphi callee; a register
+    /// that is taken without a known byte is read whole.
+    bytes: [u8; 3],
     /// EAX, ECX and EDX whose entry value a Delphi routine only pushes, and
     /// then uses ([`State::used`]). Not kept past [`summarize_uncached`].
     pushed: u8,
@@ -299,6 +327,7 @@ impl Default for CalleeStack {
             eax: false,
             delphi: false,
             kept: 0,
+            bytes: [0; 3],
             pushed: 0,
             counted: false,
             straight: None,
@@ -386,6 +415,9 @@ impl CalleeStack {
             if self.kept != 0 {
                 words.push(format!("keeps={}", self.kept));
             }
+            if self.narrow() != 0 {
+                words.push(format!("low={}", self.narrow()));
+            }
         }
         if let Some(other) = self.other {
             words.push(format!("in={other}"));
@@ -433,6 +465,15 @@ impl CalleeStack {
                         summary.inferred_pops = Some(bytes);
                     } else if let Some(registers) = word.strip_prefix("keeps=") {
                         summary.kept = registers.parse::<u8>().ok()? & VOLATILE;
+                    } else if let Some(registers) = word.strip_prefix("low=") {
+                        let narrow = registers.parse::<u8>().ok()?;
+                        for (index, bytes) in summary.bytes.iter_mut().enumerate() {
+                            if narrow & (1 << index) != 0 {
+                                *bytes = 0b0001;
+                            } else if narrow & (0x10 << index) != 0 {
+                                *bytes = 0b0011;
+                            }
+                        }
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -461,6 +502,30 @@ impl CalleeStack {
             return None;
         }
         Some(summary)
+    }
+}
+
+impl CalleeStack {
+    /// The registers of which only low bits are read, as [`I386Call::narrow`]
+    /// has them.
+    fn narrow(&self) -> u8 {
+        let mut narrow = 0;
+        for (index, taken) in [self.eax, self.ecx, self.edx].into_iter().enumerate() {
+            match self.bytes[index] {
+                0b0001 if taken => narrow |= 1 << index,
+                0b0010 | 0b0011 if taken => narrow |= 0x10 << index,
+                _ => {}
+            }
+        }
+        narrow
+    }
+
+    /// The bytes read of a register this callee takes.
+    fn bytes_read(&self, index: usize) -> u8 {
+        match self.bytes[index] {
+            0 => 0b1111,
+            bytes => bytes,
+        }
     }
 }
 
@@ -904,6 +969,11 @@ fn summarize_uncached(
         summary.eax |= pushed & 1 != 0;
         summary.ecx |= pushed & 2 != 0;
         summary.edx |= pushed & 4 != 0;
+        for (index, bytes) in summary.bytes.iter_mut().enumerate() {
+            if pushed & (1 << index) != 0 {
+                *bytes = 0b1111;
+            }
+        }
         if summary.other == Some("eax") {
             summary.other = (0..REGISTERS.len())
                 .find(|index| summary.others & (1 << index) != 0)
@@ -987,6 +1057,7 @@ fn summarize_with_kept(
     // Which nested callees take ECX or EDX, for the entry values a body
     // hands on.
     let mut forwarded: Vec<(u8, u64)> = Vec::new();
+    let mut handed = [0u8; 3];
     // A Delphi callee whose own depth is only inferred was stepped over: so
     // is the depth here.
     let mut inferred = false;
@@ -1011,7 +1082,19 @@ fn summarize_with_kept(
                     | u8::from(callee.edx) << 2
                     | u8::from(callee.delphi && callee.eax);
                 if mask != 0 {
-                    forwarded.push((mask & state.entry, address));
+                    // Of a register this body wrote in part, the callee
+                    // gets an entry value only if it reads another part.
+                    let mut mask = mask & state.entry;
+                    for (index, bytes) in handed.iter_mut().enumerate() {
+                        let read = callee.bytes_read(index) & !state.written_bytes[index];
+                        if delphi && read == 0 {
+                            mask &= !(1 << index);
+                        }
+                        if mask & (1 << index) != 0 {
+                            *bytes |= read;
+                        }
+                    }
+                    forwarded.push((mask, address));
                 }
                 if callee.probe {
                     return CallStep::Unknown;
@@ -1022,6 +1105,8 @@ fn summarize_with_kept(
                         inferred = true;
                         Some(pops)
                     }
+                    // Nothing after the call runs.
+                    (Err(reason), _) if delphi && reason == "no-return" => Some(0),
                     _ => None,
                 };
                 if callee.delphi && callee.kept != 0 {
@@ -1052,6 +1137,9 @@ fn summarize_with_kept(
         summary.ecx |= mask & 0b010 != 0;
         summary.edx |= mask & 0b100 != 0;
         summary.eax |= mask & 0b001 != 0;
+    }
+    for (bytes, handed) in summary.bytes.iter_mut().zip(handed) {
+        *bytes |= handed;
     }
     let mut pops: Option<u16> = None;
     let mut problem: Option<&str> = None;
@@ -1088,6 +1176,11 @@ fn summarize_with_kept(
                 summary.ecx |= tail.ecx;
                 summary.edx |= tail.edx;
                 summary.eax |= tail.eax;
+                for (index, taken) in [tail.eax, tail.ecx, tail.edx].into_iter().enumerate() {
+                    if taken {
+                        summary.bytes[index] |= tail.bytes_read(index);
+                    }
+                }
                 if summary.other.is_none() {
                     summary.other = tail.other;
                 }
@@ -1121,6 +1214,10 @@ fn summarize_with_kept(
         (None, Some(pops)) => Ok(pops),
         (None, None) => Err("no-return".to_owned()),
     };
+    if delphi && report.exits.is_empty() {
+        // `Halt`: paths that disagree about the depth never return either.
+        summary.pops = Err("no-return".to_owned());
+    }
     if inferred && summary.pops.is_ok() {
         summary.pops = Err("depth-unknown".to_owned());
     }
@@ -1342,6 +1439,7 @@ fn delphi_return_pops(
                 _ if nested.probe => CallStep::Unknown,
                 (Ok(pops), _) => CallStep::Pops(i64::from(*pops)),
                 (_, Some(pops)) => CallStep::Pops(i64::from(pops)),
+                (Err(reason), _) if reason == "no-return" => CallStep::Pops(0),
                 _ => CallStep::Unknown,
             }
         },
@@ -1410,6 +1508,9 @@ fn observe_body(
         let read = byte_mask(used.register());
         if (read & !state.written_bytes[index]) == 0 {
             continue;
+        }
+        if let Some(bytes) = summary.bytes.get_mut(index) {
+            *bytes |= read & !state.written_bytes[index];
         }
         if index == 0 {
             summary.eax = true;
@@ -2361,6 +2462,7 @@ pub(crate) fn model_calls(
                 _ => match counted_words(target, &callees, block, index) {
                     Some(words) => Ok(Decision::Call(I386Call {
                         keeps: 0,
+                        narrow: 0,
                         kind: I386Kind::Register2,
                         callee_pops: u16::from(words) * 4,
                         stack_words: Some(words),
@@ -2376,6 +2478,7 @@ pub(crate) fn model_calls(
                 (Ok(Decision::Call(call)), ControlTarget::Direct { address }) if delphi => {
                     Ok(Decision::Call(I386Call {
                         keeps: callees.get(address).map_or(0, |callee| callee.kept & 0b110),
+                        narrow: callees.get(address).map_or(0, CalleeStack::narrow),
                         ..call
                     }))
                 }
@@ -2394,7 +2497,7 @@ pub(crate) fn model_calls(
     if delphi {
         let mut cleaned: HashMap<u64, u32> = HashMap::new();
         let mut direct: HashMap<u64, u64> = HashMap::new();
-        let mut prepared: HashMap<u64, u8> = HashMap::new();
+        let mut prepared: HashMap<u64, (u8, u8)> = HashMap::new();
         for block in &graph.blocks {
             for (index, record) in block.instructions.iter().enumerate() {
                 if matches!(decisions.get(&record.address), Some(Err(_))) {
@@ -2450,7 +2553,7 @@ pub(crate) fn model_calls(
                 Some(callee) if callee.edx => I386Kind::Register2,
                 Some(callee) if callee.eax => I386Kind::Register1,
                 Some(_) => I386Kind::Unresolved,
-                None => match prepared.get(&address) {
+                None => match prepared.get(&address).map(|(count, _)| count) {
                     Some(3) => I386Kind::Register3,
                     Some(2) => I386Kind::Register2,
                     Some(1) => I386Kind::Register1,
@@ -2464,6 +2567,10 @@ pub(crate) fn model_calls(
                 address,
                 Ok(Decision::Call(I386Call {
                     keeps: 0,
+                    narrow: match callee {
+                        Some(callee) => callee.narrow(),
+                        None => prepared.get(&address).map_or(0, |(_, narrow)| *narrow),
+                    },
                     kind,
                     callee_pops: bytes,
                     stack_words: (kind != I386Kind::Unresolved)
@@ -2634,9 +2741,12 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
 /// mov ecx, [eax]      its method table: no argument
 /// call [ecx+0x18]
 /// ```
-fn prepared_registers(block: &crate::analysis::Block, index: usize) -> u8 {
+///
+/// With it the registers of which only low bits are written, as
+/// [`I386Call::narrow`] has them.
+fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) {
     let Some(call) = block.instructions.get(index).and_then(decode) else {
-        return 0;
+        return (0, 0);
     };
     let mut factory = InstructionInfoFactory::new();
     // Registers the callee's address comes from, still to be found.
@@ -2650,6 +2760,7 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> u8 {
     // Registers whose last write was seen, those of them set up for the call,
     // and those something read after that write.
     let (mut seen, mut ready, mut read) = (target, 0u8, 0u8);
+    let mut narrow = 0u8;
     for record in block.instructions[..index].iter().rev() {
         let Some(instruction) = decode(record) else {
             break;
@@ -2665,7 +2776,16 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> u8 {
             let bit = 1 << register;
             match used.access() {
                 OpAccess::Read | OpAccess::CondRead => reads |= bit,
-                OpAccess::Write | OpAccess::CondWrite => writes |= bit,
+                OpAccess::Write | OpAccess::CondWrite => {
+                    writes |= bit;
+                    if seen & bit == 0 && register < 3 {
+                        match byte_mask(used.register()) {
+                            0b0001 => narrow |= bit,
+                            0b0011 => narrow |= bit << 4,
+                            _ => {}
+                        }
+                    }
+                }
                 OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                     reads |= bit;
                     writes |= bit;
@@ -2691,10 +2811,11 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> u8 {
     if address & 1 != 0 && target & 1 == 0 {
         ready |= 1;
     }
-    [0b001, 0b100, 0b010]
+    let count = [0b001, 0b100, 0b010]
         .iter()
         .take_while(|bit| ready & **bit != 0)
-        .count() as u8
+        .count() as u8;
+    (count, narrow & (ready | ready << 4))
 }
 
 /// Give the stack moves of a Delphi function that are not one plain push or
@@ -3069,6 +3190,7 @@ fn decide(
         }
         return Ok(I386Call {
             keeps: 0,
+            narrow: 0,
             kind: evidence.kind,
             callee_pops: evidence.pops,
             stack_words: evidence.words,
@@ -3082,6 +3204,7 @@ fn decide(
         if callee.probe {
             return Ok(I386Call {
                 keeps: 0,
+                narrow: 0,
                 kind: I386Kind::StackProbe,
                 callee_pops: 0,
                 stack_words: Some(0),
@@ -3126,6 +3249,7 @@ fn decide(
                 };
                 return Ok(I386Call {
                     keeps: 0,
+                    narrow: 0,
                     kind,
                     callee_pops: *pops,
                     stack_words,
@@ -3136,6 +3260,7 @@ fn decide(
                 // A callee that never returns: what it pops is never seen.
                 return Ok(I386Call {
                     keeps: 0,
+                    narrow: 0,
                     kind: kind_for(0),
                     callee_pops: 0,
                     stack_words: (!callee.escapes)
@@ -3165,6 +3290,7 @@ fn decide(
                     // caller-clean returns only use the caller's evidence.
                     return Ok(I386Call {
                         keeps: 0,
+                        narrow: 0,
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if callee.delphi {
@@ -3180,6 +3306,7 @@ fn decide(
                 if let Some(bytes) = caller_cleanup {
                     return Ok(I386Call {
                         keeps: 0,
+                        narrow: 0,
                         kind: I386Kind::Cdecl,
                         callee_pops: 0,
                         stack_words: words(bytes),
@@ -3199,6 +3326,7 @@ fn decide(
     {
         return Ok(I386Call {
             keeps: 0,
+            narrow: 0,
             kind: I386Kind::Thiscall,
             callee_pops: 0,
             stack_words: Some(0),
@@ -3208,6 +3336,7 @@ fn decide(
     if !returns {
         return Ok(I386Call {
             keeps: 0,
+            narrow: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: None,
@@ -3217,6 +3346,7 @@ fn decide(
     match cleanup {
         Some(bytes) => Ok(I386Call {
             keeps: 0,
+            narrow: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: words(bytes),
@@ -3325,6 +3455,7 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     };
     CallConvention::I386(I386Call {
         keeps: 0,
+        narrow: 0,
         kind,
         callee_pops: pops,
         stack_words: None,

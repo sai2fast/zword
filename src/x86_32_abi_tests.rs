@@ -698,6 +698,7 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
         [Effect::AbiCall {
             convention: CallConvention::I386(I386Call {
                 keeps: 0,
+                narrow: 0,
                 basis: I386Basis::CallerCleanup,
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
@@ -785,6 +786,7 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
         *call,
         I386Call {
             keeps: 0,
+            narrow: 0,
             kind: I386Kind::Stdcall,
             callee_pops: 8,
             stack_words: Some(2),
@@ -839,6 +841,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                 target: ControlTarget::Indirect { .. },
                 convention: CallConvention::I386(I386Call {
                     keeps: 0,
+                    narrow: 0,
                     kind: I386Kind::Cdecl,
                     callee_pops: 0,
                     stack_words: Some(1),
@@ -864,6 +867,7 @@ fn the_header_names_each_convention_with_its_basis() {
     let call = |kind, basis| {
         Some(CallConvention::I386(I386Call {
             keeps: 0,
+            narrow: 0,
             kind,
             callee_pops: 0,
             stack_words: None,
@@ -1549,7 +1553,7 @@ fn pending_pushes_count_back_to_the_call_and_stop_at_saves_and_fs_stores() {
 /// What is set up for the indirect call that ends `code`.
 fn prepared(code: &[u8]) -> u8 {
     let block = block(0x1000, code, &[]);
-    prepared_registers(&block, block.instructions.len() - 1)
+    prepared_registers(&block, block.instructions.len() - 1).0
 }
 
 #[test]
@@ -1594,4 +1598,39 @@ fn a_register_used_for_something_else_is_not_set_up() {
         ]),
         1
     );
+}
+
+#[test]
+fn a_byte_argument_is_only_its_low_bits() {
+    let summary = |code: &[u8], nested: &CalleeStack| {
+        let graph = graph(vec![block(0x1000, code, &[])]);
+        summarize_with_kept(&graph, true, &|_| false, &|_| None, &mut |_| nested.clone())
+    };
+    // mov [0x4ec000], dl; movzx eax, ax; ret
+    let callee = summary(
+        &[0x88, 0x15, 0x00, 0xc0, 0x4e, 0x00, 0x0f, 0xb7, 0xc0, 0xc3],
+        &CalleeStack::default(),
+    );
+    assert!(callee.eax && callee.edx && !callee.ecx);
+    assert_eq!(callee.narrow(), 0b0001_0100);
+    let callee = CalleeStack {
+        delphi: true,
+        ..callee
+    };
+    let read = CalleeStack::parse(&callee.words()).expect("the words parse");
+    assert_eq!(read.narrow(), callee.narrow());
+    // mov dl, 1; mov ax, 2; call 0x2000; ret: neither register is an
+    // argument of the caller.
+    let caller = summary(
+        &[0xb2, 1, 0x66, 0xb8, 2, 0, 0xe8, 0xf5, 0x0f, 0, 0, 0xc3],
+        &read,
+    );
+    assert!(!caller.eax && !caller.edx);
+    // mov dl, 1; call 0x2000; ret, to a callee that reads all of EDX.
+    let whole = CalleeStack {
+        delphi: true,
+        edx: true,
+        ..CalleeStack::default()
+    };
+    assert!(summary(&[0xb2, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0xc3], &whole).edx);
 }

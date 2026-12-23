@@ -55,7 +55,10 @@ pub(super) fn arguments(
         };
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
-            value: narrow_argument(function, arg.value, calls_at),
+            value: call
+                .narrow_bits(root)
+                .and_then(|bits| low_part(function, arg.value, bits))
+                .unwrap_or_else(|| narrow_argument(function, arg.value, calls_at)),
             confidence,
             float: None,
         });
@@ -165,6 +168,29 @@ pub(super) fn arguments(
         });
     }
     (args, source)
+}
+
+/// The value whose low `bits` the function put into a register it otherwise
+/// left as it was (`mov dl, 1`), when the callee reads no more of it.
+fn low_part(
+    function: &Function,
+    mut value: crate::decompile::hir::ValueId,
+    bits: u16,
+) -> Option<crate::decompile::hir::ValueId> {
+    for _ in 0..MAX_STORE_WALK {
+        let Op::Insert { lo, into, v } = function.value(value).op else {
+            return None;
+        };
+        let part = function.value(v);
+        if lo == 0 && part.bits >= bits && part.class == crate::decompile::hir::Class::Int {
+            return Some(v);
+        }
+        if u16::from(lo) < bits {
+            return None;
+        }
+        value = into;
+    }
+    None
 }
 
 /// For an earlier call with a known stack effect: the memory state before it
