@@ -209,6 +209,7 @@ fn address(base: Option<Location>, displacement: i64) -> EffectiveAddress {
         displacement: if absolute.is_some() { 0 } else { displacement },
         address_bits: 16,
         absolute,
+        align_down: 0,
     })
 }
 

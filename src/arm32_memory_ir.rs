@@ -106,6 +106,7 @@ pub(super) fn address(
         displacement,
         address_bits: 32,
         absolute,
+        align_down: 0,
     })
 }
 

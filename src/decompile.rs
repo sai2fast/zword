@@ -2057,6 +2057,11 @@ impl Expression<'_> {
             terms.join(" + ")
         };
         let offset = format!("wrap{}({offset})", address.address_bits);
+        let offset = if address.align_down != 0 {
+            format!("({offset} & ~{})", address.align_down - 1)
+        } else {
+            offset
+        };
         if let Some(segment) = &address.segment {
             let base = self.read(&Variable::SegmentBase {
                 segment: segment.clone(),
@@ -2162,6 +2167,20 @@ impl Expression<'_> {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
                 format!("aarch64_{}({})", op.name(), operands.join(", "))
+            }
+            Value::PowerVector { op, operands } => {
+                let operands: Vec<String> =
+                    operands.iter().map(|operand| self.value(operand)).collect();
+                format!("ppc_{}({})", op.mnemonic(), operands.join(", "))
+            }
+            Value::PowerFloat {
+                op,
+                single,
+                operands,
+            } => {
+                let operands: Vec<String> =
+                    operands.iter().map(|operand| self.value(operand)).collect();
+                format!("ppc_{}({})", op.mnemonic(*single), operands.join(", "))
             }
             Value::Aarch64Aes {
                 op,

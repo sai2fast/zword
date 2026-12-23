@@ -29,6 +29,11 @@ mod slots;
 #[path = "emit_text_objects.rs"]
 mod objects;
 
+#[path = "power_float.rs"]
+pub(crate) mod power_float;
+#[cfg(test)]
+#[path = "power_float_text_tests.rs"]
+mod power_float_text_tests;
 #[path = "scalar_float.rs"]
 pub(crate) mod scalar_float;
 
@@ -69,8 +74,8 @@ use super::condense;
 use super::confidence::Confidence;
 use super::emit::{self, Cond, EmitError, Kind, Node, Stmt, SwitchCase, Tree, TreeStats, VarIx};
 use super::hir::{
-    BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
-    Pred, RetLoc, Target, Terminator, ValueId,
+    BlockId, BlockKind, Class, CondCode, Elimination, Fate, FloatPred, Function, IntrinsicDef,
+    IssueKind, Op, Pred, RetLoc, Target, Terminator, ValueId,
 };
 use super::limits::Budget;
 use super::listing::issue_reason;
@@ -530,6 +535,11 @@ struct Printer<'a> {
     summary: &'a FunctionSummary,
     tree: &'a Tree,
     scalar: Option<&'a scalar_float::Plan>,
+    /// The PowerPC floating-point values that print as C expressions.
+    power_float: Option<&'a power_float::Plan>,
+    /// The type the next dereference of a load or store prints, for an
+    /// access whose reader or writer is a floating-point operation.
+    deref_type: Option<&'static str>,
     arm32_s0: Option<ValueId>,
     scalar_inputs: ScalarInputs,
     lines: Vec<SourceLine>,
@@ -1271,6 +1281,7 @@ impl Printer<'_> {
             let typed = self
                 .scalar
                 .and_then(|plan| plan.local(var))
+                .or_else(|| self.power_float.and_then(|plan| plan.local(var)))
                 .or_else(|| self.types.and_then(|types| types.var_type(var)))
                 .or_else(|| narrow_result_type(self.types, self.decls, var));
             let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
@@ -2648,6 +2659,9 @@ impl Printer<'_> {
     /// The operation of a value, parenthesised when it binds looser than
     /// `min`.
     fn operation(&mut self, line: &mut Line, id: ValueId, min: u8) {
+        if self.power_float_expression(line, id, min) || self.swapped_constant(line, id) {
+            return;
+        }
         let function = self.function;
         let value = function.value(id);
         let bits = value.bits;
@@ -2983,6 +2997,12 @@ impl Printer<'_> {
                         Some(IntrinsicDef::Value {
                             op: super::hir::ValueOp::Aarch64Intrinsic { op },
                         }) => format!("__aarch64_{}", op.name()),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::PowerFloat { op, single },
+                        }) => format!("__ppc_{}", op.mnemonic(*single)),
+                        Some(IntrinsicDef::Value {
+                            op: super::hir::ValueOp::PowerVector { op },
+                        }) => format!("__ppc_{}", op.mnemonic()),
                         Some(IntrinsicDef::Value { op }) => format!("__{}_{bits}", label(op)),
                         _ => "__invalid_intrinsic".to_owned(),
                     };
@@ -3013,6 +3033,195 @@ impl Printer<'_> {
         }
     }
 
+    /// The byte swap of a constant (big-endian code stores constants
+    /// through one) as the constant it is.
+    fn swapped_constant(&mut self, line: &mut Line, id: ValueId) -> bool {
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic { name, args } = &value.op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value {
+            op: super::hir::ValueOp::ByteSwap { lane_bits },
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return false;
+        };
+        let [arg] = args.as_ref() else {
+            return false;
+        };
+        let Op::Const(constant) = function.value(*arg).op else {
+            return false;
+        };
+        let bits = value.bits;
+        if *lane_bits != bits
+            || function.value(*arg).bits != bits
+            || !matches!(bits, 16 | 32 | 64 | 128)
+        {
+            return false;
+        }
+        let swapped = constant.get().swap_bytes() >> (128 - u32::from(bits));
+        let text = if swapped < 10 {
+            swapped.to_string()
+        } else {
+            format!("{swapped:#x}")
+        };
+        self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+        true
+    }
+
+    /// An operand of a PowerPC floating-point operation: a floating-point
+    /// value, or the load it reads, printed as the float or double it is.
+    fn power_operand(
+        &mut self,
+        line: &mut Line,
+        op: crate::ir::PowerFloatOp,
+        arg: ValueId,
+        min: u8,
+    ) {
+        let float_value = self
+            .power_float
+            .is_some_and(|plan| plan.lane(arg).is_some());
+        if !float_value {
+            self.deref_type = Some(if op == crate::ir::PowerFloatOp::SingleToDouble {
+                "float"
+            } else {
+                "double"
+            });
+        }
+        self.operand(line, arg, min);
+        self.deref_type = None;
+    }
+
+    /// A PowerPC floating-point operation, or the relation of two floats a
+    /// compare gives, as the C expression it is. `false` for anything
+    /// the plan does not prove to be floating-point throughout.
+    fn power_float_expression(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
+        use crate::ir::PowerFloatOp as F;
+        let Some(plan) = self.power_float else {
+            return false;
+        };
+        let function = self.function;
+        let value = function.value(id);
+        let (origin, basis) = (value.origin, value.basis);
+        if let Op::FloatCmp { pred, compare } = value.op {
+            let (symbol, precedence) = match pred {
+                FloatPred::Olt => ("<", RELATION),
+                FloatPred::Ogt => (">", RELATION),
+                FloatPred::Oeq => ("==", EQUAL),
+                _ => return false,
+            };
+            let Some((_, _, args)) = power_float::operation(function, compare) else {
+                return false;
+            };
+            let [left, right] = args else {
+                return false;
+            };
+            if !plan.printable(compare) {
+                return false;
+            }
+            let parens = precedence < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.power_operand(line, F::CompareLess, *left, precedence);
+            line.text.push(' ');
+            self.token(line, symbol, TokenKind::Operator, origin, basis);
+            line.text.push(' ');
+            self.power_operand(line, F::CompareLess, *right, precedence + 1);
+            if parens {
+                line.text.push(')');
+            }
+            return true;
+        }
+        let Some((op, _, args)) = power_float::operation(function, id) else {
+            return false;
+        };
+        if plan.lane(id).is_none() || !plan.printable(id) {
+            return false;
+        }
+        let precedence = match op {
+            F::Add | F::Subtract | F::MultiplyAdd | F::MultiplySubtract => ADD,
+            F::Multiply | F::Divide => MULTIPLY,
+            F::NegatedMultiplyAdd | F::NegatedMultiplySubtract | F::RoundToSingle => UNARY,
+            F::Select => TERNARY,
+            F::SquareRoot | F::SingleToDouble => PRIMARY,
+            _ => return false,
+        };
+        let parens = precedence < min;
+        if parens {
+            line.text.push('(');
+        }
+        let operator = |printer: &mut Self, line: &mut Line, symbol: &str| {
+            line.text.push(' ');
+            printer.token(line, symbol, TokenKind::Operator, origin, basis);
+            line.text.push(' ');
+        };
+        match (op, args) {
+            (F::Add | F::Subtract, [a, b]) => {
+                self.power_operand(line, op, *a, ADD);
+                operator(self, line, if op == F::Add { "+" } else { "-" });
+                self.power_operand(line, op, *b, ADD + 1);
+            }
+            (F::Multiply | F::Divide, [a, b]) => {
+                self.power_operand(line, op, *a, MULTIPLY);
+                operator(self, line, if op == F::Multiply { "*" } else { "/" });
+                self.power_operand(line, op, *b, MULTIPLY + 1);
+            }
+            (
+                F::MultiplyAdd
+                | F::MultiplySubtract
+                | F::NegatedMultiplyAdd
+                | F::NegatedMultiplySubtract,
+                [a, c, b],
+            ) => {
+                let negated = matches!(op, F::NegatedMultiplyAdd | F::NegatedMultiplySubtract);
+                let subtract = matches!(op, F::MultiplySubtract | F::NegatedMultiplySubtract);
+                if negated {
+                    self.token(line, "-", TokenKind::Operator, origin, basis);
+                    line.text.push('(');
+                }
+                self.power_operand(line, op, *a, MULTIPLY);
+                operator(self, line, "*");
+                self.power_operand(line, op, *c, MULTIPLY + 1);
+                operator(self, line, if subtract { "-" } else { "+" });
+                self.power_operand(line, op, *b, ADD + 1);
+                if negated {
+                    line.text.push(')');
+                }
+            }
+            (F::Select, [a, c, b]) => {
+                self.power_operand(line, op, *a, RELATION);
+                line.text.push_str(" >= 0.0 ");
+                self.token(line, "?", TokenKind::Operator, origin, basis);
+                line.text.push(' ');
+                self.power_operand(line, op, *c, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.power_operand(line, op, *b, TERNARY + 1);
+            }
+            (F::SquareRoot, [b]) => {
+                self.token(line, "sqrt", TokenKind::Intrinsic, origin, basis);
+                line.text.push('(');
+                self.power_operand(line, op, *b, TOP);
+                line.text.push(')');
+            }
+            (F::RoundToSingle, [b]) => {
+                self.token_parts(line, &["(", "float", ")"], TokenKind::Type, origin, basis);
+                self.power_operand(line, op, *b, UNARY);
+            }
+            (F::SingleToDouble, [word]) => self.power_operand(line, op, *word, min.max(UNARY)),
+            _ => {
+                // Not a shape the plan proves: undo nothing was printed.
+                debug_assert!(false, "power float operand count");
+                line.text.push_str("__invalid_operand()");
+            }
+        }
+        if parens {
+            line.text.push(')');
+        }
+        true
+    }
+
     fn mips_division(&mut self, line: &mut Line, id: ValueId, divide: &emit::RenderedMipsDivision) {
         let value = self.function.value(id);
         if divide.guarded() {
@@ -3039,10 +3248,21 @@ impl Printer<'_> {
             if !std::mem::replace(&mut self.unknown_seen[id as usize], true) {
                 self.stats.live_unknowns += 1;
             }
-            let name = if divide.remainder {
-                "__unmodeled_mips_remainder"
-            } else {
-                "__unmodeled_mips_quotient"
+            // The undefined results of PowerPC's divide instructions are the
+            // same defined-domain rule as MIPS's; only the label differs.
+            let power = matches!(
+                self.summary.convention,
+                Some(
+                    crate::ir::CallConvention::Ppc64ElfV1
+                        | crate::ir::CallConvention::Ppc64ElfV2
+                        | crate::ir::CallConvention::Ppc32Sysv
+                )
+            );
+            let name = match (power, divide.remainder) {
+                (true, true) => "__unmodeled_remainder",
+                (true, false) => "__unmodeled_quotient",
+                (false, true) => "__unmodeled_mips_remainder",
+                (false, false) => "__unmodeled_mips_quotient",
             };
             self.token(line, name, TokenKind::Unknown, value.origin, Basis::Unknown);
             line.text.push('(');
@@ -3380,7 +3600,10 @@ impl Printer<'_> {
             Some(&width) if self.inferred() => {
                 ShortText::formatted(format_args!("*(uint{width}_t **)"))
             }
-            _ => ShortText::formatted(format_args!("*({}*)", type_name(bits))),
+            _ => match self.deref_type.take() {
+                Some(float) => ShortText::formatted(format_args!("*({float}*)")),
+                None => ShortText::formatted(format_args!("*({}*)", type_name(bits))),
+            },
         };
         self.token(line, &text, TokenKind::Operator, value.origin, value.basis);
         // The start of a stack buffer is a name (`readable_text`).
@@ -5112,14 +5335,32 @@ impl Printer<'_> {
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
                 let big_endian = bits > 8
-                    && is_standard(bits)
+                    && (is_standard(bits) || bits == 128)
                     && emit::big_endian_memory(self.summary.convention);
                 if big_endian {
                     // Big-endian code stores the swap of the value; a store
                     // of anything else keeps the little-endian order.
-                    match emit::whole_byte_swap(function, *v)
-                        .filter(|&inner| self.stored_swap_readable(*v, inner))
-                    {
+                    let swapped = emit::whole_byte_swap(function, *v)
+                        .filter(|&inner| self.stored_swap_readable(*v, inner));
+                    // A narrowed double (`stfs`) is a store of a float.
+                    let narrowed = swapped
+                        .filter(|&inner| self.power_float.is_some_and(|plan| plan.printable(inner)))
+                        .and_then(|inner| power_float::operation(function, inner))
+                        .filter(|(op, _, _)| *op == crate::ir::PowerFloatOp::DoubleToSingle)
+                        .and_then(|(_, _, args)| args.first().copied());
+                    match swapped {
+                        Some(_) if narrowed.is_some() => {
+                            self.deref_type = Some("float");
+                            self.dereference(&mut line, id, bits, *addr);
+                            self.deref_type = None;
+                            line.text.push_str(" = ");
+                            self.power_operand(
+                                &mut line,
+                                crate::ir::PowerFloatOp::DoubleToSingle,
+                                narrowed.unwrap_or_default(),
+                                TERNARY,
+                            );
+                        }
                         Some(inner) => {
                             self.dereference(&mut line, id, bits, *addr);
                             line.text.push_str(" = ");
@@ -5693,7 +5934,9 @@ impl Printer<'_> {
                         emit::float_returned_register(function, values).unwrap_or_default();
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
-                    if self.scalar.is_some() {
+                    if self.scalar.is_some()
+                        || self.power_float.is_some_and(|plan| plan.returns_float())
+                    {
                         self.operand(line, value, TOP);
                     } else {
                         self.float_label(line, lane, &register, origin, None);
@@ -8686,6 +8929,13 @@ impl Printer<'_> {
                     .map_or("xmm0", |convention| convention.return_register());
                 if let Some(plan) = self.scalar {
                     plan.ty()
+                } else if self.power_float.is_some_and(|plan| plan.returns_float()) {
+                    // The text returns the floating-point value itself.
+                    if lane == FloatLane::Float {
+                        "float"
+                    } else {
+                        "double"
+                    }
                 } else {
                     self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
                     match lane {
@@ -8904,9 +9154,11 @@ impl Printer<'_> {
         // A pointer the inferred-types layer declares is declared on a line
         // of its own, as a library type is.
         let scalar = self.scalar;
+        let power = self.power_float;
         let typed = |var: usize| -> Option<String> {
             scalar
                 .and_then(|plan| plan.local(var as VarIx))
+                .or_else(|| power.and_then(|plan| plan.local(var as VarIx)))
                 .or_else(|| types.and_then(|types| types.var_type(var as VarIx)))
                 .or_else(|| narrow_result_type(types, decls, var as VarIx))
                 .map(str::to_owned)
@@ -10493,6 +10745,12 @@ fn emit_with(
     } else {
         None
     };
+    let power_float = power_float::Plan::prove(
+        function,
+        &tree,
+        calls,
+        emit::big_endian_memory(summary.convention),
+    );
     let arm32_s0 = if profile
         .passes
         .contains(super::profile::PassSet::ARM32_CALL_ARGUMENTS)
@@ -10531,6 +10789,8 @@ fn emit_with(
             summary,
             tree: &tree,
             scalar: scalar.as_ref(),
+            power_float: power_float.as_ref(),
+            deref_type: None,
             arm32_s0,
             scalar_inputs: ScalarInputs::default(),
             lines: Vec::new(),

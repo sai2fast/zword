@@ -42,6 +42,7 @@ fn dispatch(index: &str) -> Effect {
                         displacement: TABLE as i64,
                         address_bits: 64,
                         absolute: None,
+                        align_down: 0,
                     }),
                     bits: 64,
                 }),

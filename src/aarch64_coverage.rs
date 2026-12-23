@@ -742,6 +742,7 @@ mod tests {
             displacement: 0,
             address_bits: 64,
             absolute: None,
+            align_down: 0,
         })
     }
 

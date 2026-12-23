@@ -162,6 +162,7 @@ fn address(base: u8, displacement: i64) -> EffectiveAddress {
         displacement: if absolute.is_some() { 0 } else { displacement },
         address_bits: 64,
         absolute,
+        align_down: 0,
     })
 }
 

@@ -728,6 +728,7 @@ fn literal_address(word: u32, pc: u64) -> EffectiveAddress {
         displacement: 0,
         address_bits: 64,
         absolute: Some(relative(pc, (word >> 5) & 0x7ffff, 19, 2)),
+        align_down: 0,
     })
 }
 
@@ -908,6 +909,7 @@ fn memory_address(base: u32, displacement: i64) -> EffectiveAddress {
         displacement,
         address_bits: 64,
         absolute: None,
+        align_down: 0,
     })
 }
 
@@ -1977,6 +1979,7 @@ mod tests {
                 displacement: 0,
                 address_bits: 64,
                 absolute: Some(absolute),
+                align_down: 0,
             });
             let expected = if destination == 31 {
                 Effect::DiscardLoad {

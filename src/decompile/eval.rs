@@ -1022,7 +1022,14 @@ impl Machine {
                 }
             }
         };
-        let offset = offset.map(|offset| offset & mask(bits));
+        let offset = offset.map(|offset| {
+            let masked = offset & mask(bits);
+            if address.align_down != 0 && address.align_down.is_power_of_two() {
+                masked & !(u128::from(address.align_down) - 1)
+            } else {
+                masked
+            }
+        });
         Ok(match &address.segment {
             None => offset,
             Some(segment) => {
@@ -1057,6 +1064,8 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::PowerFloat { op, .. } => op.result_bits(),
+            Value::PowerVector { .. } => 128,
             Value::PackedBinary {
                 op: PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs,
                 bits,

@@ -111,6 +111,7 @@ pub(crate) fn absolute(address: u64) -> EffectiveAddress {
         displacement: 0,
         address_bits: 64,
         absolute: Some(address),
+        align_down: 0,
     })
 }
 

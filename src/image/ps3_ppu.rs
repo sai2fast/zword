@@ -14,6 +14,7 @@ use super::{
 const DESCRIPTOR_BYTES: u64 = 8;
 const MAX_SECTIONS: usize = 16_384;
 const MAX_DESCRIPTORS: u64 = 65_536;
+const MAX_TOC_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct PpuElfPage {
@@ -236,4 +237,94 @@ pub(super) fn inspect(
         descriptors,
         next_offset,
     })
+}
+
+/// Scan non-executable file-backed LOAD segments for 8-byte big-endian
+/// `(code_address, entry_toc)` descriptors when a stripped PS3 ELF has no
+/// `.opd` section header.
+pub(super) fn scan_toc_descriptors(
+    file: &mut ImageInput,
+    info: &ImageInfo,
+    limit: usize,
+) -> Result<Vec<PpuDescriptor>> {
+    let metadata = sections(file, info)?;
+    if metadata.opd.is_some() {
+        return Ok(Vec::new());
+    }
+    let code = if !metadata.code.is_empty() {
+        Some(metadata.code.as_slice())
+    } else {
+        None
+    };
+    let Some(entry) = read_entry(file, info, None, code)? else {
+        return Ok(Vec::new());
+    };
+    if entry.toc == 0 || entry.code_file_offset.is_none() {
+        return Ok(Vec::new());
+    }
+    let target_toc = entry.toc;
+    let align_rem = entry.address % DESCRIPTOR_BYTES;
+    let cap = limit.min(MAX_DESCRIPTORS as usize);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = Vec::new();
+    let mut scanned = 0u64;
+    let mut buf = Vec::new();
+    for segment in &info.segments {
+        if segment.executable || segment.file_size < DESCRIPTOR_BYTES {
+            continue;
+        }
+        let budget = MAX_TOC_SCAN_BYTES.saturating_sub(scanned);
+        if budget < DESCRIPTOR_BYTES {
+            break;
+        }
+        let to_read = segment.file_size.min(budget);
+        let start_delta = (align_rem + DESCRIPTOR_BYTES - (segment.address % DESCRIPTOR_BYTES))
+            % DESCRIPTOR_BYTES;
+        if start_delta + DESCRIPTOR_BYTES > to_read {
+            continue;
+        }
+        buf.resize(to_read as usize, 0);
+        file.seek(SeekFrom::Start(segment.file_offset))?;
+        file.read_exact(&mut buf)?;
+        scanned += to_read;
+        let mut pos = start_delta as usize;
+        while pos + 8 <= buf.len() {
+            if found.len() >= cap {
+                return Ok(found);
+            }
+            let toc = u32::from_be_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+            if toc == target_toc {
+                let code_address = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap());
+                let code_va = u64::from(code_address);
+                if code_va != 0
+                    && code_va.is_multiple_of(4)
+                    && code.is_none_or(|ranges| {
+                        ranges
+                            .iter()
+                            .any(|range| code_va >= range.start && code_va + 4 <= range.end)
+                    })
+                    && let Some(code_file_offset) =
+                        mapped_file_offset(&info.segments, code_va, 4, true)
+                    && !seen.contains(&code_address)
+                {
+                    let mut word = [0u8; 4];
+                    file.seek(SeekFrom::Start(code_file_offset))?;
+                    if file.read_exact(&mut word).is_ok() && word != [0; 4] {
+                        seen.insert(code_address);
+                        let bytes: [u8; 8] = buf[pos..pos + 8].try_into().unwrap();
+                        found.push(PpuDescriptor {
+                            address: segment.address + pos as u64,
+                            file_offset: segment.file_offset + pos as u64,
+                            bytes,
+                            code_address,
+                            toc,
+                            code_file_offset: Some(code_file_offset),
+                        });
+                    }
+                }
+            }
+            pos += DESCRIPTOR_BYTES as usize;
+        }
+    }
+    Ok(found)
 }

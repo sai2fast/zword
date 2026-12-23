@@ -77,6 +77,8 @@ pub(crate) const CA: &str = "ppc_ca";
 /// XER's other bits (32 bits held; the SO and CA positions of this root
 /// are not used).
 pub(crate) const XER: &str = "ppc_xer";
+/// Vector register save mask (SPR 256), 32 bits.
+const VRSAVE: &str = "ppc_vrsave";
 const XER_SO_BIT: u32 = 31;
 const XER_CA_BIT: u32 = 29;
 
@@ -157,7 +159,7 @@ pub(crate) fn names(variant: Variant) -> &'static Names {
 pub(crate) fn convention(variant: Variant) -> CallConvention {
     match variant {
         Variant::Ppc32 => CallConvention::Ppc32Sysv,
-        Variant::Ppc64 => CallConvention::Ppc64ElfV1,
+        Variant::Ppc64 | Variant::CellPpu => CallConvention::Ppc64ElfV1,
         Variant::Ppc64Le => CallConvention::Ppc64ElfV2,
     }
 }
@@ -444,6 +446,7 @@ impl Lifter {
             displacement,
             address_bits: self.names.bits,
             absolute,
+            align_down: 0,
         })
     }
 
@@ -461,6 +464,7 @@ impl Lifter {
                 displacement: 0,
                 address_bits: self.names.bits,
                 absolute: None,
+                align_down: 0,
             });
         }
         EffectiveAddress::from(EffectiveAddressParts {
@@ -473,6 +477,7 @@ impl Lifter {
             displacement: 0,
             address_bits: self.names.bits,
             absolute: None,
+            align_down: 0,
         })
     }
 
@@ -635,7 +640,12 @@ impl Lifter {
             // ELFv2 global entry: `addis r2,r12,hi` as the function's first
             // instruction. The ABI has the caller put the global entry
             // address in r12, so the TOC pointer is a constant.
-            15 if pc == self.entry && self.bits == 64 && ra(word) == 12 && rt(word) == 2 => {
+            15 if pc == self.entry
+                && self.bits == 64
+                && self.variant != Variant::CellPpu
+                && ra(word) == 12
+                && rt(word) == 2 =>
+            {
                 let simm = i64::from(word as u16 as i16);
                 return exact(vec![
                     self.write(2, self.c(pc.wrapping_add_signed(simm << 16))),
@@ -689,11 +699,39 @@ impl Lifter {
                 }
                 return exact(effects);
             }
+            17 if m == "sc" => {
+                // PS3 LV2 / PowerPC syscall: volatile GPRs, CR0, XER, and
+                // memory may change; SP (r1), TOC (r2), and callee-saved GPRs
+                // stay intact.
+                let mut registers: Vec<String> = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+                    .into_iter()
+                    .map(|r| self.names.gpr[r].to_owned())
+                    .collect();
+                registers.extend(CR_BITS[..4].iter().map(|&r| r.to_owned()));
+                registers.push(CA.to_owned());
+                registers.push(SO.to_owned());
+                registers.push(XER.to_owned());
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: "PowerPC sc syscall is not modelled".to_owned(),
+                        registers,
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: true,
+                    }],
+                ));
+            }
             30 => return self.rotate_double(word, compared),
             31 => return self.op31(word, instruction, compared),
             32..=45 | 58 | 62 => return self.memory_d(word, instruction),
             46 | 47 => return self.multiple(word),
             50 | 51 | 54 | 55 => return self.float_memory(word, instruction),
+            48 | 49 | 52 | 53 | 59 | 63 => {
+                return crate::power_fp_ir::lift_fp(instruction, word, self.variant);
+            }
+            4 => return crate::power_vmx_ir::lift_vmx(instruction, word, self.variant),
             _ => {}
         }
         let _ = (r, m);
@@ -938,19 +976,34 @@ impl Lifter {
         let _ = compared;
         let lr = || reg(self.names.lr, 0, self.names.bits);
         let ctr = || reg(self.names.ctr, 0, self.names.bits);
-        let aligned = |location: Location| self.bin(BinaryOp::And, read_loc(location), self.c(!3));
+        // Cell PPU runs with 32-bit effective addresses: the branch target is
+        // the low 32 bits of LR/CTR with the two low bits cleared.
+        let align_mask = if self.variant == Variant::CellPpu {
+            0xffff_fffc
+        } else {
+            !3
+        };
+        let aligned =
+            |location: Location| self.bin(BinaryOp::And, read_loc(location), self.c(align_mask));
         match instruction.mnemonic {
             "blr" => exact(vec![Effect::RegisterReturn {
                 target: aligned(lr()),
             }]),
-            "bctr" => exact(vec![Effect::Branch {
-                target: ControlTarget::Indirect {
-                    value: aligned(ctr()),
-                },
-                condition: None,
-            }]),
-            "bctrl" | "blrl" => {
-                let source = if instruction.mnemonic == "bctrl" {
+            // `bcctr 20,BI` with a nonzero BI (a compiler's CR-bit hint) is the
+            // same unconditional transfer as `bctr`.
+            "bctr" | "bcctr" if crate::power::decode::bo_always(rt(word)) => {
+                exact(vec![Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: aligned(ctr()),
+                    },
+                    condition: None,
+                }])
+            }
+            "bctrl" | "blrl" | "bcctrl"
+                if instruction.mnemonic != "bcctrl"
+                    || crate::power::decode::bo_always(rt(word)) =>
+            {
+                let source = if matches!(instruction.mnemonic, "bctrl" | "bcctrl") {
                     ctr()
                 } else {
                     lr()
@@ -1599,9 +1652,19 @@ impl Lifter {
                 reg(self.names.ctr, 0, self.names.bits),
                 self.read(t),
             )]),
-            "mfcr" => {
-                // CR bit n is bit 31-n of the 32-bit image.
+            "mfcr" | "mfocrf" => {
+                // CR bit n is bit 31-n of the 32-bit image. On `mfocrf`,
+                // FXM bit 7-k selects CR field k (other bits are undefined,
+                // zeroed here).
+                let fields = if m == "mfocrf" {
+                    (word >> 12) & 255
+                } else {
+                    255
+                };
                 let value = (0..32_u8).fold(constant(0, 32), |acc, bit| {
+                    if fields & (0x80 >> (bit / 4)) == 0 {
+                        return acc;
+                    }
                     let placed = binary(
                         BinaryOp::ShiftLeft,
                         extend(read_loc(Self::cr_bit(bit)), 32, false),
@@ -1719,6 +1782,175 @@ impl Lifter {
                     write_loc(reg(SO, 0, 1), flag(XER_SO_BIT)),
                     write_loc(reg(CA, 0, 1), flag(XER_CA_BIT)),
                 ])
+            }
+            "lfsx" | "lfsux" | "stfsx" | "stfsux" | "lfiwax" | "lfiwzx" | "stfiwx" => {
+                return crate::power_fp_ir::lift_fp(instruction, word, self.variant);
+            }
+            "lvx" | "lvxl" | "stvx" | "stvxl" | "lvsl" | "lvsr" | "lvebx" | "lvehx" | "lvewx"
+            | "stvebx" | "stvehx" | "stvewx" | "lvlx" | "lvrx" | "lvlxl" | "lvrxl" | "stvlx"
+            | "stvrx" | "stvlxl" | "stvrxl" => {
+                return crate::power_vmx_ir::lift_vmx(instruction, word, self.variant);
+            }
+            "stwcx." | "stdcx." | "stbcx." | "sthcx." => {
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: format!("PowerPC {m} store-conditional is not modelled"),
+                        registers: CR_BITS[..4].iter().map(|&r| r.to_owned()).collect(),
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: true,
+                    }],
+                ));
+            }
+            "dcbz" => {
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: "PowerPC dcbz cache-line zero is not modelled".to_owned(),
+                        registers: Vec::new(),
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: true,
+                    }],
+                ));
+            }
+            "mftb" | "mftbu" => {
+                return Some((
+                    LiftStatus::Partial,
+                    vec![Effect::BoundedOpaque {
+                        reason: format!("PowerPC {m} read is not modelled"),
+                        registers: vec![self.names.gpr[usize::from(t)].to_owned()],
+                        segment_bases: Vec::new(),
+                        flags: false,
+                        direction_flag: false,
+                        memory: false,
+                    }],
+                ));
+            }
+            "mfspr" if ((word >> 11) & 31) << 5 | ((word >> 16) & 31) == 256 => exact(vec![
+                self.write(t, self.widen(read_loc(reg(VRSAVE, 0, 32)), false)),
+            ]),
+            "mtspr" if ((word >> 11) & 31) << 5 | ((word >> 16) & 31) == 256 => {
+                exact(vec![write_loc(reg(VRSAVE, 0, 32), self.read32(t))])
+            }
+            "lswi" if !self.variant.little_endian() => {
+                let nb = match b {
+                    0 => 32usize,
+                    n => usize::from(n),
+                };
+                let mut effects = Vec::new();
+                let mut offset = 0usize;
+                let mut reg_index = usize::from(t);
+                while offset < nb {
+                    let take = (nb - offset).min(4);
+                    let value = if take == 4 {
+                        self.load(self.address(a, offset as i64), 32, false)
+                    } else {
+                        let first = self.load(self.address(a, offset as i64), 8, false);
+                        let mut word_val = binary(
+                            BinaryOp::ShiftLeft,
+                            extend(first, 32, false),
+                            constant(24, 32),
+                            32,
+                        );
+                        for j in 1..take {
+                            let byte = self.load(self.address(a, (offset + j) as i64), 8, false);
+                            let shifted = binary(
+                                BinaryOp::ShiftLeft,
+                                extend(byte, 32, false),
+                                constant(((3 - j) * 8) as u64, 32),
+                                32,
+                            );
+                            word_val = binary(BinaryOp::Or, word_val, shifted, 32);
+                        }
+                        word_val
+                    };
+                    effects.push(self.write((reg_index & 31) as u8, self.widen(value, false)));
+                    offset += take;
+                    reg_index += 1;
+                }
+                exact(effects)
+            }
+            "stswi" if !self.variant.little_endian() => {
+                let nb = match b {
+                    0 => 32usize,
+                    n => usize::from(n),
+                };
+                // `ssa_build` allows one memory write per instruction, so
+                // pack exact power-of-two byte counts into a single store and
+                // tightly bound the remaining lengths to memory only.
+                let address = self.address(a, 0);
+                let r = |i: usize| self.read32(((usize::from(t) + i) & 31) as u8);
+                let (bits, value) = match nb {
+                    1 => (
+                        8,
+                        extend(
+                            binary(BinaryOp::ShiftRight, r(0), constant(24, 32), 32),
+                            8,
+                            false,
+                        ),
+                    ),
+                    2 => (
+                        16,
+                        extend(
+                            binary(BinaryOp::ShiftRight, r(0), constant(16, 32), 32),
+                            16,
+                            false,
+                        ),
+                    ),
+                    4 => (32, r(0)),
+                    8 => {
+                        let hi = binary(
+                            BinaryOp::ShiftLeft,
+                            extend(r(0), 64, false),
+                            constant(32, 64),
+                            64,
+                        );
+                        (64, binary(BinaryOp::Or, hi, extend(r(1), 64, false), 64))
+                    }
+                    16 => {
+                        let hi = binary(
+                            BinaryOp::ShiftLeft,
+                            extend(r(0), 128, false),
+                            constant(32, 128),
+                            128,
+                        );
+                        let top = binary(BinaryOp::Or, hi, extend(r(1), 128, false), 128);
+                        let lo = binary(
+                            BinaryOp::ShiftLeft,
+                            extend(r(2), 128, false),
+                            constant(32, 128),
+                            128,
+                        );
+                        let bot = binary(BinaryOp::Or, lo, extend(r(3), 128, false), 128);
+                        (
+                            128,
+                            binary(
+                                BinaryOp::Or,
+                                binary(BinaryOp::ShiftLeft, top, constant(64, 128), 128),
+                                bot,
+                                128,
+                            ),
+                        )
+                    }
+                    _ => {
+                        return Some((
+                            LiftStatus::Partial,
+                            vec![Effect::BoundedOpaque {
+                                reason: "PowerPC stswi is not modelled".to_owned(),
+                                registers: Vec::new(),
+                                segment_bases: Vec::new(),
+                                flags: false,
+                                direction_flag: false,
+                                memory: true,
+                            }],
+                        ));
+                    }
+                };
+                exact(vec![self.store(address, bits, value, false)])
             }
             _ => None,
         };
@@ -2043,14 +2275,100 @@ mod tests {
             lifted[0].effects[0],
             Effect::RegisterReturn { .. }
         ));
-        // fadd f1, f1, f2 is named, not guessed.
+        // fadd f1, f1, f2 is the scalar floating-point operation of f1 and f2.
         let lifted = lift_words(Variant::Ppc64Le, &[(0xfc21_102a, "next")]);
-        assert_eq!(lifted[0].status, LiftStatus::Opaque);
-        assert_eq!(
-            lifted[0].effects,
-            [Effect::Opaque {
-                reason: "PowerPC fadd is not modelled".into()
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert!(matches!(
+            lifted[0].effects.as_slice(),
+            [Effect::Write {
+                value: Value::PowerFloat {
+                    op: crate::ir::PowerFloatOp::Add,
+                    single: false,
+                    ..
+                },
+                ..
             }]
+        ));
+    }
+
+    #[test]
+    fn cell_ppu_lifts_fixed_point_memory_mulhw_compares_and_elfv1_calls() {
+        // li r3, 2 ; blr
+        let ret = lift_words(
+            Variant::CellPpu,
+            &[(0x3860_0002, "next"), (0x4e80_0020, "return")],
         );
+        assert_eq!(ret[0].status, LiftStatus::Exact);
+        assert_eq!(
+            ret[0].effects,
+            [write_loc(reg("ppc_r3", 0, 64), constant(2, 64))]
+        );
+        assert!(matches!(ret[1].effects[0], Effect::RegisterReturn { .. }));
+
+        // lwz r3, 0xb34(r3) ; blr (big-endian swap + zero-extend to 64-bit)
+        let load_ret = lift_words(
+            Variant::CellPpu,
+            &[(0x8063_0b34, "next"), (0x4e80_0020, "return")],
+        );
+        assert_eq!(load_ret[0].status, LiftStatus::Exact);
+        let Effect::Write {
+            value:
+                Value::Extend {
+                    signed: false,
+                    value,
+                    ..
+                },
+            ..
+        } = &load_ret[0].effects[0]
+        else {
+            panic!("expected zero-extended lwz: {:?}", load_ret[0].effects);
+        };
+        assert!(matches!(value.as_ref(), Value::ByteSwap { bits: 32, .. }));
+
+        // stdu r1, -112(r1) ; mulhw r4, r3, r5 ; bl +0x100
+        let lifted = lift_words(
+            Variant::CellPpu,
+            &[
+                (0xf821_ff91, "next"),
+                (0x7c83_2896, "next"),
+                (0x4800_0101, "call"),
+            ],
+        );
+        assert_eq!(lifted[0].status, LiftStatus::Exact);
+        assert_eq!(lifted[0].effects.len(), 2);
+        assert_eq!(lifted[1].status, LiftStatus::Partial);
+        assert_eq!(lifted[2].status, LiftStatus::Partial);
+        assert!(matches!(
+            lifted[2].effects[0],
+            Effect::AbiCall {
+                convention: CallConvention::Ppc64ElfV1,
+                ..
+            }
+        ));
+
+        // bcctrl 20,30 (0x4e9e0421): an indirect call with a CR-bit hint.
+        let lifted = lift_words(Variant::CellPpu, &[(0x4e9e_0421, "indirect_call")]);
+        assert_eq!(lifted[0].status, LiftStatus::Partial);
+        assert!(matches!(
+            lifted[0].effects[0],
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { .. },
+                convention: CallConvention::Ppc64ElfV1,
+                ..
+            }
+        ));
+
+        // addis r2, r12, 1 at entry is NOT rewritten as an ELFv2 TOC constant.
+        let toc = lift_words(Variant::CellPpu, &[(0x3c4c_0001, "next")]);
+        assert!(matches!(
+            &toc[0].effects[0],
+            Effect::Write {
+                value: Value::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }

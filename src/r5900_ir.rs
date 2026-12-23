@@ -97,6 +97,7 @@ fn address(base: u8, offset: i16) -> EffectiveAddress {
         displacement: if base == 0 { 0 } else { i64::from(offset) },
         address_bits: 32,
         absolute: (base == 0).then(|| u64::from(i32::from(offset) as u32)),
+        align_down: 0,
     })
 }
 

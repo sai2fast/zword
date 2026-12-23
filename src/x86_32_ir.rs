@@ -469,6 +469,7 @@ fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
             address_bits: 32,
             linear_bits: None,
             absolute: None,
+            align_down: 0,
         }),
         bits,
     }
@@ -559,6 +560,7 @@ fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option
         address_bits,
         linear_bits: segment.map(|_| 32),
         absolute,
+        align_down: 0,
     }))
 }
 

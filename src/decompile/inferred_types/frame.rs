@@ -500,6 +500,9 @@ impl Pass<'_> {
         if args.iter().filter(|&&arg| arg == base).count() != 1 {
             return None;
         }
+        if address.align_down != 0 {
+            return None;
+        }
         let offset =
             calls::entry_stack_offset(function, base, sp)?.checked_add(address.displacement)?;
         Some(EffectRead {

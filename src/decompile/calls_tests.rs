@@ -189,6 +189,7 @@ fn mips_o32_call_recovers_word_slots_after_the_home_area() {
                 displacement: offset,
                 address_bits: 32,
                 absolute: None,
+                align_down: 0,
             }),
             bits,
         },

@@ -524,6 +524,7 @@ fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
             address_bits: 16,
             linear_bits: None,
             absolute: None,
+            align_down: 0,
         }),
         bits,
     }
@@ -631,6 +632,7 @@ fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option
         // (286) or 32-bit (386) linear address, not a 16-bit one.
         linear_bits: segment.map(|_| 32),
         absolute,
+        align_down: 0,
     }))
 }
 
@@ -648,6 +650,7 @@ fn patched_far_pointer(pointer: u64) -> Location {
             address_bits: 32,
             linear_bits: None,
             absolute: Some(pointer),
+            align_down: 0,
         }),
         bits: 32,
     }

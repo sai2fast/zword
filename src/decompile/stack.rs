@@ -243,7 +243,9 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::Aarch64Intrinsic { operands, .. }
+            | Value::PowerFloat { operands, .. }
+            | Value::PowerVector { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }
@@ -430,6 +432,9 @@ impl<'a> Resolver<'a> {
                 if *bits == u16::from(width) && address.address_bits == width =>
             {
                 let id = self.base(address, binding)?;
+                if address.align_down != 0 {
+                    return None;
+                }
                 Some(self.resolve(id, depth)?.add(address.displacement))
             }
             Value::Binary {

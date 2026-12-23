@@ -69,6 +69,7 @@ fn base(address: &EffectiveAddress, regs: &[Held; 15]) -> Option<Held> {
         || address.linear_bits.is_some()
         || address.index.is_some()
         || address.index_signed
+        || address.align_down != 0
         || address.scale != 1
     {
         return None;

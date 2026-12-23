@@ -3778,6 +3778,17 @@ impl Image {
         )?))
     }
 
+    pub(crate) fn ps3_ppu_toc_descriptors(&self, limit: usize) -> Result<Vec<PpuDescriptor>> {
+        if self.elf_metadata.cell_isa != Some(CellIsa::Ppu) {
+            return Ok(Vec::new());
+        }
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        ps3_ppu::scan_toc_descriptors(&mut file, &self.info, limit)
+    }
+
     pub(crate) fn arm32_entry_mode(&self) -> Option<ArmMode> {
         self.elf_metadata.arm32_entry_mode
     }

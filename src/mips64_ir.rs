@@ -425,6 +425,7 @@ impl Lifter {
             displacement: if base == 0 { 0 } else { offset },
             address_bits: bits as u8,
             absolute,
+            align_down: 0,
         })
     }
 

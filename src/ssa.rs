@@ -361,6 +361,9 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
                 {
                     Clobber::None
                 }
+                // A PowerPC result exact on its defined domain (`divw`, the
+                // aligned `lvx` and `stvx`) leaves the rest of the state alone.
+                _ if crate::ir::power_defined_domain_partial(instruction) => Clobber::None,
                 _ if instruction.status != LiftStatus::Exact => Clobber::All,
                 _ => Clobber::None,
             };
@@ -1680,6 +1683,18 @@ fn value_reads_each<'a>(
             },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            Value::PowerFloat { op, operands, .. } => {
+                if !crate::ir::power_float_valid(*op, operands) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::PowerVector { op, operands } => {
+                if !crate::ir::power_vector_valid(*op, operands) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
             Value::ReadMemoryLanes {
                 address,
                 bits,
@@ -2085,6 +2100,7 @@ mod tests {
                 displacement: 0,
                 address_bits: 64,
                 absolute: Some(0x1000),
+                align_down: 0,
             });
             let effect = write(
                 "dst",
@@ -2192,6 +2208,7 @@ mod tests {
                 displacement: 0,
                 address_bits: 64,
                 absolute: Some(0x1000),
+                align_down: 0,
             }),
             bits: 64,
         };
@@ -2490,6 +2507,7 @@ mod tests {
                 displacement: 0,
                 address_bits: 64,
                 absolute: Some(address),
+                align_down: 0,
             }),
             bits: 64,
         }

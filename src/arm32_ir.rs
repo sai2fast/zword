@@ -1344,6 +1344,7 @@ fn memory(base: u32, displacement: i64) -> Location {
             displacement,
             address_bits: 32,
             absolute: None,
+            align_down: 0,
         }),
         bits: 32,
     }

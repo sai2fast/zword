@@ -251,6 +251,7 @@ impl AbiId {
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64d),
             ("elf", crate::power::PPC64LE_ARCHITECTURE) => Some(Self::Ppc64ElfV2),
             ("elf", crate::power::PPC64_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
+            ("elf", crate::power::CELL_PPU_ARCHITECTURE) => Some(Self::Ppc64ElfV1),
             ("elf", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", crate::sparc::SPARC32_ARCHITECTURE) => Some(Self::Sparc32),
             ("elf", crate::sparc::SPARC64_ARCHITECTURE) => Some(Self::Sparc64),
@@ -817,7 +818,9 @@ pub static PPC64_ELFV2: AbiModel = AbiModel {
         "ppc_r19", "ppc_r20", "ppc_r21", "ppc_r22", "ppc_r23", "ppc_r24", "ppc_r25", "ppc_r26",
         "ppc_r27", "ppc_r28", "ppc_r29", "ppc_r30", "ppc_r31", "ppc_f14", "ppc_f15", "ppc_f16",
         "ppc_f17", "ppc_f18", "ppc_f19", "ppc_f20", "ppc_f21", "ppc_f22", "ppc_f23", "ppc_f24",
-        "ppc_f25", "ppc_f26", "ppc_f27", "ppc_f28", "ppc_f29", "ppc_f30", "ppc_f31",
+        "ppc_f25", "ppc_f26", "ppc_f27", "ppc_f28", "ppc_f29", "ppc_f30", "ppc_f31", "ppc_v20",
+        "ppc_v21", "ppc_v22", "ppc_v23", "ppc_v24", "ppc_v25", "ppc_v26", "ppc_v27", "ppc_v28",
+        "ppc_v29", "ppc_v30", "ppc_v31",
     ],
     partially_preserved: &[],
     indirect_result: None,
@@ -904,6 +907,18 @@ pub static PPC32_SYSV: AbiModel = AbiModel {
         "ppc_f29",
         "ppc_f30",
         "ppc_f31",
+        "ppc_v20",
+        "ppc_v21",
+        "ppc_v22",
+        "ppc_v23",
+        "ppc_v24",
+        "ppc_v25",
+        "ppc_v26",
+        "ppc_v27",
+        "ppc_v28",
+        "ppc_v29",
+        "ppc_v30",
+        "ppc_v31",
     ],
     partially_preserved: &[],
     indirect_result: None,
@@ -2721,6 +2736,7 @@ mod tests {
         universe.extend((0..32).map(|n| format!("ppc_r{n}")));
         universe.extend((0..32).map(|n| format!("ppc32_r{n}")));
         universe.extend((0..32).map(|n| format!("ppc_f{n}")));
+        universe.extend((0..32).map(|n| format!("ppc_v{n}")));
         for prefix in ["sparc_", "sparc32_"] {
             universe.extend(
                 crate::sparc_ir::NAMES64

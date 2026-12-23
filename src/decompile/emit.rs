@@ -54,6 +54,10 @@ use super::origin::InsnIx;
 use super::summary::returned_value;
 use super::switch::Switches;
 
+#[cfg(test)]
+#[path = "power_float_return_tests.rs"]
+mod power_float_return_tests;
+
 /// Nodes of one folded expression.
 pub const MAX_TREE_NODES: u32 = 24;
 /// Nesting depth of control constructs. Deeper regions stay flat.
@@ -558,7 +562,8 @@ fn returned_under(
         RetLoc::Vector(var)
             if (function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
-                || function.var_is(var, "arm_d0"))
+                || function.var_is(var, "arm_d0")
+                || function.var_is(var, "ppc_f1"))
                 && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
@@ -569,7 +574,9 @@ fn returned_under(
     });
     match (integer, float) {
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            if super::calls::leftover(function, value, true)
+                || power_float_result(function, value, float)
+            {
                 Some(float)
             } else {
                 integer
@@ -754,6 +761,8 @@ fn vector_lane(
 ) -> Option<(ValueId, super::calls::FloatLane)> {
     if function.var_is(var, "arm_d0") {
         arm32_d0_lane(function, value, 0)
+    } else if function.var_is(var, "ppc_f1") {
+        power_f1_lane(function, value, 0)
     } else {
         super::calls::float_lane(function, value)
     }
@@ -794,6 +803,84 @@ fn arm32_d0_lane(
         }
         Op::Phi { .. } => None,
         _ => Some((value, FloatLane::Double)),
+    }
+}
+
+/// The result a PowerPC function returns in F1, and its lane. F1 holds a
+/// double: the whole register is shown, as the double a double-precision
+/// writer made, or as the register where a single-precision operation
+/// wrote it (the register holds that value widened). Nothing where F1 is
+/// the entry value or unknown, or where the paths of a join disagree.
+fn power_f1_lane(
+    function: &Function,
+    value: ValueId,
+    depth: u8,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    use super::calls::FloatLane;
+    if function.value(value).bits != 64 {
+        return None;
+    }
+    match &function.value(value).op {
+        // F1 as the function received it, unknown, or what a call left
+        // there: none of these is a value this function made for its
+        // return (`bl f; blr` returns whatever `f` does, which the
+        // integer result already shows).
+        Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. } | Op::Result { .. } => None,
+        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+            let mut lane = None;
+            for &(_, input) in inputs.iter() {
+                if input == value {
+                    continue;
+                }
+                let (_, here) = power_f1_lane(function, input, depth + 1)?;
+                if lane.is_some_and(|lane| lane != here) {
+                    return None;
+                }
+                lane = Some(here);
+            }
+            lane.map(|lane| (value, lane))
+        }
+        Op::Phi { .. } => None,
+        Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize) {
+            Some(IntrinsicDef::Value {
+                op: ValueOp::PowerFloat { single: true, .. },
+            }) => Some((value, FloatLane::Register)),
+            _ => Some((value, FloatLane::Double)),
+        },
+        _ => Some((value, FloatLane::Double)),
+    }
+}
+
+/// Whether a PowerPC return shows F1 rather than R3: F1 holds a value this
+/// function made for the return (`float`, the value `power_f1_lane` takes)
+/// that no instruction reads, so it is no scratch of a comparison or of
+/// other arithmetic, and R3 holds none made after it. A compiler leaves
+/// the result of a floating-point function in F1 and uses R3 for the
+/// address it loaded it from; an integer function that also computes in F1
+/// reads what it computed there. Both registers made for the return are
+/// told apart by the order of their writers: the later one is the result.
+fn power_float_result(function: &Function, integer: ValueId, float: (RetLoc, ValueId)) -> bool {
+    let (RetLoc::Vector(var), value) = float else {
+        return false;
+    };
+    if !function.var_is(var, "ppc_f1") || super::calls::read_by_an_instruction(function, value) {
+        return false;
+    }
+    let latest = |id: ValueId| {
+        function
+            .origins
+            .members(function.value(id).origin)
+            .iter()
+            .max()
+            .copied()
+    };
+    match (latest(integer), latest(value)) {
+        (Some(integer), Some(float)) => float > integer,
+        // The integer value has no instruction behind it (a folded
+        // constant): what an instruction of the function wrote is the
+        // float, so R3 is no later result.
+        (None, Some(_)) => matches!(function.value(integer).op, Op::Const(_)),
+        _ => false,
     }
 }
 
@@ -1379,7 +1466,24 @@ fn hide_saves(
             if pc_word != (root.as_str() == crate::ir::ARM32_PC_STORE) {
                 continue;
             }
-            let Some(offset) = entry_stack_offset(function, addr, sp) else {
+            // PowerPC `stvx` masks its effective address down to 16 bytes
+            // (`align_down: 16`); on a 16-byte-aligned frame slot that is
+            // the same stack offset.
+            let unmasked_addr = match (root.starts_with("ppc_v"), &function.value(addr).op) {
+                (true, Op::Bin(BinaryOp::And, a, b)) => {
+                    let bits = function.value(addr).bits;
+                    let mask = super::hir::Const128::new(!15u128 & super::eval::mask(bits));
+                    match (&function.value(*a).op, &function.value(*b).op) {
+                        (_, Op::Const(c)) if *c == mask => *a,
+                        (Op::Const(c), _) if *c == mask => *b,
+                        _ => addr,
+                    }
+                }
+                _ => addr,
+            };
+            let Some(offset) = entry_stack_offset(function, unmasked_addr, sp)
+                .filter(|offset| unmasked_addr == addr || offset.rem_euclid(16) == 0)
+            else {
                 continue;
             };
             let power = matches!(
@@ -1387,14 +1491,21 @@ fn hide_saves(
                 CallConvention::Ppc64ElfV2 | CallConvention::Ppc64ElfV1 | CallConvention::Ppc32Sysv
             );
             let mips = crate::mips64_ir::convention_variant(convention);
-            let width: u16 = if convention == CallConvention::Ppc32Sysv
+            let width: u16 = if power && root.starts_with("ppc_v") {
+                // A PowerPC vector register (callee-saved v20-v31) is 128
+                // bits, and its save is a 16-byte `stvx` slot.
+                128
+            } else if power && root.starts_with("ppc_f") {
+                64
+            } else if convention == CallConvention::Ppc32Sysv
                 || matches!(
                     convention,
                     CallConvention::I386(_)
                         | CallConvention::Aapcs32
                         | CallConvention::Aapcs32Vfp
                         | CallConvention::M68kGcc
-                ) {
+                )
+            {
                 32
             } else if let Some(variant) = mips {
                 u16::from(variant.gpr_bits())

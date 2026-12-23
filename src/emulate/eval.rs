@@ -364,6 +364,27 @@ fn msb(value: u128, bits: u16) -> bool {
     bits > 0 && (value >> (bits - 1)) & 1 == 1
 }
 
+fn compare_predicate(
+    predicate: crate::ir::MipsPredicate,
+    left: u128,
+    right: u128,
+    bits: u16,
+) -> bool {
+    use crate::ir::MipsPredicate::*;
+    let (left, right) = (left & mask(bits), right & mask(bits));
+    let (signed_left, signed_right) = (signed(left, bits), signed(right, bits));
+    match predicate {
+        Eq => left == right,
+        Ne => left != right,
+        Lt => signed_left < signed_right,
+        Ge => signed_left >= signed_right,
+        Le => signed_left <= signed_right,
+        Gt => signed_left > signed_right,
+        Ltu => left < right,
+        Geu => left >= right,
+    }
+}
+
 fn even_parity(value: u128) -> bool {
     (value as u8).count_ones().is_multiple_of(2)
 }
@@ -438,6 +459,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }
         };
         let mut linear = (offset & mask(u16::from(address.address_bits))) as u64;
+        if address.align_down != 0 && address.align_down.is_power_of_two() {
+            linear &= !(u64::from(address.align_down) - 1);
+        }
         if let Some(segment) = &address.segment {
             let base = match segment.as_str() {
                 "fs" => self.machine.fs_base,
@@ -492,6 +516,8 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::PowerFloat { op, .. } => op.result_bits(),
+            Value::PowerVector { .. } => 128,
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "value {} is not evaluated",
@@ -641,7 +667,21 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 // whatever the condition).
                 let yes = self.value(when_true)?;
                 let no = self.value(when_false)?;
-                if self.condition(condition)? { yes } else { no }
+                let taken = match condition {
+                    // Two integers of the operands' width (PowerPC
+                    // compares and vector lane compares, RISC-V SLT).
+                    SelectCondition::Compare {
+                        predicate,
+                        operands,
+                    } => {
+                        let width = Self::width(&operands[0])?;
+                        let left = self.value(&operands[0])?;
+                        let right = self.value(&operands[1])?;
+                        compare_predicate(*predicate, left, right, width)
+                    }
+                    other => self.condition(other)?,
+                };
+                if taken { yes } else { no }
             }
             Value::Aarch64Intrinsic { op, operands } => {
                 let widths = op.operand_bits();
@@ -654,6 +694,36 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 crate::ir::aarch64_intrinsic::evaluate(*op, &values)
                     .ok_or_else(|| Stop::Unmodeled("malformed AArch64 intrinsic".to_owned()))?
+            }
+            Value::PowerVector { op, operands } => {
+                if !crate::ir::power_vector_valid(*op, operands) {
+                    return Err(Stop::Unmodeled("malformed PowerPC vector".to_owned()));
+                }
+                let mut values = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    values.push(self.value(operand)? & mask(128));
+                }
+                crate::power_fp_ir::evaluate_vector(*op, &values).ok_or_else(|| {
+                    Stop::Unmodeled("PowerPC vector result is not evaluated".to_owned())
+                })?
+            }
+            Value::PowerFloat {
+                op,
+                single,
+                operands,
+            } => {
+                if operands.len() != op.operand_count() {
+                    return Err(Stop::Unmodeled("malformed PowerPC float".to_owned()));
+                }
+                let mut values = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    values.push((self.value(operand)? & mask(op.operand_bits())) as u64);
+                }
+                crate::power_fp_ir::evaluate(*op, *single, &values)
+                    .map(u128::from)
+                    .ok_or_else(|| {
+                        Stop::Unmodeled("PowerPC floating-point result is not evaluated".to_owned())
+                    })?
             }
             other => {
                 return Err(Stop::Unmodeled(format!(
@@ -2614,6 +2684,8 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
+        Value::PowerFloat { .. } => "power_float",
+        Value::PowerVector { .. } => "power_vector",
         Value::Select { .. } => "select",
     }
 }

@@ -342,6 +342,7 @@ pub(super) fn leave_with_operand(
             scale: 1,
             displacement: 0,
             absolute: None,
+            align_down: 0,
         }),
         bits: operand_bits,
     };

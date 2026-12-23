@@ -219,6 +219,7 @@ fn stack_address(offset: i64) -> EffectiveAddress {
         displacement: offset,
         address_bits: 32,
         absolute: None,
+        align_down: 0,
     })
 }
 
@@ -233,6 +234,7 @@ fn fixed_address(segment: &Option<String>, address: u64) -> EffectiveAddress {
         displacement: 0,
         address_bits: 32,
         absolute: Some(address),
+        align_down: 0,
     })
 }
 

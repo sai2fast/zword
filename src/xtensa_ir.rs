@@ -136,6 +136,7 @@ fn address(base: u8, displacement: i64) -> EffectiveAddress {
         displacement,
         address_bits: 32,
         absolute: None,
+        align_down: 0,
     })
 }
 
@@ -150,6 +151,7 @@ fn absolute(at: u64) -> EffectiveAddress {
         displacement: 0,
         address_bits: 32,
         absolute: Some(at & 0xffff_ffff),
+        align_down: 0,
     })
 }
 

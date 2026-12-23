@@ -993,6 +993,7 @@ fn absolute(address: u64, bits: u16) -> Location {
             displacement: 0,
             address_bits: 64,
             absolute: Some(address),
+            align_down: 0,
         }),
         bits,
     }
@@ -1139,6 +1140,7 @@ fn r5900_cop1_word_moves_track_a_full_fpr_and_copy_little_endian_bytes() {
             displacement,
             address_bits: 32,
             absolute: None,
+            align_down: 0,
         }),
         bits: 32,
     };
@@ -1288,6 +1290,7 @@ fn r5900_quadwords_wrap_align_and_transfer_full_gprs_in_prestate() {
                     displacement,
                     address_bits: 32,
                     absolute: None,
+                    align_down: 0,
                 }),
                 bits: 32,
             }),
@@ -1644,6 +1647,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
                         displacement: 0,
                         address_bits: 64,
                         absolute: None,
+                        align_down: 0,
                     }),
                     bits: 64,
                 },
@@ -2327,6 +2331,7 @@ fn aarch64_schema_33_effects_follow_the_architecture() {
             displacement: 0,
             address_bits: 64,
             absolute: None,
+            align_down: 0,
         }),
         bits: 32,
     };
@@ -2413,6 +2418,7 @@ fn hir_lowering_of_schema_33_effects_refines_the_ir() {
             displacement: 8,
             address_bits: 64,
             absolute: None,
+            align_down: 0,
         }),
         bits: 64,
     };

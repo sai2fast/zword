@@ -548,6 +548,7 @@ impl Lifter {
             displacement: if absolute.is_some() { 0 } else { displacement },
             address_bits: bits,
             absolute,
+            align_down: 0,
         })
     }
 

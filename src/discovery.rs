@@ -1171,16 +1171,38 @@ fn discover_core(
                         .limits_reached
                         .push(DiscoveryLimitReached::MetadataRows);
                 }
-                for row in page
-                    .descriptors
-                    .iter()
-                    .filter(|row| row.code_file_offset.is_some())
-                {
-                    state.candidate(
-                        u64::from(row.code_address),
-                        CandidateConfidence::RuntimeTable,
-                        ppu_evidence(row),
-                    );
+                if !page.descriptors.is_empty() {
+                    for row in page
+                        .descriptors
+                        .iter()
+                        .filter(|row| row.code_file_offset.is_some())
+                    {
+                        state.candidate(
+                            u64::from(row.code_address),
+                            CandidateConfidence::RuntimeTable,
+                            ppu_evidence(row),
+                        );
+                    }
+                } else if page.descriptor_status == "section_absent" {
+                    // Stripped PS3 ELFs omit the `.opd` section header, but
+                    // the 8-byte `(code_addr, entry_toc)` descriptors remain
+                    // in the data segment.
+                    match image.ps3_ppu_toc_descriptors(limits.max_candidates) {
+                        Ok(rows) => {
+                            for row in &rows {
+                                if state.is_code_address(u64::from(row.code_address)) {
+                                    state.candidate(
+                                        u64::from(row.code_address),
+                                        CandidateConfidence::RuntimeTable,
+                                        ppu_evidence(row),
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => discovery
+                            .warnings
+                            .push(format!("PPU TOC descriptor scan skipped: {error:#}")),
+                    }
                 }
             }
             Ok(None) => {}

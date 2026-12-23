@@ -273,6 +273,7 @@ fn based(base: Option<&'static str>, displacement: i64) -> EffectiveAddress {
         displacement: if absolute.is_some() { 0 } else { displacement },
         address_bits: 32,
         absolute,
+        align_down: 0,
     })
 }
 
@@ -294,6 +295,7 @@ fn indexed(
         displacement,
         address_bits: 32,
         absolute: None,
+        align_down: 0,
     })
 }
 

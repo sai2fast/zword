@@ -141,6 +141,7 @@ fn candidate(
         || address.index.is_some()
         || address.absolute.is_some()
         || address.displacement != 0
+        || address.align_down != 0
         || address.address_bits != 64
     {
         return None;

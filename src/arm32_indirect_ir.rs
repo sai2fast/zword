@@ -310,6 +310,7 @@ mod tests {
                 displacement,
                 address_bits: 32,
                 absolute: None,
+                align_down: 0,
             }
             .into(),
             bits: if scale == 2 { 16 } else { 8 },
@@ -460,6 +461,7 @@ mod tests {
                 displacement,
                 address_bits: 32,
                 absolute: None,
+                align_down: 0,
             }
             .into(),
             bits: 32,
