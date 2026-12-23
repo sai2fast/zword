@@ -8389,6 +8389,74 @@ mod tests {
         assert_eq!(i386_bounded_parts(&[0xf7]), None);
         assert_eq!(i386_bounded_parts(&[0x0f, 0x04]), None);
     }
+
+    fn decode_i386(bytes: &[u8]) -> Instruction {
+        Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE).decode()
+    }
+
+    /// The register roots an instruction list writes, in order.
+    fn written_roots(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } => Some(slice.root.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A bounded effect that may write memory, as the lifter gives an x87 store.
+    fn bounded_memory() -> Effect {
+        Effect::BoundedOpaque {
+            reason: "not modeled".into(),
+            registers: Vec::new(),
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: true,
+        }
+    }
+
+    #[test]
+    fn a_wide_divide_writes_quotient_and_remainder_only_with_its_high_half_known() {
+        // idiv ecx after cdq: the sign of EAX is the high half, so EAX and EDX are written.
+        let idiv = decode_i386(&[0xf7, 0xf9]);
+        let effects = i386_wide_arithmetic(&idiv, Some(DividendHigh::Sign)).expect("modeled");
+        assert_eq!(written_roots(&effects), ["eax", "edx"]);
+        // idiv ecx with an unknown high half is not modeled.
+        assert!(i386_wide_arithmetic(&idiv, None).is_none());
+        // div ecx after xor edx, edx: the zero high half is modeled the same way.
+        let div = decode_i386(&[0xf7, 0xf1]);
+        let effects = i386_wide_arithmetic(&div, Some(DividendHigh::Zero)).expect("modeled");
+        assert_eq!(written_roots(&effects), ["eax", "edx"]);
+    }
+
+    #[test]
+    fn an_x87_store_writes_only_its_slot_unless_it_is_wider_than_64_bits() {
+        // fstp dword [ebp-8]: the one modeled write replaces the memory effect.
+        let store = decode_i386(&[0xd9, 0x5d, 0xf8]);
+        let effects = i386_fpu_effects(&store, bounded_memory());
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::BoundedOpaque { memory: false, .. },
+                Effect::Write {
+                    destination: Location::Memory { bits: 32, .. },
+                    ..
+                },
+            ]
+        ));
+        // fstp tbyte [ebp-8]: an 80-bit store is not modeled, so memory stays written.
+        let wide = decode_i386(&[0xdb, 0x7d, 0xf8]);
+        let effects = i386_fpu_effects(&wide, bounded_memory());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::BoundedOpaque { memory: true, .. }]
+        ));
+    }
 }
 
 #[cfg(test)]

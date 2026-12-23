@@ -196,4 +196,64 @@ mod tests {
             format!("{:?}", sample(None).blocks)
         );
     }
+
+    /// A Delphi function of opaque instructions with the given addresses
+    /// and hex bytes, each for `reason`.
+    fn run_of(codes: &[(u64, &str)], reason: &str) -> FunctionIr {
+        let mut ir = sample(Some(0));
+        ir.blocks[0].instructions = codes
+            .iter()
+            .map(|(address, bytes)| instruction(*address, bytes, LiftStatus::Opaque, reason))
+            .collect();
+        ir
+    }
+
+    fn write_count(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Write { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_repeated_compare_reads_memory_and_a_repeated_copy_writes_it() {
+        // repe cmpsb; rep movsd: the prefixed string instructions after the bound.
+        let mut ir = run_of(&[(0x1000, "f3a6"), (0x1002, "f3a5")], REASONS[1]);
+        assert_eq!(bound_unmodeled(&mut ir), 2);
+        let instructions = &ir.blocks[0].instructions;
+        assert!(matches!(
+            instructions[0].effects.as_slice(),
+            [Effect::BoundedOpaque { memory: false, .. }]
+        ));
+        assert!(matches!(
+            instructions[1].effects.as_slice(),
+            [Effect::BoundedOpaque { memory: true, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_divide_is_modeled_only_while_edx_still_holds_its_high_half() {
+        // cdq; idiv ecx: the sign of EAX is the high half.
+        let mut ir = run_of(&[(0x1000, "99"), (0x1001, "f7f9")], REASONS[0]);
+        bound_unmodeled(&mut ir);
+        assert_eq!(write_count(&ir.blocks[0].instructions[1].effects), 2);
+        // idiv ecx alone: the high half is unknown, so only the bound applies.
+        let mut ir = run_of(&[(0x1000, "f7f9")], REASONS[0]);
+        bound_unmodeled(&mut ir);
+        assert!(matches!(
+            ir.blocks[0].instructions[0].effects.as_slice(),
+            [Effect::BoundedOpaque { memory: false, .. }]
+        ));
+        // xor edx, edx; div ecx: a zero high half is modeled too.
+        let mut ir = run_of(&[(0x1000, "31d2"), (0x1002, "f7f1")], REASONS[0]);
+        bound_unmodeled(&mut ir);
+        assert_eq!(write_count(&ir.blocks[0].instructions[1].effects), 2);
+        // cdq; mov eax, 1; idiv ecx: the move ends the sign, so no write is modeled.
+        let mut ir = run_of(
+            &[(0x1000, "99"), (0x1001, "b801000000"), (0x1006, "f7f9")],
+            REASONS[0],
+        );
+        bound_unmodeled(&mut ir);
+        assert_eq!(write_count(&ir.blocks[0].instructions[2].effects), 0);
+    }
 }
