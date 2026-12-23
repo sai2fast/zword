@@ -2693,7 +2693,56 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
+            Effect::X87 {
+                op,
+                operands,
+                format,
+                destination,
+            } => self.x87(*op, operands, *format, destination),
             _ => self.intrinsic_effect(effect),
+        }
+    }
+
+    /// An x87 operation as pure values: each operand as an 80-bit number,
+    /// the operation, and the conversion to what is stored.
+    fn x87(
+        &mut self,
+        op: crate::ir::X87Op,
+        operands: &[crate::ir::X87Operand],
+        format: crate::ir::X87Format,
+        destination: &Location,
+    ) -> Result<(), Stop> {
+        use crate::ir::{X87Format, X87Op};
+        if operands.len() != op.operands() {
+            return Err(Stop::Malformed);
+        }
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let value = self.value(&operand.value, 0)?;
+            if value.bits != operand.format.bits() {
+                return Err(Stop::Malformed);
+            }
+            args.push(match operand.format {
+                X87Format::F80 => value,
+                format => self.value_op(ValueOp::X87From { format }, &[value], 80)?,
+            });
+        }
+        let result = match (op, &args[..]) {
+            (X87Op::Move, [value]) => *value,
+            (X87Op::Compare, _) => self.value_op(ValueOp::X87 { op }, &args, 16)?,
+            _ => self.value_op(ValueOp::X87 { op }, &args, 80)?,
+        };
+        let result = match format {
+            X87Format::F80 => result,
+            format => self.value_op(ValueOp::X87To { format }, &[result], format.bits())?,
+        };
+        match destination {
+            Location::Register { slice } => self.write_slice(slice, result, false),
+            Location::Memory { address, bits } if *bits == result.bits => {
+                let address = self.address(address)?;
+                self.store(address, result)
+            }
+            Location::Memory { .. } => Err(Stop::Malformed),
         }
     }
 
@@ -3263,6 +3312,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 reads.insert(register("fpsr"));
                 writes.push(register("fpsr"));
             }
+        }
+        Effect::X87 {
+            operands,
+            destination,
+            ..
+        } => {
+            value_reads(operands.iter().map(|operand| &operand.value), &mut reads)?;
+            let variable = location_variable(destination, &mut reads);
+            if variable == Variable::Memory {
+                reads.insert(Variable::Memory);
+            }
+            writes.push(variable);
         }
         // A VFP operation reads its operands and FPSCR's controls, and
         // writes the root of its destination (keeping the other word of an
@@ -4165,7 +4226,11 @@ impl Sink for Recorder<'_> {
             // variable is known.
             self.go_call = true;
         } else {
-            for root in convention.input_registers() {
+            for root in convention
+                .input_registers()
+                .iter()
+                .chain(convention.x87_arguments())
+            {
                 let var = self.register(root)?;
                 if convention == CallConvention::MipsO32 {
                     self.read_after_slot(var)?;
@@ -4758,7 +4823,13 @@ impl<'a> Builder<'a> {
                     .last()
                     .and_then(return_kind)
                     .unwrap_or(ReturnKind::X86);
+                // A Delphi function that leaves a number on the x87 stack
+                // returns that number: EAX then holds nothing of its result.
+                let float = matches!(self.ir.x87, Some((_, 1..)))
+                    .then(|| lookup("fp0"))
+                    .flatten();
                 let integer = match kind {
+                    ReturnKind::X86 if float.is_some() => float,
                     ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
                     ReturnKind::Mips => lookup("mips_r2"),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
@@ -6113,7 +6184,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoUnresolved
         | CallConvention::GoMorestackAmd64
         | CallConvention::GoMorestackArm64 => None,
-        CallConvention::I386(_) => Some("eax"),
+        CallConvention::I386(call) => Some(call.x87_result().unwrap_or("eax")),
     }
 }
 
@@ -6288,6 +6359,7 @@ impl Sink for Builder<'_> {
         for root in convention
             .input_registers()
             .iter()
+            .chain(convention.x87_arguments())
             .chain(carried.iter())
             .chain(float)
         {

@@ -809,6 +809,14 @@ pub fn summarize(
         (Returns::NoReturn, 1..) => Returns::Sometimes,
         (returns, _) => returns,
     };
+    // The numbers a Delphi routine takes on the x87 stack, after the others.
+    for root in convention.map_or(&[][..], CallConvention::x87_arguments) {
+        params.push(Param {
+            place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+            name: (*root).to_owned(),
+            confidence: Confidence::Medium,
+        });
+    }
     FunctionSummary {
         schema: SUMMARY_SCHEMA_VERSION,
         entry: function.entry,
@@ -836,6 +844,11 @@ pub fn summarize(
 /// function that leaves the register alone on one path does not return a
 /// value a caller could use.
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
+    // An x87 slot is observed only where the stack balance proves that a
+    // number is left there: one the function received is a result too.
+    if function.var_is(var, "fp0") {
+        return true;
+    }
     // Only an unknown, an entry value and a join need the walk below; any
     // other value is one the function produced.
     if !matches!(

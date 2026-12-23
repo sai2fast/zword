@@ -141,6 +141,7 @@ mod tests {
             .count();
         FunctionIr {
             delphi: None,
+            x87: None,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 0,
             entry: 0x1000,

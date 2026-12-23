@@ -1,0 +1,83 @@
+//! What x87 code of a Delphi image prints as, from the bytes to the text.
+
+use crate::analysis::{AnalysisProfile, Limits};
+use crate::decompile::pipeline::{self, Context};
+use crate::image::Image;
+
+/// The text of a function made of `code`, in an image with the linker
+/// version and section names of Borland Delphi, or without them.
+fn text(code: &[u8], delphi: bool) -> String {
+    let mut bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
+    bytes[0x400..0x400 + code.len()].copy_from_slice(code);
+    if delphi {
+        bytes[0x9a] = 2;
+        bytes[0x9b] = 25;
+        for (index, name) in [b"CODE\0\0\0\0", b"BSS\0\0\0\0\0", b"DATA\0\0\0\0"]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 0x178 + 40 * index;
+            bytes[at..at + 8].copy_from_slice(name);
+        }
+    }
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("float.exe"), bytes.into()).unwrap();
+    let limits = Limits {
+        max_blocks: 64,
+        max_instructions: 256,
+    };
+    let graph = crate::analysis::analyze_function_with_profile(
+        &image,
+        0x401000,
+        limits,
+        AnalysisProfile::I386CallerCleanup,
+        None,
+    )
+    .unwrap();
+    pipeline::run(&graph, &Context::current())
+        .decompilation
+        .text()
+}
+
+/// `fld xword [esp+4]; ret 12`: EAX holds nothing of the result.
+#[test]
+fn a_function_that_leaves_a_number_returns_it() {
+    let shown = text(&[0xdb, 0x6c, 0x24, 0x04, 0xc2, 0x0c, 0x00], true);
+    assert!(shown.contains("long double sub_401000("), "{shown}");
+    assert!(shown.contains("return *(long double*)"), "{shown}");
+}
+
+/// `test eax,eax; je L; fadd st0,st0; L: ret`: one path returns the number
+/// as the function received it, and the other's sum is not lost.
+#[test]
+fn a_number_returned_as_received_on_one_path_is_still_a_result() {
+    let shown = text(&[0x85, 0xc0, 0x74, 0x02, 0xdc, 0xc0, 0xc3], true);
+    assert!(shown.contains("long double sub_401000("), "{shown}");
+    assert!(shown.contains("fp0 + fp0"), "{shown}");
+    assert!(shown.contains("return"), "{shown}");
+}
+
+/// `mov eax,[eax]; fld qword [eax+edx*8]; ret`: the pointer in the address
+/// of a `double` is not itself read as one.
+#[test]
+fn the_address_of_a_double_is_read_as_integers() {
+    let shown = text(&[0x8b, 0x00, 0xdd, 0x04, 0xd0, 0xc3], true);
+    assert!(
+        shown.contains("return *(double*)(*eax + edx * 8);"),
+        "{shown}"
+    );
+}
+
+/// Images without the Delphi marks keep the text they had.
+#[test]
+fn other_images_have_no_x87_values() {
+    for code in [
+        &[0xdb, 0x6c, 0x24, 0x04, 0xc2, 0x0c, 0x00][..],
+        &[0x85, 0xc0, 0x74, 0x02, 0xdc, 0xc0, 0xc3],
+        &[0x8b, 0x00, 0xdd, 0x04, 0xd0, 0xc3],
+    ] {
+        let shown = text(code, false);
+        assert!(!shown.contains("long double"), "{shown}");
+        assert!(!shown.contains("fp0"), "{shown}");
+    }
+}

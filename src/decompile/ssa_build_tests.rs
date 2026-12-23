@@ -43,6 +43,7 @@ pub(crate) fn block(start: u64, successors: &[u64], effects: Vec<Effect>) -> IrB
 pub(crate) fn function(blocks: Vec<IrBlock>) -> FunctionIr {
     FunctionIr {
         delphi: None,
+        x87: None,
         schema_version: crate::ir::IR_SCHEMA_VERSION,
         source_schema_version: 1,
         entry: 0,

@@ -161,6 +161,7 @@ mod tests {
     fn sample(delphi: Option<u8>) -> FunctionIr {
         FunctionIr {
             delphi,
+            x87: None,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,

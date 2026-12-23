@@ -699,6 +699,8 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
             convention: CallConvention::I386(I386Call {
                 keeps: 0,
                 narrow: 0,
+                x87: None,
+                x87_base: 0,
                 basis: I386Basis::CallerCleanup,
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
@@ -787,6 +789,8 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
         I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind: I386Kind::Stdcall,
             callee_pops: 8,
             stack_words: Some(2),
@@ -842,6 +846,8 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
                 convention: CallConvention::I386(I386Call {
                     keeps: 0,
                     narrow: 0,
+                    x87: None,
+                    x87_base: 0,
                     kind: I386Kind::Cdecl,
                     callee_pops: 0,
                     stack_words: Some(1),
@@ -868,6 +874,8 @@ fn the_header_names_each_convention_with_its_basis() {
         Some(CallConvention::I386(I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind,
             callee_pops: 0,
             stack_words: None,
@@ -1665,6 +1673,8 @@ fn a_word_pushed_for_a_later_call_is_not_the_earlier_ones() {
         basis: I386Basis::CalleeCode,
         keeps: 0,
         narrow: 0,
+        x87: None,
+        x87_base: 0,
     };
     let decisions = HashMap::from([
         (0x1002, Err("an indirect call".to_owned())),
@@ -1702,6 +1712,8 @@ fn a_word_pushed_before_a_helper_call_belongs_to_the_next_one() {
         basis: I386Basis::CalleeCode,
         keeps: 0,
         narrow: 0,
+        x87: None,
+        x87_base: 0,
     };
     let decisions = HashMap::from([
         (0x1002, Ok(Decision::Call(known))),

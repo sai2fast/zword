@@ -1,0 +1,379 @@
+//! x87 values as C expressions (Delphi images).
+//!
+//! `long double` is the 80-bit format of the x87 registers. With the control
+//! word the run-time library sets, every operation rounds to its 64-bit
+//! precision, which is C's arithmetic on that type, and a store to 4 or 8
+//! bytes rounds as the cast to `float` or `double` does.
+//!
+//! A number is only given its floating-point type where the text really
+//! holds one: a slot the function reads or writes in any other way keeps its
+//! integer type, and the number in it is read as `*(double*)&local_24`.
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::decompile::hir::{FloatPred, ValueOp};
+use crate::ir::{X87Format, X87Op};
+
+/// The names declared with a floating-point type, and that type.
+pub(super) type FloatNames = HashMap<String, &'static str>;
+
+fn c_type(format: X87Format) -> &'static str {
+    match format {
+        X87Format::F32 => "float",
+        X87Format::F64 => "double",
+        X87Format::F80 => "long double",
+        X87Format::I16 => "int16_t",
+        X87Format::I32 => "int32_t",
+        X87Format::I64 => "int64_t",
+    }
+}
+
+/// The x87 operation an expression is, with its operands.
+pub(super) fn operation(function: &Function, id: ValueId) -> Option<(ValueOp, &[ValueId])> {
+    let Op::Intrinsic { name, args } = &function.value(id).op else {
+        return None;
+    };
+    match function.intrinsics.get(*name as usize)? {
+        IntrinsicDef::Value {
+            op: op @ (ValueOp::X87 { .. } | ValueOp::X87From { .. } | ValueOp::X87To { .. }),
+        } => Some((*op, args)),
+        _ => None,
+    }
+}
+
+impl Printer<'_> {
+    /// Print an x87 operation. `false` when `id` is none.
+    pub(super) fn x87_value(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
+        let function = self.function;
+        let Some((op, args)) = operation(function, id) else {
+            return false;
+        };
+        let value = function.value(id);
+        match (op, args) {
+            (ValueOp::X87From { format }, &[arg]) => self.x87_number(line, id, format, arg, min),
+            (ValueOp::X87To { format }, &[arg]) => {
+                let (outer, inner) = match format {
+                    X87Format::F32 => ("__f32_bits", "(float)"),
+                    X87Format::F64 => ("__f64_bits", "(double)"),
+                    X87Format::I16 => ("(uint16_t)lrint", ""),
+                    X87Format::I32 => ("(uint32_t)lrint", ""),
+                    _ => ("(uint64_t)llrint", ""),
+                };
+                self.token(line, outer, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                line.text.push_str(inner);
+                self.operand(line, arg, if inner.is_empty() { TERNARY } else { UNARY });
+                line.text.push(')');
+            }
+            (ValueOp::X87 { op }, &[left, right]) => {
+                let (sign, level) = match op {
+                    X87Op::Add => ("+", ADD),
+                    X87Op::Subtract => ("-", ADD),
+                    X87Op::Multiply => ("*", MULTIPLY),
+                    X87Op::Divide => ("/", MULTIPLY),
+                    _ => {
+                        self.call_like(line, id, "__x87_compare", args);
+                        return true;
+                    }
+                };
+                let parens = level < min;
+                if parens {
+                    line.text.push('(');
+                }
+                // C would compute on two numbers of a narrower type in that
+                // type.
+                if self.narrow_number(left) && self.narrow_number(right) {
+                    self.cast(line, id, "long double");
+                    self.operand(line, left, UNARY);
+                } else {
+                    self.operand(line, left, level);
+                }
+                line.text.push(' ');
+                self.token(line, sign, TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.operand(line, right, level + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            (ValueOp::X87 { op }, &[arg]) => {
+                let name = match op {
+                    X87Op::Negate => {
+                        let parens = UNARY < min;
+                        if parens {
+                            line.text.push('(');
+                        }
+                        self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                        // Not `--x`.
+                        let negated = self.tree.var(arg).is_none()
+                            && matches!(
+                                operation(function, arg),
+                                Some((ValueOp::X87 { op: X87Op::Negate }, _))
+                            );
+                        self.operand(line, arg, if negated { PRIMARY } else { UNARY });
+                        if parens {
+                            line.text.push(')');
+                        }
+                        return true;
+                    }
+                    X87Op::Absolute => "fabsl",
+                    X87Op::SquareRoot => "sqrtl",
+                    _ => "rintl",
+                };
+                self.call_like(line, id, name, args);
+            }
+            (ValueOp::X87 { op }, _) => {
+                let text = match op {
+                    X87Op::Pi => "3.14159265358979323846L",
+                    X87Op::Log2E => "1.44269504088896340736L",
+                    X87Op::Log2Ten => "3.32192809488736234787L",
+                    X87Op::Log10Two => "0.30102999566398119521L",
+                    _ => "0.69314718055994530942L",
+                };
+                self.token(line, text, TokenKind::Literal, value.origin, value.basis);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether an operand prints as a `float` or `double`.
+    fn narrow_number(&self, id: ValueId) -> bool {
+        self.tree.var(id).is_none()
+            && matches!(
+                operation(self.function, id),
+                Some((
+                    ValueOp::X87From {
+                        format: X87Format::F32 | X87Format::F64
+                    },
+                    _
+                ))
+            )
+    }
+
+    /// The number `arg` holds in `format`.
+    fn x87_number(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        format: X87Format,
+        arg: ValueId,
+        min: u8,
+    ) {
+        let value = self.function.value(id);
+        let inline = self.tree.var(arg).is_none();
+        if !matches!(format, X87Format::F32 | X87Format::F64) {
+            if inline && let Op::Const(constant) = self.function.value(arg).op {
+                let number = constant.get() as u64 as i64;
+                let number = match format {
+                    X87Format::I16 => i64::from(number as i16),
+                    X87Format::I32 => i64::from(number as i32),
+                    _ => number,
+                };
+                let text = format!("{number}.0L");
+                self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                return;
+            }
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, "long double");
+            self.cast(line, id, c_type(format));
+            self.operand(line, arg, UNARY);
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        if inline && let Op::Load { addr, .. } = self.function.value(arg).op {
+            if self.float_place(line, arg, format, addr) {
+                return;
+            }
+        }
+        let name = if format == X87Format::F32 {
+            "__f32_from_bits"
+        } else {
+            "__f64_from_bits"
+        };
+        self.call_like(line, id, name, &[arg]);
+    }
+
+    /// The memory at `address` as an object of the type of `format`. `false`
+    /// when the text has no object there of that size.
+    fn float_place(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        format: X87Format,
+        address: ValueId,
+    ) -> bool {
+        let bits = format.bits();
+        let ty = c_type(format);
+        // What the place is called.
+        let kept = (
+            self.folded.clone(),
+            self.substitute,
+            self.assign_fold.clone(),
+            self.stats,
+        );
+        let mut scratch = self.line(0);
+        self.place(&mut scratch, id, bits, address);
+        (self.folded, self.substitute, self.assign_fold, self.stats) = kept;
+        let shown = scratch.text;
+        if shown.starts_with('(') {
+            return false;
+        }
+        let value = self.function.value(id);
+        if shown.starts_with('*') {
+            self.float_type = Some(ty);
+            self.place(line, id, bits, address);
+            self.float_type = None;
+        } else {
+            if self.float_names.get(&shown) != Some(&ty) {
+                let text = format!("*({ty}*)&");
+                self.token(line, &text, TokenKind::Operator, value.origin, value.basis);
+            }
+            self.place(line, id, bits, address);
+        }
+        true
+    }
+
+    /// The object at `address`: the stack parameter there, or what
+    /// [`Printer::dereference`] prints.
+    fn place(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
+        match self.incoming_param(address, bits) {
+            Some((name, declared)) if declared == bits => {
+                let value = self.function.value(id);
+                self.token(line, &name, TokenKind::Param, value.origin, value.basis);
+            }
+            Some((name, _)) => {
+                line.text.push('(');
+                line.text.push_str(&name);
+                line.text.push(')');
+            }
+            None => self.dereference(line, id, bits, address),
+        }
+    }
+
+    /// A store of a `float` or `double` the x87 unit rounded: `false` when
+    /// the stored value is none.
+    pub(super) fn x87_store(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        address: ValueId,
+        stored: ValueId,
+    ) -> bool {
+        if self.tree.var(stored).is_some() {
+            return false;
+        }
+        let Some((ValueOp::X87To { format }, &[number])) = operation(self.function, stored) else {
+            return false;
+        };
+        if !matches!(format, X87Format::F32 | X87Format::F64)
+            || !self.float_place(line, id, format, address)
+        {
+            return false;
+        }
+        line.text.push_str(" = ");
+        // A number of that type, copied, needs no cast.
+        let same = self.tree.var(number).is_none()
+            && matches!(operation(self.function, number),
+                Some((ValueOp::X87From { format: from }, _)) if from == format);
+        if !same {
+            self.cast(line, stored, c_type(format));
+        }
+        self.operand(line, number, if same { TERNARY } else { UNARY });
+        true
+    }
+
+    /// A compare of two x87 numbers as C writes it, negated or not. An
+    /// unordered compare raises the invalid-operation exception, which the
+    /// run-time library leaves unmasked, so both numbers are ordered.
+    pub(super) fn x87_compare(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        negate: bool,
+        min: u8,
+    ) -> bool {
+        let Op::FloatCmp { pred, compare } = self.function.value(id).op else {
+            return false;
+        };
+        let Some((ValueOp::X87 { op: X87Op::Compare }, &[left, right])) =
+            operation(self.function, compare)
+        else {
+            return false;
+        };
+        if self.tree.var(compare).is_some() {
+            return false;
+        }
+        let (plain, inverted, level) = match pred {
+            FloatPred::Olt => ("<", ">=", RELATION),
+            FloatPred::Oge => (">=", "<", RELATION),
+            FloatPred::Ole => ("<=", ">", RELATION),
+            FloatPred::Ogt => (">", "<=", RELATION),
+            FloatPred::Oeq => ("==", "!=", EQUAL),
+            FloatPred::Une => ("!=", "==", EQUAL),
+            _ => return false,
+        };
+        let value = self.function.value(id);
+        let parens = level < min;
+        if parens {
+            line.text.push('(');
+        }
+        self.operand(line, left, level + 1);
+        line.text.push(' ');
+        self.cite(line, compare);
+        let sign = if negate { inverted } else { plain };
+        self.token(line, sign, TokenKind::Operator, value.origin, value.basis);
+        line.text.push(' ');
+        self.operand(line, right, level + 1);
+        if parens {
+            line.text.push(')');
+        }
+        true
+    }
+}
+
+/// Which of `names` the text reads and writes only as `float` or `double`
+/// objects, `*(double*)&local_24`, apart from the one declaration.
+pub(super) fn float_names<'n>(
+    text: &[SourceLine],
+    names: impl Iterator<Item = &'n str>,
+) -> FloatNames {
+    let mut found = FloatNames::new();
+    if !text
+        .iter()
+        .any(|line| line.text.contains("*(float*)&") || line.text.contains("*(double*)&"))
+    {
+        return found;
+    }
+    for name in names {
+        let mut total = 0;
+        let mut typed = [0; 2];
+        for line in text {
+            for (at, _) in line.text.match_indices(name) {
+                let (before, after) = (&line.text[..at], &line.text[at + name.len()..]);
+                let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                if before.ends_with(part) || after.starts_with(part) {
+                    continue;
+                }
+                total += 1;
+                if after.starts_with('.') || after.starts_with('[') {
+                    continue;
+                }
+                typed[0] += usize::from(before.ends_with("*(float*)&"));
+                typed[1] += usize::from(before.ends_with("*(double*)&"));
+            }
+        }
+        for (count, ty) in typed.into_iter().zip(["float", "double"]) {
+            if count > 0 && total == count + 1 {
+                found.insert(name.to_owned(), ty);
+            }
+        }
+    }
+    found
+}

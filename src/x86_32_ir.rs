@@ -16,6 +16,33 @@ use crate::analysis::InstructionRecord;
 
 #[path = "x86_32_arithmetic.rs"]
 mod arithmetic;
+#[path = "x87_ir.rs"]
+mod x87_ir;
+
+/// An x87 instruction with `depth` stack registers in use before it.
+pub(super) fn x87(instruction: &Instruction, depth: u8) -> Option<Vec<Effect>> {
+    let effect = crate::x87_stack::stack_effect(instruction)??;
+    x87_ir::lift(instruction, depth, effect)
+}
+
+/// `sahf`, which the 32-bit lifter leaves unmodeled for other images.
+pub(super) fn store_flags(instruction: &Instruction) -> Option<Vec<Effect>> {
+    (instruction.mnemonic() == Mnemonic::Sahf).then(|| {
+        vec![Effect::Flags {
+            op: BinaryOp::Or,
+            rule: FlagRule::X86StoreAh,
+            left: read(Location::Register {
+                slice: RegisterSlice {
+                    root: "eax".into(),
+                    low_bit: 8,
+                    bits: 8,
+                },
+            }),
+            right: Value::Constant { value: 0, bits: 8 },
+            bits: 8,
+        }]
+    })
+}
 
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     lift_record_with_leavew(record, schema_version, false)

@@ -1336,7 +1336,8 @@ fn effect_access(
         | Effect::Aarch64ReverseBits { .. }
         | Effect::Aarch64System { .. }
         | Effect::Arm32System { .. }
-        | Effect::Arm32Float { .. } => return Err(SsaIssue::SourceSchema),
+        | Effect::Arm32Float { .. }
+        | Effect::X87 { .. } => return Err(SsaIssue::SourceSchema),
     }
     Ok(access)
 }
@@ -1846,6 +1847,7 @@ mod tests {
     fn function(blocks: Vec<IrBlock>) -> FunctionIr {
         FunctionIr {
             delphi: None,
+            x87: None,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0,

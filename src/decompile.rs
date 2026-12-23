@@ -193,6 +193,7 @@ mod use_types_tests;
 #[cfg(test)]
 mod wide_operand_text_tests;
 mod x87;
+mod x87_values;
 mod xmm_results;
 #[cfg(test)]
 mod xmm_values_tests;
@@ -1480,7 +1481,8 @@ fn render_instructions(
                 | Effect::Aarch64ReverseBits { .. }
                 | Effect::Aarch64System { .. }
                 | Effect::Arm32System { .. }
-                | Effect::Arm32Float { .. } => {
+                | Effect::Arm32Float { .. }
+                | Effect::X87 { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "IR schema 33 effect outside the legacy renderer",
@@ -2766,6 +2768,7 @@ mod tests {
         };
         let ir = FunctionIr {
             delphi: None,
+            x87: None,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,

@@ -45,7 +45,7 @@
 //! RIP-relative slots.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -205,6 +205,15 @@ pub struct I386Call {
     /// register as it happens to be.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub narrow: u8,
+    /// How many x87 stack registers the callee takes from the caller and how
+    /// many it leaves there, when its code proves both. `None` proves
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x87: Option<(u8, u8)>,
+    /// How many x87 stack registers of the caller lie below those
+    /// (`decompile::x87_values` sets it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub x87_base: u8,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -212,6 +221,32 @@ fn is_zero(value: &u8) -> bool {
 }
 
 impl I386Call {
+    /// The x87 slots the call passes values in, the deepest first.
+    pub(crate) fn x87_arguments(self) -> &'static [&'static str] {
+        let (takes, _) = self.x87.unwrap_or((0, 0));
+        self.x87_slots(takes)
+    }
+
+    /// The x87 slot that holds the call's result, when it returns a
+    /// floating-point number.
+    pub(crate) fn x87_result(self) -> Option<&'static str> {
+        let (_, gives) = self.x87.unwrap_or((0, 0));
+        self.x87_slots(gives).last().copied()
+    }
+
+    fn x87_slots(self, count: u8) -> &'static [&'static str] {
+        let base = usize::from(self.x87_base);
+        crate::ir::X87_SLOTS
+            .get(base..base + usize::from(count))
+            .unwrap_or(&[])
+    }
+
+    /// Whether the call leaves an x87 slot as it was: those below the values
+    /// it takes and leaves.
+    pub(crate) fn keeps_x87_slot(self, slot: u8) -> bool {
+        self.x87.is_none() || slot < self.x87_base
+    }
+
     /// The bits of a register argument the callee reads, when it reads only
     /// the low ones.
     pub(crate) fn narrow_bits(self, root: &str) -> Option<u16> {
@@ -301,6 +336,8 @@ pub(crate) struct CalleeStack {
     /// A Delphi routine that removes as many stack words as EDX says
     /// ([`pops_counted_words`]).
     counted: bool,
+    /// As [`I386Call::x87`], of a Delphi routine.
+    pub(crate) x87: Option<(u8, u8)>,
     /// The code of a callee that is one block without branches or calls
     /// ending in its return (observed bytes): a call to it can be composed
     /// exactly (`inline::compose`) when no convention describes it.
@@ -330,6 +367,7 @@ impl Default for CalleeStack {
             bytes: [0; 3],
             pushed: 0,
             counted: false,
+            x87: None,
             straight: None,
             guard: false,
         }
@@ -418,6 +456,9 @@ impl CalleeStack {
             if self.narrow() != 0 {
                 words.push(format!("low={}", self.narrow()));
             }
+            if let Some((takes, gives)) = self.x87 {
+                words.push(format!("x87={takes}/{gives}"));
+            }
         }
         if let Some(other) = self.other {
             words.push(format!("in={other}"));
@@ -474,6 +515,10 @@ impl CalleeStack {
                                 *bytes = 0b0011;
                             }
                         }
+                    } else if let Some(stack) = word.strip_prefix("x87=") {
+                        let (takes, gives) = stack.split_once('/')?;
+                        let count = |text: &str| text.parse::<u8>().ok().filter(|&n| n <= 8);
+                        summary.x87 = Some((count(takes)?, count(gives)?));
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -647,6 +692,9 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
                 words.push(name.to_owned());
             }
         }
+        if let Some((takes, gives)) = own.x87.filter(|&x87| x87 != (0, 0)) {
+            words.push(format!("x87={takes}/{gives}"));
+        }
         summaries.insert(DELPHI_MARKER, words);
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
@@ -673,6 +721,15 @@ pub(crate) fn delphi_registers(graph: &FunctionGraph) -> Option<u8> {
         (_, _, true) => 1,
         _ => 0,
     })
+}
+
+/// The x87 registers the function of this graph takes and leaves, when its
+/// code proves them and there are any.
+pub(crate) fn delphi_x87(graph: &FunctionGraph) -> Option<(u8, u8)> {
+    if graph.architecture != "i386" {
+        return None;
+    }
+    callee_summaries(graph).remove(&DELPHI_MARKER)?.x87
 }
 
 /// The callee summaries a graph's warnings record.
@@ -812,7 +869,7 @@ fn absolute_operand(instruction: &Instruction) -> Option<u64> {
         .then(|| u64::from(instruction.memory_displacement32()))
 }
 
-fn decode(record: &InstructionRecord) -> Option<Instruction> {
+pub(crate) fn decode(record: &InstructionRecord) -> Option<Instruction> {
     let mut bytes = [0; 15];
     let length = crate::ir::decode_hex_into(&record.bytes, &mut bytes)?;
     if length == 0 || length != record.size as usize {
@@ -963,6 +1020,7 @@ fn summarize_uncached(
         // A Delphi routine takes its first arguments in EAX, EDX and ECX,
         // so those reads are its inputs, not unknown registers.
         summary.delphi = true;
+        summary.x87 = crate::x87_stack::summary(&graph, &mut |address| nested_of(address).x87);
         summary.counted = pops_counted_words(&graph);
         summary.others &= !1;
         let pushed = std::mem::take(&mut summary.pushed);
@@ -2467,6 +2525,8 @@ pub(crate) fn model_calls(
                     Some(words) => Ok(Decision::Call(I386Call {
                         keeps: 0,
                         narrow: 0,
+                        x87: None,
+                        x87_base: 0,
                         kind: I386Kind::Register2,
                         callee_pops: u16::from(words) * 4,
                         stack_words: Some(words),
@@ -2483,6 +2543,7 @@ pub(crate) fn model_calls(
                     Ok(Decision::Call(I386Call {
                         keeps: callees.get(address).map_or(0, |callee| callee.kept & 0b110),
                         narrow: callees.get(address).map_or(0, CalleeStack::narrow),
+                        x87: callees.get(address).and_then(|callee| callee.x87),
                         ..call
                     }))
                 }
@@ -2499,6 +2560,7 @@ pub(crate) fn model_calls(
     // pushed for it: first that is assumed, and given up when the stack does
     // not balance with it.
     if delphi {
+        let prologue = prologue_blocks(graph);
         let mut cleaned: HashMap<u64, u32> = HashMap::new();
         let mut direct: HashMap<u64, u64> = HashMap::new();
         let mut prepared: HashMap<u64, (u8, u8)> = HashMap::new();
@@ -2512,7 +2574,7 @@ pub(crate) fn model_calls(
                     } else {
                         prepared.insert(record.address, prepared_registers(block, index));
                     }
-                    let pushed = pending_pushes(block, index, in_prologue(graph, block));
+                    let pushed = pending_pushes(block, index, prologue.contains(&block.start));
                     let removed = caller_cleanup(graph, block, index)
                         .filter(|_| !releases_frame(graph, block, index))
                         .map_or(0, u32::from);
@@ -2585,6 +2647,8 @@ pub(crate) fn model_calls(
                         Some(callee) => callee.narrow(),
                         None => prepared.get(&address).map_or(0, |(_, narrow)| *narrow),
                     },
+                    x87: callee.and_then(|callee| callee.x87),
+                    x87_base: 0,
                     kind,
                     callee_pops: bytes,
                     stack_words: (kind != I386Kind::Unresolved)
@@ -2693,29 +2757,41 @@ pub(crate) fn model_calls(
     exact
 }
 
-/// Whether the registers a routine saves may still be pushed in `block`: it
-/// is the entry block, or follows one that ends in the loop that touches or
-/// clears a large frame, with no call before it.
-fn in_prologue(graph: &FunctionGraph, block: &crate::analysis::Block) -> bool {
-    block.start == graph.entry
-        || block.start > graph.entry
-            && graph
-                .blocks
-                .iter()
-                .filter(|earlier| (graph.entry..block.start).contains(&earlier.start))
-                .all(|earlier| {
-                    earlier.successors.iter().all(|next| *next <= block.start)
-                        && earlier
-                            .instructions
-                            .iter()
-                            .filter_map(decode)
-                            .all(|instruction| {
-                                !matches!(
-                                    instruction.flow_control(),
-                                    FlowControl::Call | FlowControl::IndirectCall
-                                )
-                            })
-                })
+/// The blocks in which the registers a routine saves may still be pushed: the
+/// entry block, and those that follow one that ends in the loop that touches
+/// or clears a large frame, with no call before them.
+fn prologue_blocks(graph: &FunctionGraph) -> HashSet<u64> {
+    let mut blocks: Vec<&crate::analysis::Block> = graph
+        .blocks
+        .iter()
+        .filter(|block| block.start >= graph.entry)
+        .collect();
+    blocks.sort_by_key(|block| block.start);
+    let mut found = HashSet::from([graph.entry]);
+    let mut reach = graph.entry;
+    for block in blocks {
+        if reach > block.start {
+            // An earlier block jumps past this one. Later blocks can still
+            // follow both.
+        } else {
+            found.insert(block.start);
+        }
+        reach = reach.max(block.successors.iter().copied().max().unwrap_or(0));
+        if block
+            .instructions
+            .iter()
+            .filter_map(decode)
+            .any(|instruction| {
+                matches!(
+                    instruction.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+            })
+        {
+            break;
+        }
+    }
+    found
 }
 
 /// Bytes pushed for the call at `index`: the pushes before it in its block,
@@ -2791,6 +2867,7 @@ fn carry_earlier_arguments(
     decisions: &HashMap<u64, Result<Decision, String>>,
     cleaned: &mut HashMap<u64, u32>,
 ) {
+    let prologue = prologue_blocks(graph);
     for block in &graph.blocks {
         let mut waiting = 0u32;
         for (index, record) in block.instructions.iter().enumerate() {
@@ -2807,7 +2884,7 @@ fn carry_earlier_arguments(
             };
             match decision {
                 Ok(Decision::Call(call)) if call.kind != I386Kind::StackProbe => {
-                    let pushed = pending_pushes(block, index, in_prologue(graph, block));
+                    let pushed = pending_pushes(block, index, prologue.contains(&block.start));
                     waiting = (waiting + pushed).saturating_sub(u32::from(call.callee_pops));
                 }
                 Ok(_) => waiting = 0,
@@ -2830,6 +2907,7 @@ fn leave_later_arguments(
     decisions: &HashMap<u64, Result<Decision, String>>,
     cleaned: &mut HashMap<u64, u32>,
 ) {
+    let prologue = prologue_blocks(graph);
     for block in &graph.blocks {
         // The words the calls after this point still miss.
         let mut missing = 0u32;
@@ -2845,7 +2923,7 @@ fn leave_later_arguments(
                 }
                 None => continue,
             };
-            let pushed = pending_pushes(block, index, in_prologue(graph, block));
+            let pushed = pending_pushes(block, index, prologue.contains(&block.start));
             match known {
                 Some(removed) => missing = (missing + removed).saturating_sub(pushed),
                 None => {
@@ -3335,6 +3413,8 @@ fn decide(
         return Ok(I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind: evidence.kind,
             callee_pops: evidence.pops,
             stack_words: evidence.words,
@@ -3349,6 +3429,8 @@ fn decide(
             return Ok(I386Call {
                 keeps: 0,
                 narrow: 0,
+                x87: None,
+                x87_base: 0,
                 kind: I386Kind::StackProbe,
                 callee_pops: 0,
                 stack_words: Some(0),
@@ -3394,6 +3476,8 @@ fn decide(
                 return Ok(I386Call {
                     keeps: 0,
                     narrow: 0,
+                    x87: None,
+                    x87_base: 0,
                     kind,
                     callee_pops: *pops,
                     stack_words,
@@ -3405,6 +3489,8 @@ fn decide(
                 return Ok(I386Call {
                     keeps: 0,
                     narrow: 0,
+                    x87: None,
+                    x87_base: 0,
                     kind: kind_for(0),
                     callee_pops: 0,
                     stack_words: (!callee.escapes)
@@ -3435,6 +3521,8 @@ fn decide(
                     return Ok(I386Call {
                         keeps: 0,
                         narrow: 0,
+                        x87: None,
+                        x87_base: 0,
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if callee.delphi {
@@ -3451,6 +3539,8 @@ fn decide(
                     return Ok(I386Call {
                         keeps: 0,
                         narrow: 0,
+                        x87: None,
+                        x87_base: 0,
                         kind: I386Kind::Cdecl,
                         callee_pops: 0,
                         stack_words: words(bytes),
@@ -3471,6 +3561,8 @@ fn decide(
         return Ok(I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind: I386Kind::Thiscall,
             callee_pops: 0,
             stack_words: Some(0),
@@ -3481,6 +3573,8 @@ fn decide(
         return Ok(I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: None,
@@ -3491,6 +3585,8 @@ fn decide(
         Some(bytes) => Ok(I386Call {
             keeps: 0,
             narrow: 0,
+            x87: None,
+            x87_base: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: words(bytes),
@@ -3600,6 +3696,8 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     CallConvention::I386(I386Call {
         keeps: 0,
         narrow: 0,
+        x87: ir.x87,
+        x87_base: 0,
         kind,
         callee_pops: pops,
         stack_words: None,

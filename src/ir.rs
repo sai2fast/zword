@@ -1177,8 +1177,11 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root == X87_STATUS {
         return 16;
+    }
+    if x87_slot(root).is_some() {
+        return 80;
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
@@ -2084,6 +2087,14 @@ impl CallConvention {
         }
     }
 
+    /// The x87 slots a call under this convention passes values in.
+    pub(crate) fn x87_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::I386(call) => call.x87_arguments(),
+            _ => &[],
+        }
+    }
+
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
             Self::M68kGcc => matches!(
@@ -2330,7 +2341,9 @@ impl CallConvention {
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
             Self::I386(call) => {
-                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp") || call.keeps_register(root)
+                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp")
+                    || call.keeps_register(root)
+                    || x87_slot(root).is_some_and(|slot| call.keeps_x87_slot(slot))
             }
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
@@ -2869,6 +2882,83 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// The pseudo-registers that stand for the x87 stack, the deepest first
+/// (`decompile::x87_values`), and for the last compare in the status word.
+pub(crate) const X87_SLOTS: [&str; 8] = ["fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7"];
+pub(crate) const X87_STATUS: &str = "x87_sw";
+
+/// The slot of the x87 stack a pseudo-register stands for.
+pub(crate) fn x87_slot(root: &str) -> Option<u8> {
+    X87_SLOTS
+        .iter()
+        .position(|slot| *slot == root)
+        .map(|slot| slot as u8)
+}
+
+/// How a number an x87 instruction reads or writes is stored.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87Format {
+    F32,
+    F64,
+    F80,
+    I16,
+    I32,
+    I64,
+}
+
+impl X87Format {
+    pub(crate) fn bits(self) -> u16 {
+        match self {
+            Self::I16 => 16,
+            Self::F32 | Self::I32 => 32,
+            Self::F64 | Self::I64 => 64,
+            Self::F80 => 80,
+        }
+    }
+}
+
+/// An operand of an x87 operation, converted to extended precision, which
+/// is exact for every format.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X87Operand {
+    pub format: X87Format,
+    pub value: Value,
+}
+
+/// An operation of [`Effect::X87`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87Op {
+    /// The operand as it is.
+    Move,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Negate,
+    Absolute,
+    SquareRoot,
+    RoundInteger,
+    Pi,
+    Log2E,
+    Log2Ten,
+    Log10Two,
+    LnTwo,
+    /// The status word's condition bits after a compare of two numbers.
+    Compare,
+}
+
+impl X87Op {
+    pub(crate) fn operands(self) -> usize {
+        match self {
+            Self::Pi | Self::Log2E | Self::Log2Ten | Self::Log10Two | Self::LnTwo => 0,
+            Self::Move | Self::Negate | Self::Absolute | Self::SquareRoot | Self::RoundInteger => 1,
+            Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Compare => 2,
+        }
+    }
+}
+
 /// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
 /// Arm ARM (Armv7-A/R and Armv7-M) defines its instruction. `d`, `n` and
 /// `m` are the instruction's Vd, Vn and Vm operands; FPMul, FPAdd, FPMulAdd
@@ -3295,6 +3385,17 @@ pub enum Effect {
         fraction_bits: Option<u8>,
         operands: Vec<Value>,
         destination: Option<RegisterSlice>,
+    },
+    /// An x87 operation of a Delphi image: `op` of `operands`, computed in
+    /// extended precision, converted to `format` and written to
+    /// `destination`. A compare writes 16 bits of status word. It rounds as
+    /// the control word the run-time library sets says (64-bit precision,
+    /// to nearest); an unmasked exception is outside the successful path.
+    X87 {
+        op: X87Op,
+        operands: Vec<X87Operand>,
+        format: X87Format,
+        destination: Location,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
@@ -4432,6 +4533,10 @@ pub struct FunctionIr {
     /// registers: EAX, EDX and ECX in that order (`crate::x86_32_abi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delphi: Option<u8>,
+    /// For a Delphi function whose code proves it takes or leaves values on
+    /// the x87 register stack, how many it takes and leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x87: Option<(u8, u8)>,
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5285,6 +5390,7 @@ fn lift_function_with_layers(
             )
             .collect(),
         delphi: crate::x86_32_abi::delphi_registers(graph),
+        x87: crate::x86_32_abi::delphi_x87(graph),
     }
 }
 
@@ -6657,6 +6763,17 @@ pub(crate) const I386_WIDE_FLAGS: &str = "the flags of a wide multiply or divide
 /// (`x86_32_ir`).
 pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
     x86_32_ir::fpu_effects(instruction, bounded)
+}
+
+/// An x87 instruction as values of the slots `fp0` to `fp7`, `depth` of them
+/// in use before it (`x87_ir`).
+pub(crate) fn i386_x87(instruction: &Instruction, depth: u8) -> Option<Vec<Effect>> {
+    x86_32_ir::x87(instruction, depth)
+}
+
+/// `sahf` (`x86_32_ir`).
+pub(crate) fn i386_store_flags(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::store_flags(instruction)
 }
 
 /// A 32-bit string instruction or exchange with memory (`x86_32_ir`).

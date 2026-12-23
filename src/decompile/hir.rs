@@ -445,6 +445,13 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// An operation of `Effect::X87` on 80-bit numbers. A compare gives the
+    /// 16 bits of the status word.
+    X87 { op: crate::ir::X87Op },
+    /// The 80-bit number that a number stored in `format` is.
+    X87From { format: crate::ir::X87Format },
+    /// An 80-bit number rounded to `format`: the bits stored.
+    X87To { format: crate::ir::X87Format },
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input

@@ -63,14 +63,34 @@ pub(super) fn arguments(
             float: None,
         });
     }
+    // The numbers passed on the x87 stack, after the others.
+    let floats: Vec<RecoveredArg> = call
+        .x87_arguments()
+        .iter()
+        .filter_map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            Some(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence,
+                float: None,
+            })
+        })
+        .collect();
     let wanted = match call.stack_words {
         Some(words) => usize::from(words).min(MAX_STACK_WORDS),
         None => MAX_STACK_ARGUMENTS,
     };
     if wanted == 0 {
+        args.extend(floats);
         return (args, source);
     }
     let Some(frame) = frame else {
+        args.extend(floats);
         return (args, source);
     };
     let Some(sp_at_call) = site
@@ -79,6 +99,7 @@ pub(super) fn arguments(
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
     else {
+        args.extend(floats);
         return (args, source);
     };
     // The last store to each word before the call. The walk ends at the
@@ -164,6 +185,7 @@ pub(super) fn arguments(
             float: None,
         });
     }
+    args.extend(floats);
     (args, source)
 }
 

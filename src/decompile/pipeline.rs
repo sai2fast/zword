@@ -1789,6 +1789,9 @@ fn native_forked(
     {
         super::x87::model_clearing(&mut ir);
     }
+    // Delphi images: x87 code as values. A function whose use of the x87
+    // stack is not proven keeps its opaque statements.
+    let _ = super::x87_values::rewrite(&mut ir);
     // Delphi images: an unmodeled instruction changes only what the decoder
     // says it may write (`i386_bounded`).
     super::i386_bounded::bound_unmodeled(&mut ir);

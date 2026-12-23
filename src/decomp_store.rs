@@ -9103,6 +9103,7 @@ mod tests {
     fn semantic_fixture() -> (FunctionIr, FunctionSsa, Decompilation) {
         let ir = FunctionIr {
             delphi: None,
+            x87: None,
             schema_version: IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: ENTRY,
@@ -10165,6 +10166,7 @@ mod tests {
         };
         let ir = FunctionIr {
             delphi: None,
+            x87: None,
             schema_version: profile::native().ir_schema,
             source_schema_version: 1,
             entry: ENTRY,

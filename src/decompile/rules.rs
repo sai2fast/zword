@@ -1593,7 +1593,7 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         flags,
     } = cx.op(v)
     else {
-        return None;
+        return cond_x87_compare(cx, v);
     };
     let flags = cx.find(flags);
     let Op::Result { of, index } = cx.op(flags) else {
@@ -1615,6 +1615,54 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let pred = conditions::float_recipe(code)?;
     cx.consume(flags);
     Some(Action::Rewrite(Op::FloatCmp { pred, compare: of }))
+}
+
+/// `cond_float_compare` for x87: `sahf` of the status word an x87 compare
+/// left puts C0 in CF, C2 in PF and C3 in ZF (Intel SDM, FCOM). Unordered
+/// operands raise the invalid-operation exception, which is outside the
+/// path modeled (`Effect::X87`).
+fn cond_x87_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    use super::hir::{FloatPred, ValueOp};
+    let Op::Cond {
+        cc: CondCode::X86(cc),
+        flags,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let def = flags_def(cx, flags)?;
+    (def.rule == FlagRule::X86StoreAh).then_some(())?;
+    let stored = cx.find(def.a);
+    let Op::Extract { lo: 8, v: status } = cx.op(stored) else {
+        return None;
+    };
+    let status = cx.find(status);
+    let Op::Intrinsic { name, .. } = cx.op(status) else {
+        return None;
+    };
+    matches!(
+        cx.intrinsic(name)?,
+        IntrinsicDef::Value {
+            op: ValueOp::X87 {
+                op: crate::ir::X87Op::Compare
+            }
+        }
+    )
+    .then_some(())?;
+    let pred = match cc {
+        X86Cc::B => FloatPred::Olt,
+        X86Cc::Ae => FloatPred::Oge,
+        X86Cc::Be => FloatPred::Ole,
+        X86Cc::A => FloatPred::Ogt,
+        X86Cc::E => FloatPred::Oeq,
+        X86Cc::Ne => FloatPred::Une,
+        _ => return None,
+    };
+    cx.consume(flags);
+    Some(Action::Rewrite(Op::FloatCmp {
+        pred,
+        compare: status,
+    }))
 }
 
 /// `cond_float_compare` for ARM32: the flags are the APSR.NZCV result of an

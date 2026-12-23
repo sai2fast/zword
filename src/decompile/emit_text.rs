@@ -31,6 +31,8 @@ mod objects;
 
 #[path = "scalar_float.rs"]
 pub(crate) mod scalar_float;
+#[path = "x87_text.rs"]
+mod x87_text;
 
 #[path = "arm32_output.rs"]
 pub(super) mod arm32_output;
@@ -349,6 +351,8 @@ impl PartialEq<&str> for ShortText {
 
 fn type_name(bits: u16) -> ShortText {
     match bits {
+        // The only 80-bit values are those of the x87 registers.
+        80 => ShortText::formatted(format_args!("long double")),
         1 => ShortText::formatted(format_args!("bool")),
         bits => ShortText::formatted(format_args!("uint{bits}_t")),
     }
@@ -732,6 +736,10 @@ struct Printer<'a> {
     /// An assignment printed where the test after it reads the variable
     /// (`AssignFold`).
     assign_fold: Option<AssignFold>,
+    /// The type the memory access being printed is given (`x87_text`).
+    float_type: Option<&'static str>,
+    /// The names declared `float` or `double`.
+    float_names: x87_text::FloatNames,
     /// Under the source-returns layer, for each block the `goto`s naming
     /// it, those that merged into a condition, and whether anything else
     /// enters its label.
@@ -2925,6 +2933,7 @@ impl Printer<'_> {
                 };
                 self.call_like(line, id, &name, &[*flags]);
             }
+            Op::FloatCmp { .. } if self.x87_compare(line, id, false, min) => {}
             Op::FloatCmp { pred, compare } => {
                 let name = format!("__float_{}", snake(&format!("{pred:?}")));
                 if !(self.float_compare_operands
@@ -2987,7 +2996,7 @@ impl Printer<'_> {
                 {
                     let name = format!("__load_le{bits}");
                     self.call_like(line, id, &name, &[*addr]);
-                } else if is_standard(bits) || bits == 128 {
+                } else if is_standard(bits) || matches!(bits, 80 | 128) {
                     self.dereference(line, id, bits, *addr);
                 } else {
                     let name = format!("__load{bits}");
@@ -3020,6 +3029,7 @@ impl Printer<'_> {
                         }
                         None => self.dereference(line, inner, bits, addr),
                     }
+                } else if self.x87_value(line, id, min) {
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
                 } else if self.repeated_constant(line, id) {
@@ -3398,18 +3408,21 @@ impl Printer<'_> {
             return;
         }
         if self.inferred()
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.typed_dereference(line, id, bits, address)
         {
             return;
         }
         if self.slot_types
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.octet_access(line, id, bits, address)
         {
             return;
         }
         if self.exact_casts
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.library_dereference(line, id, bits, address)
         {
@@ -3419,7 +3432,13 @@ impl Printer<'_> {
         let stored = self
             .stored_pointer
             .take_if(|_| matches!(self.function.value(id).op, Op::Store { .. }));
+        // The type of this object only: what its address reads is printed next.
+        let float_type = self.float_type.take();
         let text = match self.decls.pointer_loads.get(&id) {
+            _ if float_type.is_some() => {
+                let ty = float_type.unwrap_or_default();
+                ShortText::formatted(format_args!("*({ty}*)"))
+            }
             _ if stored.is_some() => {
                 let spelling = stored.unwrap_or_default();
                 ShortText::formatted(format_args!("*({spelling}*)"))
@@ -3529,6 +3548,9 @@ impl Printer<'_> {
             && let Op::Cmp { pred, a, b } = value.op
         {
             self.compare(line, cond.value, inverted(pred), a, b, min);
+            return;
+        }
+        if self.is_inline(cond.value) && self.x87_compare(line, cond.value, true, min) {
             return;
         }
         self.token(line, "!", TokenKind::Operator, value.origin, value.basis);
@@ -5189,7 +5211,8 @@ impl Printer<'_> {
                     self.pointer_ok = Some(*v);
                     self.operand(&mut line, *v, UNARY);
                     self.pointer_ok = None;
-                } else if is_standard(bits) || bits == 128 {
+                } else if self.x87_store(&mut line, id, *addr, *v) {
+                } else if is_standard(bits) || matches!(bits, 80 | 128) {
                     self.stored_pointer = self.library_spelling(*v);
                     let stores_pointer = self.stored_pointer.is_some();
                     self.dereference(&mut line, id, bits, *addr);
@@ -8443,6 +8466,21 @@ impl Printer<'_> {
                 );
             }
         }
+        if function.intrinsics.iter().any(|def| {
+            matches!(
+                def,
+                IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X87 { .. }
+                        | super::hir::ValueOp::X87From { .. }
+                        | super::hir::ValueOp::X87To { .. }
+                }
+            )
+        }) {
+            parts.push(
+                "long double is the 80-bit x87 format, under the run-time library's control word"
+                    .to_owned(),
+            );
+        }
         if let Some(bits) = function.result_bits {
             parts.push(format!("the result is the {bits} bits every return sets"));
         }
@@ -8702,6 +8740,12 @@ impl Printer<'_> {
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return => "void",
+            Returns::Value | Returns::Sometimes
+                if matches!(self.summary.convention,
+                    Some(crate::ir::CallConvention::I386(call)) if call.x87_result().is_some()) =>
+            {
+                "long double"
+            }
             Returns::Value | Returns::Sometimes if function.result_bits == Some(8) => "uint8_t",
             Returns::Value | Returns::Sometimes if function.result_bits == Some(16) => "uint16_t",
             Returns::Value | Returns::Sometimes => typed_return
@@ -8873,6 +8917,13 @@ impl Printer<'_> {
                     Basis::Assumed,
                 );
             } else if let Some(ty) = self
+                .float_names
+                .get(&param.name)
+                .copied()
+                .or_else(|| crate::ir::x87_slot(&param.name).map(|_| "long double"))
+            {
+                self.token(&mut line, ty, TokenKind::Type, EMPTY_ORIGIN, Basis::Assumed);
+            } else if let Some(ty) = self
                 .scalar
                 .and_then(|plan| plan.param(param.place))
                 // AAPCS32 VFP uses S0 for this scalar.
@@ -9013,7 +9064,7 @@ impl Printer<'_> {
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
             // 128 bits: a spilled vector register (the use-types layer).
-            for bits in [8u16, 16, 32, 64, 128] {
+            for bits in [8u16, 16, 32, 64, 80, 128] {
                 // The slot-types layer: its slots and the integers as wide
                 // keep the order they had as integers.
                 let mut pointers: Vec<(usize, Line)> = Vec::new();
@@ -9045,6 +9096,7 @@ impl Printer<'_> {
                     if !self.named_used[index]
                         || named.bits != bits
                         || decls.named_types.contains_key(&index)
+                        || self.float_names.contains_key(&decls.named_name(named))
                         || matches!(named.place, super::inferred_types::Place::Global(_)) != global
                     {
                         continue;
@@ -9134,7 +9186,9 @@ impl Printer<'_> {
         for global in [false, true] {
             let mut groups: Vec<(&str, Vec<(String, Option<EntityRef>)>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
-                let Some(ty) = self.decls.named_types.get(&index) else {
+                let float = self.float_names.get(&self.decls.named_name(named));
+                let ty = self.decls.named_types.get(&index).map(String::as_str);
+                let Some(ty) = ty.or(float.copied()) else {
                     continue;
                 };
                 if !self.named_used[index]
@@ -9145,13 +9199,13 @@ impl Printer<'_> {
                 }
                 match groups
                     .iter_mut()
-                    .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
+                    .find(|(known, _)| *known == ty && !ty.ends_with('*'))
                 {
                     Some((_, names)) => {
                         names.push((self.decls.named_name(named), place_entity(named.place)))
                     }
                     None => groups.push((
-                        ty.as_str(),
+                        ty,
                         vec![(self.decls.named_name(named), place_entity(named.place))],
                     )),
                 }
@@ -10587,147 +10641,150 @@ fn emit_with(
     } else {
         Vec::new()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
-        let mut printer = Printer {
-            ir,
-            function,
-            calls,
-            summary,
-            tree: &tree,
-            scalar: scalar.as_ref(),
-            arm32_s0,
-            scalar_inputs: ScalarInputs::default(),
-            lines: Vec::new(),
-            spare_lines: Vec::new(),
-            bytes: 0,
-            limited: false,
-            call_site_evidence: profile.has_call_site_evidence(),
-            explicit_call_arguments: profile.has_explicit_call_arguments(),
-            precise_noreturn: profile.has_precise_noreturn(),
-            qualified_abi_header: profile.has_qualified_abi_header(),
-            names: vec![0; tree.vars.len()],
-            next_name: 0,
-            counters: &counters,
-            declared: vec![false; tree.vars.len()],
-            hoisted,
-            // Block zero is the function body, which never ends.
-            block_open: vec![true],
-            open_blocks: vec![0],
-            declared_in: vec![0; tree.vars.len()],
-            escaped: vec![false; tree.vars.len()],
-            cited: vec![false; function.insns.len()],
-            unknown_seen: vec![false; function.values.len()],
-            substitute: None,
-            stats: EmitStats {
-                tree: tree.stats,
-                ..EmitStats::default()
-            },
-            record,
-            hidden: Vec::new(),
-            runs: Vec::new(),
-            orphans: 0,
-            orphan_joins: 0,
-            condensed,
-            folded: Vec::new(),
-            fold_failed: false,
-            top_declared: vec![false; tree.vars.len()],
-            header_end: 0,
-            types: rendered.as_ref(),
-            readable_text: profile.has_readable_text(),
-            inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
-            scales_pointer_steps: profile.scales_typed_pointer_steps(),
-            decls: &decls,
-            arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
-            readable_structure: profile.has_readable_structure(),
-            exact_casts: profile.has_readable_text()
-                && profile.has_inferred_types()
-                && profile.has_exact_casts(),
-            void_return: void_return.is_some(),
-            dropped_return,
-            void_tail_calls,
-            thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
-            return_dest: Dest::Other,
-            pointer_ok: None,
-            objects: &objects,
-            bare_member: None,
-            propagated_types: profile.has_readable_text()
-                && profile.has_inferred_types()
-                && profile.has_exact_casts()
-                && profile.has_propagated_types(),
-            named_used: vec![false; decls.named.len()],
-            arrays_used: vec![false; decls.global_arrays.len()],
-            array_types: profile.has_array_types(),
-            cast_types: profile.has_exact_casts() && profile.has_cast_types(),
-            use_types: profile.has_exact_casts()
-                && profile.has_cast_types()
-                && profile.has_use_types(),
-            frame_pointer_loads: profile.has_frame_pointer_loads(),
-            slot_types: profile.has_slot_types()
-                && profile.has_readable_text()
-                && profile.has_exact_casts()
-                && profile.has_use_types()
-                && rendered
+    let print =
+        |hoisted: Vec<bool>, condensed: condense::Plan, float_names: x87_text::FloatNames| {
+            let mut printer = Printer {
+                ir,
+                function,
+                calls,
+                summary,
+                tree: &tree,
+                scalar: scalar.as_ref(),
+                arm32_s0,
+                scalar_inputs: ScalarInputs::default(),
+                lines: Vec::new(),
+                spare_lines: Vec::new(),
+                bytes: 0,
+                limited: false,
+                call_site_evidence: profile.has_call_site_evidence(),
+                explicit_call_arguments: profile.has_explicit_call_arguments(),
+                precise_noreturn: profile.has_precise_noreturn(),
+                qualified_abi_header: profile.has_qualified_abi_header(),
+                names: vec![0; tree.vars.len()],
+                next_name: 0,
+                counters: &counters,
+                declared: vec![false; tree.vars.len()],
+                hoisted,
+                // Block zero is the function body, which never ends.
+                block_open: vec![true],
+                open_blocks: vec![0],
+                declared_in: vec![0; tree.vars.len()],
+                escaped: vec![false; tree.vars.len()],
+                cited: vec![false; function.insns.len()],
+                unknown_seen: vec![false; function.values.len()],
+                substitute: None,
+                stats: EmitStats {
+                    tree: tree.stats,
+                    ..EmitStats::default()
+                },
+                record,
+                hidden: Vec::new(),
+                runs: Vec::new(),
+                orphans: 0,
+                orphan_joins: 0,
+                condensed,
+                folded: Vec::new(),
+                fold_failed: false,
+                top_declared: vec![false; tree.vars.len()],
+                header_end: 0,
+                types: rendered.as_ref(),
+                readable_text: profile.has_readable_text(),
+                inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
+                scales_pointer_steps: profile.scales_typed_pointer_steps(),
+                decls: &decls,
+                arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
+                readable_structure: profile.has_readable_structure(),
+                exact_casts: profile.has_readable_text()
+                    && profile.has_inferred_types()
+                    && profile.has_exact_casts(),
+                void_return: void_return.is_some(),
+                dropped_return,
+                void_tail_calls,
+                thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
+                return_dest: Dest::Other,
+                pointer_ok: None,
+                objects: &objects,
+                bare_member: None,
+                propagated_types: profile.has_readable_text()
+                    && profile.has_inferred_types()
+                    && profile.has_exact_casts()
+                    && profile.has_propagated_types(),
+                named_used: vec![false; decls.named.len()],
+                arrays_used: vec![false; decls.global_arrays.len()],
+                array_types: profile.has_array_types(),
+                cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+                use_types: profile.has_exact_casts()
+                    && profile.has_cast_types()
+                    && profile.has_use_types(),
+                frame_pointer_loads: profile.has_frame_pointer_loads(),
+                slot_types: profile.has_slot_types()
+                    && profile.has_readable_text()
+                    && profile.has_exact_casts()
+                    && profile.has_use_types()
+                    && rendered
+                        .as_ref()
+                        .is_some_and(|rendered| rendered.cast_pointer_bits().is_some()),
+                stored_pointer: None,
+                pointer_values: profile.has_slot_types()
+                    && profile.has_exact_casts()
+                    && profile.has_use_types(),
+                slot_pointer_bits: rendered
                     .as_ref()
-                    .is_some_and(|rendered| rendered.cast_pointer_bits().is_some()),
-            stored_pointer: None,
-            pointer_values: profile.has_slot_types()
-                && profile.has_exact_casts()
-                && profile.has_use_types(),
-            slot_pointer_bits: rendered
-                .as_ref()
-                .and_then(|rendered| rendered.cast_pointer_bits())
-                .unwrap_or_default(),
-            valid_c: profile.has_valid_c(),
-            // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
-            // same effect, under the operand-roles layer.
-            exact_division: profile.has_exact_division()
-                && profile.has_valid_c()
-                && (calls.aarch64 || (calls.arm32 && profile.has_operand_roles())),
-            division_blocks: None,
-            float_compare_operands: profile.has_float_compare_operands(),
-            // Bit 117 only on a selected AArch64 graph. The dispatcher
-            // still requests both ARM layers before graph selection.
-            aarch64_conversion_names: calls.aarch64
-                && profile.has_valid_c()
-                && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
-                    == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
-            operand_roles: profile.has_operand_roles(),
-            explicit_operands: profile.has_explicit_operands(),
-            source_expressions: profile.has_source_expressions(),
-            source_conditions: profile.has_source_conditions(),
-            stack_sp: stack_params.0,
-            stack_params: &stack_params.1,
-            source_shape: tree.source_returns,
-            decisions: 0,
-            follow_label: None,
-            assign_fold: None,
-            goto_counts: Vec::new(),
-            merged_jumps: Vec::new(),
-            entered: Vec::new(),
+                    .and_then(|rendered| rendered.cast_pointer_bits())
+                    .unwrap_or_default(),
+                valid_c: profile.has_valid_c(),
+                // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
+                // same effect, under the operand-roles layer.
+                exact_division: profile.has_exact_division()
+                    && profile.has_valid_c()
+                    && (calls.aarch64 || (calls.arm32 && profile.has_operand_roles())),
+                division_blocks: None,
+                float_compare_operands: profile.has_float_compare_operands(),
+                // Bit 117 only on a selected AArch64 graph. The dispatcher
+                // still requests both ARM layers before graph selection.
+                aarch64_conversion_names: calls.aarch64
+                    && profile.has_valid_c()
+                    && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
+                        == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+                operand_roles: profile.has_operand_roles(),
+                explicit_operands: profile.has_explicit_operands(),
+                source_expressions: profile.has_source_expressions(),
+                source_conditions: profile.has_source_conditions(),
+                stack_sp: stack_params.0,
+                stack_params: &stack_params.1,
+                source_shape: tree.source_returns,
+                decisions: 0,
+                follow_label: None,
+                assign_fold: None,
+                float_type: None,
+                float_names,
+                goto_counts: Vec::new(),
+                merged_jumps: Vec::new(),
+                entered: Vec::new(),
+            };
+            if printer.source_shape {
+                printer.count_gotos();
+            }
+            printer.number_all(&tree.nodes);
+            printer.header();
+            match printer.trailing_return(&tree.nodes) {
+                // A `void` function's last statement `return;` is its closing
+                // brace: the brace cites the return and stands for it.
+                Some((at, block)) => {
+                    printer.nodes(&tree.nodes[..at], 1);
+                    printer.closing_return(block);
+                }
+                None => {
+                    printer.nodes(&tree.nodes, 1);
+                    printer.plain(0, "}");
+                }
+            }
+            printer.declarations(
+                profile.has_individual_frame_declarations()
+                    && !printer.calls.compact_frame_declarations,
+            );
+            printer
         };
-        if printer.source_shape {
-            printer.count_gotos();
-        }
-        printer.number_all(&tree.nodes);
-        printer.header();
-        match printer.trailing_return(&tree.nodes) {
-            // A `void` function's last statement `return;` is its closing
-            // brace: the brace cites the return and stands for it.
-            Some((at, block)) => {
-                printer.nodes(&tree.nodes[..at], 1);
-                printer.closing_return(block);
-            }
-            None => {
-                printer.nodes(&tree.nodes, 1);
-                printer.plain(0, "}");
-            }
-        }
-        printer.declarations(
-            profile.has_individual_frame_declarations()
-                && !printer.calls.compact_frame_declarations,
-        );
-        printer
-    };
     // A variable is declared where it is first assigned. When a statement
     // outside that block names it too, the text is printed again with the
     // variable declared at the top: the second printing only moves
@@ -10745,13 +10802,14 @@ fn emit_with(
             *quiet = true;
         }
     }
-    let mut printer = print(vec![false; tree.vars.len()], condensed);
+    let integers = x87_text::FloatNames::new;
+    let mut printer = print(vec![false; tree.vars.len()], condensed, integers());
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
         let mut plain = std::mem::take(&mut printer.condensed);
         drop(printer);
         plain.fold.fill(false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        printer = print(vec![false; tree.vars.len()], plain, integers());
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
@@ -10759,7 +10817,25 @@ fn emit_with(
             let first = printer;
             (first.escaped, first.condensed)
         };
-        printer = print(hoisted, plan);
+        printer = print(hoisted, plan, integers());
+    }
+    // The slots, globals and parameters that hold floating-point numbers
+    // and nothing else are declared so, which only a printing can tell.
+    let float_names = if function.delphi {
+        let named = decls.named.iter().map(|named| decls.named_name(named));
+        let names: Vec<String> = named
+            .chain(summary.params.iter().map(|param| param.name.clone()))
+            .collect();
+        x87_text::float_names(&printer.lines, names.iter().map(String::as_str))
+    } else {
+        x87_text::FloatNames::new()
+    };
+    if !float_names.is_empty() {
+        let (hoisted, plan) = {
+            let first = printer;
+            (first.hoisted, first.condensed)
+        };
+        printer = print(hoisted, plan, float_names);
     }
     let Printer {
         mut lines,
