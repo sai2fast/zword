@@ -1409,3 +1409,135 @@ fn a_delphi_try_finally_ret_continues_at_its_landing_pad() {
         assert!(graph.blocks.iter().all(|block| block.start != continuation));
     }
 }
+
+/// The words of a Delphi summary with its register inputs and counted cleanup parse back to it.
+#[test]
+fn delphi_summary_words_round_trip_with_registers_and_counted_cleanup() {
+    let summary = CalleeStack {
+        pops: Ok(4),
+        ecx: true,
+        edx: true,
+        delphi: true,
+        eax: true,
+        counted: true,
+        ..CalleeStack::default()
+    };
+    let words = summary.words();
+    let expected = ["delphi", "eax", "edx", "ecx", "counted"].map(str::to_owned);
+    assert!(expected.iter().all(|word| words.contains(word)));
+    assert_eq!(CalleeStack::parse(&words), Some(summary));
+}
+
+/// The two-push clearing loop after `mov ecx, N` gives N turns of 8 bytes.
+#[test]
+fn clearing_loops_finds_the_two_push_form_with_its_count() {
+    // mov ecx, 20h; push 0; push 0; dec ecx; jnz loop; ret
+    let clearing = graph(vec![
+        block(0x401000, &[0xb9, 0x20, 0x00, 0x00, 0x00], &[0x401005]),
+        block(
+            0x401005,
+            &[0x6a, 0x00, 0x6a, 0x00, 0x49, 0x75, 0xf9],
+            &[0x401005, 0x40100c],
+        ),
+        block(0x40100c, &[0xc3], &[]),
+    ]);
+    let loops = clearing_loops(&clearing);
+    assert_eq!(loops.len(), 1);
+    let found = &loops[&0x401005];
+    assert_eq!((found.bytes, found.count), (8, 0x20));
+}
+
+/// The one-push clearing loop after `mov ecx, N` gives N turns of 4 bytes.
+#[test]
+fn clearing_loops_finds_the_one_push_form_with_its_count() {
+    // mov ecx, 10h; push 0; dec ecx; jnz loop; ret
+    let clearing = graph(vec![
+        block(0x401000, &[0xb9, 0x10, 0x00, 0x00, 0x00], &[0x401005]),
+        block(
+            0x401005,
+            &[0x6a, 0x00, 0x49, 0x75, 0xfb],
+            &[0x401005, 0x40100a],
+        ),
+        block(0x40100a, &[0xc3], &[]),
+    ]);
+    let loops = clearing_loops(&clearing);
+    assert_eq!(loops.len(), 1);
+    let found = &loops[&0x401005];
+    assert_eq!((found.bytes, found.count), (4, 0x10));
+}
+
+/// A routine that saves EDX, indexes its arguments with it and ends with a counted `lea esp` and jump pops EDX words.
+#[test]
+fn a_routine_that_pops_edx_words_is_counted_and_a_lea_with_another_scale_is_not() {
+    // push edx; mov eax, [esp+edx*4+8]; pop eax; lea esp, [esp+edx*4]; jmp eax
+    let counted = graph(vec![block(
+        0x401000,
+        &[
+            0x52, 0x8b, 0x44, 0x94, 0x08, 0x58, 0x8d, 0x24, 0x94, 0xff, 0xe0,
+        ],
+        &[],
+    )]);
+    assert!(pops_counted_words(&counted));
+    // The same with `lea esp, [esp+edx*2]`.
+    let scaled = graph(vec![block(
+        0x401000,
+        &[
+            0x52, 0x8b, 0x44, 0x94, 0x08, 0x58, 0x8d, 0x24, 0x54, 0xff, 0xe0,
+        ],
+        &[],
+    )]);
+    assert!(!pops_counted_words(&scaled));
+}
+
+/// A call followed by `pop ecx; pop ecx; pop ebp; ret` releases its frame, and a call followed by a move does not.
+#[test]
+fn releases_frame_follows_pops_past_ecx_and_edx_to_a_pop_or_ret() {
+    // call $+5; pop ecx; pop ecx; pop ebp; ret
+    let released = graph(vec![block(
+        0x401000,
+        &[0xe8, 0x00, 0x00, 0x00, 0x00, 0x59, 0x59, 0x5d, 0xc3],
+        &[],
+    )]);
+    assert!(releases_frame(&released, &released.blocks[0], 0));
+    // call $+5; pop ecx; mov eax, ebx
+    let kept = graph(vec![block(
+        0x401000,
+        &[0xe8, 0x00, 0x00, 0x00, 0x00, 0x59, 0x8b, 0xc3],
+        &[],
+    )]);
+    assert!(!releases_frame(&kept, &kept.blocks[0], 0));
+}
+
+/// Pending pushes count back to the previous call, leave out saved registers in the prologue and stop at a store to fs:[0].
+#[test]
+fn pending_pushes_count_back_to_the_call_and_stop_at_saves_and_fs_stores() {
+    // call; push 1; push 2; call
+    let calls = block(
+        0x401000,
+        &[
+            0xe8, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x01, 0x6a, 0x02, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&calls, 3, false), 8);
+    // push ebp; mov ebp, esp; push ebx; push esi; push 1; call
+    let prologue = block(
+        0x401000,
+        &[
+            0x55, 0x8b, 0xec, 0x53, 0x56, 0x6a, 0x01, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&prologue, 5, true), 4);
+    assert_eq!(pending_pushes(&prologue, 5, false), 16);
+    // push 9; mov fs:[0], esp; push 1; push 2; call
+    let guarded = block(
+        0x401000,
+        &[
+            0x6a, 0x09, 0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x01, 0x6a, 0x02, 0xe8,
+            0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&guarded, 4, false), 8);
+}
