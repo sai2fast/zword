@@ -254,6 +254,7 @@ impl AbiId {
             ("elf", crate::power::PPC32_ARCHITECTURE) => Some(Self::Ppc32Sysv),
             ("elf", crate::sparc::SPARC32_ARCHITECTURE) => Some(Self::Sparc32),
             ("elf", crate::sparc::SPARC64_ARCHITECTURE) => Some(Self::Sparc64),
+            ("pe", crate::mips64::MIPS32LE_ARCHITECTURE) => Some(Self::Mips32O32),
             ("elf", architecture) => {
                 crate::mips64::Variant::for_architecture(architecture).map(|variant| match variant
                     .abi

@@ -155,7 +155,19 @@ pub(crate) fn defined_domain_partial(instruction: &InstructionIr) -> bool {
         })
 }
 
+mod ce;
+pub(crate) use ce::Plan as CePlan;
+
 pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<InstructionIr> {
+    lift_with_ce_pairs(block, variant, entry, None)
+}
+
+pub(crate) fn lift_with_ce_pairs(
+    block: &Block,
+    variant: Variant,
+    entry: u64,
+    ce: Option<&CePlan>,
+) -> Vec<InstructionIr> {
     let lifter = Lifter::new(variant);
     lifter
         .entry_t9
@@ -169,7 +181,12 @@ pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<Ins
             && variant.advance(record.address, 4) == slot.address
         {
             let slot = rows.next().expect("peeked delay slot");
-            lifted.extend(lifter.pair(record, slot));
+            lifted.extend(lifter.pair(
+                record,
+                slot,
+                ce.and_then(|plan| plan.words.get(&slot.address)),
+                ce.is_some_and(|plan| plan.checked.contains(&slot.address)),
+            ));
             lifter.observe_writes(record);
             lifter.observe_writes(slot);
         } else if record.flow == "conditional_branch"
@@ -198,7 +215,15 @@ pub(crate) fn lift_block(block: &Block, variant: Variant, entry: u64) -> Vec<Ins
                 ),
             });
         } else {
-            let mut result = lifter.scalar_record(record);
+            let mut result = match ce.and_then(|plan| plan.words.get(&record.address)) {
+                Some(effect) => instruction(record, LiftStatus::Exact, vec![effect.clone()]),
+                None => lifter.scalar_record(record),
+            };
+            if result.status == LiftStatus::Partial
+                && ce.is_some_and(|plan| plan.divisions.contains(&record.address))
+            {
+                result.status = LiftStatus::Exact;
+            }
             // The taken slot of a branch likely continues at the target.
             if record.flow == MIPS_SLOT_END
                 && let [target] = record.successors.as_slice()
@@ -1186,7 +1211,13 @@ impl Lifter {
     }
 
     /// A delayed transfer and its slot: see the module documentation.
-    fn pair(&self, record: &InstructionRecord, slot: &InstructionRecord) -> [InstructionIr; 2] {
+    fn pair(
+        &self,
+        record: &InstructionRecord,
+        slot: &InstructionRecord,
+        ce_word: Option<&Effect>,
+        checked_division: bool,
+    ) -> [InstructionIr; 2] {
         let (Some(transfer), slot_insn) = (self.decode(record), self.decode(slot)) else {
             return [
                 opaque(record, "invalid or unrecognized MIPS transfer bytes"),
@@ -1327,7 +1358,17 @@ impl Lifter {
         if link_write && let Some(link) = transfer.link {
             before.push(self.put(link, constant(link_address, self.bits)));
         }
-        let (slot_status, slot_effects) = self.scalar(&slot_insn);
+        let (mut slot_status, mut slot_effects) = match ce_word {
+            Some(effect) => (LiftStatus::Exact, vec![effect.clone()]),
+            None => self.scalar(&slot_insn),
+        };
+        if checked_division
+            && matches!(slot_insn.name, "div" | "divu")
+            && slot_status == LiftStatus::Partial
+        {
+            ce::guard_operands(&mut slot_effects);
+            slot_status = LiftStatus::Exact;
+        }
         let status = match slot_status {
             LiftStatus::Exact => LiftStatus::Exact,
             other => other,

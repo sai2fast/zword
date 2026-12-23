@@ -959,6 +959,32 @@ fn valid_vector_lanes(bits: u16, lane_bits: u16) -> bool {
     matches!(bits, 64 | 128) && matches!(lane_bits, 8 | 16 | 32 | 64)
 }
 
+// MIPS checked DIV slots also use bounded 32-bit selects to exclude
+// exceptional operands. Keep the direct-value contract for other opcodes.
+fn mips_divide_word(value: &Value, depth: u8) -> bool {
+    match value {
+        Value::Select {
+            bits: 32,
+            condition: SelectCondition::Compare { operands, .. },
+            when_true,
+            when_false,
+        } if depth > 0 => {
+            operands.iter().all(|v| mips_divide_word(v, depth - 1))
+                && mips_divide_word(when_true, depth - 1)
+                && mips_divide_word(when_false, depth - 1)
+        }
+        Value::Binary {
+            op: crate::ir::BinaryOp::Subtract,
+            bits: 32,
+            left,
+            right,
+        } if depth > 0 => {
+            direct_value_bits(left) == Some(32) && direct_value_bits(right) == Some(32)
+        }
+        _ => direct_value_bits(value) == Some(32),
+    }
+}
+
 fn direct_value_bits(value: &Value) -> Option<u16> {
     match value {
         Value::Constant { bits, .. } => Some(*bits),
@@ -1721,7 +1747,7 @@ impl<S: Sink> Lower<'_, S> {
                 signed,
                 remainder,
             } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if !mips_divide_word(left, 2) || !mips_divide_word(right, 2) {
                     return Err(Stop::Malformed);
                 }
                 let left = self.value(left, depth)?;
@@ -2879,7 +2905,7 @@ fn value_reads<'a>(
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             Value::MipsDivide { left, right, .. } => {
-                if direct_value_bits(left) != Some(32) || direct_value_bits(right) != Some(32) {
+                if !mips_divide_word(left, 2) || !mips_divide_word(right, 2) {
                     return Err(Stop::Malformed);
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);

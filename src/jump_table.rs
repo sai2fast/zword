@@ -50,9 +50,23 @@ pub struct IndexRemapEvidence {
     pub bytes: String,
 }
 
+/// One direct call and its inclusive unsigned selector range. Only valid
+/// for paths through this caller's recovered CFG.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinCeCall {
+    pub caller: u64,
+    pub site: u64,
+    pub setup: u64,
+    pub first: u32,
+    pub last: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectorProof {
+    WinCeCalls {
+        calls: Vec<WinCeCall>,
+    },
     RegisterBound {
         compare_address: u64,
         bound_register: String,

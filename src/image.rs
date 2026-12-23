@@ -4904,6 +4904,67 @@ impl Image {
         mapped_file_offset(&self.info.segments, address, 1, false)
     }
 
+    /// Windows CE MIPS uses five absolute VAs per exception record.
+    /// Ignore invalid rows rather than seeding code from unmapped data.
+    pub(crate) fn wince_mips_starts(&self, limit: usize) -> Result<Vec<u64>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?
+            .try_clone()?;
+        let cache = object::read::ReadCache::new(file);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Pe32(image) = object::File::parse(&bounded)? else {
+            return Ok(Vec::new());
+        };
+        let endian = object::LittleEndian;
+        let Some(dir) = image
+            .data_directories()
+            .get(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        else {
+            return Ok(Vec::new());
+        };
+        let size = dir.size.get(endian) as usize;
+        let rva = dir.virtual_address.get(endian);
+        if rva == 0 || size == 0 {
+            return Ok(Vec::new());
+        }
+        if !size.is_multiple_of(20) || size / 20 > limit.min(1_000_000) {
+            bail!("invalid or oversized Windows CE exception directory");
+        }
+        let base = image.nt_headers().optional_header.image_base.get(endian);
+        let address = base
+            .checked_add(rva)
+            .ok_or_else(|| anyhow!("directory VA overflow"))?;
+        // Mapped reads are capped at 4096 bytes. Do not lose rows at a page boundary.
+        let mut data = Vec::with_capacity(size);
+        for offset in (0..size).step_by(4096) {
+            let block = self.read_mapped_bytes(
+                u64::from(address) + offset as u64,
+                (size - offset).min(4096),
+            )?;
+            data.extend_from_slice(&block.bytes);
+        }
+        let mut starts = Vec::new();
+        for row in data.chunks_exact(20) {
+            let va = |i: usize| u64::from(u32::from_le_bytes(row[i..i + 4].try_into().unwrap()));
+            let (start, end, prolog) = (va(0), va(4), va(16));
+            if (start | end | prolog) & 3 == 0
+                && start < end
+                && (start..=end).contains(&prolog)
+                && starts.last().is_none_or(|&prev| prev < start)
+                && self.info.segments.iter().any(|s| {
+                    s.executable
+                        && start >= s.address
+                        && end - s.address <= s.file_size.min(s.memory_size)
+                })
+            {
+                starts.push(start);
+            }
+        }
+        Ok(starts)
+    }
+
     /// The `Subsystem` field of a PE image's optional header (offset 68 in
     /// both the PE32 and the PE32+ layout), when the header holds it.
     pub(crate) fn pe_subsystem(&self) -> Option<u16> {
@@ -10780,7 +10841,12 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
     };
     let mut info = ImageInfo {
         format: format!("{:?}", object.format()).to_lowercase(),
-        architecture: if object.sub_architecture() == Some(SubArchitecture::Arm64EC) {
+        architecture: if matches!(object, object::File::Pe32(file)
+            if file.nt_headers().file_header.machine.get(object::LittleEndian) == object::pe::IMAGE_FILE_MACHINE_R4000
+                && file.nt_headers().optional_header.subsystem.get(object::LittleEndian) == object::pe::IMAGE_SUBSYSTEM_WINDOWS_CE_GUI)
+        {
+            crate::mips64::MIPS32LE_ARCHITECTURE.to_owned()
+        } else if object.sub_architecture() == Some(SubArchitecture::Arm64EC) {
             "arm64ec".to_owned()
         } else {
             format!("{:?}", object.architecture()).to_lowercase()
