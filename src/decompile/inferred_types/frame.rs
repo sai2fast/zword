@@ -337,9 +337,10 @@ struct Indexed {
     index: Option<ValueId>,
 }
 
-/// The fields of the largest frame object of a Delphi function, and how many
-/// such objects one declares: a routine without optimization keeps every
+/// The bytes and fields of the largest frame object of a Delphi function (its
+/// default stack is a megabyte), and how many such objects one declares: a routine without optimization keeps every
 /// variable in the frame.
+const MAX_DELPHI_OBJECT_BYTES: i64 = 0x10_0000;
 const MAX_DELPHI_FIELDS: usize = 512;
 const MAX_DELPHI_OBJECTS: usize = 256;
 
@@ -355,7 +356,7 @@ fn delphi_frame_object(
     accesses: &[FrameAccess],
 ) -> Option<Vec<StructField>> {
     let bytes = end.checked_sub(offset)?;
-    if bytes <= 0 || bytes > MAX_OBJECT_BYTES || end > 0 {
+    if bytes <= 0 || bytes > MAX_DELPHI_OBJECT_BYTES || end > 0 {
         return None;
     }
     // By offset in the object: the widest access and the narrowest store.
@@ -1091,8 +1092,10 @@ impl Pass<'_> {
                     .fold(end, i64::min)
             };
             // The use-types layer over the struct-types layer: stores of 0
-            // that write several fields or objects, as their pieces.
-            if use_types && structs.is_some() {
+            // that write several fields or objects, as their pieces. Delphi
+            // clears one variable at a time: a store of 0 is one of its own
+            // width, also where the low byte alone is read later.
+            if use_types && structs.is_some() && !function.delphi {
                 let extents: Vec<(i64, i64)> = lets_go
                     .iter()
                     .filter(|&&offset| outer_of(offset).is_none())
