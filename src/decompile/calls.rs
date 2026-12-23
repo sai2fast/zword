@@ -920,6 +920,7 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
+        ("pe", crate::mips64::MIPS32LE_ARCHITECTURE) => Some(CallConvention::Mips32O32),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
             .map(crate::power_ir::convention)
             .or_else(|| {
@@ -4793,6 +4794,11 @@ fn describe(
             // Bit 98: the import's symbol under the name the tables print
             // for it. No other source answers.
             let shown = match &target.name {
+                None if target.ordinal.is_some()
+                    && site.convention == Some(CallConvention::Mips32O32) =>
+                {
+                    callees.slot_name(target.slot_address).unwrap_or(shown)
+                }
                 Some(symbol) if shown.starts_with("_Z") => callees
                     .imported_name(target.slot_address, &symbol.text)
                     .unwrap_or(shown),

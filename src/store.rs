@@ -122,6 +122,8 @@ const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembl
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs (sweep profile v104).
 const POWER_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v38");
+/// Windows CE R4000 PE32 graphs.
+const WINCE_MIPS_ANALYZER: &str = concat!(identity_version!(), "+wince-mips-v2");
 /// MIPS32/MIPS64 ELF graphs (sweep profile v105).
 const MIPS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v39");
 /// SPARC ELF graphs (sweep profile v107).
@@ -745,10 +747,15 @@ fn analyzer_version(
         return POWER_ANALYZER;
     }
     if matches!(profile, AnalysisProfile::Current)
-        && format == "elf"
+        && (format == "elf"
+            || (format == "pe" && architecture == crate::mips64::MIPS32LE_ARCHITECTURE))
         && crate::mips64::Variant::for_architecture(architecture).is_some()
     {
-        return MIPS_ANALYZER;
+        return if format == "pe" {
+            WINCE_MIPS_ANALYZER
+        } else {
+            MIPS_ANALYZER
+        };
     }
     if matches!(profile, AnalysisProfile::Current)
         && format == "elf"
@@ -4057,6 +4064,7 @@ fn current_manifest(
                     | R5900_ANALYZER
                     | RISCV_ANALYZER
                     | POWER_ANALYZER
+                    | WINCE_MIPS_ANALYZER
                     | MIPS_ANALYZER
                     | SPARC_ANALYZER
                     | AVR_ANALYZER

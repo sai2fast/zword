@@ -525,6 +525,19 @@ fn recover_one(
             memo: Default::default(),
             selects: clamped || clamps,
         };
+        // A CE byte-table address may have folded the selector's bias
+        // into the table base. For a 32-bit selector x + k the guard
+        // fixes x uniquely modulo 2^32. Still check each load and target.
+        if evidence.encoding == "wince_mips_rel8le"
+            && function.value(sel).bits == 32
+            && let Op::Bin(BinaryOp::Add, x, k) = function.value(sel).op
+            && function.value(x).bits == 32
+            && let Op::Const(bias) = function.value(k).op
+        {
+            evaluate
+                .memo
+                .insert(x, evaluate.value.wrapping_sub(bias.get()) & mask(32));
+        }
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
         reloaded = evaluate.reloaded;
@@ -568,14 +581,19 @@ fn recover_masked(
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
 ) -> Option<Switch> {
-    if !evidence.encoding.starts_with("x86_64_")
+    let from_caller = matches!(
+        evidence.encoding.as_str(),
+        "wince_mips_caller_rel8le" | "wince_mips_caller_rel16le"
+    ) && !evidence.assumptions.is_empty()
+        && evidence.guard_address == function.entry;
+    if !(evidence.encoding.starts_with("x86_64_") || from_caller)
         || evidence.index_remap.is_some()
         || evidence.selector_proof.is_some()
     {
         return None;
     }
     let count = evidence.entries.len() as u64;
-    if count < 2 || !count.is_power_of_two() || count > MAX_CASES {
+    if count < 2 || (!from_caller && !count.is_power_of_two()) || count > MAX_CASES {
         return None;
     }
     let block = function.blocks.get(dispatch as usize)?;
@@ -585,7 +603,18 @@ fn recover_masked(
     else {
         return None;
     };
-    let sel = masked_selector(function, *target, count - 1)?;
+    let sel = if from_caller {
+        if block.start != function.entry {
+            return None;
+        }
+        function.values.iter().position(|v| {
+            let Op::LiveIn(id) = v.op else {return false;};
+            v.bits == 32 && function.vars.get(id as usize).is_some_and(|var|
+                matches!(&var.variable, crate::ssa::Variable::Register { root } if root == &evidence.selector))
+        })? as ValueId
+    } else {
+        masked_selector(function, *target, count - 1)?
+    };
     let destination: HashMap<u64, u64> = evidence
         .entries
         .iter()

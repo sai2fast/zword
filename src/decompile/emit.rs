@@ -327,6 +327,70 @@ impl RenderedMipsDivision {
     }
 }
 
+// Simplification can rewrite (x - y == 0) as (x == y), or
+// compare an input before it is extended to 32 bits. On the unequal
+// arm the original difference is still nonzero modulo 2^32.
+fn unequal_nonzero(f: &Function, other: ValueId, a: ValueId, b: ValueId) -> bool {
+    if f.value(other).bits != 32
+        || f.value(a).bits != f.value(b).bits
+        || !(1..=32).contains(&f.value(a).bits)
+    {
+        return false;
+    }
+    let from = |x: ValueId, input: ValueId| {
+        x == input
+            || matches!(f.value(x).op,Op::Ext { v, .. } if v == input && f.value(x).bits == 32)
+    };
+    let literal = |id| match f.value(id).op {
+        Op::Const(x) => Some(x.get() as u32),
+        _ => None,
+    };
+    let matches_diff = |x, y| match f.value(other).op {
+        Op::Bin(BinaryOp::Subtract, u, v) => {
+            from(u, x) && (from(v, y) || literal(y).is_some_and(|k| literal(v) == Some(k)))
+        }
+        Op::Bin(BinaryOp::Add, u, v) => {
+            from(u, x) && literal(y).is_some_and(|k| literal(v) == Some(k.wrapping_neg()))
+        }
+        _ => from(other, x) && literal(y) == Some(0),
+    };
+    matches_diff(a, b) || matches_diff(b, a)
+}
+
+// A conditional replacement such as d == 0 ? 1 : d excludes the
+// tested value. Follow at most two nested replacements, checking both
+// arms independently and using SSA identity for the unequal arm.
+fn excludes_word(f: &Function, id: ValueId, bad: u32, depth: u8) -> bool {
+    use super::hir::Pred;
+    let v = f.value(id);
+    if v.bits != 32 {
+        return false;
+    }
+    match v.op {
+        Op::Const(x) => x.get() as u32 != bad,
+        Op::Select { c, t, f: no } if depth != 0 => {
+            let Op::Cmp { pred, a, b } = f.value(c).op else {
+                return false;
+            };
+            let (equal, other) = match pred {
+                Pred::Eq => (t, no),
+                Pred::Ne => (no, t),
+                _ => return false,
+            };
+            let is_bad = |k| {
+                f.value(k).bits == 32
+                    && matches!(f.value(k).op,Op::Const(x) if x.get() as u32 == bad)
+            };
+            excludes_word(f, equal, bad, depth - 1)
+                && ((a == other && is_bad(b))
+                    || (b == other && is_bad(a))
+                    || (bad == 0 && unequal_nonzero(f, other, a, b))
+                    || excludes_word(f, other, bad, depth - 1))
+        }
+        _ => false,
+    }
+}
+
 /// Decide which exceptional inputs remain possible after constant propagation.
 pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<RenderedMipsDivision> {
     let Op::Intrinsic { name, args } = &function.value(id).op else {
@@ -356,11 +420,11 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
         signed: *signed,
         remainder: *remainder,
         undefined,
-        check_zero: right_word.is_none() && !undefined,
+        check_zero: right_word.is_none() && !undefined && !excludes_word(function, *right, 0, 2),
         check_overflow: *signed
             && !undefined
             && left_word.is_none_or(|word| word == min)
-            && right_word.is_none_or(|word| word == u32::MAX),
+            && !excludes_word(function, *right, u32::MAX, 2),
     })
 }
 

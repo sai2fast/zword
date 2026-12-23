@@ -96,6 +96,8 @@ struct Traversal<'a, S> {
     records: BTreeMap<u64, InstructionRecord>,
     leaders: BTreeSet<u64>,
     slots: BTreeSet<u64>,
+    ce: Option<&'a crate::image::Image>,
+    pending: Vec<(u64, bool)>,
     resumed_syscalls: BTreeSet<u64>,
     calls: BTreeMap<u64, u64>,
     queue: VecDeque<u64>,
@@ -118,16 +120,27 @@ pub(super) fn analyze(
         Profile::MipsI {
             local_call_evidence,
         },
+        None,
+        false,
     )
 }
 
 pub(super) fn analyze_mips(
-    source: &impl CodeSource,
+    source: &crate::image::Image,
     entry: u64,
     limits: Limits,
     variant: crate::mips64::Variant,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::Mips(variant))
+    analyze_profile(
+        source,
+        entry,
+        limits,
+        Profile::Mips(variant),
+        (source.info.format == "pe"
+            && source.info.architecture == crate::mips64::MIPS32LE_ARCHITECTURE)
+            .then_some(source),
+        true,
+    )
 }
 
 pub(super) fn analyze_r5900(
@@ -135,7 +148,7 @@ pub(super) fn analyze_r5900(
     entry: u64,
     limits: Limits,
 ) -> Result<FunctionGraph> {
-    analyze_profile(source, entry, limits, Profile::R5900)
+    analyze_profile(source, entry, limits, Profile::R5900, None, false)
 }
 
 fn analyze_profile(
@@ -143,6 +156,8 @@ fn analyze_profile(
     entry: u64,
     limits: Limits,
     profile: Profile,
+    ce: Option<&crate::image::Image>,
+    switches: bool,
 ) -> Result<FunctionGraph> {
     let architecture = profile.name();
     if limits.max_instructions == 0
@@ -169,6 +184,8 @@ fn analyze_profile(
         records: BTreeMap::new(),
         leaders: BTreeSet::from([entry]),
         slots: BTreeSet::new(),
+        ce,
+        pending: Vec::new(),
         resumed_syscalls: BTreeSet::new(),
         calls: BTreeMap::new(),
         queue: VecDeque::from([entry]),
@@ -178,6 +195,106 @@ fn analyze_profile(
         profile,
     };
     walk.run()?;
+    if let (Some(image), Profile::Mips(variant)) = (ce, profile)
+        && !walk.pending.is_empty()
+    {
+        if switches {
+            // A newly reached case may contain a second switch. Cap both the
+            // search and the cost of checking for edges bypassing each guard.
+            let mut scanned = 0;
+            let mut accepted = Vec::new();
+            for _ in 0..8 {
+                let end = walk.pending.len();
+                for i in scanned..end {
+                    let (pc, call) = walk.pending[i];
+                    if call || accepted.len() >= 64 {
+                        continue;
+                    }
+                    let Some(table) =
+                        super::wince::switch(entry, image, &walk.records, pc, variant)
+                    else {
+                        continue;
+                    };
+                    if !super::wince::guarded(&walk.records, entry, &table) {
+                        continue;
+                    }
+                    if let Some(assumption) = table.assumptions.first() {
+                        walk.warn(format!("conditional CE switch at 0x{pc:x}: {assumption}"));
+                    }
+                    let mut targets = BTreeSet::new();
+                    for row in &table.entries {
+                        targets.insert(row.target_address);
+                    }
+                    if targets.iter().any(|a| walk.slots.contains(a)) {
+                        continue;
+                    }
+                    for &target in &targets {
+                        walk.enqueue_successor(pc, target);
+                    }
+                    let slot = walk
+                        .records
+                        .get_mut(&(pc + 4))
+                        .expect("checked switch delay slot");
+                    slot.successors = targets.into_iter().collect();
+                    slot.jump_table = Some(Box::new(table));
+                    accepted.push(pc);
+                }
+                scanned = end;
+                if walk.queue.is_empty() {
+                    break;
+                }
+                walk.run()?;
+            }
+            // Later-discovered edges can invalidate a previously unique guard.
+            for &pc in &accepted {
+                let evidence = walk.records[&(pc + 4)].jump_table.as_ref().unwrap();
+                if !super::wince::guarded(&walk.records, entry, evidence)
+                    || evidence
+                        .entries
+                        .iter()
+                        .any(|e| walk.slots.contains(&e.target_address))
+                {
+                    return analyze_profile(source, entry, limits, profile, ce, false);
+                }
+            }
+            // The setup instructions and jr/slot form one dispatch.
+            // There is no branch into its interior (checked above), so remove
+            // only the artificial leader separating the last two instructions.
+            // Switch recovery can then evaluate every row under its actual guard.
+            for &pc in &accepted {
+                walk.leaders.remove(&pc);
+            }
+            walk.pending.retain(|(pc, _)| !accepted.contains(pc));
+        }
+        let empty = crate::pe_metadata::PeImportIndex::new();
+        let table = image
+            .pe32_import_index()
+            .map_or(&empty, |index| index.as_ref());
+        let mut transfers = super::wince::transfers(image, entry, &walk.records, variant, table);
+        for (pc, call) in std::mem::take(&mut walk.pending) {
+            match transfers.remove(&pc) {
+                Some(super::wince::Transfer::Import(transfer)) => {
+                    if let Some(record) = walk.records.get_mut(&pc) {
+                        record.pe_import = Some(Box::new(transfer));
+                        continue;
+                    }
+                }
+                Some(super::wince::Transfer::Dynamic(origin)) if call => {
+                    // Use the ordinary indirect-call diagnostic only for a
+                    // proved pointer operand. Graph traversal stays partial.
+                    walk.warn(format!(
+                        "unresolved indirect call at 0x{pc:x} (CE MIPS: {origin})"
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+            let kind = if call { "call" } else { "transfer" };
+            walk.warn(format!(
+                "unresolved {architecture} indirect {kind} at 0x{pc:x}"
+            ));
+        }
+    }
     Ok(finalize(
         entry,
         &[],
@@ -390,9 +507,13 @@ impl<S: CodeSource> Traversal<'_, S> {
                     [Some(self.profile.advance(slot)), None]
                 }
                 FlowControl::IndirectCall => {
-                    self.warn(format!(
-                        "unresolved {architecture} indirect call at 0x{pc:x}"
-                    ));
+                    if self.ce.is_some() {
+                        self.pending.push((pc, true));
+                    } else {
+                        self.warn(format!(
+                            "unresolved {architecture} indirect call at 0x{pc:x}"
+                        ));
+                    }
                     [Some(self.profile.advance(slot)), None]
                 }
                 FlowControl::ConditionalBranch => {
@@ -406,9 +527,13 @@ impl<S: CodeSource> Traversal<'_, S> {
                 FlowControl::UnconditionalBranch => [decoded.target, None],
                 FlowControl::Return => [None, None],
                 _ => {
-                    self.warn(format!(
-                        "unresolved {architecture} indirect transfer at 0x{pc:x}"
-                    ));
+                    if self.ce.is_some() {
+                        self.pending.push((pc, false));
+                    } else {
+                        self.warn(format!(
+                            "unresolved {architecture} indirect transfer at 0x{pc:x}"
+                        ));
+                    }
                     [None, None]
                 }
             };
@@ -660,7 +785,15 @@ mod tests {
             max_instructions: 64,
             max_blocks: 16,
         };
-        analyze_mips(&Based(base, bytes), base, limits, variant).unwrap()
+        analyze_profile(
+            &Based(base, bytes),
+            base,
+            limits,
+            Profile::Mips(variant),
+            None,
+            false,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -704,14 +837,16 @@ mod tests {
         // A 32-bit variant rejects the same entry.
         let bytes = vec![0; 8];
         assert!(
-            analyze_mips(
+            analyze_profile(
                 &Based(base, bytes),
                 base,
                 Limits {
                     max_instructions: 8,
                     max_blocks: 4
                 },
-                Variant::new(Abi::O32, false)
+                Profile::Mips(Variant::new(Abi::O32, false)),
+                None,
+                false
             )
             .is_err()
         );
