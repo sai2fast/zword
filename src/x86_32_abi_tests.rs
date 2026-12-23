@@ -1634,3 +1634,81 @@ fn a_byte_argument_is_only_its_low_bits() {
     };
     assert!(summary(&[0xb2, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0xc3], &whole).edx);
 }
+
+#[test]
+fn a_prologue_push_of_ecx_makes_room_for_a_local() {
+    // push ebp; mov ebp, esp; push ecx; push ebx; call [0x4f1c2c]
+    let room = [
+        0x55, 0x8b, 0xec, 0x51, 0x53, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    let code = block(0x1000, &room, &[]);
+    assert_eq!(pending_pushes(&code, 4, true), 0);
+    // push ebp; mov ebp, esp; xor ecx, ecx; push ecx; call [0x4f1c2c]
+    let argument = [
+        0x55, 0x8b, 0xec, 0x33, 0xc9, 0x51, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    let code = block(0x1000, &argument, &[]);
+    assert_eq!(pending_pushes(&code, 4, true), 4);
+}
+
+#[test]
+fn a_word_pushed_for_a_later_call_is_not_the_earlier_ones() {
+    // push 0; call [0x4f1c2c]; push eax; call 0x2000 (which removes 8); ret
+    let code = [
+        0x6a, 0x00, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00, 0x50, 0xe8, 0xf2, 0x0f, 0x00, 0x00, 0xc3,
+    ];
+    let graph = graph(vec![block(0x1000, &code, &[])]);
+    let known = I386Call {
+        kind: I386Kind::Register1,
+        callee_pops: 8,
+        stack_words: Some(2),
+        basis: I386Basis::CalleeCode,
+        keeps: 0,
+        narrow: 0,
+    };
+    let decisions = HashMap::from([
+        (0x1002, Err("an indirect call".to_owned())),
+        (0x1009, Ok(Decision::Call(known))),
+    ]);
+    let mut cleaned = HashMap::from([(0x1002, 4)]);
+    leave_later_arguments(&graph, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1002], 0);
+    // One word is enough for the second call: the first took its own.
+    let decisions = HashMap::from([
+        (0x1002, Err("an indirect call".to_owned())),
+        (
+            0x1009,
+            Ok(Decision::Call(I386Call {
+                callee_pops: 4,
+                ..known
+            })),
+        ),
+    ]);
+    let mut cleaned = HashMap::from([(0x1002, 4)]);
+    leave_later_arguments(&graph, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1002], 4);
+}
+
+#[test]
+fn a_word_pushed_before_a_helper_call_belongs_to_the_next_one() {
+    // push 0; call 0x2000 (which removes nothing); push eax; call [eax+0xc]
+    let code = [
+        0x6a, 0x00, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x50, 0xff, 0x50, 0x0c,
+    ];
+    let known = I386Call {
+        kind: I386Kind::Register1,
+        callee_pops: 0,
+        stack_words: Some(0),
+        basis: I386Basis::CalleeCode,
+        keeps: 0,
+        narrow: 0,
+    };
+    let decisions = HashMap::from([
+        (0x1002, Ok(Decision::Call(known))),
+        (0x1008, Err("an indirect call".to_owned())),
+    ]);
+    let code = graph(vec![block(0x1000, &code, &[])]);
+    let mut cleaned = HashMap::from([(0x1008, 4)]);
+    carry_earlier_arguments(&code, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1008], 8);
+}

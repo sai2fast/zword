@@ -1269,7 +1269,11 @@ fn summarize_image_with_returns(
         },
         &mut |target| {
             let nested = nested_of(target);
-            if nested.noreturn_import {
+            // On a Delphi image a callee known not to return ends its path:
+            // the depth after it does not matter.
+            if nested.noreturn_import
+                && !(delphi && matches!(&nested.pops, Err(reason) if reason == "no-return"))
+            {
                 blocked.set(true);
             }
             nested
@@ -2508,7 +2512,7 @@ pub(crate) fn model_calls(
                     } else {
                         prepared.insert(record.address, prepared_registers(block, index));
                     }
-                    let pushed = pending_pushes(block, index, block.start == graph.entry);
+                    let pushed = pending_pushes(block, index, in_prologue(graph, block));
                     let removed = caller_cleanup(graph, block, index)
                         .filter(|_| !releases_frame(graph, block, index))
                         .map_or(0, u32::from);
@@ -2518,28 +2522,38 @@ pub(crate) fn model_calls(
                 }
             }
         }
-        let trial = walk(
-            graph,
-            true,
-            &mut |record, _, _| match decisions.get(&record.address) {
-                Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => {
-                    CallStep::Pops(i64::from(call.callee_pops))
-                }
-                Some(Err(_)) => cleaned
-                    .get(&record.address)
-                    .map_or(CallStep::Unknown, |bytes| CallStep::Pops(i64::from(*bytes))),
-                _ => CallStep::Unknown,
-            },
-            &mut |_, _, _| {},
-            &|_| false,
-        );
-        if trial.conflict
-            || trial
-                .returns
-                .values()
-                .any(|esp| esp.is_some_and(|esp| esp != 0))
-        {
-            cleaned.clear();
+        let balances = |cleaned: &HashMap<u64, u32>| {
+            let trial = walk(
+                graph,
+                true,
+                &mut |record, _, _| match decisions.get(&record.address) {
+                    Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => {
+                        CallStep::Pops(i64::from(call.callee_pops))
+                    }
+                    Some(Err(_)) => cleaned
+                        .get(&record.address)
+                        .map_or(CallStep::Unknown, |bytes| CallStep::Pops(i64::from(*bytes))),
+                    _ => CallStep::Unknown,
+                },
+                &mut |_, _, _| {},
+                &|_| false,
+            );
+            !trial.conflict
+                && trial
+                    .returns
+                    .values()
+                    .all(|esp| esp.is_none_or(|esp| esp == 0))
+        };
+        if !balances(&cleaned) {
+            let mut carried = cleaned.clone();
+            carry_earlier_arguments(graph, &decisions, &mut carried);
+            let mut both = carried.clone();
+            leave_later_arguments(graph, &decisions, &mut both);
+            leave_later_arguments(graph, &decisions, &mut cleaned);
+            cleaned = [carried, cleaned, both]
+                .into_iter()
+                .find(|cleaned| balances(cleaned))
+                .unwrap_or_default();
         }
         for (address, bytes) in cleaned {
             let Ok(bytes) = u16::try_from(bytes) else {
@@ -2679,6 +2693,31 @@ pub(crate) fn model_calls(
     exact
 }
 
+/// Whether the registers a routine saves may still be pushed in `block`: it
+/// is the entry block, or follows one that ends in the loop that touches or
+/// clears a large frame, with no call before it.
+fn in_prologue(graph: &FunctionGraph, block: &crate::analysis::Block) -> bool {
+    block.start == graph.entry
+        || block.start > graph.entry
+            && graph
+                .blocks
+                .iter()
+                .filter(|earlier| (graph.entry..block.start).contains(&earlier.start))
+                .all(|earlier| {
+                    earlier.successors.iter().all(|next| *next <= block.start)
+                        && earlier
+                            .instructions
+                            .iter()
+                            .filter_map(decode)
+                            .all(|instruction| {
+                                !matches!(
+                                    instruction.flow_control(),
+                                    FlowControl::Call | FlowControl::IndirectCall
+                                )
+                            })
+                })
+}
+
 /// Bytes pushed for the call at `index`: the pushes before it in its block,
 /// back to the previous call or to anything else that moves the stack
 /// pointer. Registers a prologue saves and the frame a `try` sets up (which
@@ -2706,7 +2745,20 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
                                 )
                         })
                     });
-                if saved {
+                // `push ebp; mov ebp, esp; push ecx`: room for one local.
+                let room = prologue
+                    && instruction.op0_register() == Register::ECX
+                    && block.instructions[..at]
+                        .iter()
+                        .rev()
+                        .filter_map(decode)
+                        .find(|earlier| earlier.mnemonic() != Mnemonic::Push)
+                        .is_some_and(|earlier| {
+                            earlier.mnemonic() == Mnemonic::Mov
+                                && earlier.op0_register() == Register::EBP
+                                && earlier.op1_register() == Register::ESP
+                        });
+                if saved || room {
                     break;
                 }
                 bytes += -instruction.stack_pointer_increment() as u32;
@@ -2728,6 +2780,84 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
         }
     }
     bytes
+}
+
+/// Delphi pushes an argument, makes another call to compute the next one and
+/// pushes that. Words that a call known to remove fewer finds pushed for it
+/// belong to the next call nothing is known about: add them to what that one
+/// is assumed to remove (`cleaned`).
+fn carry_earlier_arguments(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    cleaned: &mut HashMap<u64, u32>,
+) {
+    for block in &graph.blocks {
+        let mut waiting = 0u32;
+        for (index, record) in block.instructions.iter().enumerate() {
+            let Some(decision) = decisions.get(&record.address) else {
+                if decode(record).is_none_or(|instruction| {
+                    instruction.stack_pointer_increment() > 0
+                        || instruction.op0_kind() == OpKind::Register
+                            && instruction.op0_register() == Register::ESP
+                }) {
+                    // The caller removes words itself.
+                    waiting = 0;
+                }
+                continue;
+            };
+            match decision {
+                Ok(Decision::Call(call)) if call.kind != I386Kind::StackProbe => {
+                    let pushed = pending_pushes(block, index, in_prologue(graph, block));
+                    waiting = (waiting + pushed).saturating_sub(u32::from(call.callee_pops));
+                }
+                Ok(_) => waiting = 0,
+                Err(_) => {
+                    if let Some(bytes) = cleaned.get_mut(&record.address) {
+                        *bytes += waiting;
+                    }
+                    waiting = 0;
+                }
+            }
+        }
+    }
+}
+
+/// The other way round: when a call known to remove its words finds fewer pushed
+/// since the call before it, the missing ones were pushed before that call:
+/// take them from what it was assumed to remove (`cleaned`).
+fn leave_later_arguments(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    cleaned: &mut HashMap<u64, u32>,
+) {
+    for block in &graph.blocks {
+        // The words the calls after this point still miss.
+        let mut missing = 0u32;
+        for (index, record) in block.instructions.iter().enumerate().rev() {
+            let known = match decisions.get(&record.address) {
+                Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => {
+                    Some(u32::from(call.callee_pops))
+                }
+                Some(Err(_)) => None,
+                Some(_) => {
+                    missing = 0;
+                    continue;
+                }
+                None => continue,
+            };
+            let pushed = pending_pushes(block, index, in_prologue(graph, block));
+            match known {
+                Some(removed) => missing = (missing + removed).saturating_sub(pushed),
+                None => {
+                    if let Some(bytes) = cleaned.get_mut(&record.address) {
+                        let left = missing.min(*bytes);
+                        *bytes -= left;
+                        missing -= left;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// How many of EAX, EDX and ECX, in that order, the code before the indirect
@@ -2820,7 +2950,7 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
 
 /// Give the stack moves of a Delphi function that are not one plain push or
 /// pop their effect: a prologue loop ([`clearing_loops`]) all its turns at
-/// once, PUSHAD and POPAD their 32 bytes. POPAD keeps the frame pointer when
+/// once, PUSHAD and POPAD their 32 bytes, PUSHFD and POPFD their 4. POPAD keeps the frame pointer when
 /// it restores the value the register has anyway.
 pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
     if ir.delphi.is_none() {
@@ -2865,6 +2995,20 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
         }
         for instruction in &mut block.instructions {
             instruction.effects = match instruction.bytes.as_str() {
+                "9c" => crate::ir::i386_stack_move("saves the flags", &[], -4),
+                "9d" => {
+                    let mut effects = crate::ir::i386_stack_move("restores the flags", &[], 4);
+                    if let Some(Effect::BoundedOpaque {
+                        flags,
+                        direction_flag,
+                        ..
+                    }) = effects.first_mut()
+                    {
+                        *flags = true;
+                        *direction_flag = true;
+                    }
+                    effects
+                }
                 "60" => crate::ir::i386_stack_move("saves the registers", &[], -32),
                 "61" => {
                     let mut registers = vec!["eax", "ecx", "edx", "ebx", "esi", "edi"];

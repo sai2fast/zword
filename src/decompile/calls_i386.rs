@@ -90,10 +90,7 @@ pub(super) fn arguments(
     // A Delphi routine pushes words for a call, makes another call, and
     // pushes the rest. Nothing takes the address of a pushed word, so a call
     // changes only its own argument words and a store through a pointer none.
-    let delphi = matches!(
-        call.kind,
-        I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
-    );
+    let delphi = function.delphi;
     for _ in 0..MAX_STORE_WALK {
         let (mem_in, addr, v) = match function.values.get(memory as usize).map(|value| &value.op) {
             Some(Op::Store { mem_in, addr, v }) => (mem_in, addr, v),
