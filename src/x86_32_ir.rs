@@ -20,9 +20,9 @@ mod arithmetic;
 mod x87_ir;
 
 /// An x87 instruction with `depth` stack registers in use before it.
-pub(super) fn x87(instruction: &Instruction, depth: u8) -> Option<Vec<Effect>> {
+pub(super) fn x87(instruction: &Instruction, depth: u8, truncate: bool) -> Option<Vec<Effect>> {
     let effect = crate::x87_stack::stack_effect(instruction)??;
-    x87_ir::lift(instruction, depth, effect)
+    x87_ir::lift(instruction, depth, truncate, effect)
 }
 
 /// `sahf`, which the 32-bit lifter leaves unmodeled for other images.

@@ -81,3 +81,29 @@ fn other_images_have_no_x87_values() {
         assert!(!shown.contains("fp0"), "{shown}");
     }
 }
+
+/// Delphi's `Trunc`: `sub esp,12; fnstcw [esp]; fnstcw [esp+2]; wait;
+/// or word [esp+2],0xf00; fldcw [esp+2]; fistp qword [esp+4]; wait;
+/// fldcw [esp]; pop ecx; pop eax; pop edx; ret`.
+const TRUNCATE: [u8; 35] = [
+    0x83, 0xec, 0x0c, 0xd9, 0x3c, 0x24, 0xd9, 0x7c, 0x24, 0x02, 0x9b, 0x66, 0x81, 0x4c, 0x24, 0x02,
+    0x00, 0x0f, 0xd9, 0x6c, 0x24, 0x02, 0xdf, 0x7c, 0x24, 0x04, 0x9b, 0xd9, 0x2c, 0x24, 0x59, 0x58,
+    0x5a, 0xc3, 0x90,
+];
+
+#[test]
+fn a_store_while_the_control_word_truncates_is_a_c_cast() {
+    let shown = text(&TRUNCATE, true);
+    assert!(shown.contains("(int64_t)fp0"), "{shown}");
+    assert!(!shown.contains("__opaque"), "{shown}");
+}
+
+/// Rounding bits other than "toward zero" are not taken for it.
+#[test]
+fn another_control_word_keeps_the_opaque_statements() {
+    let mut code = TRUNCATE;
+    code[17] = 0x04;
+    let shown = text(&code, true);
+    assert!(!shown.contains("(int64_t)fp0"), "{shown}");
+    assert!(shown.contains("__opaque"), "{shown}");
+}

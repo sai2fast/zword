@@ -52,6 +52,27 @@ impl Printer<'_> {
         let value = function.value(id);
         match (op, args) {
             (ValueOp::X87From { format }, &[arg]) => self.x87_number(line, id, format, arg, min),
+            // Cut toward zero, as a C cast does.
+            (ValueOp::X87To { format }, &[arg])
+                if self.tree.var(arg).is_none()
+                    && let Some((
+                        ValueOp::X87 {
+                            op: X87Op::Truncate,
+                        },
+                        &[number],
+                    )) = operation(function, arg) =>
+            {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cast(line, id, &format!("uint{}_t", format.bits()));
+                self.cast(line, id, c_type(format));
+                self.operand(line, number, UNARY);
+                if parens {
+                    line.text.push(')');
+                }
+            }
             (ValueOp::X87To { format }, &[arg]) => {
                 let (outer, inner) = match format {
                     X87Format::F32 => ("__f32_bits", "(float)"),
@@ -119,6 +140,7 @@ impl Printer<'_> {
                     }
                     X87Op::Absolute => "fabsl",
                     X87Op::SquareRoot => "sqrtl",
+                    X87Op::Truncate => "truncl",
                     _ => "rintl",
                 };
                 self.call_like(line, id, name, args);

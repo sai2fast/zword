@@ -9,12 +9,15 @@
 //! A call whose code proves what it takes from the stack and leaves there
 //! (`I386Call::x87`) does that; any other is taken to leave the stack as it
 //! was. Where the walk does not work out, or the function changes the
-//! control word (how results are rounded), nothing is changed and the
-//! instructions stay opaque (`i386_bounded`).
+//! control word (how results are rounded) other than for one rounding at a
+//! time (`Rounding`), nothing is changed and the instructions stay opaque
+//! (`i386_bounded`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
+};
 
 use crate::ir::{CallConvention, Effect, FunctionIr, InstructionIr, LiftStatus};
 use crate::x87_stack::stack_effect;
@@ -62,7 +65,11 @@ pub(super) fn rewrite(ir: &mut FunctionIr) -> Result<(), &'static str> {
             continue;
         };
         if let Some(decoded) = decoded(instruction)
-            && let Some(effects) = crate::ir::i386_x87(&decoded, depth)
+            && let Some(effects) = crate::ir::i386_x87(
+                &decoded,
+                depth,
+                found.is_some_and(|shape| shape.truncated.contains(&instruction.address)),
+            )
         {
             let modeled = !effects
                 .iter()
@@ -123,6 +130,82 @@ struct Shape {
     before: HashMap<u64, u8>,
     /// What it takes from its caller and leaves there.
     own: (u8, u8),
+    /// The instructions the control word tells to round toward zero.
+    truncated: HashSet<u64>,
+}
+
+/// How the control word tells to round, along a block. Delphi's `Trunc` and
+/// `Frac` store it twice, set the rounding bits of one copy, load that for
+/// one instruction and then load the other again.
+#[derive(Default)]
+struct Rounding {
+    /// The words in memory that hold a control word, by base register and
+    /// displacement, and whether it says to round toward zero.
+    saved: HashMap<(Register, u32), bool>,
+    truncate: bool,
+}
+
+impl Rounding {
+    /// Follow one instruction. `Err` when it loads a control word that
+    /// nothing before it in the block explains.
+    fn step(&mut self, instruction: &Instruction) -> Result<(), &'static str> {
+        const ERROR: &str = "control word";
+        let place = (instruction.memory_index() == Register::None).then(|| {
+            (
+                instruction.memory_base(),
+                instruction.memory_displacement64() as u32,
+            )
+        });
+        match instruction.mnemonic() {
+            Mnemonic::Fnstcw | Mnemonic::Fstcw => {
+                self.saved.insert(place.ok_or(ERROR)?, self.truncate);
+            }
+            Mnemonic::Fldcw => {
+                self.truncate = *place
+                    .and_then(|place| self.saved.get(&place))
+                    .ok_or(ERROR)?;
+            }
+            // Both rounding bits, and full precision, which is set already.
+            Mnemonic::Or
+                if instruction.memory_size() == MemorySize::UInt16
+                    && instruction.op0_kind() == OpKind::Memory
+                    && matches!(
+                        instruction.op1_kind(),
+                        OpKind::Immediate16 | OpKind::Immediate8to16
+                    )
+                    && instruction.immediate(1) & 0xffff == 0xf00 =>
+            {
+                if let Some(saved) = place.and_then(|place| self.saved.get_mut(&place)) {
+                    *saved = true;
+                }
+            }
+            _ => {
+                let moves_stack = instruction.stack_pointer_increment() != 0
+                    || instruction.op0_kind() == OpKind::Register;
+                if moves_stack {
+                    // The base of a place may have changed.
+                    let written = instruction.op0_kind() == OpKind::Register;
+                    let register = instruction.op0_register().full_register32();
+                    let stack = instruction.stack_pointer_increment() != 0;
+                    self.saved.retain(|&(base, _), _| {
+                        !(written && base == register || stack && base == Register::ESP)
+                    });
+                } else if instruction.op0_kind() == OpKind::Memory {
+                    let size = instruction.memory_size().size() as u32;
+                    self.saved.retain(|&(base, at), _| {
+                        place.is_some_and(|(other, start)| {
+                            other == base
+                                && at.wrapping_sub(start) >= size
+                                && start.wrapping_sub(at) >= 2
+                        })
+                    });
+                } else if instruction.flow_control() != FlowControl::Next {
+                    self.saved.clear();
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
@@ -136,6 +219,7 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
     let mut work = vec![ir.entry];
     let mut before: HashMap<u64, i32> = HashMap::new();
     let (mut low, mut high, mut exit) = (0i32, 0i32, None::<i32>);
+    let mut truncated = HashSet::new();
     let mut rest = ir.blocks.iter();
     loop {
         let Some(start) = work.pop() else {
@@ -156,6 +240,7 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
         };
         let block = &ir.blocks[index];
         let mut depth = entries[&start];
+        let mut rounding = Rounding::default();
         for instruction in &block.instructions {
             let decoded = decoded(instruction).ok_or("bytes that do not decode")?;
             if matches!(
@@ -167,15 +252,28 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
                 low = low.min(depth - i32::from(takes));
                 depth += i32::from(gives) - i32::from(takes);
             } else if let Some(effect) = stack_effect(&decoded) {
-                if matches!(decoded.mnemonic(), Mnemonic::Fldcw | Mnemonic::Fnstcw) {
-                    return Err("control word");
-                }
                 let effect = effect.ok_or("unmodeled stack effect")?;
+                if rounding.truncate {
+                    match decoded.mnemonic() {
+                        Mnemonic::Frndint | Mnemonic::Fist | Mnemonic::Fistp => {
+                            truncated.insert(instruction.address);
+                        }
+                        Mnemonic::Wait | Mnemonic::Fldcw => {}
+                        _ => return Err("control word"),
+                    }
+                }
                 before.insert(instruction.address, depth);
                 low = low.min(depth - i32::from(effect.reads.max(effect.pops)));
                 depth += i32::from(effect.pushes) - i32::from(effect.pops);
             }
             high = high.max(depth);
+            rounding.step(&decoded)?;
+            if rounding.truncate && decoded.flow_control() != FlowControl::Next {
+                return Err("control word");
+            }
+        }
+        if rounding.truncate {
+            return Err("control word");
         }
         let returns = block.instructions.last().is_some_and(|last| {
             last.effects
@@ -226,7 +324,11 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
         .map(|(address, depth)| Some((address, u8::try_from(depth + takes).ok()?)))
         .collect::<Option<_>>()
         .ok_or("too deep")?;
-    Ok(Shape { before, own })
+    Ok(Shape {
+        before,
+        own,
+        truncated,
+    })
 }
 
 #[cfg(test)]

@@ -9,20 +9,24 @@ use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use super::{effective_address, register_slice};
 use crate::ir::{
-    Effect, Location, RegisterSlice, Value, X87_SLOTS, X87_STATUS, X87Format, X87Op, X87Operand,
+    Effect, Location, RegisterSlice, Value, X87_CONTROL, X87_SLOTS, X87_STATUS, X87Format, X87Op,
+    X87Operand,
 };
 use crate::x87_stack::{StackEffect, st_index};
 
-/// The effects of `instruction` when `depth` slots are in use before it.
+/// The effects of `instruction` when `depth` slots are in use before it and
+/// the control word says to round toward zero or not.
 /// `None` when it needs a slot outside the eight.
 pub(super) fn lift(
     instruction: &Instruction,
     depth: u8,
+    truncate: bool,
     effect: StackEffect,
 ) -> Option<Vec<Effect>> {
-    let stack = Stack { depth };
+    let stack = Stack { depth, truncate };
     let after = Stack {
         depth: (depth + effect.pushes).checked_sub(effect.pops)?,
+        truncate,
     };
     if effect.reads.max(effect.pops) > depth || after.depth > 8 {
         return None;
@@ -54,6 +58,7 @@ pub(super) fn lift(
 
 struct Stack {
     depth: u8,
+    truncate: bool,
 }
 
 impl Stack {
@@ -121,8 +126,14 @@ impl Stack {
                 let top = self.read(0)?;
                 if instruction.op0_kind() == OpKind::Memory {
                     let (destination, format) = memory(instruction)?;
+                    let integer =
+                        matches!(format, X87Format::I16 | X87Format::I32 | X87Format::I64);
                     return Some(vec![Effect::X87 {
-                        op: X87Op::Move,
+                        op: if self.truncate && integer {
+                            X87Op::Truncate
+                        } else {
+                            X87Op::Move
+                        },
                         operands: vec![top],
                         format,
                         destination,
@@ -192,6 +203,7 @@ impl Stack {
             M::Fchs => unary(X87Op::Negate),
             M::Fabs => unary(X87Op::Absolute),
             M::Fsqrt => unary(X87Op::SquareRoot),
+            M::Frndint if self.truncate => unary(X87Op::Truncate),
             M::Frndint => unary(X87Op::RoundInteger),
             // The compares that trap on a NaN: the run-time library leaves
             // the invalid-operation exception unmasked.
@@ -206,6 +218,24 @@ impl Stack {
                     vec![self.read(0)?, other],
                     status(),
                 )])
+            }
+            M::Fnstcw | M::Fstcw | M::Fldcw => {
+                let control = Location::Register {
+                    slice: RegisterSlice {
+                        root: X87_CONTROL.into(),
+                        low_bit: 0,
+                        bits: 16,
+                    },
+                };
+                let word = Location::Memory {
+                    address: address(instruction)?,
+                    bits: 16,
+                };
+                Some(vec![if mnemonic == M::Fldcw {
+                    write(control, read(word))
+                } else {
+                    write(word, read(control))
+                }])
             }
             M::Fnstsw | M::Fstsw => {
                 let destination = if instruction.op0_kind() == OpKind::Memory {

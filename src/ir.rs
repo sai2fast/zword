@@ -2344,6 +2344,7 @@ impl CallConvention {
                 matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp")
                     || call.keeps_register(root)
                     || x87_slot(root).is_some_and(|slot| call.keeps_x87_slot(slot))
+                    || root == X87_CONTROL
             }
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
@@ -2886,6 +2887,8 @@ impl Aarch64VectorFloatOp {
 /// (`decompile::x87_values`), and for the last compare in the status word.
 pub(crate) const X87_SLOTS: [&str; 8] = ["fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7"];
 pub(crate) const X87_STATUS: &str = "x87_sw";
+/// The pseudo-register of the x87 control word.
+pub(crate) const X87_CONTROL: &str = "x87_cw";
 
 /// The slot of the x87 stack a pseudo-register stands for.
 pub(crate) fn x87_slot(root: &str) -> Option<u8> {
@@ -2940,6 +2943,8 @@ pub enum X87Op {
     Absolute,
     SquareRoot,
     RoundInteger,
+    /// Rounded to an integer toward zero, as the control word then says.
+    Truncate,
     Pi,
     Log2E,
     Log2Ten,
@@ -2953,7 +2958,12 @@ impl X87Op {
     pub(crate) fn operands(self) -> usize {
         match self {
             Self::Pi | Self::Log2E | Self::Log2Ten | Self::Log10Two | Self::LnTwo => 0,
-            Self::Move | Self::Negate | Self::Absolute | Self::SquareRoot | Self::RoundInteger => 1,
+            Self::Move
+            | Self::Negate
+            | Self::Absolute
+            | Self::SquareRoot
+            | Self::RoundInteger
+            | Self::Truncate => 1,
             Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Compare => 2,
         }
     }
@@ -6766,9 +6776,14 @@ pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Ve
 }
 
 /// An x87 instruction as values of the slots `fp0` to `fp7`, `depth` of them
-/// in use before it (`x87_ir`).
-pub(crate) fn i386_x87(instruction: &Instruction, depth: u8) -> Option<Vec<Effect>> {
-    x86_32_ir::x87(instruction, depth)
+/// in use before it (`x87_ir`). `truncate`: the control word then says to
+/// round toward zero.
+pub(crate) fn i386_x87(
+    instruction: &Instruction,
+    depth: u8,
+    truncate: bool,
+) -> Option<Vec<Effect>> {
+    x86_32_ir::x87(instruction, depth, truncate)
 }
 
 /// `sahf` (`x86_32_ir`).
