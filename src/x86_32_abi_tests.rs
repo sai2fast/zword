@@ -1313,3 +1313,99 @@ fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
     let record = moved.blocks[0].instructions[1].clone();
     assert_eq!(witnessed_import_slot(&moved.blocks, &record), None);
 }
+
+/// A Delphi `try`/`finally` at 0x401000 (file offset 0x400), with the
+/// finally body before the `ret` at `R` and the continuation `L` after it:
+///
+/// | address  | bytes                                                  |
+/// |----------|--------------------------------------------------------|
+/// | 0x401000 | `push eax` x3; `xor eax,eax; pop edx; pop ecx; pop ecx`|
+/// | 0x40100b | `mov fs:[eax],edx`; `push L`                            |
+/// | 0x401010 | the finally body: empty (`R` is `B`), or `nop`          |
+/// | R        | `ret`, `jmp @HandleFinally`, `jmp B` (short or near)   |
+/// | L        | `mov eax,1; ret 8`                                     |
+fn try_finally_bytes(empty_body: bool) -> (Vec<u8>, u64) {
+    use crate::sweep::pe32_fixture::Pe32;
+    let continuation: u64 = if empty_body { 0x401018 } else { 0x40101c };
+    let mut code = vec![
+        0x50, 0x50, 0x50, 0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10,
+    ];
+    code.push(0x68);
+    code.extend((continuation as u32).to_le_bytes());
+    if empty_body {
+        // R = B = 0x401010; the second jump is short and lands on L.
+        code.extend([0xc3, 0xe9, 0x2a, 0, 0, 0, 0xeb, 0xf8]);
+    } else {
+        // B = 0x401010 holds a nop; R = 0x401011; the second jump is near.
+        code.extend([
+            0x90, 0xc3, 0xe9, 0x29, 0, 0, 0, 0xe9, 0xf4, 0xff, 0xff, 0xff,
+        ]);
+    }
+    code.extend([0xb8, 1, 0, 0, 0, 0xc2, 8, 0]);
+    let mut bytes = Pe32::new().finish(false);
+    bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
+    (bytes, continuation)
+}
+
+/// The same image with the linker version and the section names that mark
+/// a Borland Delphi PE32 (`CODE`, `DATA`, `BSS`).
+fn delphi_marked(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes[0x9a] = 2;
+    bytes[0x9b] = 25;
+    for (index, name) in [&b"CODE\0\0\0\0"[..], b"BSS\0\0\0\0\0", b"DATA\0\0\0\0"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 0x178 + 40 * index;
+        bytes[at..at + 8].copy_from_slice(name);
+    }
+    bytes
+}
+
+fn open_try_finally(bytes: Vec<u8>) -> Image {
+    Image::open_snapshot_bytes(std::path::Path::new("try.exe"), bytes.into()).unwrap()
+}
+
+#[test]
+fn a_delphi_try_finally_ret_continues_at_its_landing_pad() {
+    for empty_body in [false, true] {
+        let (bytes, continuation) = try_finally_bytes(empty_body);
+        let ret = if empty_body { 0x401010 } else { 0x401011 };
+        let image = open_try_finally(delphi_marked(bytes.clone()));
+        let graph = crate::analysis::analyze_function(&image, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == ret)
+            .expect("the try/finally ret is decoded");
+        assert_eq!(record.flow, "branch");
+        assert_eq!(record.successors.as_slice(), [continuation]);
+        // The code after L is in the graph and its `ret 8` is a return.
+        let landing = graph
+            .blocks
+            .iter()
+            .find(|block| block.start == continuation)
+            .expect("the continuation is a block");
+        assert_eq!(landing.instructions.last().unwrap().flow, "return");
+        // The callee's `ret 8` is what the stack walk finds.
+        let summary = summarize(
+            &image,
+            0x401000,
+            NESTED_DEPTH,
+            AnalysisProfile::I386CallerCleanup,
+        );
+        assert_eq!(summary.pops, Ok(8), "empty_body={empty_body}");
+        // The same bytes without the Delphi marks: an ordinary return.
+        let plain = open_try_finally(bytes);
+        let graph = crate::analysis::analyze_function(&plain, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == ret)
+            .expect("the ret is decoded");
+        assert_eq!(record.flow, "return");
+        assert!(graph.blocks.iter().all(|block| block.start != continuation));
+    }
+}

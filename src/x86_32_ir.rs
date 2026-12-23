@@ -47,7 +47,20 @@ pub(super) fn lift_record_with_leavew(
             "source bytes do not decode to the recorded 32-bit instruction",
         );
     }
-    let (status, effects) = if leavew && super::is_x86_leavew(record, &instruction) {
+    let (status, effects) = if let Some(target) = fake_return_target(record, &instruction) {
+        // A Delphi `try`/`finally` `ret` (flow "branch"): it pops the return
+        // address and jumps to the code after the block.
+        (
+            LiftStatus::Exact,
+            vec![
+                adjust_stack_pointer(BinaryOp::Add, 4),
+                Effect::Branch {
+                    target: ControlTarget::Direct { address: target },
+                    condition: None,
+                },
+            ],
+        )
+    } else if leavew && super::is_x86_leavew(record, &instruction) {
         (
             LiftStatus::Exact,
             x86_core::leave_with_operand(
@@ -66,6 +79,18 @@ pub(super) fn lift_record_with_leavew(
         status,
         effects,
         pe_import: None,
+    }
+}
+
+/// The continuation of a `ret` record that the analysis marked as a
+/// Delphi `try`/`finally` jump (flow "branch", one successor).
+fn fake_return_target(record: &InstructionRecord, instruction: &Instruction) -> Option<u64> {
+    if record.flow != "branch" || instruction.code() != Code::Retnd || record.size != 1 {
+        return None;
+    }
+    match record.successors.as_slice() {
+        [target] => Some(*target),
+        _ => None,
     }
 }
 

@@ -1474,7 +1474,7 @@ fn walk(
             } else {
                 None
             };
-            if instruction.flow_control() == FlowControl::Return {
+            if instruction.flow_control() == FlowControl::Return && record.flow != "branch" {
                 let kind = match instruction.code() {
                     Code::Retnd => ExitKind::Return(0),
                     Code::Retnd_imm16 => ExitKind::Return(instruction.immediate16()),
@@ -2553,6 +2553,15 @@ fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
             // register, so the walks cannot claim the body ignores one.
             decode(&record)?;
             instructions.push(record);
+        }
+        // A `ret` that ends a block with successors is a Delphi
+        // `try`/`finally` jump (see `crate::analysis`): it is no exit.
+        if !block.successors.is_empty()
+            && let Some(last) = instructions.last_mut()
+            && decode(last).is_some_and(|instruction| instruction.code() == Code::Retnd)
+        {
+            last.flow = crate::analysis::Flow::from_static("branch");
+            last.successors = block.successors.as_slice().into();
         }
         blocks.push(crate::analysis::Block {
             start: block.start,

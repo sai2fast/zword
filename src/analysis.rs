@@ -2065,6 +2065,41 @@ mod darwin_syscalls {
     }
 }
 
+/// Where a Delphi `try`/`finally` `ret` at `ret_at` continues, or `None`
+/// when the bytes are not that shape. The shape is `ret`, `jmp` to the
+/// `@HandleFinally` code, then `jmp` (short or near) to the finally body at
+/// `B`, which must lie before `ret_at` and be preceded by `push L`, with `L`
+/// the byte after the second jump. Only the image's Delphi form uses it.
+fn delphi_try_finally_continuation(source: &dyn CodeSource, ret_at: u64) -> Option<u64> {
+    let bytes = source.read_code(ret_at, 11).ok()?;
+    if bytes.len() < 11 || bytes[0] != 0xc3 || bytes[1] != 0xe9 {
+        return None;
+    }
+    // The second jump ends where the continuation begins.
+    let (continuation, displacement) = match bytes[6] {
+        0xeb => (ret_at.checked_add(8)?, i64::from(bytes[7] as i8)),
+        0xe9 => (
+            ret_at.checked_add(11)?,
+            i64::from(i32::from_le_bytes([
+                bytes[7], bytes[8], bytes[9], bytes[10],
+            ])),
+        ),
+        _ => return None,
+    };
+    let body = u64::try_from(
+        i64::try_from(continuation)
+            .ok()?
+            .checked_add(displacement)?,
+    )
+    .ok()?;
+    if body < 5 || body > ret_at {
+        return None;
+    }
+    let push = source.read_code(body - 5, 5).ok()?;
+    let continuation_le = u32::try_from(continuation).ok()?.to_le_bytes();
+    (push.len() == 5 && push[0] == 0x68 && push[1..] == continuation_le).then_some(continuation)
+}
+
 trait CodeSource {
     fn is_executable_address(&self, address: u64) -> bool;
     fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>>;
@@ -2113,6 +2148,12 @@ trait CodeSource {
         false
     }
 
+    /// Whether this code comes from a PE32 i386 image linked by Borland's
+    /// Delphi compiler, whose `try`/`finally` leaves a `ret` that jumps on.
+    fn pe32_delphi_image(&self) -> bool {
+        false
+    }
+
     /// The x1 decoder for A64 code, if selected by the image or its view.
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
         None
@@ -2122,6 +2163,10 @@ trait CodeSource {
 impl CodeSource for Image {
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
+    }
+
+    fn pe32_delphi_image(&self) -> bool {
+        Image::pe32_delphi(self)
     }
 
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
@@ -7446,6 +7491,21 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             }
                             stop = true;
                             "indirect_branch"
+                        }
+                        // A Delphi `try`/`finally` leaves its `ret` as a jump
+                        // to the code after the block (see
+                        // `delphi_try_finally_continuation`): the function
+                        // goes on there.
+                        FlowControl::Return
+                            if source_bytes == [0xc3]
+                                && source.pe32_delphi_image()
+                                && delphi_try_finally_continuation(source, current).is_some() =>
+                        {
+                            if let Some(target) = delphi_try_finally_continuation(source, current) {
+                                successors.push(target);
+                            }
+                            stop = true;
+                            "branch"
                         }
                         FlowControl::Return => {
                             stop = true;
