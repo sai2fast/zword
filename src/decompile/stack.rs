@@ -243,7 +243,7 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::Aarch64Intrinsic { operands, .. } | Value::PowerFloat { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }

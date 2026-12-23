@@ -445,6 +445,14 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// `Value::PowerFloat`: arguments are the operands in order. The value
+    /// is the operation's result; for a comparison it is the compare
+    /// whose one relation (`Op::FloatCmp`) is the CR bit.
+    PowerFloat {
+        op: crate::ir::PowerFloatOp,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        single: bool,
+    },
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input

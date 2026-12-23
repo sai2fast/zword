@@ -1067,6 +1067,31 @@ pub fn arm32_vfp_returns(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> Vec<u
         .collect()
 }
 
+/// The returns of a PowerPC function, by address: at each the builder
+/// observes F1, where the 64-bit PowerPC ABIs (and the 32-bit one) return
+/// a floating-point result, as the floating-point return register
+/// (`ssa_build`, `emit::returned_at`). Whether a return shows F1 or R3 is
+/// decided where the return is printed (`emit::returned_under`): a value
+/// the function wrote to F1 and nothing reads is the result.
+pub fn power_float_returns(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> Vec<u64> {
+    if !side
+        .is_some_and(|side| crate::power::Variant::for_architecture(&side.architecture).is_some())
+    {
+        return Vec::new();
+    }
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RegisterReturn { .. }))
+        })
+        .map(|instruction| instruction.address)
+        .collect()
+}
+
 /// Assume Go's register convention at every call from Go code whose callee
 /// the runtime tables do not prove to use it. Returns how many calls
 /// changed.
@@ -3806,6 +3831,49 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// The values that are the target of a PowerPC indirect call: the target
+/// value itself and, under the alignment mask the lift gives `bctr`/`blr`
+/// targets (`target & ~3`), the value masked. Empty for a direct call and
+/// for every other convention.
+fn power_call_target_sources(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+) -> Vec<ValueId> {
+    let Target::Indirect { value } = site.target else {
+        return Vec::new();
+    };
+    if !matches!(
+        convention,
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::Ppc32Sysv
+    ) {
+        return Vec::new();
+    }
+    let mut sources = vec![value];
+    function
+        .value(value)
+        .op
+        .for_each_operand(|operand| sources.push(operand));
+    sources
+}
+
+/// Whether argument position `index` of a PowerPC call holds only a scratch
+/// copy: from the fifth register on, a register set to the entry value of a
+/// different register. A compiler that reorders arguments (`mr r9,r4; mr
+/// r5,r9`) leaves such a copy behind in a register the call never takes.
+fn power_scratch_argument(
+    function: &Function,
+    convention: CallConvention,
+    index: usize,
+    arg: &Arg,
+) -> bool {
+    matches!(
+        convention,
+        CallConvention::Ppc64ElfV1 | CallConvention::Ppc64ElfV2 | CallConvention::Ppc32Sysv
+    ) && index >= 4
+        && matches!(function.value(arg.value).op, Op::LiveIn(var) if ArgLoc::Register(var) != arg.loc)
+}
+
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`. `valid_c`: the valid-C layer, under which a
@@ -3862,11 +3930,27 @@ fn arguments(
         _ => {
             // The last register the function set itself bounds the count:
             // a register still holding its entry value past that point is
-            // not evidence of an argument.
+            // not evidence of an argument. On PowerPC the register that
+            // holds the target of an indirect call (`mtctr r5; bctrl`, the
+            // slot of a virtual call) is the call's own scratch: the
+            // compiler picks an argument register for it, so it counts
+            // for no position.
+            let target_sources = power_call_target_sources(function, site, convention);
+            // Likewise a high argument register that only holds a copy of
+            // another register's entry value (`mr r9,r4` to swap two
+            // arguments through a temporary).
             let set = state
                 .iter()
-                .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
-                .map_or(0, |last| last + 1);
+                .enumerate()
+                .rev()
+                .find(|&(index, arg)| {
+                    arg.is_some_and(|(arg, held)| {
+                        held == Held::Set
+                            && !target_sources.contains(&arg.value)
+                            && !power_scratch_argument(function, convention, index, arg)
+                    })
+                })
+                .map_or(0, |(last, _)| last + 1);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.

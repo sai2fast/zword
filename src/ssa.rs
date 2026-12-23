@@ -1680,6 +1680,12 @@ fn value_reads_each<'a>(
             },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            Value::PowerFloat { op, operands, .. } => {
+                if !crate::ir::power_float_valid(*op, operands) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend(operands.iter());
+            }
             Value::ReadMemoryLanes {
                 address,
                 bits,

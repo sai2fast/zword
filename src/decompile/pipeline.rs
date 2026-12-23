@@ -1928,6 +1928,10 @@ fn native_forked(
     sites
         .returns
         .extend(calls::arm32_vfp_returns(&ir, side.as_ref()));
+    // PowerPC returns a floating-point result in F1.
+    sites
+        .returns
+        .extend(calls::power_float_returns(&ir, side.as_ref()));
     if let Some(plan) = &pair_plan {
         sites.second_returns = plan.returns.clone();
     }
@@ -2051,6 +2055,9 @@ fn native_forked(
                 retry_sites
                     .returns
                     .extend(calls::arm32_vfp_returns(&again, Some(&trimmed_side)));
+                retry_sites
+                    .returns
+                    .extend(calls::power_float_returns(&again, Some(&trimmed_side)));
                 if let Some(plan) = &retry_plan {
                     retry_sites.second_returns = plan.returns.clone();
                 }

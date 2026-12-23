@@ -1434,6 +1434,16 @@ pub enum Value {
         op: Aarch64IntrinsicOp,
         operands: Vec<Value>,
     },
+    /// A PowerPC scalar floating-point operation of IEEE-754 values held
+    /// in FPRs (see [`PowerFloatOp`] for the operands and the result
+    /// width). `single` is the single-precision form. FPSCR is not
+    /// tracked: the default rounding mode applies and no exception flag
+    /// is recorded.
+    PowerFloat {
+        op: PowerFloatOp,
+        single: bool,
+        operands: Vec<Value>,
+    },
     /// Evaluate both inputs in the pre-instruction state, then return the
     /// chosen input. In particular, a CMOV's memory input is loaded even
     /// when its condition is false.
@@ -3074,6 +3084,153 @@ pub(crate) fn arm32_float_valid(
         || matches!((operands, destination), ([Value::Read { location }], Some(slice))
             if matches!(location.as_ref(), Location::Register { slice: read } if read == slice));
     fixed_valid && operands_valid && destination_valid && in_place
+}
+
+/// A PowerPC scalar floating-point operation ([`Value::PowerFloat`]), as
+/// Power ISA Book I defines the instruction. Operands are listed in the
+/// order the instruction prints them (`frt, fra, frc, frb` becomes `a, c,
+/// b`). FPRs hold IEEE-754 doubles; `single` is the single-precision form,
+/// whose result is rounded to single and held widened in the FPR. The
+/// rounding mode is the default (to nearest even) and FPSCR is not tracked:
+/// exception flags, FPRF and FPSCR traps are outside the model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerFloatOp {
+    /// fadd(s): a + b (operands a, b).
+    Add,
+    /// fsub(s): a - b.
+    Subtract,
+    /// fmul(s): a * c (operands a, c).
+    Multiply,
+    /// fdiv(s): a / b.
+    Divide,
+    /// fmadd(s): a * c + b, rounded once (operands a, c, b).
+    MultiplyAdd,
+    /// fmsub(s): a * c - b, rounded once.
+    MultiplySubtract,
+    /// fnmadd(s): -(a * c + b).
+    NegatedMultiplyAdd,
+    /// fnmsub(s): -(a * c - b).
+    NegatedMultiplySubtract,
+    /// fsel: a >= 0.0 ? c : b (operands a, c, b); a NaN selects b.
+    Select,
+    /// fsqrt(s) of b.
+    SquareRoot,
+    /// fre(s): the reciprocal estimate of b.
+    ReciprocalEstimate,
+    /// frsqrte(s): the reciprocal square root estimate of b.
+    ReciprocalSqrtEstimate,
+    /// frsp: b rounded to single precision.
+    RoundToSingle,
+    /// fctiw: b to a 32-bit integer under the rounding mode, in the low
+    /// word of the result (the high word is undefined).
+    ToInt32,
+    /// fctiwz: as `ToInt32`, rounded toward zero.
+    ToInt32TowardZero,
+    /// fctid: b to a 64-bit integer under the rounding mode.
+    ToInt64,
+    /// fctidz: as `ToInt64`, rounded toward zero.
+    ToInt64TowardZero,
+    /// fcfid(s): the signed 64-bit integer in b as a floating-point value.
+    FromInt64,
+    /// lfs: the 32-bit single-precision word (the one operand, a 32-bit
+    /// value) widened to the double an FPR holds.
+    SingleToDouble,
+    /// stfs: the double in the one operand (an FPR) narrowed to the 32-bit
+    /// single-precision word a store writes. A 32-bit result.
+    DoubleToSingle,
+    /// fcmpu and fcmpo: whether a < b (operands a, b). A 1-bit result, the
+    /// CR field's LT bit.
+    CompareLess,
+    /// Whether a > b: the CR field's GT bit.
+    CompareGreater,
+    /// Whether a == b: the CR field's EQ bit.
+    CompareEqual,
+    /// Whether either is a NaN: the CR field's SO bit. fcmpo's invalid
+    /// operation exception for a quiet NaN is outside the model.
+    CompareUnordered,
+}
+
+impl PowerFloatOp {
+    /// The number of operands.
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::MultiplyAdd
+            | Self::MultiplySubtract
+            | Self::NegatedMultiplyAdd
+            | Self::NegatedMultiplySubtract
+            | Self::Select => 3,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::CompareLess
+            | Self::CompareGreater
+            | Self::CompareEqual
+            | Self::CompareUnordered => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether the value is a one-bit relation of the two operands.
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::CompareLess | Self::CompareGreater | Self::CompareEqual | Self::CompareUnordered
+        )
+    }
+
+    /// The width of the result.
+    pub(crate) fn result_bits(self) -> u16 {
+        match self {
+            Self::DoubleToSingle => 32,
+            op if op.is_comparison() => 1,
+            _ => 64,
+        }
+    }
+
+    /// The width of each operand: a 32-bit word for `SingleToDouble`, an
+    /// FPR otherwise.
+    pub(crate) fn operand_bits(self) -> u16 {
+        if self == Self::SingleToDouble { 32 } else { 64 }
+    }
+
+    /// The instruction's mnemonic; `single` is the `s` form.
+    pub(crate) fn mnemonic(self, single: bool) -> &'static str {
+        let (double, narrow) = match self {
+            Self::Add => ("fadd", "fadds"),
+            Self::Subtract => ("fsub", "fsubs"),
+            Self::Multiply => ("fmul", "fmuls"),
+            Self::Divide => ("fdiv", "fdivs"),
+            Self::MultiplyAdd => ("fmadd", "fmadds"),
+            Self::MultiplySubtract => ("fmsub", "fmsubs"),
+            Self::NegatedMultiplyAdd => ("fnmadd", "fnmadds"),
+            Self::NegatedMultiplySubtract => ("fnmsub", "fnmsubs"),
+            Self::Select => ("fsel", "fsel"),
+            Self::SquareRoot => ("fsqrt", "fsqrts"),
+            Self::ReciprocalEstimate => ("fre", "fres"),
+            Self::ReciprocalSqrtEstimate => ("frsqrte", "frsqrtes"),
+            Self::RoundToSingle => ("frsp", "frsp"),
+            Self::ToInt32 => ("fctiw", "fctiw"),
+            Self::ToInt32TowardZero => ("fctiwz", "fctiwz"),
+            Self::ToInt64 => ("fctid", "fctid"),
+            Self::ToInt64TowardZero => ("fctidz", "fctidz"),
+            Self::FromInt64 => ("fcfid", "fcfids"),
+            Self::SingleToDouble => ("lfs", "lfs"),
+            Self::DoubleToSingle => ("stfs", "stfs"),
+            Self::CompareLess => ("fcmp_lt", "fcmp_lt"),
+            Self::CompareGreater => ("fcmp_gt", "fcmp_gt"),
+            Self::CompareEqual => ("fcmp_eq", "fcmp_eq"),
+            Self::CompareUnordered => ("fcmp_un", "fcmp_un"),
+        };
+        if single { narrow } else { double }
+    }
+}
+
+/// Whether a [`Value::PowerFloat`] has the operand count its operation
+/// needs.
+pub(crate) fn power_float_valid(op: PowerFloatOp, operands: &[Value]) -> bool {
+    operands.len() == op.operand_count()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
