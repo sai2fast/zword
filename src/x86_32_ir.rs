@@ -350,6 +350,56 @@ pub(super) fn wide_arithmetic(
     ])
 }
 
+/// The register that stands for the x87 state. Its value is never known.
+const FPU: &str = "fpu";
+
+/// An x87 instruction or a store of the control or status word. The state
+/// itself is not modeled; a store of up to 64 bits writes its one operand
+/// with a value taken from that state. `bounded` is the effect without this.
+pub(super) fn fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
+    let Effect::BoundedOpaque {
+        reason,
+        mut registers,
+        segment_bases,
+        flags,
+        direction_flag,
+        memory,
+    } = bounded
+    else {
+        return vec![bounded];
+    };
+    let bits = instruction.memory_size().size() * 8;
+    let slice = |bits: usize| RegisterSlice {
+        bits: bits as u8,
+        ..full_register(FPU)
+    };
+    let store = (memory
+        && instruction.op0_kind() == OpKind::Memory
+        && !matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+        && matches!(bits, 16 | 32 | 64))
+    .then(|| effective_address(instruction, None))
+    .flatten()
+    .map(|address| {
+        let destination = Location::Memory {
+            address,
+            bits: bits as u16,
+        };
+        let value = read(Location::Register { slice: slice(bits) });
+        write(destination, value)
+    });
+    registers.push(FPU.to_owned());
+    let mut effects = vec![Effect::BoundedOpaque {
+        reason,
+        registers,
+        segment_bases,
+        flags,
+        direction_flag,
+        memory: memory && store.is_none(),
+    }];
+    effects.extend(store);
+    effects
+}
+
 fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let first = operands.location(0)?;
     let second = operands.location(1)?;
@@ -555,9 +605,11 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
     )
 }
 
-/// An instruction (or a loop) that writes the stack and these registers and
-/// moves the stack pointer by a known amount. One instruction can only store
-/// one value, so what it stores is not said.
+/// An instruction (or a loop) that writes these registers and moves the stack
+/// pointer by a known amount. One instruction can only store one value, so
+/// what a push stores is not said. It is no write of modeled memory: the
+/// words below the stack pointer hold nothing a later load could have found,
+/// and such a load stays unknown.
 pub(super) fn stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Effect> {
     let op = if bytes < 0 {
         BinaryOp::Subtract
@@ -571,8 +623,7 @@ pub(super) fn stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Ef
             segment_bases: Vec::new(),
             flags: false,
             direction_flag: false,
-            // Only a push writes memory.
-            memory: bytes < 0,
+            memory: false,
         },
         adjust_stack_pointer(op, bytes.unsigned_abs()),
     ]

@@ -243,10 +243,11 @@ impl Pass<'_> {
             }
         }
         // An instruction whose effects are not modeled may write any slot.
-        let opaque = function
-            .values
-            .iter()
-            .any(|value| matches!(value.op, Op::SlotAddr(_) | Op::OpaqueEffect { .. }));
+        let opaque = function.values.iter().any(|value| match value.op {
+            Op::SlotAddr(_) => true,
+            Op::OpaqueEffect { .. } => !function.delphi,
+            _ => false,
+        });
         for (index, (offset, name)) in inputs.slots.iter().enumerate() {
             let used = &uses[index];
             let widest = used.accesses.iter().map(|access| access.0).max();

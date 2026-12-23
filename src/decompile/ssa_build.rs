@@ -4296,6 +4296,7 @@ impl<'a> Builder<'a> {
             call_masks: Vec::new(),
             function: Function {
                 entry: ir.entry,
+                delphi: ir.delphi.is_some(),
                 source_schema_version: ir.schema_version,
                 status: Status::Complete,
                 boundary_confidence: ir.boundary_confidence,

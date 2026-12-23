@@ -760,11 +760,14 @@ impl Pass<'_> {
             }
             // A slot promoted to a value of its own is no plain memory, and
             // an instruction whose effects are not modeled may write any.
-            if function
-                .values
-                .iter()
-                .any(|value| matches!(value.op, Op::SlotAddr(_) | Op::OpaqueEffect { .. }))
-            {
+            // In a Delphi function, where most are x87 arithmetic and block
+            // copies, the slots stay named: the statement is in the text, says
+            // when it writes memory, and every slot is read again after it.
+            if function.values.iter().any(|value| match value.op {
+                Op::SlotAddr(_) => true,
+                Op::OpaqueEffect { .. } => !function.delphi,
+                _ => false,
+            }) {
                 frame_ok = false;
             }
         }

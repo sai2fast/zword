@@ -9,8 +9,8 @@
 //! opaque in the text. One that moves the stack pointer stays unbounded.
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess,
-    Register,
+    Code, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, InstructionInfoFactory,
+    MasmFormatter, OpAccess, Register,
 };
 
 use crate::ir::{DividendHigh, Effect, FunctionIr, LiftStatus};
@@ -53,19 +53,38 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
             if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
                 continue;
             }
+            // The text says which instruction it could not express.
+            let mut text = String::new();
+            MasmFormatter::new().format(&decoded, &mut text);
             if let Some(effects) = crate::ir::i386_wide_arithmetic(&decoded, before) {
                 instruction.effects = effects;
                 instruction.status = LiftStatus::Partial;
                 bounded += 1;
-            } else if let Some(effect) =
-                crate::ir::i386_bounded_opaque(&bytes, instruction.address, reason.as_str())
+            } else if let Some(mut effect) =
+                crate::ir::i386_bounded_opaque(&bytes, instruction.address, &text)
             {
-                instruction.effects = vec![effect];
+                // A string compare or scan reads memory only.
+                if let Effect::BoundedOpaque { memory, .. } = &mut effect {
+                    *memory &=
+                        factory.info(&decoded).used_memory().iter().any(|used| {
+                            !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                        });
+                }
+                instruction.effects = if is_fpu(&bytes) {
+                    crate::ir::i386_fpu_effects(&decoded, effect)
+                } else {
+                    vec![effect]
+                };
                 bounded += 1;
             }
         }
     }
     bounded
+}
+
+/// Whether the bytes are an x87 instruction, `fwait` before it included.
+fn is_fpu(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xd8..=0xdf, ..] | [0x9b, 0xd8..=0xdf, ..])
 }
 
 /// What EDX holds after an instruction: `cdq` and `xor edx, edx` set it, any

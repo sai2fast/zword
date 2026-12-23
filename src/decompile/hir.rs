@@ -1021,6 +1021,9 @@ pub struct Block {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Function {
     pub entry: u64,
+    /// The function is one of a Delphi image (`FunctionIr::delphi`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delphi: bool,
     pub source_schema_version: u32,
     pub status: Status,
     pub boundary_confidence: BoundaryConfidence,

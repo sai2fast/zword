@@ -861,6 +861,9 @@ fn summarize_uncached(
             },
         )
     };
+    if !image.pe32_delphi() {
+        summary.kept = 0;
+    }
     if image.pe32_delphi() {
         // A Delphi routine takes its first arguments in EAX, EDX and ECX,
         // so those reads are its inputs, not unknown registers.
@@ -929,6 +932,20 @@ fn call_slot(instruction: &Instruction, state: &State) -> Option<u64> {
 /// The summary of one traversed callee. `import_pops` gives the bytes an
 /// import slot's callee pops, `nested_of` the summary of a direct callee.
 pub(crate) fn summarize_graph(
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+) -> CalleeStack {
+    CalleeStack {
+        // Only a Delphi image uses it (`summarize_uncached`).
+        kept: 0,
+        ..summarize_with_kept(graph, is_slot, import_pops, nested_of)
+    }
+}
+
+/// [`summarize_graph`] with [`CalleeStack::kept`].
+fn summarize_with_kept(
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
     import_pops: &dyn Fn(u64) -> Option<u16>,
@@ -1060,7 +1077,7 @@ fn summarize_with_returns(
     noreturn_slot: &dyn Fn(u64) -> bool,
 ) -> CalleeStack {
     let blocked = std::cell::Cell::new(false);
-    let mut summary = summarize_graph(
+    let mut summary = summarize_with_kept(
         graph,
         is_slot,
         &|slot| {
@@ -2397,7 +2414,7 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
             let (reason, counter) = if clearing.bytes > 8 {
                 ("touches the pages of the frame", "eax")
             } else {
-                ("clears the locals", "ecx")
+                ("sets the locals to 0", "ecx")
             };
             for (index, instruction) in block.instructions.iter_mut().enumerate() {
                 instruction.effects = if index == 0 {

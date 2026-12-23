@@ -38,6 +38,7 @@ impl Sketch {
         let mut sketch = Self {
             function: Function {
                 entry: 0x1000,
+                delphi: false,
                 source_schema_version: IR_SCHEMA_VERSION,
                 status: Status::Complete,
                 boundary_confidence: BoundaryConfidence::Unknown,

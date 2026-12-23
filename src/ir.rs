@@ -6647,6 +6647,12 @@ pub(crate) use x86_32_ir::DividendHigh;
 /// divide unknown ([`i386_wide_arithmetic`]).
 pub(crate) const I386_WIDE_FLAGS: &str = "the flags of a wide multiply or divide are not modeled";
 
+/// The effects of an x87 instruction whose bounded effect is known
+/// (`x86_32_ir`).
+pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
+    x86_32_ir::fpu_effects(instruction, bounded)
+}
+
 /// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).
 pub(crate) fn i386_wide_arithmetic(
     instruction: &Instruction,
