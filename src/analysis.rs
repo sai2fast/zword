@@ -890,6 +890,12 @@ impl<'a> InstructionDecoder<'a> {
                 position: 0,
                 isa,
             },
+            InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu) => Self::Power {
+                remaining: bytes,
+                ip,
+                position: 0,
+                variant: crate::power::Variant::CellPpu,
+            },
             InstructionSet::Cell(isa) => Self::Cell {
                 remaining: bytes,
                 ip,

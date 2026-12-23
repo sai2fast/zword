@@ -3120,7 +3120,7 @@ impl CalleeNames {
         else {
             return;
         };
-        if !variant.wide() || image.is_power_elfv1() {
+        if !variant.wide() || variant == crate::power::Variant::CellPpu || image.is_power_elfv1() {
             return;
         }
         let starts: Vec<u64> = self.functions.keys().copied().collect();

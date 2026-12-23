@@ -1,10 +1,11 @@
 //! PowerPC ELF images: 32-bit big-endian (`ppc`), 64-bit big-endian
-//! (`ppc64`, ELFv1 or ELFv2) and 64-bit little-endian (`ppc64le`, ELFv2).
+//! (`ppc64`, ELFv1 or ELFv2), 64-bit little-endian (`ppc64le`, ELFv2), and
+//! Cell OS PPU executables (`cell_ppu`, big-endian 64-bit GPRs with 32-bit
+//! effective addresses and Power ISA 2.02 decoding).
 //!
 //! The decoder (`decode.rs`) is a pure function of the instruction words.
 //! This module reads the words in the image's byte order, maps decoder flow
 //! to the analysis' control-flow kinds, and recognizes linker call stubs.
-//! Cell OS executables (`cell_ppu`) have their own module and profiles.
 
 use iced_x86::FlowControl;
 
@@ -16,6 +17,7 @@ pub(crate) use decode::{Flow, Insn, Op};
 pub(crate) const PPC32_ARCHITECTURE: &str = "ppc";
 pub(crate) const PPC64_ARCHITECTURE: &str = "ppc64";
 pub(crate) const PPC64LE_ARCHITECTURE: &str = "ppc64le";
+pub(crate) const CELL_PPU_ARCHITECTURE: &str = "cell_ppu";
 /// ELF `e_machine` values.
 pub(crate) const EM_PPC: u16 = 20;
 pub(crate) const EM_PPC64: u16 = 21;
@@ -28,6 +30,10 @@ pub(crate) enum Variant {
     Ppc64,
     /// 64-bit little-endian, ELFv2.
     Ppc64Le,
+    /// Cell OS PPU (PS3 OSABI `0x66`): 64-bit big-endian GPRs, 32-bit
+    /// effective addresses, ELFv1 descriptors, Power ISA 2.02 (no Power10
+    /// prefixed instructions).
+    CellPpu,
 }
 
 impl Variant {
@@ -36,6 +42,7 @@ impl Variant {
             PPC32_ARCHITECTURE => Some(Self::Ppc32),
             PPC64_ARCHITECTURE => Some(Self::Ppc64),
             PPC64LE_ARCHITECTURE => Some(Self::Ppc64Le),
+            CELL_PPU_ARCHITECTURE => Some(Self::CellPpu),
             _ => None,
         }
     }
@@ -70,6 +77,7 @@ impl Variant {
             Self::Ppc32 => PPC32_ARCHITECTURE,
             Self::Ppc64 => PPC64_ARCHITECTURE,
             Self::Ppc64Le => PPC64LE_ARCHITECTURE,
+            Self::CellPpu => CELL_PPU_ARCHITECTURE,
         }
     }
 
@@ -81,17 +89,23 @@ impl Variant {
         matches!(self, Self::Ppc64Le)
     }
 
+    /// Whether this variant supports Power10 8-byte prefixed instructions.
+    /// Cell PPU implements Power ISA 2.02 where primary opcode 1 is invalid.
+    pub(crate) const fn allows_prefixed(self) -> bool {
+        !matches!(self, Self::CellPpu)
+    }
+
     /// One past the highest address.
     pub(crate) const fn address_space_end(self) -> u64 {
         match self {
-            Self::Ppc32 => 1 << 32,
+            Self::Ppc32 | Self::CellPpu => 1 << 32,
             _ => u64::MAX,
         }
     }
 
     pub(crate) fn wrap(self, address: u64) -> u64 {
         match self {
-            Self::Ppc32 => address & 0xffff_ffff,
+            Self::Ppc32 | Self::CellPpu => address & 0xffff_ffff,
             _ => address,
         }
     }
@@ -117,10 +131,14 @@ pub(crate) fn decode(variant: Variant, address: u64, bytes: &[u8]) -> (Option<In
     }
     let word = variant.word(*first);
     // A prefixed instruction must not cross a 64-byte boundary.
-    let next = bytes
-        .get(4..8)
-        .filter(|_| address % 64 != 60)
-        .map(|next| variant.word(next.try_into().expect("four bytes")));
+    let next = if variant.allows_prefixed() {
+        bytes
+            .get(4..8)
+            .filter(|_| address % 64 != 60)
+            .map(|next| variant.word(next.try_into().expect("four bytes")))
+    } else {
+        None
+    };
     match decode::decode(word, next, address, variant.wide()) {
         Some(instruction) => {
             let len = usize::from(instruction.len);
@@ -240,7 +258,7 @@ pub(crate) fn global_entry(variant: Variant, target: u64, before: &[u8]) -> Opti
 /// global entry point when the TOC setup precedes it (see
 /// [`global_entry`]); any other target is returned as is.
 pub(crate) fn call_target(image: &crate::image::Image, variant: Variant, target: u64) -> u64 {
-    if !variant.wide() || image.is_power_elfv1() || target < 8 {
+    if !variant.wide() || variant == Variant::CellPpu || image.is_power_elfv1() || target < 8 {
         return target;
     }
     image
@@ -333,5 +351,23 @@ mod tests {
         // Other words, or 32-bit code, keep the target.
         assert_eq!(global_entry(Variant::Ppc64Le, 0x1001_02e8, &[0; 8]), None);
         assert_eq!(global_entry(Variant::Ppc32, 0x1001_02e8, &before), None);
+    }
+
+    #[test]
+    fn cell_ppu_variant_uses_be64_regs_with_32bit_addresses_and_no_prefix() {
+        assert_eq!(
+            Variant::for_architecture("cell_ppu"),
+            Some(Variant::CellPpu)
+        );
+        assert_eq!(Variant::CellPpu.architecture(), "cell_ppu");
+        assert!(Variant::CellPpu.wide());
+        assert!(!Variant::CellPpu.little_endian());
+        assert!(!Variant::CellPpu.allows_prefixed());
+        assert_eq!(Variant::CellPpu.address_space_end(), 1 << 32);
+        assert_eq!(Variant::CellPpu.wrap(0x1_0001_0230), 0x0001_0230);
+        let mut prefixed = Vec::new();
+        prefixed.extend(0x0600_aaaa_u32.to_be_bytes());
+        prefixed.extend(0x38c0_aaaa_u32.to_be_bytes());
+        assert!(decode(Variant::CellPpu, 0x1000, &prefixed).0.is_none());
     }
 }

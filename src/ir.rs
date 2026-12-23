@@ -1181,6 +1181,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
         || aarch64_vector_index(root).is_some()
+        || power_vector_index(root).is_some()
     {
         128
     } else if matches!(
@@ -1207,6 +1208,14 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     } else {
         64
     }
+}
+
+/// The number of a PowerPC vector (VMX) register root, `ppc_v0` to
+/// `ppc_v31`: a 128-bit register.
+pub(crate) fn power_vector_index(root: &str) -> Option<u8> {
+    let number = root.strip_prefix("ppc_v")?;
+    let value = number.parse::<u8>().ok()?;
+    (value < 32 && number == value.to_string()).then_some(value)
 }
 
 pub(crate) fn aarch64_vector_index(root: &str) -> Option<u8> {
@@ -1432,6 +1441,25 @@ pub enum Value {
     /// operation names for it, and the result has `op.result_bits()` bits.
     Aarch64Intrinsic {
         op: Aarch64IntrinsicOp,
+        operands: Vec<Value>,
+    },
+    /// A PowerPC scalar floating-point operation of IEEE-754 values held
+    /// in FPRs (see [`PowerFloatOp`] for the operands and the result
+    /// width). `single` is the single-precision form. FPSCR is not
+    /// tracked: the default rounding mode applies and no exception flag
+    /// is recorded.
+    PowerFloat {
+        op: PowerFloatOp,
+        single: bool,
+        operands: Vec<Value>,
+    },
+    /// A PowerPC vector (VMX) operation on whole 128-bit registers (see
+    /// [`PowerVectorOp`] for the operands). The result is 128 bits. Element
+    /// 0 is the most significant word or byte, as the architecture numbers
+    /// it. FPSCR-like state (VSCR) is not tracked: non-Java mode and
+    /// saturation flags are outside the model.
+    PowerVector {
+        op: PowerVectorOp,
         operands: Vec<Value>,
     },
     /// Evaluate both inputs in the pre-instruction state, then return the
@@ -2183,7 +2211,8 @@ impl CallConvention {
                     | "fs11"
             ),
             // 64-bit PowerPC ELF ABIs: r1, r2 (TOC), r13 (thread pointer),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31, f14-f31 and the vector registers v20-v31 are
+            // nonvolatile.
             Self::Ppc64ElfV2 | Self::Ppc64ElfV1 => {
                 root.strip_prefix("ppc_r").is_some_and(|number| {
                     number
@@ -2191,10 +2220,11 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
                 }) || root.strip_prefix("ppc_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || power_vector_index(root).is_some_and(|n| n >= 20)
             }
             // System V PowerPC: r1, r2 (thread pointer), r13 (small data),
-            // r14-r31 and f14-f31 are nonvolatile.
+            // r14-r31, f14-f31 and the vector registers v20-v31 are
+            // nonvolatile.
             Self::Ppc32Sysv => {
                 root.strip_prefix("ppc32_r").is_some_and(|number| {
                     number
@@ -2202,7 +2232,7 @@ impl CallConvention {
                         .is_ok_and(|n| matches!(n, 1 | 2 | 13 | 14..=31))
                 }) || root.strip_prefix("ppc_f").is_some_and(|number| {
                     number.parse::<u8>().is_ok_and(|n| (14..=31).contains(&n))
-                })
+                }) || power_vector_index(root).is_some_and(|n| n >= 20)
             }
             // SPARC: the window keeps the ins and locals; %sp and the
             // application and system globals are not changed by a callee.
@@ -3074,6 +3104,265 @@ pub(crate) fn arm32_float_valid(
         || matches!((operands, destination), ([Value::Read { location }], Some(slice))
             if matches!(location.as_ref(), Location::Register { slice: read } if read == slice));
     fixed_valid && operands_valid && destination_valid && in_place
+}
+
+/// A PowerPC scalar floating-point operation ([`Value::PowerFloat`]), as
+/// Power ISA Book I defines the instruction. Operands are listed in the
+/// order the instruction prints them (`frt, fra, frc, frb` becomes `a, c,
+/// b`). FPRs hold IEEE-754 doubles; `single` is the single-precision form,
+/// whose result is rounded to single and held widened in the FPR. The
+/// rounding mode is the default (to nearest even) and FPSCR is not tracked:
+/// exception flags, FPRF and FPSCR traps are outside the model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerFloatOp {
+    /// fadd(s): a + b (operands a, b).
+    Add,
+    /// fsub(s): a - b.
+    Subtract,
+    /// fmul(s): a * c (operands a, c).
+    Multiply,
+    /// fdiv(s): a / b.
+    Divide,
+    /// fmadd(s): a * c + b, rounded once (operands a, c, b).
+    MultiplyAdd,
+    /// fmsub(s): a * c - b, rounded once.
+    MultiplySubtract,
+    /// fnmadd(s): -(a * c + b).
+    NegatedMultiplyAdd,
+    /// fnmsub(s): -(a * c - b).
+    NegatedMultiplySubtract,
+    /// fsel: a >= 0.0 ? c : b (operands a, c, b); a NaN selects b.
+    Select,
+    /// fsqrt(s) of b.
+    SquareRoot,
+    /// fre(s): the reciprocal estimate of b.
+    ReciprocalEstimate,
+    /// frsqrte(s): the reciprocal square root estimate of b.
+    ReciprocalSqrtEstimate,
+    /// frsp: b rounded to single precision.
+    RoundToSingle,
+    /// fctiw: b to a 32-bit integer under the rounding mode, in the low
+    /// word of the result (the high word is undefined).
+    ToInt32,
+    /// fctiwz: as `ToInt32`, rounded toward zero.
+    ToInt32TowardZero,
+    /// fctid: b to a 64-bit integer under the rounding mode.
+    ToInt64,
+    /// fctidz: as `ToInt64`, rounded toward zero.
+    ToInt64TowardZero,
+    /// fcfid(s): the signed 64-bit integer in b as a floating-point value.
+    FromInt64,
+    /// lfs: the 32-bit single-precision word (the one operand, a 32-bit
+    /// value) widened to the double an FPR holds.
+    SingleToDouble,
+    /// stfs: the double in the one operand (an FPR) narrowed to the 32-bit
+    /// single-precision word a store writes. A 32-bit result.
+    DoubleToSingle,
+    /// fcmpu and fcmpo: whether a < b (operands a, b). A 1-bit result, the
+    /// CR field's LT bit.
+    CompareLess,
+    /// Whether a > b: the CR field's GT bit.
+    CompareGreater,
+    /// Whether a == b: the CR field's EQ bit.
+    CompareEqual,
+    /// Whether either is a NaN: the CR field's SO bit. fcmpo's invalid
+    /// operation exception for a quiet NaN is outside the model.
+    CompareUnordered,
+}
+
+impl PowerFloatOp {
+    /// The number of operands.
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::MultiplyAdd
+            | Self::MultiplySubtract
+            | Self::NegatedMultiplyAdd
+            | Self::NegatedMultiplySubtract
+            | Self::Select => 3,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::CompareLess
+            | Self::CompareGreater
+            | Self::CompareEqual
+            | Self::CompareUnordered => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether the value is a one-bit relation of the two operands.
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::CompareLess | Self::CompareGreater | Self::CompareEqual | Self::CompareUnordered
+        )
+    }
+
+    /// The width of the result.
+    pub(crate) fn result_bits(self) -> u16 {
+        match self {
+            Self::DoubleToSingle => 32,
+            op if op.is_comparison() => 1,
+            _ => 64,
+        }
+    }
+
+    /// The width of each operand: a 32-bit word for `SingleToDouble`, an
+    /// FPR otherwise.
+    pub(crate) fn operand_bits(self) -> u16 {
+        if self == Self::SingleToDouble { 32 } else { 64 }
+    }
+
+    /// The instruction's mnemonic; `single` is the `s` form.
+    pub(crate) fn mnemonic(self, single: bool) -> &'static str {
+        let (double, narrow) = match self {
+            Self::Add => ("fadd", "fadds"),
+            Self::Subtract => ("fsub", "fsubs"),
+            Self::Multiply => ("fmul", "fmuls"),
+            Self::Divide => ("fdiv", "fdivs"),
+            Self::MultiplyAdd => ("fmadd", "fmadds"),
+            Self::MultiplySubtract => ("fmsub", "fmsubs"),
+            Self::NegatedMultiplyAdd => ("fnmadd", "fnmadds"),
+            Self::NegatedMultiplySubtract => ("fnmsub", "fnmsubs"),
+            Self::Select => ("fsel", "fsel"),
+            Self::SquareRoot => ("fsqrt", "fsqrts"),
+            Self::ReciprocalEstimate => ("fre", "fres"),
+            Self::ReciprocalSqrtEstimate => ("frsqrte", "frsqrtes"),
+            Self::RoundToSingle => ("frsp", "frsp"),
+            Self::ToInt32 => ("fctiw", "fctiw"),
+            Self::ToInt32TowardZero => ("fctiwz", "fctiwz"),
+            Self::ToInt64 => ("fctid", "fctid"),
+            Self::ToInt64TowardZero => ("fctidz", "fctidz"),
+            Self::FromInt64 => ("fcfid", "fcfids"),
+            Self::SingleToDouble => ("lfs", "lfs"),
+            Self::DoubleToSingle => ("stfs", "stfs"),
+            Self::CompareLess => ("fcmp_lt", "fcmp_lt"),
+            Self::CompareGreater => ("fcmp_gt", "fcmp_gt"),
+            Self::CompareEqual => ("fcmp_eq", "fcmp_eq"),
+            Self::CompareUnordered => ("fcmp_un", "fcmp_un"),
+        };
+        if single { narrow } else { double }
+    }
+}
+
+/// Whether a [`Value::PowerFloat`] has the operand count its operation
+/// needs.
+pub(crate) fn power_float_valid(op: PowerFloatOp, operands: &[Value]) -> bool {
+    operands.len() == op.operand_count()
+}
+
+/// A PowerPC vector (VMX) operation ([`Value::PowerVector`]), as Power ISA
+/// Book I (Vector Facility) defines the instruction. Every operand and the
+/// result is a whole 128-bit vector register, four single-precision lanes
+/// for the float operations. Operands are listed in the order the
+/// instruction prints them (`vD, vA, vC, vB` becomes `a, c, b`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerVectorOp {
+    /// vaddfp: a + b per lane.
+    FloatAdd,
+    /// vsubfp: a - b per lane.
+    FloatSubtract,
+    /// vmaddfp: a * c + b per lane, rounded once (operands a, c, b).
+    FloatMultiplyAdd,
+    /// vnmsubfp: -(a * c - b) per lane (operands a, c, b).
+    FloatNegatedMultiplySubtract,
+    /// vmaxfp.
+    FloatMaximum,
+    /// vminfp.
+    FloatMinimum,
+    /// vrefp: the reciprocal estimate of b.
+    FloatReciprocalEstimate,
+    /// vrsqrtefp: the reciprocal square root estimate of b.
+    FloatReciprocalSqrtEstimate,
+    /// vrfin: b rounded to the nearest integral value, ties to even.
+    FloatRoundNearest,
+    /// vrfiz: toward zero.
+    FloatRoundTowardZero,
+    /// vrfip: toward positive infinity.
+    FloatRoundPlusInfinity,
+    /// vrfim: toward negative infinity.
+    FloatRoundMinusInfinity,
+    /// vcfsx: each signed word of b divided by 2^scale, as a float.
+    FromSigned { scale: u8 },
+    /// vcfux: as `FromSigned`, unsigned.
+    FromUnsigned { scale: u8 },
+    /// vctsxs: each float of b times 2^scale, toward zero, saturated to a
+    /// signed word (a NaN is zero).
+    ToSignedSaturate { scale: u8 },
+    /// vctuxs: as `ToSignedSaturate`, unsigned.
+    ToUnsignedSaturate { scale: u8 },
+    /// vperm: byte i of the result is byte (c[i] & 31) of the 32 bytes a
+    /// then b (operands a, b, c).
+    Permute,
+    /// vcmpeqfp: each word is all ones where a == b, otherwise zero.
+    FloatCompareEqual,
+    /// vcmpgefp: a >= b.
+    FloatCompareGreaterEqual,
+    /// vcmpgtfp: a > b.
+    FloatCompareGreater,
+}
+
+impl PowerVectorOp {
+    /// The number of operands.
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::FloatMultiplyAdd | Self::FloatNegatedMultiplySubtract | Self::Permute => 3,
+            Self::FloatAdd
+            | Self::FloatSubtract
+            | Self::FloatMaximum
+            | Self::FloatMinimum
+            | Self::FloatCompareEqual
+            | Self::FloatCompareGreaterEqual
+            | Self::FloatCompareGreater => 2,
+            _ => 1,
+        }
+    }
+
+    /// The instruction's mnemonic.
+    pub(crate) fn mnemonic(self) -> &'static str {
+        match self {
+            Self::FloatAdd => "vaddfp",
+            Self::FloatSubtract => "vsubfp",
+            Self::FloatMultiplyAdd => "vmaddfp",
+            Self::FloatNegatedMultiplySubtract => "vnmsubfp",
+            Self::FloatMaximum => "vmaxfp",
+            Self::FloatMinimum => "vminfp",
+            Self::FloatReciprocalEstimate => "vrefp",
+            Self::FloatReciprocalSqrtEstimate => "vrsqrtefp",
+            Self::FloatRoundNearest => "vrfin",
+            Self::FloatRoundTowardZero => "vrfiz",
+            Self::FloatRoundPlusInfinity => "vrfip",
+            Self::FloatRoundMinusInfinity => "vrfim",
+            Self::FromSigned { .. } => "vcfsx",
+            Self::FromUnsigned { .. } => "vcfux",
+            Self::ToSignedSaturate { .. } => "vctsxs",
+            Self::ToUnsignedSaturate { .. } => "vctuxs",
+            Self::Permute => "vperm",
+            Self::FloatCompareEqual => "vcmpeqfp",
+            Self::FloatCompareGreaterEqual => "vcmpgefp",
+            Self::FloatCompareGreater => "vcmpgtfp",
+        }
+    }
+
+    /// The immediate of a conversion.
+    pub(crate) fn scale(self) -> Option<u8> {
+        match self {
+            Self::FromSigned { scale }
+            | Self::FromUnsigned { scale }
+            | Self::ToSignedSaturate { scale }
+            | Self::ToUnsignedSaturate { scale } => Some(scale),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a [`Value::PowerVector`] has the operand count its operation
+/// needs and an immediate of 5 bits.
+pub(crate) fn power_vector_valid(op: PowerVectorOp, operands: &[Value]) -> bool {
+    operands.len() == op.operand_count() && op.scale().is_none_or(|scale| scale < 32)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -4320,7 +4609,25 @@ pub(crate) fn power_defined_domain_partial(instruction: &InstructionIr) -> bool 
                 destination: Location::Register { slice },
                 ..
             },
-        ] => power_root(&slice.root),
+        ] => power_root(&slice.root) || power_vector_index(&slice.root).is_some(),
+        // `stvx`/`stvxl`: the quadword store of a vector register, exact
+        // at an aligned address (the hardware clears the low four bits).
+        [
+            Effect::Write {
+                destination: Location::Memory { bits: 128, .. },
+                value: Value::ByteSwap {
+                    value, bits: 128, ..
+                },
+                ..
+            },
+        ] => matches!(
+            value.as_ref(),
+            Value::Read { location }
+                if matches!(
+                    location.as_ref(),
+                    Location::Register { slice } if power_vector_index(&slice.root).is_some()
+                )
+        ),
         _ => false,
     }
 }

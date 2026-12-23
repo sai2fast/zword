@@ -34,8 +34,8 @@ use super::dom::{self, DomTree};
 use super::eval::{mask, right_is_count, root_bits};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, Block, BlockId, BlockKind, CallSite, Class, CondCode,
-    Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
-    RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
+    Fate, Flag, FloatPred, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES,
+    Op, Pred, RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
 };
 use super::id_hash::{IdMap, InputMap};
 use super::limits::{
@@ -1808,6 +1808,62 @@ impl<S: Sink> Lower<'_, S> {
                     op.result_bits(),
                 )
             }
+            Value::PowerVector { op, operands } => {
+                if !crate::ir::power_vector_valid(*op, operands) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, 128)?);
+                }
+                self.value_op(ValueOp::PowerVector { op: *op }, &args, 128)
+            }
+            // A PowerPC float operation: one pure value of its operands. A
+            // comparison is the relation (`Op::FloatCmp`) of the two operands
+            // that the compare intrinsic holds, one CR bit of fcmpu/fcmpo.
+            Value::PowerFloat {
+                op,
+                single,
+                operands,
+            } => {
+                if !crate::ir::power_float_valid(*op, operands) {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, op.operand_bits())?);
+                }
+                let result = self.value_op(
+                    ValueOp::PowerFloat {
+                        op: *op,
+                        single: *single,
+                    },
+                    &args,
+                    if op.is_comparison() {
+                        64
+                    } else {
+                        op.result_bits()
+                    },
+                )?;
+                let pred = match op {
+                    crate::ir::PowerFloatOp::CompareLess => FloatPred::Olt,
+                    crate::ir::PowerFloatOp::CompareGreater => FloatPred::Ogt,
+                    crate::ir::PowerFloatOp::CompareEqual => FloatPred::Oeq,
+                    crate::ir::PowerFloatOp::CompareUnordered => FloatPred::Uno,
+                    _ => return Ok(result),
+                };
+                self.sink.emit(
+                    Op::FloatCmp {
+                        pred,
+                        compare: result.id,
+                    },
+                    1,
+                    Class::Int,
+                    Basis::Derived,
+                )
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -2918,6 +2974,18 @@ fn value_reads<'a>(
             }
             Value::Aarch64Intrinsic { op, operands } => {
                 if !op.valid() || operands.len() != op.operand_bits().len() {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::PowerFloat { op, operands, .. } => {
+                if !crate::ir::power_float_valid(*op, operands) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
+            Value::PowerVector { op, operands } => {
+                if !crate::ir::power_vector_valid(*op, operands) {
                     return Err(Stop::Malformed);
                 }
                 pending.extend(operands.iter());
@@ -4839,6 +4907,20 @@ impl<'a> Builder<'a> {
                             result.push((RetLoc::Live(var), var));
                         }
                     }
+                }
+                // F1 at a PowerPC return (`calls::power_float_returns`):
+                // where the ABIs return a floating-point result. Whether
+                // the return shows it is decided where it is printed
+                // (`emit::returned_under`).
+                if kind == ReturnKind::Register
+                    && self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address))
+                    && let Some(var) = lookup("ppc_f1")
+                    && !result.iter().any(|(_, seen)| *seen == var)
+                {
+                    result.push((RetLoc::Vector(var), var));
                 }
                 // XMM0 at a return it reaches with a value nothing else
                 // shows (`FloatSites`).

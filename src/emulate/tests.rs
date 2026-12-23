@@ -536,3 +536,4 @@ mod aarch64_structures;
 mod i386_abi;
 
 mod limits;
+mod power_vmx;
