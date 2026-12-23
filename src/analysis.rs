@@ -274,8 +274,10 @@ impl InstructionSet {
         match architecture {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
-            // A 16-bit NE module is 16-bit x86 code, segmented.
-            crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
+            // An NE module or a DOS program is 16-bit x86 code, segmented.
+            crate::ne::ARCHITECTURE if matches!(format, crate::ne::FORMAT | crate::mz::FORMAT) => {
+                Some(Self::X86_16)
+            }
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
@@ -2107,6 +2109,18 @@ trait CodeSource {
         true
     }
 
+    /// Whether the software interrupt at `address` is a DOS or BIOS call that
+    /// returns to the next instruction.
+    fn dos_interrupt_returns(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// The target of the relocated far call or jump of a DOS program at
+    /// `address`.
+    fn dos_far_target(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// Whether `INT 2Eh` is the Windows system service interrupt here: the
     /// code comes from a PE image.
     fn windows_system_services(&self) -> bool {
@@ -2122,6 +2136,14 @@ trait CodeSource {
 impl CodeSource for Image {
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
+    }
+
+    fn dos_interrupt_returns(&self, address: u64) -> bool {
+        self.dos_interrupt_returns(address)
+    }
+
+    fn dos_far_target(&self, address: u64) -> Option<u64> {
+        self.dos_far_target(address)
     }
 
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
@@ -4048,7 +4070,7 @@ fn analyze_function_as(
     if annotate_imports {
         annotate_pe_imports(image, &mut graph, isa);
     }
-    if image.info.format == crate::ne::FORMAT {
+    if image.is_segmented_x86_16() {
         annotate_ne_relocations(image, &mut graph);
     }
     if xbe_kernel_imports {
@@ -4784,18 +4806,19 @@ fn aarch64_slot_jump(block: &Block, index: usize) -> Option<pe_import_calls::PeI
     }
 }
 
-/// Name the far calls and far jumps a 16-bit NE module's relocation records
-/// patch. Each record patches a far pointer; a far call or far jump whose
-/// inline pointer sits at a patched place becomes a call to the record's
-/// target — an internal address, or an import the decompiler names.
+/// Name the far calls and far jumps the relocation records of a 16-bit NE
+/// module or DOS program patch. Each record patches a far pointer; a far call
+/// or far jump whose inline pointer sits at a patched place becomes a call to
+/// the record's target — an internal address, or an import the decompiler
+/// names.
 fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
-    let relocations = match image.ne_relocation_index() {
+    let relocations = match image.far_relocation_index() {
         Ok(Some(relocations)) => relocations,
         Ok(None) => return,
         Err(error) => {
             // Far calls and jumps stay unsupported in the lift; say why.
             graph.warnings.push(format!(
-                "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
+                "far-pointer relocation records were not read, so far calls and jumps are not resolved: {error}"
             ));
             return;
         }
@@ -5632,6 +5655,9 @@ fn infer_dispatches(
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
+        }
+        (crate::mz::FORMAT, crate::ne::ARCHITECTURE) => {
+            crate::jump_table_x86_16::infer_all(image, graph)
         }
         _ => Vec::new(),
     }
@@ -6513,6 +6539,10 @@ fn verified_dispatch(
     {
         return None;
     }
+    // A 16-bit switch may be entered by the taken edge of its guard, over a
+    // jump to the default or out of a search loop.
+    let guard_enters = crate::jump_table_x86_16::is_encoding(&dispatch.evidence.encoding);
+    let guarded_entry = (dispatch.evidence.guard_address, dispatch.protected_start);
     let mut reentries = Vec::new();
     let mut owner = None;
     for block in &graph.blocks {
@@ -6523,6 +6553,7 @@ fn verified_dispatch(
             for &target in &record.successors {
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
+                    || (guard_enters && (record.address, target) == guarded_entry)
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
                         || protected.contains(&record.address))
@@ -7310,7 +7341,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             "next"
                         }
                         FlowControl::Call => {
-                            let target = instruction.direct_target(current);
+                            let target = instruction
+                                .direct_target(current)
+                                .or_else(|| source.dos_far_target(current));
                             if let Some(target) = target {
                                 calls.insert(current, target);
                                 if let Some(mode) = instruction.arm_target_mode()
@@ -7391,7 +7424,10 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             "conditional_branch"
                         }
                         FlowControl::UnconditionalBranch => {
-                            if let Some(target) = instruction.direct_target(current) {
+                            if let Some(target) = instruction
+                                .direct_target(current)
+                                .or_else(|| source.dos_far_target(current))
+                            {
                                 successors.push(target);
                             } else {
                                 partial = true;
@@ -7461,6 +7497,15 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 && isa == InstructionSet::X86
                                 && source.windows_system_services()
                                 && source_bytes == [0xcd, 0x2e] =>
+                        {
+                            successors.push(next);
+                            "next"
+                        }
+                        // A DOS or BIOS call. The lift keeps its effects
+                        // unsupported.
+                        FlowControl::Interrupt
+                            if isa == InstructionSet::X86_16
+                                && source.dos_interrupt_returns(current) =>
                         {
                             successors.push(next);
                             "next"

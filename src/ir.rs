@@ -5121,9 +5121,9 @@ fn lift_function_with_layers(
                         }
                         lifted
                     } else if graph.architecture == crate::ne::ARCHITECTURE
-                        && graph.format == crate::ne::FORMAT
+                        && matches!(graph.format.as_str(), crate::ne::FORMAT | crate::mz::FORMAT)
                     {
-                        // A 16-bit NE module: the real-addressed 16-bit
+                        // A 16-bit NE module or DOS program: the real-addressed 16-bit
                         // decoder over the segment-linearized address
                         // space.
                         x86_16_ir::lift_record(record, schema_version)
@@ -5201,9 +5201,9 @@ fn lift_function_with_layers(
                     if schema_version >= PE_IMPORT_IR_SCHEMA_VERSION {
                         lifted.pe_import = record.pe_import.clone();
                     }
-                    // An NE relocation to a place inside the module is lifted
-                    // as a direct transfer; it is no import.
-                    if graph.format == crate::ne::FORMAT
+                    // A far-pointer relocation to a place inside the image is
+                    // lifted as a direct transfer; it is no import.
+                    if matches!(graph.format.as_str(), crate::ne::FORMAT | crate::mz::FORMAT)
                         && lifted
                             .pe_import
                             .as_ref()

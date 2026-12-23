@@ -152,6 +152,7 @@ pub mod ir;
 pub mod iso9660;
 pub mod isolation;
 pub mod jump_table;
+mod jump_table_x86_16;
 pub mod jvm;
 mod jvm_archive;
 mod jvm_dynamic;
@@ -293,6 +294,7 @@ mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
+pub mod mz;
 pub mod ne;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;

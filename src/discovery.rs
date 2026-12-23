@@ -1116,6 +1116,17 @@ fn discover_core(
             state.candidate(entry, CandidateConfidence::ImageEntry, ppu_evidence(row));
         }
     }
+    // The far calls of a DOS program. The loader takes a segment as code on
+    // this same evidence, so a caller only a pointer reaches counts too.
+    for (source, target) in image.dos_far_transfers() {
+        if state.is_code_address(target) {
+            state.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::DirectCall { source },
+            );
+        }
+    }
     // Exception vectors of a raw 68000-family image, and the addresses its
     // user named: entries the processor (or the user) starts execution at.
     for &address in image.vector_entries() {
@@ -2410,6 +2421,12 @@ impl Traversal<'_> {
                     );
                     flow = FlowControl::Next;
                 }
+                if isa == InstructionSet::X86_16
+                    && flow == FlowControl::Interrupt
+                    && self.image.dos_interrupt_returns(cursor)
+                {
+                    flow = FlowControl::Next;
+                }
                 let mut next = instruction.next_ip(cursor);
                 let wraps_32_bit = matches!(isa, InstructionSet::X86_32 | InstructionSet::Arm32(_))
                     || isa.is_mips();
@@ -2521,6 +2538,7 @@ impl Traversal<'_> {
                 }
                 let direct_target = instruction
                     .direct_target(cursor)
+                    .or_else(|| self.image.dos_far_target(cursor))
                     .filter(|target| Some(*target) != slot);
                 let discovery_flow = if instruction.is_r5900_conditional_call() {
                     FlowControl::Call
@@ -2671,6 +2689,14 @@ impl Traversal<'_> {
                                     slot,
                                 },
                             );
+                        } else if let Some(targets) =
+                            crate::jump_table_x86_16::targets(self.image, cursor, |address| {
+                                self.decoded.is_start(address)
+                            })
+                        {
+                            for target in targets {
+                                self.enqueue(target, confidence, isa);
+                            }
                         } else {
                             self.warnings
                                 .insert("control flow has unresolved successors");

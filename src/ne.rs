@@ -403,6 +403,16 @@ pub enum NeRelocation {
     },
 }
 
+impl NeRelocation {
+    /// The address of an internal target; `None` for an import.
+    pub(crate) fn internal(&self) -> Option<u64> {
+        match self {
+            Self::Internal { address } => Some(*address),
+            Self::Import { .. } => None,
+        }
+    }
+}
+
 /// The most relocation records read across all segments. Segments may share
 /// their data in a damaged file, so the per-segment 16-bit count alone does
 /// not bound the work; a module past this is refused, not read in part.
