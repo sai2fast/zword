@@ -8438,6 +8438,9 @@ impl Printer<'_> {
                 );
             }
         }
+        if let Some(bits) = function.result_bits {
+            parts.push(format!("the result is the {bits} bits every return sets"));
+        }
         // Callees named from their code by a library rule rather than by a
         // table: each name once, with the address it stands for.
         let mut identified: Vec<String> = Vec::new();
@@ -8694,6 +8697,8 @@ impl Printer<'_> {
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return => "void",
+            Returns::Value | Returns::Sometimes if function.result_bits == Some(8) => "uint8_t",
+            Returns::Value | Returns::Sometimes if function.result_bits == Some(16) => "uint16_t",
             Returns::Value | Returns::Sometimes => typed_return
                 .as_deref()
                 .or(struct_spelling.as_deref())
@@ -8766,6 +8771,8 @@ impl Printer<'_> {
                     match returns {
                         "uint64_t" => Dest::Unsigned(64),
                         "uint32_t" => Dest::Unsigned(32),
+                        "uint16_t" => Dest::Unsigned(16),
+                        "uint8_t" => Dest::Unsigned(8),
                         _ => Dest::Other,
                     }
                 };

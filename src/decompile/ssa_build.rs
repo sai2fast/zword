@@ -4307,6 +4307,7 @@ impl<'a> Builder<'a> {
             function: Function {
                 entry: ir.entry,
                 delphi: ir.delphi.is_some(),
+                result_bits: None,
                 source_schema_version: ir.schema_version,
                 status: Status::Complete,
                 boundary_confidence: ir.boundary_confidence,

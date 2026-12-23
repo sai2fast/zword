@@ -178,8 +178,11 @@ fn low_part(
     bits: u16,
 ) -> Option<crate::decompile::hir::ValueId> {
     for _ in 0..MAX_STORE_WALK {
-        let Op::Insert { lo, into, v } = function.value(value).op else {
-            return None;
+        let (lo, into, v) = match function.value(value).op {
+            Op::Insert { lo, into, v } => (lo, into, v),
+            // What `condense_demand` makes of such a merge.
+            Op::Ext { signed: false, v } => (0, v, v),
+            _ => return None,
         };
         let part = function.value(v);
         if lo == 0 && part.bits >= bits && part.class == crate::decompile::hir::Class::Int {
