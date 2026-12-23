@@ -709,3 +709,166 @@ fn a_region_copy_that_returns_to_its_own_blocks_stops() {
         6
     );
 }
+
+/// ```c
+/// if (rcx < 4 || rdx < 4) {          // 0 and 4 both go to 0x20
+///     rax = 1; rbx = 3;
+///     if (rcx >= 2) {
+///         if (rdx >= 2) goto out;    // 0x26
+///         rbx = 5;                   // 0x30
+///     }
+///     do rax += 2; while (--rbx);    // 0x40, entered from 0x20 and 0x30
+/// } else {
+///     rax = 2;                       // 6
+/// }
+/// out:                               // 0x60
+/// if (rsi < 4 || rdi < 4) {          // 0x60 and 0x64 both go to 0x80
+///     rax += 1; while (rsi != 0) rsi--;
+/// } else {
+///     rax += 4;                      // 0x66
+/// }
+/// rax += rcx; 48 stores; return;     // 0xa0
+/// ```
+/// A jump into the first loop stands in the region the first two tests
+/// share, beside the label it names; the second two tests share a plain
+/// region.
+fn one_condition_repeats_a_label(delphi: bool) -> FunctionIr {
+    let mut ir = function(vec![
+        block(
+            0,
+            &[0x20, 4],
+            vec![
+                masked("rcx", 7),
+                masked("rdx", 7),
+                compare(read("rcx"), constant(4)),
+                branch(0x20, Some("b")),
+            ],
+        ),
+        block(
+            4,
+            &[0x20, 6],
+            vec![compare(read("rdx"), constant(4)), branch(0x20, Some("b"))],
+        ),
+        block(
+            6,
+            &[0x60],
+            vec![write("rax", constant(2)), branch(0x60, None)],
+        ),
+        block(
+            0x20,
+            &[0x40, 0x24],
+            vec![
+                write("rax", constant(1)),
+                write("rbx", constant(3)),
+                compare(read("rcx"), constant(2)),
+                branch(0x40, Some("b")),
+            ],
+        ),
+        block(
+            0x24,
+            &[0x30, 0x26],
+            vec![compare(read("rdx"), constant(2)), branch(0x30, Some("b"))],
+        ),
+        block(0x26, &[0x60], vec![branch(0x60, None)]),
+        block(
+            0x30,
+            &[0x40],
+            vec![write("rbx", constant(5)), branch(0x40, None)],
+        ),
+        block(
+            0x40,
+            &[0x40, 0x44],
+            vec![
+                write("rax", add(read("rax"), constant(2))),
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(0x40, Some("ne")),
+            ],
+        ),
+        block(0x44, &[0x60], vec![branch(0x60, None)]),
+        block(
+            0x60,
+            &[0x80, 0x64],
+            vec![
+                masked("rsi", 7),
+                masked("rdi", 7),
+                compare(read("rsi"), constant(4)),
+                branch(0x80, Some("b")),
+            ],
+        ),
+        block(
+            0x64,
+            &[0x80, 0x66],
+            vec![compare(read("rdi"), constant(4)), branch(0x80, Some("b"))],
+        ),
+        block(
+            0x66,
+            &[0xa0],
+            vec![
+                write("rax", add(read("rax"), constant(4))),
+                branch(0xa0, None),
+            ],
+        ),
+        block(
+            0x80,
+            &[0x90],
+            vec![
+                write("rax", add(read("rax"), constant(1))),
+                branch(0x90, None),
+            ],
+        ),
+        block(
+            0x90,
+            &[0xa0, 0x92],
+            vec![compare(read("rsi"), constant(0)), branch(0xa0, Some("e"))],
+        ),
+        block(0x92, &[0x90], vec![decrement("rsi"), branch(0x90, None)]),
+        block(0xa0, &[], long_return()),
+    ]);
+    ir.delphi = delphi.then_some(0);
+    ir
+}
+
+/// Every label a `goto` names stands in the text exactly once.
+fn assert_labels_stand_once(printed: &str) {
+    let mut jumps = 0;
+    for part in printed.split("goto ").skip(1) {
+        let label = part.split(';').next().unwrap();
+        let lines = printed
+            .lines()
+            .filter(|line| line.trim() == format!("{label}:"));
+        assert_eq!(lines.count(), 1, "{label}: {printed}");
+        jumps += 1;
+    }
+    assert!(jumps > 0, "{printed}");
+}
+
+/// In a Delphi function only the condition whose region holds the repeated
+/// label is laid out as two tests; the other one stays joined.
+#[test]
+fn a_repeated_label_takes_apart_only_its_own_condition() {
+    let ir = one_condition_repeats_a_label(true);
+    let (_, printed) = checked_readable("one_condition_repeats_a_label", &ir);
+    assert_eq!(printed.matches(" || ").count(), 1, "{printed}");
+    assert_labels_stand_once(&printed);
+}
+
+/// In any other function such a label takes every joined condition apart.
+#[test]
+fn a_repeated_label_takes_every_condition_apart_outside_delphi() {
+    let ir = one_condition_repeats_a_label(false);
+    let (_, printed) = checked_readable("one_condition_repeats_a_label", &ir);
+    assert!(!printed.contains(" || "), "{printed}");
+    assert_labels_stand_once(&printed);
+}
+
+/// A copied block's label, marked past every block of the function, is no
+/// label a `goto` names, however often it stands in the tree.
+#[test]
+fn the_labels_of_copied_blocks_are_not_repeated_labels() {
+    use crate::decompile::emit::{Node, repeated_labels};
+    let copy = 1 | crate::decompile::structure_merge::COPY_MARK;
+    let nodes = [2, copy, 1, copy, 2, 1].map(Node::Label);
+    let repeated = repeated_labels(&nodes, &[false, true, false]);
+    assert_eq!(repeated.into_iter().collect::<Vec<_>>(), [1]);
+}

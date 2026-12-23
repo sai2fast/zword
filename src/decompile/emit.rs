@@ -36,7 +36,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -2348,6 +2348,11 @@ struct Builder<'a> {
     compound_copied: u32,
     /// The copies went past their bound: this tree is not used.
     compound_overflow: bool,
+    /// The first tests of the two-test conditions this tree has, each with
+    /// the labels in its copied region.
+    compounds: Vec<(BlockId, Vec<BlockId>)>,
+    /// First tests that are not joined with a second one in this tree.
+    compound_refused: BTreeSet<BlockId>,
     depth: usize,
     pending: Vec<Pending>,
     /// Which plain stores a pending load may be read past.
@@ -4057,7 +4062,7 @@ impl Builder<'_> {
         else_: BlockId,
         follow: Option<BlockId>,
     ) -> Option<Compound> {
-        if !self.compound_ok || self.compound_overflow {
+        if !self.compound_ok || self.compound_overflow || self.compound_refused.contains(&block) {
             return None;
         }
         let function = self.function;
@@ -4277,6 +4282,9 @@ impl Builder<'_> {
         let remaining = MAX_COMPOUND_COPIED_NODES.saturating_sub(self.compound_copied);
         let size = count_nodes_up_to(&region, remaining.saturating_add(1));
         self.budget.spend(u64::from(size))?;
+        let mut labels = Vec::new();
+        labels_in(&region, &mut labels);
+        self.compounds.push((block, labels));
         if size > remaining {
             self.compound_overflow = true;
         } else {
@@ -4922,6 +4930,9 @@ const MAX_SHARED_TAIL_COST: u32 = 40;
 /// Most tree nodes the shared regions of two-test conditions may copy in
 /// one function, nested copies included.
 const MAX_COMPOUND_COPIED_NODES: u32 = 2_048;
+/// Most times a function is laid out again with fewer two-test conditions
+/// before it is laid out without any.
+const MAX_COMPOUND_ROUNDS: u32 = 16;
 /// Most lines a copied region may print along all of its paths. A region
 /// is only copied where a `goto` would otherwise stand.
 const MAX_REGION_COST: u32 = 64;
@@ -5717,6 +5728,8 @@ fn build_inner(
     // that region, the text would hold its label twice: the tree is then
     // built again without such conditions.
     let mut compound_ok = true;
+    let mut compound_refused: BTreeSet<BlockId> = BTreeSet::new();
+    let mut compound_rounds = 0;
     // Half the statements the function prints once, and at least one
     // longer copy.
     let extra_copy_budget = if readable {
@@ -5758,6 +5771,8 @@ fn build_inner(
             compound_ok,
             compound_copied: 0,
             compound_overflow: false,
+            compounds: Vec::new(),
+            compound_refused: compound_refused.clone(),
             depth: 0,
             pending: Vec::new(),
             aliasing: &aliasing,
@@ -5786,7 +5801,27 @@ fn build_inner(
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))
         {
-            compound_ok = false;
+            // Delphi: only the conditions that copy such a label, or the
+            // one past the bound, are laid out apart.
+            let before = compound_refused.len();
+            if function.delphi && compound_rounds < MAX_COMPOUND_ROUNDS {
+                compound_rounds += 1;
+                if builder.compound_overflow {
+                    compound_refused.extend(builder.compounds.last().map(|(block, _)| *block));
+                } else {
+                    let repeated = repeated_labels(&nodes, &builder.label_used);
+                    compound_refused.extend(
+                        builder
+                            .compounds
+                            .iter()
+                            .filter(|(_, labels)| {
+                                labels.iter().any(|label| repeated.contains(label))
+                            })
+                            .map(|(block, _)| *block),
+                    );
+                }
+            }
+            compound_ok = compound_refused.len() > before;
             budget = builder.budget;
             continue;
         }
@@ -5889,6 +5924,46 @@ fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
     let mut count = 0;
     walk(nodes, limit, &mut count);
     count.min(limit)
+}
+
+/// The labels in the tree, in order, repeats included.
+fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>) {
+    for node in nodes {
+        match node {
+            Node::Label(block) => out.push(*block),
+            Node::If { then_, else_, .. } => {
+                labels_in(then_, out);
+                labels_in(else_, out);
+            }
+            Node::While { prelude, body, .. } => {
+                labels_in(prelude, out);
+                labels_in(body, out);
+            }
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } => labels_in(body, out),
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    labels_in(&case.body, out);
+                }
+                if let Some(body) = default {
+                    labels_in(body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The labels some jump names that stand in the tree more than once. The
+/// label of a copied block is past the end of `label_used`: none names it.
+fn repeated_labels(nodes: &[Node], label_used: &[bool]) -> BTreeSet<BlockId> {
+    let mut seen = Vec::new();
+    labels_in(nodes, &mut seen);
+    seen.retain(|&block| label_used.get(block as usize).copied().unwrap_or(false));
+    seen.sort_unstable();
+    seen.windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect()
 }
 
 /// Whether a label some jump names stands in the tree more than once.
