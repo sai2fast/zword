@@ -1,7 +1,7 @@
 //! Whole Delphi functions, from the bytes to the text: results that callers
 //! read, and constructors.
 
-use super::x87_values::tests::text;
+use super::x87_values::tests::{text, text_importing};
 
 /// `code` at each offset, with `nop` between.
 fn image(parts: &[(usize, &[u8])]) -> Vec<u8> {
@@ -286,4 +286,258 @@ fn the_last_call_takes_the_words_the_others_leave() {
     assert!(shown.contains("(/*?*/ 3)"), "{shown}");
     assert!(shown.contains("+ 0x14))(/*?*/ eax, /*?*/ "), "{shown}");
     assert!(shown.contains(", /*?*/ 2)"), "{shown}");
+}
+
+/// `call [0x402000]`.
+const THROUGH: [u8; 6] = [0xff, 0x15, 0x00, 0x20, 0x40, 0x00];
+
+/// `head`, then `call 0x401060`, then `tail`, with `callee` there.
+fn calling(head: &[u8], tail: &[u8], callee: &[u8]) -> String {
+    let mut code = head.to_vec();
+    code.extend(call(code.len(), 0x60));
+    code.extend(tail);
+    text(&image(&[(0, &code), (0x60, callee)]), true)
+}
+
+/// A `finally` block whose body is one call: the address the block goes on
+/// at is pushed right after the frame is taken off, and no argument.
+#[test]
+fn where_a_finally_continues_is_no_argument() {
+    // push ebp; mov ebp, esp; xor eax, eax; push ebp; push handler;
+    // push fs:[eax]; mov fs:[eax], esp; xor eax, eax; pop edx; pop ecx;
+    // pop ecx; mov fs:[eax], edx; push L; call [p]; ret; jmp; jmp;
+    // L: pop ebp; ret.
+    let mut code = vec![
+        0x55, 0x8b, 0xec, 0x33, 0xc0, 0x55, 0x68, 0x24, 0x10, 0x40, 0,
+    ];
+    code.extend([0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+    code.extend([0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+    code.extend([0x68, 0x2b, 0x10, 0x40, 0]);
+    code.extend(THROUGH);
+    assert_eq!(code.len(), 0x24);
+    code.extend([0xc3, 0xe9, 0x40, 0, 0, 0, 0xeb]);
+    code.extend([0xf2, 0x5d, 0xc3]);
+    // The jump table of the handler starts after the `ret`.
+    code[0x1a..0x1e].copy_from_slice(&0x40_102cu32.to_le_bytes());
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(!shown.contains("/*?*/"), "{shown}");
+    assert!(shown.contains("return (("), "{shown}");
+}
+
+/// fld qword [0x402010]; add esp, -12; fstp tbyte [esp]; call [p]; ret.
+#[test]
+fn a_float_stored_into_new_room_is_an_argument() {
+    let build = |room: u8| {
+        let mut code = vec![0xdd, 0x05, 0x10, 0x20, 0x40, 0x00];
+        code.extend([0x83, 0xc4, room.wrapping_neg(), 0xdb, 0x3c, 0x24]);
+        code.extend(THROUGH);
+        code.push(0xc3);
+        text(&image(&[(0, &code)]), true)
+    };
+    let shown = build(12);
+    assert!(!shown.contains("opaque"), "{shown}");
+    assert!(shown.contains("local_c = g_402010;"), "{shown}");
+    // More room than the number takes holds something else too.
+    let shown = build(16);
+    assert!(shown.contains("opaque"), "{shown}");
+}
+
+/// push ebx; push ecx; mov [esp], edx; call [p]; mov eax, [esp]; pop edx;
+/// pop ebx; ret: the pushed ECX makes room for a local.
+#[test]
+fn a_push_a_store_fills_at_once_is_room() {
+    let build = |store: &[u8]| {
+        let mut code = vec![0x53, 0x51];
+        code.extend(store);
+        code.extend(THROUGH);
+        code.extend([0x8b, 0x04, 0x24, 0x5a, 0x5b, 0xc3]);
+        text(&image(&[(0, &code)]), true)
+    };
+    let shown = build(&[0x89, 0x14, 0x24]);
+    assert!(!shown.contains("unknown"), "{shown}");
+    assert!(shown.contains("= edx;"), "{shown}");
+}
+
+/// f: push ecx; push esp; call g; pop ecx; ret, with g: ret 4.
+#[test]
+fn a_pushed_stack_pointer_is_a_word_like_another() {
+    let mut inner = vec![0x51, 0x54];
+    inner.extend(call(0x62, 0x80));
+    inner.extend([0x59, 0xc3]);
+    // push ebx; mov ebx, eax; call f; mov eax, ebx; pop ebx; ret.
+    let mut code = vec![0x53, 0x8b, 0xd8];
+    code.extend(call(3, 0x60));
+    code.extend([0x8b, 0xc3, 0x5b, 0xc3]);
+    let shown = text(
+        &image(&[(0, &code), (0x60, &inner), (0x80, &[0xc2, 0x04, 0x00])]),
+        true,
+    );
+    assert!(shown.contains("sub_401060()"), "{shown}");
+    assert!(!shown.contains("unknown"), "{shown}");
+}
+
+/// Hand-written helpers move a pointer in ESI and do not put it back.
+#[test]
+fn a_register_a_helper_moves_is_not_the_callers_after_it() {
+    // push esi; mov esi, eax; call g; mov [0x402000], esi; pop esi; ret.
+    let shown = |callee: &[u8]| {
+        calling(
+            &[0x56, 0x8b, 0xf0],
+            &[0x89, 0x35, 0x00, 0x20, 0x40, 0x00, 0x5e, 0xc3],
+            callee,
+        )
+    };
+    // lodsb; ret.
+    let moved = shown(&[0xac, 0xc3]);
+    assert!(moved.contains("unknown_esi"), "{moved}");
+    // mov ecx, esi; inc esi; ret: its code says what is there.
+    let moved = shown(&[0x8b, 0xce, 0x46, 0xc3]);
+    assert!(moved.contains("= eax + 1;"), "{moved}");
+    // Saved, only read, and kept in EDX meanwhile.
+    for keeps in [
+        &[0x56u8, 0xac, 0x5e, 0xc3] as &[u8],
+        &[0x8a, 0x06, 0xc3],
+        &[0x8b, 0xd6, 0x8b, 0xf0, 0xc6, 0x06, 0x01, 0x8b, 0xf2, 0xc3],
+    ] {
+        let shown = shown(keeps);
+        assert!(!shown.contains("unknown_esi"), "{shown}");
+    }
+}
+
+/// mov edx, edi; mov edi, eax; mov byte [edi], 1; mov edi, edx; ret: EDI is
+/// kept in EDX and is no argument.
+#[test]
+fn a_register_kept_in_another_is_not_read() {
+    let shown = calling(
+        &[],
+        &[0xc3],
+        &[0x8b, 0xd7, 0x8b, 0xf8, 0xc6, 0x07, 0x01, 0x8b, 0xfa, 0xc3],
+    );
+    assert!(shown.contains("sub_401060(eax)"), "{shown}");
+    // Without the way back it is one.
+    let shown = calling(
+        &[],
+        &[0xc3],
+        &[0x8b, 0xd7, 0x8b, 0xf8, 0xc6, 0x07, 0x01, 0xc3],
+    );
+    assert!(!shown.contains("sub_401060(eax)"), "{shown}");
+}
+
+#[test]
+fn a_register_the_body_sets_first_is_no_argument() {
+    for callee in [
+        // mov dl, 1; mov eax, edx; ret.
+        &[0xb2u8, 0x01, 0x8b, 0xc2, 0xc3] as &[u8],
+        // or eax, -1; ret, and and eax, 0; ret.
+        &[0x83, 0xc8, 0xff, 0xc3],
+        &[0x83, 0xe0, 0x00, 0xc3],
+        // push ebp; mov ebp, esp; push eax; mov eax, 1; L: add esp, -4092;
+        // push eax; dec eax; jne L; mov eax, [ebp-4]; xor eax, eax;
+        // mov esp, ebp; pop ebp; ret.
+        &[
+            0x55, 0x8b, 0xec, 0x50, 0xb8, 1, 0, 0, 0, 0x81, 0xc4, 0x04, 0xf0, 0xff, 0xff, 0x50,
+            0x48, 0x75, 0xf6, 0x8b, 0x45, 0xfc, 0x33, 0xc0, 0x8b, 0xe5, 0x5d, 0xc3,
+        ],
+    ] {
+        let shown = calling(&[], &[0xc3], callee);
+        assert!(shown.contains("sub_401060()"), "{shown}");
+    }
+    for callee in [
+        // or eax, 1; ret.
+        &[0x83u8, 0xc8, 0x01, 0xc3] as &[u8],
+        // The large frame with mov [0x402000], eax after the load.
+        &[
+            0x55, 0x8b, 0xec, 0x50, 0xb8, 1, 0, 0, 0, 0x81, 0xc4, 0x04, 0xf0, 0xff, 0xff, 0x50,
+            0x48, 0x75, 0xf6, 0x8b, 0x45, 0xfc, 0xa3, 0x00, 0x20, 0x40, 0x00, 0x8b, 0xe5, 0x5d,
+            0xc3,
+        ],
+    ] {
+        let shown = calling(&[], &[0xc3], callee);
+        assert!(shown.contains("sub_401060(eax)"), "{shown}");
+    }
+}
+
+/// A caller that sets EAX to -1 after the call reads no result.
+#[test]
+fn a_constant_written_with_or_reads_no_result() {
+    let first = call(0x40, 0);
+    let build = |after: &[u8]| text(&image(&[(0, LENGTH), (0x40, &first), (0x45, after)]), true);
+    let shown = build(&[0x83, 0xc8, 0xff, 0xc3]);
+    assert!(shown.contains("void sub_401000("), "{shown}");
+    let shown = build(&[0x83, 0xc8, 0x01, 0xc3]);
+    assert!(shown.contains("uint32_t sub_401000("), "{shown}");
+}
+
+/// push 1; call [p]; pop ecx; mov edx, [0x402004]; mov eax, [0x402008];
+/// call [q]; ret: ECX holds what was pushed for the first call.
+#[test]
+fn a_cleaned_up_register_is_no_third_argument() {
+    let mut code = vec![0x6a, 0x01];
+    code.extend(THROUGH);
+    code.extend([0x59, 0x8b, 0x15, 0x04, 0x20, 0x40, 0]);
+    code.extend([0xa1, 0x08, 0x20, 0x40, 0]);
+    code.extend([0xff, 0x15, 0x0c, 0x20, 0x40, 0, 0xc3]);
+    let shown = text(&image(&[(0, &code)]), true);
+    let last = shown
+        .lines()
+        .rfind(|line| line.contains("g_402004") && !line.contains("extern"))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert_eq!(last.matches("/*?*/").count(), 2, "{shown}");
+}
+
+/// push esi; mov esi, eax; mov eax, [0x402004]; push eax; call esi; pop esi;
+/// ret: EAX brought the callee's address, which is no argument.
+#[test]
+fn the_address_of_the_callee_is_no_argument() {
+    let code = [
+        0x56, 0x8b, 0xf0, 0xa1, 0x04, 0x20, 0x40, 0, 0x50, 0xff, 0xd6, 0x5e, 0xc3,
+    ];
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("(/*?*/ g_402004)"), "{shown}");
+}
+
+/// push 1; call [p]; push 2; push 3; call [p]; call [q]; ret: both ways of
+/// sharing the words balance, and in one `p` takes one word each time.
+#[test]
+fn calls_through_one_pointer_agree_when_they_can() {
+    let mut code = vec![0x6a, 0x01];
+    code.extend(THROUGH);
+    code.extend([0x6a, 0x02, 0x6a, 0x03]);
+    code.extend(THROUGH);
+    code.extend([0xff, 0x15, 0x04, 0x20, 0x40, 0, 0xc3]);
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("(/*?*/ 3)"), "{shown}");
+    assert!(shown.contains("(/*?*/ 2)"), "{shown}");
+}
+
+/// A failed range check: four calls down, `call` of the import stub at
+/// 0x401020 ends the program. push ecx; cmp eax, 5; jbe L; call check;
+/// L: pop ecx; mov [ecx], eax; ret.
+fn range_check(first: &[u8]) -> Vec<u8> {
+    let mut code = vec![0x83, 0xf8, 0x05, 0x76, 0x05];
+    code.extend(call(5, 0x30));
+    code.extend([0x89, 0x01, 0xc3]);
+    let mut parts = vec![(0, code), (0x20, vec![0xff, 0x25, 0x60, 0x21, 0x40, 0])];
+    for level in 0..4usize {
+        let at = 0x30 + 0x10 * level;
+        let to = if level == 3 { 0x20 } else { at + 0x10 };
+        let mut step = if level == 0 { first.to_vec() } else { vec![] };
+        step.extend(call(at + step.len(), to));
+        step.push(0xc3);
+        parts.push((at, step));
+    }
+    let parts: Vec<(usize, &[u8])> = parts.iter().map(|(at, code)| (*at, &**code)).collect();
+    image(&parts)
+}
+
+#[test]
+fn a_call_that_ends_the_program_changes_no_register() {
+    let shown = text_importing("ExitProcess", &range_check(&[]), true);
+    assert!(!shown.contains("unknown"), "{shown}");
+    let shown = text_importing("Sleep", &range_check(&[]), true);
+    assert!(shown.contains("unknown_ecx"), "{shown}");
+    // mov fs:[0], esp: what the callee raises may be caught there.
+    let caught = [0x64, 0x89, 0x25, 0, 0, 0, 0];
+    let shown = text_importing("ExitProcess", &range_check(&caught), true);
+    assert!(shown.contains("unknown_ecx"), "{shown}");
 }

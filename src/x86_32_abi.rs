@@ -197,6 +197,7 @@ pub struct I386Call {
     pub basis: I386Basis,
     /// ECX and EDX (bits 1 and 2) when the callee's code hands them back as
     /// they were: Delphi's constructor helper does.
+    /// EBX, ESI and EDI (bits 3, 6 and 7) when it does not.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub keeps: u8,
     /// EAX, ECX and EDX (bits 0 to 2) of which the callee's code reads at
@@ -272,6 +273,15 @@ impl I386Call {
         } else {
             None
         }
+    }
+
+    /// Whether the callee leaves another value in a register every
+    /// convention keeps: hand-written code may.
+    pub(crate) fn spoils_register(self, root: &str) -> bool {
+        REGISTERS
+            .iter()
+            .position(|(_, name)| *name == root)
+            .is_some_and(|index| self.keeps & SPOILED & (1 << index) != 0)
     }
 
     /// Whether the callee hands back this register, which its convention
@@ -557,7 +567,7 @@ impl CalleeStack {
                         }
                         summary.inferred_pops = Some(bytes);
                     } else if let Some(registers) = word.strip_prefix("keeps=") {
-                        summary.kept = registers.parse::<u8>().ok()? & VOLATILE;
+                        summary.kept = registers.parse::<u8>().ok()? & (VOLATILE | SPOILED);
                     } else if let Some(registers) = word.strip_prefix("low=") {
                         let narrow = registers.parse::<u8>().ok()?;
                         for (index, bytes) in summary.bytes.iter_mut().enumerate() {
@@ -921,10 +931,13 @@ fn pointer_words(image: &Image, sites: &HashMap<u64, Vec<u64>>) -> HashMap<u64, 
             // stack since; and the pointer each register was loaded from.
             let mut pushed = Some(0u32);
             let mut loaded = [None::<u64>; 8];
-            for instruction in Decoder::with_ip(32, code, entry, DecoderOptions::NONE) {
-                if instruction.is_invalid() {
-                    break;
-                }
+            let mut previous = None;
+            let mut code = Decoder::with_ip(32, code, entry, DecoderOptions::NONE)
+                .into_iter()
+                .take_while(|instruction| !instruction.is_invalid())
+                .peekable();
+            while let Some(instruction) = code.next() {
+                let before = previous.replace(instruction);
                 match instruction.flow_control() {
                     FlowControl::Next => {}
                     FlowControl::Call | FlowControl::IndirectCall => {
@@ -981,8 +994,12 @@ fn pointer_words(image: &Image, sites: &HashMap<u64, Vec<u64>>) -> HashMap<u64, 
                 let frame = instruction.mnemonic() == Mnemonic::Mov
                     && instruction.op0_kind() == OpKind::Memory
                     && instruction.memory_segment() == Register::FS;
-                if instruction.mnemonic() == Mnemonic::Push && words > 0 {
+                if pushes_a_continuation(before.as_ref(), &instruction) {
+                    pushed = Some(0);
+                } else if instruction.mnemonic() == Mnemonic::Push && words > 0 {
                     pushed = pushed.map(|pushed| pushed + words as u32);
+                } else if let Some(bytes) = pushes_a_float(&instruction, code.peek()) {
+                    pushed = pushed.map(|pushed| pushed + bytes / 4);
                 } else if frame {
                     pushed = Some(0);
                 } else if words != 0
@@ -1066,7 +1083,8 @@ fn reads_result(image: &Image, next: u64, profile: AnalysisProfile) -> bool {
                 break;
             }
             let cleared = instruction.mnemonic() != Mnemonic::Push
-                && reads_not_counted(&instruction) == Some(0);
+                && reads_not_counted(&instruction) == Some(0)
+                || sets_a_constant(&instruction);
             let mut overwritten = 0;
             for used in factory.info(&instruction).used_registers() {
                 if index_of(used.register()) != Some(0) {
@@ -1472,6 +1490,14 @@ fn summarize_uncached(
         summary.x87 = crate::x87_stack::summary(&graph, &mut |address| nested_of(address).x87);
         summary.counted = pops_counted_words(&graph);
         summary.others &= !1;
+        let parked = summary.others & parked_registers(&graph);
+        if parked != 0 {
+            summary.others &= !parked;
+            summary.other = (0..REGISTERS.len())
+                .find(|index| summary.others & (1 << index) != 0)
+                .map(|index| REGISTERS[index].1);
+        }
+        summary.kept |= spoiled_registers(&graph);
         let pushed = std::mem::take(&mut summary.pushed);
         summary.eax |= pushed & 1 != 0;
         summary.ecx |= pushed & 2 != 0;
@@ -1505,6 +1531,142 @@ fn summarize_uncached(
         summary.straight = straight_code(&graph);
     }
     summary
+}
+
+/// The bits of EBX, ESI and EDI in [`I386Call::keeps`] and
+/// [`CalleeStack::kept`]: there they say that the callee does *not* hand the
+/// register back ([`spoiled_registers`]).
+const SPOILED: u8 = 0b1100_1000;
+
+/// EBX, ESI and EDI when the function writes them and nothing in it puts the
+/// caller's value back: the hand-written helpers of the runtime that pass a
+/// moving pointer in ESI.
+fn spoiled_registers(graph: &FunctionGraph) -> u8 {
+    let mut factory = InstructionInfoFactory::new();
+    let (mut written, mut back) = (0u8, parked_registers(graph));
+    for instruction in graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(decode)
+    {
+        if matches!(instruction.code(), Code::Pop_r32 | Code::Popad) {
+            back |= match index_of(instruction.op0_register()) {
+                Some(index) if instruction.code() == Code::Pop_r32 => 1 << index,
+                _ => SPOILED,
+            };
+            continue;
+        }
+        if reads_not_counted(&instruction).is_some() && instruction.mnemonic() == Mnemonic::Mov {
+            continue;
+        }
+        for used in factory.info(&instruction).used_registers() {
+            if let Some(index) = index_of(used.register())
+                && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                && used.access() != OpAccess::None
+            {
+                written |= 1 << index;
+            }
+        }
+    }
+    written & !back & SPOILED
+}
+
+/// The registers of the caller's that a routine keeps in EAX, ECX or EDX and
+/// puts back before it returns, by index: `mov edx, edi; mov edi, eax; ...;
+/// mov edi, edx; ret`. It saves them there as others do with a push, and does
+/// not use their values.
+fn parked_registers(graph: &FunctionGraph) -> u8 {
+    let Some(code) = graph
+        .blocks
+        .iter()
+        .map(|block| block.instructions.iter().map(decode).collect())
+        .collect::<Option<Vec<Vec<Instruction>>>>()
+    else {
+        return 0;
+    };
+    let Some(entry) = graph
+        .blocks
+        .iter()
+        .position(|block| block.start == graph.entry)
+    else {
+        return 0;
+    };
+    let copies = |instruction: &Instruction, to: Register, from: Register| {
+        instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_register() == to
+            && instruction.op1_register() == from
+    };
+    let mut factory = InstructionInfoFactory::new();
+    // Whether an instruction reads the register, and whether it writes it.
+    let mut uses = |instruction: &Instruction, register: Register| {
+        let mut found = (false, false);
+        for used in factory.info(instruction).used_registers() {
+            if used.register().full_register32() == register {
+                let read = matches!(used.access(), OpAccess::Read | OpAccess::CondRead);
+                let write = matches!(used.access(), OpAccess::Write | OpAccess::CondWrite);
+                found.0 |= !write;
+                found.1 |= !read;
+            }
+        }
+        found
+    };
+    let mut parked = 0;
+    for own in [Register::EBX, Register::ESI, Register::EDI] {
+        for place in [Register::EAX, Register::ECX, Register::EDX] {
+            let Some(saved) = code[entry]
+                .iter()
+                .position(|instruction| copies(instruction, place, own))
+            else {
+                continue;
+            };
+            // Nothing touches the register before that, and then it gets a
+            // value of its own.
+            let first = code[entry]
+                .iter()
+                .enumerate()
+                .filter(|&(at, _)| at != saved)
+                .map(|(at, instruction)| (at, uses(instruction, own)))
+                .find(|(_, used)| *used != (false, false));
+            if !matches!(first, Some((at, (false, true))) if at > saved) {
+                continue;
+            }
+            let mut kept = true;
+            for (block, instructions) in code.iter().enumerate() {
+                let mut back = false;
+                for (at, instruction) in instructions.iter().enumerate() {
+                    match instruction.flow_control() {
+                        FlowControl::Next
+                        | FlowControl::ConditionalBranch
+                        | FlowControl::UnconditionalBranch => {}
+                        FlowControl::Return => kept &= back,
+                        // A call changes the place it is kept in.
+                        _ => kept = false,
+                    }
+                    if copies(instruction, own, place) {
+                        back = true;
+                        continue;
+                    }
+                    if uses(instruction, own).1 {
+                        back = false;
+                    }
+                    kept &= (block, at) == (entry, saved)
+                        || uses(instruction, place) == (false, false)
+                        || block == entry && at < saved;
+                }
+                kept &= !graph.blocks[block].successors.is_empty()
+                    || instructions
+                        .last()
+                        .is_some_and(|last| last.flow_control() == FlowControl::Return);
+            }
+            if kept && let Some(index) = index_of(own) {
+                parked |= 1 << index;
+            }
+        }
+    }
+    parked
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no
@@ -2045,6 +2207,13 @@ fn observe_body(
         if (read & !state.written_bytes[index]) == 0 {
             continue;
         }
+        // `mov bl, 1; mov eax, ebx`: the value is the byte the body wrote,
+        // and nobody passes only the upper ones.
+        if state.delphi
+            && (read & state.written_bytes[index] & 1 != 0 || sets_a_constant(instruction))
+        {
+            continue;
+        }
         if let Some(bytes) = summary.bytes.get_mut(index) {
             *bytes |= read & !state.written_bytes[index];
         }
@@ -2167,6 +2336,16 @@ fn reads_not_counted(instruction: &Instruction) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// `or eax, -1`, `and eax, 0`: a read that does not matter.
+fn sets_a_constant(instruction: &Instruction) -> bool {
+    instruction.op0_kind() == OpKind::Register
+        && match (instruction.mnemonic(), instruction.op1_kind()) {
+            (Mnemonic::Or, OpKind::Immediate8to32) => instruction.immediate8to32() == -1,
+            (Mnemonic::And, OpKind::Immediate8to32) => instruction.immediate8to32() == 0,
+            _ => false,
+        }
 }
 
 /// The bits of the argument dwords (bit 0 is the one at entry + 4) that an
@@ -2446,7 +2625,7 @@ pub(crate) fn clearing_loops(graph: &FunctionGraph) -> HashMap<u64, ClearingLoop
         let count = set.immediate32();
         if set.code() == counter
             && set.op0_register() == register
-            && (1..=0x1_0000).contains(&count)
+            && (1..=0x10_0000).contains(&count)
         {
             loops.insert(block.start, ClearingLoop { bytes, count });
         }
@@ -2754,8 +2933,22 @@ fn walk(
     report
 }
 
-/// The register a pop gives back the entry value it was pushed with.
+/// The register a pop gives back the entry value it was pushed with. So does
+/// `mov eax, [ebp - 4]` after the loop that touched the pages of a large
+/// frame: Delphi keeps EAX there whether it is an argument or not.
 fn restored_register(state: &State, instruction: &Instruction) -> Option<usize> {
+    if state.delphi
+        && instruction.code() == Code::Mov_r32_rm32
+        && instruction.op0_register() == Register::EAX
+        && instruction.memory_base() == Register::EBP
+        && instruction.memory_index() == Register::None
+        && state.esp.is_some_and(|esp| esp <= -0x1000)
+        && let (Some(ebp), Some(slot)) = (state.ebp, state.saved[0])
+        && slot == ebp - 4
+        && instruction.memory_displacement32() as i32 == -4
+    {
+        return Some(0);
+    }
     if instruction.code() != Code::Pop_r32 {
         return None;
     }
@@ -2955,8 +3148,11 @@ fn transfer(
         }
         _ => {}
     }
-    let destination = (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register)
-        .then(|| instruction.op0_register());
+    // `push esp` only reads it.
+    let pushes = state.delphi && instruction.mnemonic() == Mnemonic::Push;
+    let destination =
+        (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register && !pushes)
+            .then(|| instruction.op0_register());
     let writes_esp = written & (1 << ESP) != 0 || partly & (1 << ESP) != 0;
     let writes_ebp = written & (1 << 5) != 0 || partly & (1 << 5) != 0;
     let explicit_esp = destination == Some(Register::ESP) && writes_esp;
@@ -3142,6 +3338,17 @@ pub(crate) fn model_calls(
     blocks: &mut [IrBlock],
     schema_version: u32,
 ) -> usize {
+    model_calls_without(graph, blocks, schema_version, &HashSet::new())
+}
+
+/// [`model_calls`], with the calls at `opaque` not composed from the code of
+/// their callee.
+fn model_calls_without(
+    graph: &FunctionGraph,
+    blocks: &mut [IrBlock],
+    schema_version: u32,
+    opaque: &HashSet<u64>,
+) -> usize {
     if graph.format != "pe" || graph.blocks.len() != blocks.len() {
         return 0;
     }
@@ -3183,13 +3390,17 @@ pub(crate) fn model_calls(
             // A frame helper no convention describes: its effect is
             // composed from its code instead.
             let straight = match target {
-                ControlTarget::Direct { address } if record.pe_import.is_none() => callees
-                    .get(address)
-                    .filter(|callee| {
-                        !callee.probe && (callee.pops.is_err() || callee.other.is_some())
-                    })
-                    .and_then(|callee| callee.straight.clone())
-                    .map(|code| (*address, code)),
+                ControlTarget::Direct { address }
+                    if record.pe_import.is_none() && !opaque.contains(&record.address) =>
+                {
+                    callees
+                        .get(address)
+                        .filter(|callee| {
+                            !callee.probe && (callee.pops.is_err() || callee.other.is_some())
+                        })
+                        .and_then(|callee| callee.straight.clone())
+                        .map(|code| (*address, code))
+                }
                 _ => None,
             };
             let decision = match straight {
@@ -3215,7 +3426,9 @@ pub(crate) fn model_calls(
             let decision = match (decision, target) {
                 (Ok(Decision::Call(call)), ControlTarget::Direct { address }) if delphi => {
                     Ok(Decision::Call(I386Call {
-                        keeps: callees.get(address).map_or(0, |callee| callee.kept & 0b110),
+                        keeps: callees
+                            .get(address)
+                            .map_or(0, |callee| callee.kept & (0b110 | SPOILED)),
                         narrow: callees.get(address).map_or(0, CalleeStack::narrow),
                         x87: callees.get(address).and_then(|callee| callee.x87),
                         floats: callees.get(address).map_or(0, |callee| callee.floats),
@@ -3241,6 +3454,7 @@ pub(crate) fn model_calls(
         let mut prepared: HashMap<u64, (u8, u8)> = HashMap::new();
         // What the other calls through the same pointer take.
         let mut others: HashMap<u64, u32> = HashMap::new();
+        let mut pointers: HashMap<Through, Vec<u64>> = HashMap::new();
         for block in &graph.blocks {
             for (index, record) in block.instructions.iter().enumerate() {
                 if matches!(decisions.get(&record.address), Some(Err(_))) {
@@ -3250,7 +3464,9 @@ pub(crate) fn model_calls(
                         direct.insert(record.address, call.near_branch_target());
                     } else {
                         prepared.insert(record.address, prepared_registers(block, index));
-                        if let Through::Pointer(pointer) = goes_through(block, index)
+                        let through = goes_through(block, index);
+                        pointers.entry(through).or_default().push(record.address);
+                        if let Through::Pointer(pointer) = through
                             && let Some(words) =
                                 callees.get(&pointer).and_then(|callee| callee.through)
                         {
@@ -3292,9 +3508,7 @@ pub(crate) fn model_calls(
         };
         let guess = |decisions: &HashMap<u64, Result<Decision, String>>,
                      mut cleaned: HashMap<u64, u32>| {
-            if balances(decisions, &cleaned) {
-                return Some(cleaned);
-            }
+            let plain = cleaned.clone();
             let mut carried = cleaned.clone();
             carry_earlier_arguments(graph, decisions, &mut carried);
             let mut both = carried.clone();
@@ -3302,9 +3516,23 @@ pub(crate) fn model_calls(
             leave_later_arguments(graph, decisions, &mut cleaned);
             let shared = share_pushed_words(graph, decisions, true);
             let alone = share_pushed_words(graph, decisions, false);
-            [carried, cleaned, both, shared, alone]
+            // Of those that balance, the first in which the calls through
+            // one pointer agree best.
+            [plain, carried, cleaned, both, shared, alone]
                 .into_iter()
-                .find(|cleaned| balances(decisions, cleaned))
+                .filter(|cleaned| balances(decisions, cleaned))
+                .min_by_key(|cleaned| {
+                    pointers
+                        .values()
+                        .map(|calls| {
+                            let mut counts: Vec<_> =
+                                calls.iter().filter_map(|call| cleaned.get(call)).collect();
+                            counts.sort_unstable();
+                            counts.dedup();
+                            counts.len().saturating_sub(1)
+                        })
+                        .sum::<usize>()
+                })
         };
         // First with what the other calls through a pointer show, as if it
         // were known; then without.
@@ -3362,7 +3590,7 @@ pub(crate) fn model_calls(
             decisions.insert(
                 address,
                 Ok(Decision::Call(I386Call {
-                    keeps: 0,
+                    keeps: callee.map_or(0, |callee| callee.kept & SPOILED),
                     narrow: match callee {
                         Some(callee) => callee.narrow(),
                         None => prepared.get(&address).map_or(0, |(_, narrow)| *narrow),
@@ -3425,6 +3653,22 @@ pub(crate) fn model_calls(
         &mut |_, _, _| {},
         &|_| false,
     );
+    // A Delphi helper whose code cannot be composed is a call like another
+    // when its returns are understood.
+    if delphi && opaque.is_empty() {
+        let failed: HashSet<u64> = composed
+            .iter()
+            .filter(|(_, effects)| effects.is_err())
+            .map(|(address, _)| *address)
+            .filter(|address| {
+                matches!(decisions.get(address), Some(Ok(Decision::Inline(entry, _)))
+                    if callees.get(entry).is_some_and(|callee| callee.pops.is_ok()))
+            })
+            .collect();
+        if !failed.is_empty() {
+            return model_calls_without(graph, blocks, schema_version, &failed);
+        }
+    }
     let unbalanced = report
         .returns
         .values()
@@ -3619,13 +3863,20 @@ fn word_steps(
                 && instruction.op0_kind() == OpKind::Memory;
             let words = -instruction.stack_pointer_increment() / 4;
             if instruction.mnemonic() == Mnemonic::Push && words > 0 {
+                let previous = index.checked_sub(1).and_then(|at| decoded[at].as_ref());
                 steps.push(
-                    if entered && saves_or_makes_room(block, index, instruction) {
+                    if entered && saves_or_makes_room(block, index, instruction)
+                        || pushes_a_continuation(previous, instruction)
+                    {
                         Words::Clear
                     } else {
                         Words::Push(words as u32)
                     },
                 );
+            } else if let Some(bytes) =
+                pushes_a_float(instruction, decoded.get(index + 1).and_then(Option::as_ref))
+            {
+                steps.push(Words::Push(bytes / 4));
             } else if instruction.code() == Code::Pop_r32 && volatile(instruction.op0_register()) {
                 // The end of a `try`, or of the function: the pops that lead
                 // to it take no argument.
@@ -3732,6 +3983,42 @@ fn share_pushed_words(
     taken
 }
 
+/// Whether an instruction takes a `try` frame off: `mov fs:[eax], edx`. The
+/// one that puts a frame on stores ESP.
+fn removes_a_handler(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Memory
+        && instruction.memory_segment() == Register::FS
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op1_register() != Register::ESP
+}
+
+/// Whether `instruction`, right after `previous`, pushes the address a
+/// `finally` block continues at: its `ret` takes that, no call does.
+fn pushes_a_continuation(previous: Option<&Instruction>, instruction: &Instruction) -> bool {
+    instruction.code() == Code::Pushd_imm32 && previous.is_some_and(removes_a_handler)
+}
+
+/// The bytes `add esp, -12` makes room for when `next` stores a float there
+/// (`fstp tbyte ptr [esp]`): an argument.
+fn pushes_a_float(instruction: &Instruction, next: Option<&Instruction>) -> Option<u32> {
+    let bytes = match (instruction.mnemonic(), instruction.op1_kind()) {
+        (Mnemonic::Add, OpKind::Immediate8to32) => -(instruction.immediate8to32()),
+        (Mnemonic::Sub, OpKind::Immediate8to32) => instruction.immediate8to32(),
+        _ => return None,
+    };
+    let next = next?;
+    (instruction.op0_register() == Register::ESP
+        && matches!(bytes, 4 | 8 | 12)
+        && next.mnemonic() == Mnemonic::Fstp
+        && next.op0_kind() == OpKind::Memory
+        && next.memory_base() == Register::ESP
+        && next.memory_index() == Register::None
+        && next.memory_displacement32() == 0
+        && next.memory_size().size().next_multiple_of(4) == bytes as usize)
+        .then_some(bytes as u32)
+}
+
 /// Whether the push at `at` of a prologue block saves a register of the
 /// caller's or makes room for one local, and so pushes no argument.
 fn saves_or_makes_room(
@@ -3764,6 +4051,26 @@ fn saves_or_makes_room(
                     && earlier.op0_register() == Register::EBP
                     && earlier.op1_register() == Register::ESP
             });
+    // The same without a frame: the next use of the stack stores into it.
+    let room = room
+        || instruction.op0_register() == Register::ECX
+            && block.instructions[..at]
+                .iter()
+                .map_while(decode)
+                .all(|earlier| earlier.mnemonic() == Mnemonic::Push)
+            && block.instructions[at + 1..]
+                .iter()
+                .map_while(decode)
+                .find(|later| {
+                    later.memory_base() == Register::ESP
+                        || later.stack_pointer_increment() != 0
+                        || later.flow_control() != FlowControl::Next
+                })
+                .is_some_and(|later| {
+                    later.mnemonic() == Mnemonic::Mov
+                        && later.op0_kind() == OpKind::Memory
+                        && later.memory_displacement32() == 0
+                });
     saved || room
 }
 
@@ -3779,7 +4086,12 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
         };
         match instruction.mnemonic() {
             Mnemonic::Push => {
-                if prologue && saves_or_makes_room(block, at, &instruction) {
+                let previous = at
+                    .checked_sub(1)
+                    .and_then(|at| decode(&block.instructions[at]));
+                if prologue && saves_or_makes_room(block, at, &instruction)
+                    || pushes_a_continuation(previous.as_ref(), &instruction)
+                {
                     break;
                 }
                 bytes += -instruction.stack_pointer_increment() as u32;
@@ -3789,6 +4101,13 @@ fn pending_pushes(block: &crate::analysis::Block, index: usize, prologue: bool) 
                     && instruction.op0_kind() == OpKind::Memory =>
             {
                 break;
+            }
+            _ if let Some(float) = pushes_a_float(
+                &instruction,
+                block.instructions.get(at + 1).and_then(decode).as_ref(),
+            ) =>
+            {
+                bytes += float;
             }
             _ if instruction.stack_pointer_increment() != 0
                 || instruction.flow_control() != FlowControl::Next
@@ -3914,6 +4233,8 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
     // and those something read after that write.
     let (mut seen, mut ready, mut read) = (target, 0u8, 0u8);
     let mut narrow = 0u8;
+    // Whether the callee's address was loaded from memory in the block.
+    let mut loaded = false;
     for record in block.instructions[..index].iter().rev() {
         let Some(instruction) = decode(record) else {
             break;
@@ -3959,9 +4280,19 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
         if reads_not_counted(&instruction).is_some() {
             reads &= !writes;
         }
-        ready |= writes & !seen & !read;
+        // `pop ecx` takes back what was pushed for the call before.
+        if instruction.code() != Code::Pop_r32 || writes & 0b010 == 0 {
+            ready |= writes & !seen & !read;
+        }
         seen |= writes;
         if writes & address != 0 {
+            if instruction.op1_kind() == OpKind::Memory {
+                loaded = true;
+            } else if !loaded {
+                // `mov esi, eax; call esi`: EAX is the callee's address
+                // itself, no object.
+                seen |= reads;
+            }
             // One step of the callee's address: what it reads is no other
             // use of the object.
             address = address & !writes | reads;
@@ -3970,7 +4301,7 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
         }
     }
     // The object may come from before the block: `test eax, eax; jz`.
-    if address & 1 != 0 && target & 1 == 0 {
+    if address & 1 != 0 && (target | seen) & 1 == 0 && loaded {
         ready |= 1;
     }
     let count = [0b001, 0b100, 0b010]

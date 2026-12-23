@@ -2341,7 +2341,7 @@ impl CallConvention {
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
             Self::I386(call) => {
-                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp")
+                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp") && !call.spoils_register(root)
                     || call.keeps_register(root)
                     || x87_slot(root).is_some_and(|slot| call.keeps_x87_slot(slot))
                     || root == X87_CONTROL

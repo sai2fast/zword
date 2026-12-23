@@ -12,7 +12,30 @@ pub(crate) fn text(code: &[u8], delphi: bool) -> String {
 
 /// The text of the function at `address` in the image of `code` (see `text`).
 fn text_at(code: &[u8], delphi: bool, address: u64) -> String {
-    let mut bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
+    let bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
+    text_in(bytes, code, delphi, address)
+}
+
+/// `text` in an image that imports `name` from KERNEL32 through the slot
+/// 0x402160.
+pub(crate) fn text_importing(name: &str, code: &[u8], delphi: bool) -> String {
+    let mut pe = crate::sweep::pe32_fixture::Pe32::new();
+    pe.u32(0x2100, 0x2140);
+    pe.u32(0x210c, 0x21c0);
+    pe.u32(0x2110, 0x2160);
+    pe.u32(0x2140, 0x2180);
+    pe.u32(0x2160, 0x2180);
+    pe.text(0x2182, name.as_bytes());
+    pe.text(0x21c0, b"KERNEL32.dll");
+    let mut bytes = pe.finish(false);
+    // The import directory.
+    let at = 0x80 + 24 + 96 + 8;
+    bytes[at..at + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&0x28u32.to_le_bytes());
+    text_in(bytes, code, delphi, 0x401000)
+}
+
+fn text_in(mut bytes: Vec<u8>, code: &[u8], delphi: bool, address: u64) -> String {
     bytes[0x400..0x400 + code.len()].copy_from_slice(code);
     if delphi {
         bytes[0x9a] = 2;

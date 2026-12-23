@@ -8515,7 +8515,15 @@ impl Printer<'_> {
                         // object of a library type that a callee is given.
                         || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty()))
         {
-            parts.push("a callee given a frame address touches only the object there".to_owned());
+            parts.push(
+                if self.decls.arguments_assumed {
+                    "a callee given a frame address touches only the object there (one argument \
+                     may be shown as several words)"
+                } else {
+                    "a callee given a frame address touches only the object there"
+                }
+                .to_owned(),
+            );
             if self.decls.indexed_assumed {
                 parts.push("an indexed frame address stays in the object there".to_owned());
             }

@@ -2184,10 +2184,12 @@ impl Image {
     /// The well-known noreturn name bound to an import slot, if any.
     pub(crate) fn noreturn_slot_name(&self, slot: u64) -> Option<String> {
         if self.info.format == "pe" {
-            return self
-                .pe_import_index()
-                .ok()
-                .flatten()
+            let imports = if self.pe32_delphi() {
+                self.pe32_import_index().map(|index| &**index)
+            } else {
+                self.pe_import_index().ok().flatten()
+            };
+            return imports
                 .and_then(|imports| imports.get(&slot))
                 .and_then(|target| target.name.as_ref())
                 .map(|name| name.text.clone())

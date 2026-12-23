@@ -3729,7 +3729,9 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
-            noreturn_closure,
+            // Delphi's range and overflow errors end in `Halt`, several calls
+            // down.
+            noreturn_closure || image.pe32_delphi(),
             arm32_elf_core,
             unoptimized_dispatch,
             linux_syscalls,
@@ -6167,6 +6169,16 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
                 && instruction.is_ip_rel_memory_operand())
             .then(|| instruction.ip_rel_memory_address())?
         }
+        // Delphi calls every import through such a stub.
+        InstructionSet::X86_32 if image.pe32_delphi() => {
+            let instruction = Decoder::with_ip(32, bytes, target, DecoderOptions::NONE).decode();
+            (instruction.code() == Code::Jmp_rm32
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == iced_x86::Register::None
+                && instruction.memory_index() == iced_x86::Register::None
+                && instruction.segment_prefix() == iced_x86::Register::None)
+                .then(|| u64::from(instruction.memory_displacement32()))?
+        }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {
                 bytes
@@ -7416,7 +7428,19 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 );
                             }
                             if let Some(evidence) = noreturn.get(&current) {
-                                push_warning(&mut warnings, evidence.clone());
+                                // Delphi checks every array index: one
+                                // warning a callee leaves room for others.
+                                let told = source.pe32_delphi_image()
+                                    && target.is_some_and(|target| {
+                                        let callee = format!(" to 0x{target:x}: ");
+                                        warnings.iter().any(|warning: &String| {
+                                            warning.starts_with(NORETURN_WARNING_PREFIX)
+                                                && warning.contains(&callee)
+                                        })
+                                    });
+                                if !told {
+                                    push_warning(&mut warnings, evidence.clone());
+                                }
                                 stop = true;
                             } else if let Some(slots) = early_stack_failure
                                 && isa == InstructionSet::X86
