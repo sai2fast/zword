@@ -269,6 +269,7 @@ pub mod types;
 pub mod debugger;
 // More processors: PowerPC (batch 10b, procs track).
 mod power;
+mod power_fp_ir;
 mod power_ir;
 
 // Patching a binary (batch 10b, patch track).

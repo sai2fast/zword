@@ -885,6 +885,15 @@ fn op31(w: W) -> Option<Insn> {
         199 => return vmx_mem("stvewx"),
         231 => return vmx_mem("stvx"),
         487 => return vmx_mem("stvxl"),
+        // Cell Broadband Engine / VMX unaligned load/store forms.
+        519 => return vmx_mem("lvlx"),
+        551 => return vmx_mem("lvrx"),
+        647 => return vmx_mem("stvlx"),
+        679 => return vmx_mem("stvrx"),
+        775 => return vmx_mem("lvlxl"),
+        807 => return vmx_mem("lvrxl"),
+        903 => return vmx_mem("stvlxl"),
+        935 => return vmx_mem("stvrxl"),
         19 => {
             if rc || word & (1 << 11) != 0 {
                 return None;
@@ -2187,5 +2196,18 @@ mod tests {
         assert_eq!(i.to_string(), "pli r6, 2863311530");
         let i = decode(0x0410_0002, Some(0xe480_0170), 0, true).unwrap();
         assert_eq!(i.to_string(), "pld r4, 131440(0), 1");
+    }
+
+    #[test]
+    fn decodes_cell_vmx_unaligned_mem_forms() {
+        let ppc64 = |word: u32| decode(word, None, 0x1000, true).unwrap().to_string();
+        assert_eq!(ppc64(0x7c44_1c0e), "lvlx v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1c4e), "lvrx v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1d0e), "stvlx v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1d4e), "stvrx v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1e0e), "lvlxl v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1e4e), "lvrxl v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1f0e), "stvlxl v2, r4, r3");
+        assert_eq!(ppc64(0x7c44_1f4e), "stvrxl v2, r4, r3");
     }
 }
