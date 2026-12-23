@@ -3741,6 +3741,13 @@ struct UnpackDosRequest {
     binary_id: String,
 }
 
+/// The `.COM` program `wrap_com_program` works on.
+#[derive(Deserialize, JsonSchema)]
+struct WrapComRequest {
+    /// SHA-256 of the imported .COM program.
+    binary_id: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct ApfsDirectoryRequest {
     /// SHA-256 of an imported APFS container, including a materialized UDIF child.
@@ -9705,6 +9712,40 @@ impl Zword {
                 "size": snapshot.size,
                 "relocation_count": child.relocation_count,
                 "trailing_bytes": child.trailing_bytes,
+            }))
+        })
+        .await
+    }
+
+    /// Write a `.COM` program as an MZ program into the store.
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Wrap a DOS .COM program in an MZ header and return the binary_id of the result, which the analysis tools open. Nothing is executed. A .COM file is bare code without a signature, so inspect_artifact reports kind unknown: call this only when the file name or its source says that it is a .COM program. Offsets in the segment match the running program: the code starts at 0x0ff00100."
+    )]
+    async fn wrap_com_program(
+        &self,
+        Parameters(request): Parameters<WrapComRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let staging = store::Materialization::new(&state.store)?;
+            let child = artifact::wrap_com_program(&path, staging.directory())?;
+            let snapshot = store::adopt_materialized(staging, &child.sha256, child.size)?;
+            state.remember_snapshot(&snapshot.binary_id, snapshot.path);
+            Ok(json!({
+                "status": "complete",
+                "binary_id": snapshot.binary_id,
+                "parent_binary_id": id,
+                "kind": child.kind,
+                "size": snapshot.size,
             }))
         })
         .await
@@ -25431,6 +25472,21 @@ mod tests {
         assert_eq!(unpacked["parent_binary_id"], reply["binary_id"]);
         assert_eq!(unpacked["kind"], "mz");
         assert_ne!(unpacked["binary_id"], reply["binary_id"]);
+
+        // A `.COM` program is unknown until the caller says what it is.
+        let scratch = native_fixtures::Scratch::new("mcp-import-summary-com");
+        let (reply, _, service) = import(cold_service(&scratch.0, b"\xcd\x20", 1 << 20)).await;
+        assert_eq!(reply["observed"], json!({ "kind": "unknown" }));
+        let wrapped = structured(
+            service
+                .wrap_com_program(Parameters(WrapComRequest {
+                    binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
+                }))
+                .await,
+        );
+        assert_eq!(wrapped["status"], "complete", "{wrapped}");
+        assert_eq!(wrapped["parent_binary_id"], reply["binary_id"]);
+        assert_eq!(wrapped["kind"], "mz");
 
         // An unrecognized file imports, is named unknown, and gets no
         // image facts or direct analysis route.

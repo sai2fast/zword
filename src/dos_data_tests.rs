@@ -95,6 +95,31 @@ fn far_pointers_are_joined_from_their_halves() {
 }
 
 #[test]
+fn a_dos_service_names_its_data_in_dx() {
+    let forms: [(&[u8], bool); 5] = [
+        // mov dx, 0x10; mov ah, 9; int 21h
+        (&[0xba, 0x10, 0x00, 0xb4, 0x09, 0xcd, 0x21], true),
+        // mov ax, 3D02h; mov dx, 0x10; int 21h
+        (&[0xb8, 0x02, 0x3d, 0xba, 0x10, 0x00, 0xcd, 0x21], true),
+        // mov dx, 0x10; mov ah, 2; int 21h: a character in dl
+        (&[0xba, 0x10, 0x00, 0xb4, 0x02, 0xcd, 0x21], false),
+        // mov dx, 0x10; mov ah, 9; xor ah, ah; int 21h
+        (
+            &[0xba, 0x10, 0x00, 0xb4, 0x09, 0x30, 0xe4, 0xcd, 0x21],
+            false,
+        ),
+        // mov dx, 0x10; mov ah, 9; int 10h
+        (&[0xba, 0x10, 0x00, 0xb4, 0x09, 0xcd, 0x10], false),
+    ];
+
+    for (code, is_pointer) in forms {
+        let expected = is_pointer.then_some((RefKind::DataAddress, DATA_ADDRESS + 0x10));
+        let expected: Vec<_> = expected.into_iter().collect();
+        assert_eq!(references(code, &[]), expected, "{code:x?}");
+    }
+}
+
+#[test]
 fn an_offset_without_a_known_segment_is_no_address() {
     let forms: [&[u8]; 6] = [
         // push 0x10: a near pointer or a number

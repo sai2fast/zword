@@ -61,6 +61,8 @@ in a segment, so Zword reports an address only where the code joins the two:
 
 - a memory operand at a fixed offset, such as `mov ax, [1234h]`
 - a far pointer that is pushed, such as `push ds; push 1234h`
+- the pointer in `ds:dx` of a DOS service (`int 21h`) that takes one, where the
+  code loads `ah` and `dx` with numbers
 - a far pointer set in two registers or two neighbouring words of memory by
   consecutive instructions
 
@@ -71,11 +73,29 @@ each function. All of these references are inferred:
 
 - A function that runs with its caller's `ds`, as assembly routines can, gets
   addresses in the wrong segment.
-- Near pointers (`push 1234h` alone) are not reported, because they look like
+- Other near pointers (`push 1234h` alone) are not reported, because they look like
   any other number. Neither are far pointers stored in data, such as tables of
   strings. A string with no function listed can therefore be in use.
 - Text in the characters of an old code page is split at each character
   outside ASCII. Search for a part without one.
+
+## `.COM` programs
+
+A `.COM` file is a bare copy of memory without a header or signature, so Zword
+cannot recognize one, and `inspect` reports it as `unknown`. `zword wrap-com`
+(MCP `wrap_com_program`) writes it as an MZ program that starts the same way,
+to analyze in its place:
+
+> offset `0100` of the program is `0x0ff00100`
+
+- Code and data share one segment, which is executable. Discovery follows the
+  code from the entry point, but `--assume-entry` cannot refuse an address in
+  data.
+- File offsets are those of the MZ file, 32 bytes more than in the `.COM` file.
+- A packed `.COM` program shows its unpacker only. `unpack-dos` does not support
+  the `.COM` variants of the packers.
+- A file with an MZ header is refused, whatever its name. DOS runs it as an
+  `.EXE` program too, so open it directly.
 
 ## Packed programs
 
@@ -111,7 +131,8 @@ Data after the packed program image, such as overlays, is not copied.
   unpacker only. An image with fewer than four relocations carries a warning.
 - Overlays and other data after the program image are not mapped. A warning
   gives their size.
-- `.COM` files, and LE programs such as those of DOS/4GW, are not supported.
+- LE programs such as those of DOS/4GW, and device drivers without an MZ header
+  (`.SYS`), are not supported.
 - `retf`, string instructions and the other forms listed for
   [NE](ne-16bit.md#lifting) are explicit unsupported effects, so most functions
   that are called far are `partial`.
@@ -121,6 +142,7 @@ Data after the packed program image, such as overlays, is not copied.
 ```bash
 zword inspect PROGRAM.EXE                 # segments, code and data
 zword unpack-dos PROGRAM.EXE              # the original of a packed program
+zword wrap-com PROGRAM.COM                # an MZ program from a .COM file
 zword decompile --entry PROGRAM.EXE       # the entry point
 zword decompile PROGRAM.EXE 0x12340010    # 1234:0010
 zword xrefs PROGRAM.EXE 0x12340010        # its callers

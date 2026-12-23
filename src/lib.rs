@@ -136,6 +136,7 @@ pub mod img4_decode;
 pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
+pub mod dos_com;
 mod dos_data;
 pub mod firmware_base;
 pub mod i64;

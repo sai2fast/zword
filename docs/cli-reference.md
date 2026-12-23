@@ -77,6 +77,7 @@ zword apfs-file-extents <path> <volume-oid> <inode> [--offset N] [--limit N]
 zword materialize-apfs-file <path> <volume-oid> <inode> [--output-dir DIR] [--max-bytes N]
 zword materialize-hfs-file <path> <locator-json> [--output-dir DIR] [--max-bytes N]
 zword unpack-dos <path> [--output-dir DIR]
+zword wrap-com <path> [--output-dir DIR]
 zword import <path> [--store DIR] [--max-input-bytes N]
 zword analyze <path> --address 0xADDRESS [--store DIR] [--max-input-bytes N]
 zword analyze-id <binary-id> --address 0xADDRESS [--store DIR]
@@ -161,7 +162,7 @@ For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` pa
 
 For 16-bit NE images (Windows 3.x and OS/2 1.x), `inspect` reports the NE layout and the segment table. The module goes through the native pipeline with architecture `x86_16`: the entry point and segment offsets linearize to `(segment << 16) | offset` addresses, which `decompile` and the sweep commands accept. Far calls and jumps whose far pointer a relocation record patches go to the internal target, or name the import like a PE import (`KERNEL_ordinal_91`) with an `NE import` provenance comment. `xrefs` lists relocation-patched internal far pointers as data references. LE and LX stay unsupported. The [16-bit NE notes](ne-16bit.md) describe the addressing, the lifting rules and what stays unsupported.
 
-For plain DOS programs (MZ with no NE, LE, LX or PE part), `inspect` reports the segments Zword inferred from the relocations, with code executable and data not. `segment:offset` is the address `(segment << 16) | offset`, with the program at paragraph `0x1000`. For a program packed with EXEPACK or PKLITE, `inspect` names the packer in `dos_packer`, and `unpack-dos` writes the original program. The [DOS notes](dos-mz.md) describe how code is told from data, the switches that are recovered and the limits.
+For plain DOS programs (MZ with no NE, LE, LX or PE part), `inspect` reports the segments Zword inferred from the relocations, with code executable and data not. `segment:offset` is the address `(segment << 16) | offset`, with the program at paragraph `0x1000`. For a program packed with EXEPACK or PKLITE, `inspect` names the packer in `dos_packer`, and `unpack-dos` writes the original program. A `.COM` file has no signature and is reported as `unknown`; `wrap-com` writes it as an MZ program to analyze. The [DOS notes](dos-mz.md) describe how code is told from data, the switches that are recovered and the limits.
 
 Use `apfs-directory` to page catalog entries from the selected live APFS checkpoint. Pass a regular file's inode to `apfs-file-extents` to page verified catalog mappings or to `materialize-apfs-file` to stream its data fork to a content-addressed child. Extraction supports empty files and ordinary fragmented files up to 64 MiB. Encrypted, compressed, sparse, and shared forks have explicit unsupported states.
 

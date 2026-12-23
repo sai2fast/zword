@@ -613,6 +613,19 @@ pub struct UnpackedDosProgram {
     pub trailing_bytes: u64,
 }
 
+/// A `.COM` program written as an MZ program by [`wrap_com_program`].
+#[derive(Serialize)]
+pub struct WrappedComProgram {
+    /// Where the program was written.
+    pub path: PathBuf,
+    /// Its size in bytes, with the header.
+    pub size: u64,
+    /// Its SHA-256, in hexadecimal.
+    pub sha256: String,
+    /// Its kind, always [`ArtifactKind::Mz`].
+    pub kind: ArtifactKind,
+}
+
 #[derive(Serialize)]
 pub struct MaterializedApfsFile {
     pub path: PathBuf,
@@ -1546,6 +1559,32 @@ pub fn unpack_dos_program(path: &Path, output_dir: &Path) -> Result<UnpackedDosP
         packer: unpacked.packer,
         relocation_count: unpacked.relocation_count,
         trailing_bytes: unpacked.trailing_bytes,
+    })
+}
+
+/// Write a DOS `.COM` program as an MZ program into an immutable
+/// content-addressed file.
+///
+/// # Errors
+///
+/// When the file cannot be a `.COM` program ([`crate::dos_com::wrap`]), or
+/// cannot be read or written.
+pub fn wrap_com_program(path: &Path, output_dir: &Path) -> Result<WrappedComProgram> {
+    let mut image = Vec::new();
+    File::open(path)?
+        .take(crate::dos_com::READ_LIMIT)
+        .read_to_end(&mut image)?;
+    let program = crate::dos_com::wrap(image)?;
+    let (path, size, sha256, ()) = persist_generated(output_dir, program.len() as u64, |output| {
+        output.write_all(&program)?;
+        Ok(())
+    })?;
+
+    Ok(WrappedComProgram {
+        kind: kind(&path)?,
+        path,
+        size,
+        sha256,
     })
 }
 

@@ -7,12 +7,14 @@
 //!
 //! - a memory operand at a fixed offset, through `ds`, `es` or `cs`
 //! - a far pointer that is pushed: the segment, then the offset
+//! - the pointer in `ds:dx` that a DOS service takes, where the code loads `ah`
+//!   and `dx` with numbers
 //! - a far pointer in two registers or two memory words, set by instructions
 //!   next to each other
 //!
 //! Segments are known from the words the loader adjusts, and from the
 //! program's data segment, which `ds` holds unless the function loads
-//! another. Near pointers, which are plain offsets, are not reported.
+//! another. Other near pointers, which are plain offsets, are not reported.
 //!
 //! Code is read in address order and not along its branches, so a reference
 //! is an inference.
@@ -61,20 +63,26 @@ impl Segments {
                 .filter(|segment| !code.contains(segment))
         };
 
-        let data = load(program.entry, STARTUP_INSTRUCTIONS).or_else(|| {
-            let mut counts = BTreeMap::<u16, usize>::new();
-            // The opcode of `mov reg, imm16` is one byte before its word.
-            for segment in words
-                .keys()
-                .filter_map(|word| load(word.checked_sub(1)?, LOAD_INSTRUCTIONS))
-            {
-                *counts.entry(segment).or_default() += 1;
-            }
-            counts
-                .into_iter()
-                .max_by_key(|&(_, count)| count)
-                .map(|(segment, _)| segment)
-        });
+        // DOS starts a program with the segment of its PSP in `ds`. A `.COM`
+        // program has its code there too.
+        let shared =
+            (program.entry >> 16 == u64::from(mz::PSP_PARAGRAPH)).then_some(mz::PSP_PARAGRAPH);
+        let data = shared
+            .or_else(|| load(program.entry, STARTUP_INSTRUCTIONS))
+            .or_else(|| {
+                let mut counts = BTreeMap::<u16, usize>::new();
+                // The opcode of `mov reg, imm16` is one byte before its word.
+                for segment in words
+                    .keys()
+                    .filter_map(|word| load(word.checked_sub(1)?, LOAD_INSTRUCTIONS))
+                {
+                    *counts.entry(segment).or_default() += 1;
+                }
+                counts
+                    .into_iter()
+                    .max_by_key(|&(_, count)| count)
+                    .map(|(segment, _)| segment)
+            });
 
         Self { words, data }
     }
@@ -165,6 +173,8 @@ pub(crate) struct Reader<'a> {
     es: Option<u16>,
     /// What the general registers hold.
     registers: [Option<Value>; 8],
+    /// The number in `ah`, which names a DOS service.
+    ah: Option<u8>,
     /// The segment on top of the stack, until something else is pushed.
     pushed: Option<u16>,
     /// The half of a far pointer the last instruction set.
@@ -179,6 +189,7 @@ impl<'a> Reader<'a> {
             ds: segments.data,
             es: None,
             registers: [None; 8],
+            ah: None,
             pushed: None,
             half: None,
         }
@@ -194,7 +205,8 @@ impl<'a> Reader<'a> {
     ) -> Option<(RefKind, u64)> {
         let found = self
             .memory_operand(instruction, info)
-            .or_else(|| self.far_pointer(decoder, instruction));
+            .or_else(|| self.far_pointer(decoder, instruction))
+            .or_else(|| self.dos_argument(instruction));
         self.update(decoder, instruction, info);
 
         found
@@ -260,6 +272,21 @@ impl<'a> Reader<'a> {
         };
 
         Some((RefKind::DataAddress, mz::linear(segment, offset)))
+    }
+
+    /// The data that a call of a DOS service names in `ds:dx`.
+    fn dos_argument(&self, instruction: &Instruction) -> Option<(RefKind, u64)> {
+        if instruction.mnemonic() != Mnemonic::Int || instruction.immediate8() != 0x21 {
+            return None;
+        }
+        if !self.ah.is_some_and(takes_pointer_in_dx) {
+            return None;
+        }
+        let Value::Number(offset) = self.registers[Register::DX.number()]? else {
+            return None;
+        };
+
+        Some((RefKind::DataAddress, mz::linear(self.ds?, offset)))
     }
 
     /// The place and value of a `mov` that may set half of a far pointer.
@@ -347,6 +374,7 @@ impl<'a> Reader<'a> {
         if instruction.flow_control() != FlowControl::Next {
             // What a call returns or another path sets is not known.
             self.registers = [None; 8];
+            self.ah = None;
             self.es = None;
             return;
         }
@@ -368,6 +396,9 @@ impl<'a> Reader<'a> {
                 if whole.is_gpr() && whole.number() < 8 {
                     self.registers[whole.number()] = None;
                 }
+                if whole == Register::RAX && register != Register::AL {
+                    self.ah = None;
+                }
             }
         }
     }
@@ -388,15 +419,31 @@ impl<'a> Reader<'a> {
             _ => None,
         };
         match instruction.op0_register() {
+            Register::AH if instruction.op1_kind() == OpKind::Immediate8 => {
+                self.ah = Some(instruction.immediate8());
+            }
             Register::DS => self.ds = segment,
             Register::ES => self.es = segment,
             register => {
                 if let Some(number) = general(register) {
                     self.registers[number] = source;
                 }
+                if let (Register::AX, Some(Value::Number(value))) = (register, source) {
+                    self.ah = Some(value.to_be_bytes()[0]);
+                }
             }
         }
     }
+}
+
+/// Whether the `int 21h` service `ah` takes a pointer to data in `ds:dx`:
+/// text, a buffer, a file name or a file control block.
+const fn takes_pointer_in_dx(ah: u8) -> bool {
+    matches!(
+        ah,
+        0x09 | 0x0a | 0x0f..=0x17 | 0x1a | 0x21..=0x24 | 0x27 | 0x28 | 0x39..=0x3d
+            | 0x3f..=0x41 | 0x43 | 0x4b | 0x4e | 0x56 | 0x5a | 0x5b
+    )
 }
 
 /// The immediate operand of a 16-bit instruction.

@@ -11,6 +11,8 @@ Most container work needs no separate steps: add `image` to an analysis tool (se
 
 A DOS program packed with EXEPACK or PKLITE (`dos_packer` in the replies of `import_artifact` and `inspect_artifact`) holds only its unpacker: `unpack_dos_program {"binary_id":"…"}` returns the original program's `binary_id` to analyze.
 
+A DOS `.COM` program has no signature, so its kind is `unknown`. When its name or source says that it is one, `wrap_com_program {"binary_id":"…"}` returns the `binary_id` of an equivalent MZ program to analyze.
+
 An archive given by path with `image` is read in place: only the selected member is copied into the store.
 
 ## Kernelcaches

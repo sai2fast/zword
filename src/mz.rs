@@ -37,6 +37,10 @@ pub const FORMAT: &str = "mz";
 /// and no address of the program is 0.
 pub const LOAD_PARAGRAPH: u16 = 0x1000;
 
+/// The paragraph of the program segment prefix, which DOS puts right before
+/// the program and into `ds` when it starts.
+pub(crate) const PSP_PARAGRAPH: u16 = LOAD_PARAGRAPH - 0x10;
+
 /// The bytes of the fixed MZ header.
 const HEADER_BYTES: usize = 0x1c;
 

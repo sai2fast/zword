@@ -82,30 +82,30 @@ struct Packed {
 }
 
 /// The program a packer started from.
-struct Original {
+pub(crate) struct Original {
     /// The program image.
-    image: Vec<u8>,
+    pub(crate) image: Vec<u8>,
     /// The `(offset, segment)` pairs of the words the loader adjusts.
-    relocations: Vec<(u16, u16)>,
+    pub(crate) relocations: Vec<(u16, u16)>,
     /// The initial registers.
-    registers: Registers,
+    pub(crate) registers: Registers,
     /// Paragraphs of memory needed after the image, where the packer kept
     /// them.
-    minimum_memory: Option<u16>,
+    pub(crate) minimum_memory: Option<u16>,
 }
 
 /// The registers an MZ header sets. Segments are relative to the load
 /// paragraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Registers {
+pub(crate) struct Registers {
     /// The stack segment.
-    ss: u16,
+    pub(crate) ss: u16,
     /// The stack pointer.
-    sp: u16,
+    pub(crate) sp: u16,
     /// The segment of the entry point.
-    cs: u16,
+    pub(crate) cs: u16,
     /// The offset of the entry point.
-    ip: u16,
+    pub(crate) ip: u16,
 }
 
 /// The packer of the DOS program in `source`, or `None` for one this module
@@ -134,9 +134,11 @@ pub fn unpack(source: &mut (impl Read + Seek)) -> Result<Unpacked> {
     }
     .with_context(|| format!("unpacking the {} program", packer.name()))?;
 
+    let default_memory = packed.memory_after(original.image.len());
+
     Ok(Unpacked {
         packer,
-        program: write_program(&packed, &original)?,
+        program: write_program(&original, default_memory, packed.header_word(0x0c))?,
         relocation_count: u16::try_from(original.relocations.len())?,
         trailing_bytes: packed.trailing_bytes,
     })
@@ -173,8 +175,14 @@ fn read_packed(source: &mut (impl Read + Seek)) -> Result<Packed> {
     })
 }
 
-/// Build the MZ file of `original`, which came from `packed`.
-fn write_program(packed: &Packed, original: &Original) -> Result<Vec<u8>> {
+/// Build the MZ file of `original`. `default_memory` is the memory it needs
+/// where it does not say, and `maximum_memory` the most it takes, both in
+/// paragraphs after the image.
+pub(crate) fn write_program(
+    original: &Original,
+    default_memory: u16,
+    maximum_memory: u16,
+) -> Result<Vec<u8>> {
     let table_end = TABLE_START + original.relocations.len() * 4;
     let header_size = table_end.next_multiple_of(16);
     let size = header_size + original.image.len();
@@ -184,12 +192,8 @@ fn write_program(packed: &Packed, original: &Original) -> Result<Vec<u8>> {
         size.div_ceil(512),
         original.relocations.len(),
         header_size / 16,
-        usize::from(
-            original
-                .minimum_memory
-                .unwrap_or_else(|| packed.memory_after(original.image.len())),
-        ),
-        usize::from(packed.header_word(0x0c)),
+        usize::from(original.minimum_memory.unwrap_or(default_memory)),
+        usize::from(maximum_memory),
         usize::from(registers.ss),
         usize::from(registers.sp),
         0,
@@ -208,7 +212,7 @@ fn write_program(packed: &Packed, original: &Original) -> Result<Vec<u8>> {
         let place = usize::from(segment) * 16 + usize::from(offset);
         ensure!(
             place + 2 <= original.image.len(),
-            "a relocation lies outside the unpacked program"
+            "a relocation lies outside the program"
         );
         program.extend(offset.to_le_bytes());
         program.extend(segment.to_le_bytes());
@@ -218,7 +222,7 @@ fn write_program(packed: &Packed, original: &Original) -> Result<Vec<u8>> {
 
     ensure!(
         mz::probe(&mut std::io::Cursor::new(&program[..]))?,
-        "the unpacked program is not a valid DOS program"
+        "the result is not a valid DOS program"
     );
     Ok(program)
 }

@@ -1561,6 +1561,12 @@ enum Command {
         #[arg(long, default_value = ".zword/objects")]
         output_dir: PathBuf,
     },
+    /// Write a DOS .COM program as an MZ program, which the other commands open.
+    WrapCom {
+        path: PathBuf,
+        #[arg(long, default_value = ".zword/objects")]
+        output_dir: PathBuf,
+    },
     /// Capture an immutable input once and return its content ID.
     Import {
         path: PathBuf,
@@ -4082,6 +4088,10 @@ fn run(command: Command) -> Result<()> {
         }
         Command::UnpackDos { path, output_dir } => {
             let result = artifact::unpack_dos_program(&path, &output_dir)?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::WrapCom { path, output_dir } => {
+            let result = artifact::wrap_com_program(&path, &output_dir)?;
             println!("{}", serde_json::to_string(&result)?);
         }
         Command::Import {
