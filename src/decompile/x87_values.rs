@@ -8,7 +8,7 @@
 //!
 //! A call whose code proves what it takes from the stack and leaves there
 //! (`I386Call::x87`) does that; any other is taken to leave the stack as it
-//! was. Where the walk does not work out, or the function changes the
+//! was, and must find it empty. Where the walk does not work out, or the function changes the
 //! control word (how results are rounded) other than for one rounding at a
 //! time (`Rounding`), nothing is changed and the instructions stay opaque
 //! (`i386_bounded`).
@@ -16,7 +16,8 @@
 use std::collections::{HashMap, HashSet};
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemorySize,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 
 use crate::ir::{CallConvention, Effect, FunctionIr, InstructionIr, LiftStatus};
@@ -37,15 +38,27 @@ pub(super) fn rewrite(ir: &mut FunctionIr) -> Result<(), &'static str> {
             call_stack(instruction).is_some_and(|stack| stack != (0, 0))
                 || decoded(instruction).is_some_and(|decoded| stack_effect(&decoded).is_some())
         });
-    let shape = if used { shape(ir).map(Some) } else { Ok(None) };
-    let found = shape.as_ref().ok().and_then(Option::as_ref);
-    ir.x87 = found.map(|shape| shape.own).filter(|&own| own != (0, 0));
+    let shape = if used {
+        shape(ir).and_then(|shape| {
+            let effects = lifted(ir, &shape)?;
+            Ok(Some((shape, effects)))
+        })
+    } else {
+        Ok(None)
+    };
+    let (found, mut effects) = match shape {
+        Ok(Some((shape, effects))) => (Ok(Some(shape)), effects),
+        Ok(None) => (Ok(None), HashMap::new()),
+        Err(reason) => (Err(reason), HashMap::new()),
+    };
+    let shape = found.as_ref().ok().and_then(Option::as_ref);
+    ir.x87 = shape.map(|shape| shape.own).filter(|&own| own != (0, 0));
     for instruction in ir
         .blocks
         .iter_mut()
         .flat_map(|block| &mut block.instructions)
     {
-        let depth = found
+        let depth = shape
             .and_then(|shape| shape.before.get(&instruction.address))
             .copied();
         for effect in &mut instruction.effects {
@@ -61,29 +74,44 @@ pub(super) fn rewrite(ir: &mut FunctionIr) -> Result<(), &'static str> {
                 };
             }
         }
-        let Some(depth) = depth.filter(|_| instruction.status == LiftStatus::Opaque) else {
-            continue;
-        };
-        if let Some(decoded) = decoded(instruction)
-            && let Some(effects) = crate::ir::i386_x87(
-                &decoded,
-                depth,
-                found.is_some_and(|shape| shape.truncated.contains(&instruction.address)),
-            )
-        {
-            let modeled = !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
-            if modeled {
-                instruction.status = LiftStatus::Exact;
-                exact += 1;
-            }
+        if let Some(effects) = effects.remove(&instruction.address) {
+            instruction.status = LiftStatus::Exact;
             instruction.effects = effects;
+            exact += 1;
         }
+    }
+    if shape.is_none() {
+        ir.x87_numbers.clear();
     }
     ir.exact_count += exact;
     ir.opaque_count = ir.opaque_count.saturating_sub(exact);
-    shape.map(|_| ())
+    found.map(|_| ())
+}
+
+/// The effects of each x87 instruction of a function whose stack is known.
+/// One without a model leaves the function as it is.
+fn lifted(ir: &FunctionIr, shape: &Shape) -> Result<HashMap<u64, Vec<Effect>>, &'static str> {
+    let mut effects = HashMap::new();
+    for instruction in ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| instruction.status == LiftStatus::Opaque)
+    {
+        let Some(&depth) = shape.before.get(&instruction.address) else {
+            continue;
+        };
+        let modeled = decoded(instruction).and_then(|decoded| {
+            crate::ir::i386_x87(
+                &decoded,
+                depth,
+                shape.truncated.contains(&instruction.address),
+                &ir.x87_numbers,
+            )
+        });
+        effects.insert(instruction.address, modeled.ok_or("unmodeled instruction")?);
+    }
+    Ok(effects)
 }
 
 /// `sahf` copies AH to the flags, on this image as on any other.
@@ -179,30 +207,33 @@ impl Rounding {
                     *saved = true;
                 }
             }
-            _ => {
-                let moves_stack = instruction.stack_pointer_increment() != 0
-                    || instruction.op0_kind() == OpKind::Register;
-                if moves_stack {
-                    // The base of a place may have changed.
-                    let written = instruction.op0_kind() == OpKind::Register;
-                    let register = instruction.op0_register().full_register32();
-                    let stack = instruction.stack_pointer_increment() != 0;
-                    self.saved.retain(|&(base, _), _| {
-                        !(written && base == register || stack && base == Register::ESP)
-                    });
-                } else if instruction.op0_kind() == OpKind::Memory {
-                    let size = instruction.memory_size().size() as u32;
-                    self.saved.retain(|&(base, at), _| {
-                        place.is_some_and(|(other, start)| {
-                            other == base
+            _ if instruction.flow_control() != FlowControl::Next => self.saved.clear(),
+            _ if !self.saved.is_empty() => {
+                let mut info = InstructionInfoFactory::new();
+                let info = info.info(instruction);
+                let writes = |access| !matches!(access, OpAccess::Read | OpAccess::CondRead);
+                for used in info.used_registers() {
+                    if writes(used.access()) {
+                        // The base of a place may have changed.
+                        let register = used.register().full_register32();
+                        self.saved.retain(|&(base, _), _| base != register);
+                    }
+                }
+                for used in info.used_memory() {
+                    if writes(used.access()) {
+                        let size = used.memory_size().size() as u32;
+                        let start = used.displacement() as u32;
+                        self.saved.retain(|&(base, at), _| {
+                            size != 0
+                                && used.index() == Register::None
+                                && used.base() == base
                                 && at.wrapping_sub(start) >= size
                                 && start.wrapping_sub(at) >= 2
-                        })
-                    });
-                } else if instruction.flow_control() != FlowControl::Next {
-                    self.saved.clear();
+                        });
+                    }
                 }
             }
+            _ => {}
         }
         Ok(())
     }
@@ -219,6 +250,8 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
     let mut work = vec![ir.entry];
     let mut before: HashMap<u64, i32> = HashMap::new();
     let (mut low, mut high, mut exit) = (0i32, 0i32, None::<i32>);
+    // The most values on the stack at a call of which nothing is known.
+    let mut unknown = i32::MIN;
     let mut truncated = HashSet::new();
     let mut rest = ir.blocks.iter();
     loop {
@@ -248,7 +281,11 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
                 before.insert(instruction.address, depth);
-                let (takes, gives) = call_stack(instruction).unwrap_or((0, 0));
+                let stack = call_stack(instruction);
+                if stack.is_none() {
+                    unknown = unknown.max(depth);
+                }
+                let (takes, gives) = stack.unwrap_or((0, 0));
                 low = low.min(depth - i32::from(takes));
                 depth += i32::from(gives) - i32::from(takes);
             } else if let Some(effect) = stack_effect(&decoded) {
@@ -312,6 +349,9 @@ fn shape(ir: &FunctionIr) -> Result<Shape, &'static str> {
     let gives = exit.unwrap_or(0) + takes;
     if high + takes > 8 || takes > 8 || !(0..=1).contains(&gives) {
         return Err("too deep");
+    }
+    if unknown.saturating_add(takes) > 0 {
+        return Err("a call that may take a value");
     }
     let own = (takes as u8, gives as u8);
     // A value taken from the caller must be what the callers' own look at

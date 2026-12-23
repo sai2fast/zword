@@ -39,6 +39,7 @@ impl Sketch {
             function: Function {
                 entry: 0x1000,
                 delphi: false,
+                code_numbers: false,
                 result_bits: None,
                 source_schema_version: IR_SCHEMA_VERSION,
                 status: Status::Complete,

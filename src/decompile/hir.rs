@@ -1031,6 +1031,9 @@ pub struct Function {
     /// The function is one of a Delphi image (`FunctionIr::delphi`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delphi: bool,
+    /// Numbers of the code section are shown as what the file holds there
+    /// (`FunctionIr::x87_numbers`).
+    pub code_numbers: bool,
     /// The width of a Delphi function's result when every return sets only
     /// the low byte or word of EAX (`condense_demand`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -566,6 +566,7 @@ mod tests {
         let ir = FunctionIr {
             delphi: None,
             x87: None,
+            x87_numbers: Vec::new(),
             schema_version: NATIVE_COVERAGE_IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,

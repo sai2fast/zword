@@ -8481,6 +8481,9 @@ impl Printer<'_> {
                     .to_owned(),
             );
         }
+        if function.code_numbers {
+            parts.push("constants in the code section are what the file holds".to_owned());
+        }
         if let Some(bits) = function.result_bits {
             parts.push(format!("the result is the {bits} bits every return sets"));
         }

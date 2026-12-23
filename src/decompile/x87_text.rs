@@ -77,9 +77,9 @@ impl Printer<'_> {
                 let (outer, inner) = match format {
                     X87Format::F32 => ("__f32_bits", "(float)"),
                     X87Format::F64 => ("__f64_bits", "(double)"),
-                    X87Format::I16 => ("(uint16_t)lrint", ""),
-                    X87Format::I32 => ("(uint32_t)lrint", ""),
-                    _ => ("(uint64_t)llrint", ""),
+                    X87Format::I16 => ("(uint16_t)lrintl", ""),
+                    X87Format::I32 => ("(uint32_t)lrintl", ""),
+                    _ => ("(uint64_t)llrintl", ""),
                 };
                 self.token(line, outer, TokenKind::Intrinsic, value.origin, value.basis);
                 line.text.push('(');
@@ -176,6 +176,25 @@ impl Printer<'_> {
                 };
                 self.call_like(line, id, name, args);
             }
+            (
+                ValueOp::X87 {
+                    op:
+                        X87Op::Number {
+                            negative,
+                            exponent,
+                            mantissa,
+                        },
+                },
+                _,
+            ) => {
+                let text = extended_text(exponent, mantissa);
+                let text = match (negative, UNARY < min) {
+                    (false, _) => text,
+                    (true, false) => format!("-{text}"),
+                    (true, true) => format!("(-{text})"),
+                };
+                self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            }
             (ValueOp::X87 { op }, _) => {
                 let text = match op {
                     X87Op::Pi => "3.14159265358979323846L",
@@ -193,16 +212,23 @@ impl Printer<'_> {
 
     /// Whether an operand prints as a `float` or `double`.
     fn narrow_number(&self, id: ValueId) -> bool {
-        self.tree.var(id).is_none()
-            && matches!(
-                operation(self.function, id),
-                Some((
-                    ValueOp::X87From {
-                        format: X87Format::F32 | X87Format::F64
-                    },
-                    _
-                ))
-            )
+        if self.tree.var(id).is_some() {
+            return false;
+        }
+        // `-x` has the type of `x`.
+        if let Some((ValueOp::X87 { op: X87Op::Negate }, &[number])) = operation(self.function, id)
+        {
+            return self.narrow_number(number);
+        }
+        matches!(
+            operation(self.function, id),
+            Some((
+                ValueOp::X87From {
+                    format: X87Format::F32 | X87Format::F64
+                },
+                _
+            ))
+        )
     }
 
     /// The number `arg` holds in `format`.
@@ -238,6 +264,15 @@ impl Printer<'_> {
             if parens {
                 line.text.push(')');
             }
+            return;
+        }
+        if inline
+            && let Op::Const(constant) = self.function.value(arg).op
+            && let Some(text) = narrow_text(format, constant.get() as u64)
+        {
+            let parens = text.starts_with('-') && UNARY < min;
+            let text = if parens { format!("({text})") } else { text };
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             return;
         }
         if inline && let Op::Load { addr, .. } = self.function.value(arg).op {
@@ -453,4 +488,117 @@ pub(super) fn float_names<'n>(
         }
     }
     found
+}
+
+/// A `float` or `double` constant: the shortest decimal that reads back as
+/// it. None for an infinity or a NaN.
+fn narrow_text(format: X87Format, bits: u64) -> Option<String> {
+    match format {
+        X87Format::F32 => {
+            let number = f32::from_bits(bits as u32);
+            number.is_finite().then(|| format!("{number:?}f"))
+        }
+        _ => {
+            let number = f64::from_bits(bits);
+            number.is_finite().then(|| format!("{number:?}"))
+        }
+    }
+}
+
+/// Digits after the point tried for an extended constant. Ten to this, and
+/// a mantissa times it, fit 128 bits.
+const MAX_DECIMALS: u32 = 19;
+
+/// The size of an extended constant: the shortest decimal that reads back as
+/// it, or its exact value in hexadecimal.
+fn extended_text(exponent: u16, mantissa: u64) -> String {
+    if mantissa == 0 && exponent == 0 {
+        return "0.0L".to_owned();
+    }
+    // A `double` the compiler stored in this format.
+    let double = f64::from_bits(
+        u64::from(exponent).wrapping_sub(16383 - 1023) << 52 | (mantissa << 1) >> 12,
+    );
+    if mantissa >> 63 == 1
+        && mantissa & 0x7ff == 0
+        && (16383 - 1022..16383 + 1024).contains(&exponent)
+    {
+        let text = format!("{double:?}");
+        // `1.0L` is the same number; `0.8L` is not.
+        return match double.fract() == 0.0 && !text.contains('e') {
+            true => format!("{text}L"),
+            false => format!("(long double){text}"),
+        };
+    }
+    let power = i32::from(exponent) - 16383 - 63;
+    let shift = power.unsigned_abs();
+    if mantissa >> 63 == 1 && power <= 0 && shift < 127 {
+        for decimals in 0..=MAX_DECIMALS {
+            let scale = 10_u128.pow(decimals);
+            let exact = u128::from(mantissa) * scale;
+            let half = (1_u128 << shift) >> 1;
+            let Some(rounded) = exact.checked_add(half).map(|sum| sum >> shift) else {
+                break;
+            };
+            if extended(rounded, scale) == Some((exponent, mantissa)) {
+                let (whole, part) = (rounded / scale, rounded % scale);
+                let part = match decimals {
+                    0 => "0".to_owned(),
+                    _ => format!("{part:0width$}", width = decimals as usize),
+                };
+                return format!("{whole}.{part}L");
+            }
+        }
+    }
+    format!("0x{mantissa:x}p{power}L")
+}
+
+/// The extended number nearest to `over / under`, ties to even, as exponent
+/// and mantissa. `under` is at most 10^19.
+fn extended(over: u128, under: u128) -> Option<(u16, u64)> {
+    if over == 0 {
+        return None;
+    }
+    let (mut quotient, mut rest) = (over / under, over % under);
+    let mut power = 0_i32;
+    // 64 bits of the quotient, then what is left decides the rounding.
+    while quotient >> 63 == 0 {
+        rest *= 2;
+        quotient = quotient * 2 + rest / under;
+        rest %= under;
+        power -= 1;
+    }
+    if quotient >> 64 != 0 {
+        return None;
+    }
+    if rest * 2 > under || rest * 2 == under && quotient & 1 == 1 {
+        quotient += 1;
+    }
+    if quotient >> 64 != 0 {
+        quotient >>= 1;
+        power += 1;
+    }
+    Some((u16::try_from(power + 16383 + 63).ok()?, quotient as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extended_text;
+
+    /// Extended constants, as the bytes of the number say: 0.1, 1.0, 1e-7, the
+    /// largest integer of 64 bits, and one with no short decimal.
+    #[test]
+    fn extended_constants_print_as_the_number_they_read_back_as() {
+        for (exponent, mantissa, shown) in [
+            (0, 0, "0.0L"),
+            (0x3fff, 1 << 63, "1.0L"),
+            (0x3ffb, 0xcccc_cccc_cccc_cccd, "0.1L"),
+            (0x3fe7, 0xd6bf_94d5_e57a_42bc, "0.0000001L"),
+            (0x403e, u64::MAX, "18446744073709551615.0L"),
+            (0x3ffe, 0xcccc_cccc_cccc_d000, "(long double)0.8"),
+            (0x0001, 1 << 63, "0x8000000000000000p-16445L"),
+        ] {
+            assert_eq!(extended_text(exponent, mantissa), shown);
+        }
+    }
 }

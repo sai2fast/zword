@@ -379,6 +379,11 @@ mod inline;
 
 /// Distinct callees summarized per function.
 const MAX_SUMMARIZED_CALLEES: usize = 128;
+/// Numbers of the code section recorded per function.
+const MAX_NUMBERS: usize = 256;
+/// The warnings that list them, by address ([`code_numbers`]).
+pub(crate) const CODE_NUMBER_WARNING_PREFIX: &str =
+    "floating-point constants in the code section: ";
 /// Levels of nested direct callees a summary follows.
 const NESTED_DEPTH: u32 = 2;
 /// Bounds of one callee's traversal.
@@ -696,6 +701,13 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             words.push(format!("x87={takes}/{gives}"));
         }
         summaries.insert(DELPHI_MARKER, words);
+        for warning in
+            crate::callee_effects::warnings(CODE_NUMBER_WARNING_PREFIX, &code_numbers(image, graph))
+        {
+            if !graph.warnings.contains(&warning) {
+                graph.warnings.push(warning);
+            }
+        }
     }
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
         if !graph.warnings.contains(&warning) {
@@ -858,6 +870,78 @@ fn absolute_slot(instruction: &Instruction) -> Option<u64> {
         return None;
     }
     absolute_operand(instruction)
+}
+
+/// The address of a floating-point number an x87 instruction reads at a
+/// fixed place.
+pub(crate) fn number_operand(instruction: &Instruction) -> Option<u64> {
+    use iced_x86::MemorySize::{Float32, Float64, Float80};
+    (instruction.memory_base() == Register::None
+        && instruction.memory_index() == Register::None
+        && matches!(instruction.memory_size(), Float32 | Float64 | Float80)
+        && matches!(instruction.segment_prefix(), Register::None | Register::DS)
+        && instruction.memory_displ_size() == 4)
+        .then(|| u64::from(instruction.memory_displacement32()))
+}
+
+/// The numbers x87 instructions of the graph read in a code section, where
+/// the compiler puts the constants of an expression: the bytes of each by its
+/// address. They are taken to stay as the file has them, as
+/// the code around them is: a patched image may leave the section writable.
+/// The text says so.
+fn code_numbers(image: &Image, graph: &FunctionGraph) -> BTreeMap<u64, Vec<String>> {
+    let mut found: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for instruction in graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(decode)
+    {
+        let Some(address) = number_operand(&instruction) else {
+            continue;
+        };
+        let size = instruction.memory_size().size();
+        let constant = image.info.segments.iter().any(|segment| {
+            segment.executable
+                && address >= segment.address
+                && address + size as u64
+                    <= segment.address + segment.file_size.min(segment.memory_size)
+        });
+        if !constant || found.len() == MAX_NUMBERS && !found.contains_key(&address) {
+            continue;
+        }
+        if let Ok(bytes) = image.read_code(address, size)
+            && bytes.len() == size
+            && found.get(&address).is_none_or(|known| known.len() < size)
+        {
+            found.insert(address, bytes);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(address, bytes)| {
+            let bytes: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            (address, vec![bytes])
+        })
+        .collect()
+}
+
+/// The numbers [`code_numbers`] recorded for the function of this graph.
+pub(crate) fn delphi_numbers(graph: &FunctionGraph) -> Vec<(u64, Vec<u8>)> {
+    if graph.architecture != "i386" {
+        return Vec::new();
+    }
+    graph
+        .warnings
+        .iter()
+        .flat_map(|warning| {
+            crate::callee_effects::parse_warning(CODE_NUMBER_WARNING_PREFIX, warning)
+        })
+        .filter_map(|(address, words)| {
+            let bytes = crate::ir::decode_hex(words.first()?)?;
+            Some((address, bytes.to_vec()))
+        })
+        .collect()
 }
 
 fn absolute_operand(instruction: &Instruction) -> Option<u64> {

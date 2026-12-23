@@ -1383,8 +1383,17 @@ impl Pass<'_> {
         let overlaps = |a: (i128, i128), b: (i128, i128)| a.0 < b.1 && b.0 < a.1;
         let frame_part = |named: &Named| matches!(named.place, Place::Frame(_));
         let all = named.clone();
+        // Delphi: a place is a local at every width it is used at, or at
+        // none. Named at one and memory at a wider one, the text would show
+        // the wider load without the store it reads.
+        let delphi = self.function.delphi;
         named.retain(|candidate| {
-            let bytes = candidate.bytes();
+            let mut bytes = candidate.bytes();
+            if delphi {
+                for same in all.iter().filter(|other| other.place == candidate.place) {
+                    bytes.1 = bytes.1.max(same.bytes().1);
+                }
+            }
             let below = match candidate.place {
                 // A home-space slot the text only stores to is kept as
                 // memory: what reads it is outside the text, such as the

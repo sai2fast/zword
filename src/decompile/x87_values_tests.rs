@@ -150,3 +150,66 @@ fn an_extended_number_in_the_frame_is_a_local() {
     assert!(shown.contains("long double local_c;"), "{shown}");
     assert!(shown.contains("local_c = fp0;"), "{shown}");
 }
+
+/// `fld1; fmul dword [L]; ret; L: 100.0`: a constant beside the code that
+/// uses it.
+#[test]
+fn a_number_in_the_code_section_prints_as_itself() {
+    let code = [
+        0xd9, 0xe8, 0xd8, 0x0d, 0x0c, 0x10, 0x40, 0x00, 0xc3, 0x90, 0x90, 0x90, 0x00, 0x00, 0xc8,
+        0x42,
+    ];
+    let shown = text(&code, true);
+    assert!(shown.contains("return 1.0L * 100.0f;"), "{shown}");
+    assert!(
+        shown.contains("constants in the code section are what the file holds"),
+        "{shown}"
+    );
+}
+
+/// `fld1`, then forty times `fadd dword [L + 4 * n]`: more constants than
+/// one line of evidence holds.
+#[test]
+fn many_numbers_in_the_code_section_all_print() {
+    let mut code = vec![0xd9, 0xe8];
+    let table = 0x401000 + 2 + 40 * 6 + 1;
+    for index in 0..40_u32 {
+        code.extend([0xd8, 0x05]);
+        code.extend((table + 4 * index).to_le_bytes());
+    }
+    code.push(0xc3);
+    for index in 0..40_u16 {
+        code.extend((f32::from(index) + 0.5).to_le_bytes());
+    }
+    let shown = text(&code, true);
+    for index in 0..40 {
+        assert!(shown.contains(&format!("+ {index}.5f")), "{index}: {shown}");
+    }
+    assert!(!shown.contains("__opaque"), "{shown}");
+}
+
+/// `fld1; fbstp [eax]; ret`: the text must not show a store of a number it
+/// does not name.
+#[test]
+fn an_instruction_without_a_model_keeps_all_the_statements() {
+    let shown = text(&[0xd9, 0xe8, 0xdf, 0x30, 0xc3], true);
+    assert_eq!(shown.matches("__opaque").count(), 2, "{shown}");
+}
+
+/// `fld1; call [eax]; ret`: the callee may take the number.
+#[test]
+fn a_call_of_which_nothing_is_known_must_find_the_stack_empty() {
+    let shown = text(&[0xd9, 0xe8, 0xff, 0x10, 0xc3], true);
+    assert!(!shown.contains("long double"), "{shown}");
+}
+
+/// `fld dword [eax]; fchs; fdiv dword [edx]; fstp dword [eax]; ret`: C
+/// would divide two `float`s as `float`s.
+#[test]
+fn a_negated_float_is_still_a_float() {
+    let shown = text(
+        &[0xd9, 0x00, 0xd9, 0xe0, 0xd8, 0x32, 0xd9, 0x18, 0xc3],
+        true,
+    );
+    assert!(shown.contains("(long double)-*(float*)"), "{shown}");
+}

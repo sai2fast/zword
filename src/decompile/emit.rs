@@ -818,6 +818,23 @@ fn is_trivial(function: &Function, id: ValueId) -> bool {
     let leaf = |id: ValueId| matches!(function.value(id).op, Op::Const(_) | Op::LiveIn(_));
     match &function.value(id).op {
         Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => leaf(*a) && leaf(*b),
+        _ => is_x87_constant(function, id),
+    }
+}
+
+/// A floating-point constant of x87 code: a literal at each use.
+fn is_x87_constant(function: &Function, id: ValueId) -> bool {
+    use super::hir::ValueOp;
+    let Op::Intrinsic { name, args } = &function.value(id).op else {
+        return false;
+    };
+    match function.intrinsics.get(*name as usize) {
+        Some(IntrinsicDef::Value {
+            op: ValueOp::X87From { .. },
+        }) => matches!(args[..], [arg] if matches!(function.value(arg).op, Op::Const(_))),
+        Some(IntrinsicDef::Value {
+            op: ValueOp::X87 { .. },
+        }) => args.is_empty(),
         _ => false,
     }
 }

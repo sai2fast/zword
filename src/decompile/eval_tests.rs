@@ -1016,6 +1016,7 @@ fn straight_line(instructions: Vec<(LiftStatus, Vec<Effect>)>) -> FunctionIr {
     FunctionIr {
         delphi: None,
         x87: None,
+        x87_numbers: Vec::new(),
         schema_version: crate::ir::IR_SCHEMA_VERSION,
         source_schema_version: 1,
         entry: 0x100,

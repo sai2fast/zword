@@ -2945,6 +2945,8 @@ pub enum X87Op {
     RoundInteger,
     /// Rounded to an integer toward zero, as the control word then says.
     Truncate,
+    /// Below 2^63 either way. The instruction leaves a larger operand as it
+    /// is: compiled code tests for that (`OutOfRange`) and drops the value.
     Sine,
     Cosine,
     /// The status word after a sine or cosine of the operand: C2 is set, and
@@ -2954,6 +2956,12 @@ pub enum X87Op {
     PowerMinusOne,
     /// The first operand times two to the second, cut to an integer.
     Scale,
+    /// A number in extended precision: `mantissa * 2^(exponent - 16446)`.
+    Number {
+        negative: bool,
+        exponent: u16,
+        mantissa: u64,
+    },
     Pi,
     Log2E,
     Log2Ten,
@@ -2966,7 +2974,12 @@ pub enum X87Op {
 impl X87Op {
     pub(crate) fn operands(self) -> usize {
         match self {
-            Self::Pi | Self::Log2E | Self::Log2Ten | Self::Log10Two | Self::LnTwo => 0,
+            Self::Pi
+            | Self::Log2E
+            | Self::Log2Ten
+            | Self::Log10Two
+            | Self::LnTwo
+            | Self::Number { .. } => 0,
             Self::Move
             | Self::Negate
             | Self::Absolute
@@ -4565,6 +4578,10 @@ pub struct FunctionIr {
     /// the x87 register stack, how many it takes and leaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x87: Option<(u8, u8)>,
+    /// For a Delphi function, the bytes of the numbers its x87 instructions
+    /// read in the code section, by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x87_numbers: Vec<(u64, Vec<u8>)>,
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5419,6 +5436,7 @@ fn lift_function_with_layers(
             .collect(),
         delphi: crate::x86_32_abi::delphi_registers(graph),
         x87: crate::x86_32_abi::delphi_x87(graph),
+        x87_numbers: crate::x86_32_abi::delphi_numbers(graph),
     }
 }
 
@@ -6795,13 +6813,14 @@ pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Ve
 
 /// An x87 instruction as values of the slots `fp0` to `fp7`, `depth` of them
 /// in use before it (`x87_ir`). `truncate`: the control word then says to
-/// round toward zero.
+/// round toward zero. `numbers` are those of the code section.
 pub(crate) fn i386_x87(
     instruction: &Instruction,
     depth: u8,
     truncate: bool,
+    numbers: &[(u64, Vec<u8>)],
 ) -> Option<Vec<Effect>> {
-    x86_32_ir::x87(instruction, depth, truncate)
+    x86_32_ir::x87(instruction, depth, truncate, numbers)
 }
 
 /// `sahf` (`x86_32_ir`).

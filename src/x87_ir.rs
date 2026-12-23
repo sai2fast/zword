@@ -15,53 +15,40 @@ use crate::ir::{
 use crate::x87_stack::{StackEffect, st_index};
 
 /// The effects of `instruction` when `depth` slots are in use before it and
-/// the control word says to round toward zero or not.
-/// `None` when it needs a slot outside the eight.
+/// the control word says to round toward zero or not. `numbers` are the
+/// bytes of the constants in the code section, by address.
+/// `None` when it needs a slot outside the eight, or only its effect on the
+/// stack is known: what it reads would then be missing from the text.
 pub(super) fn lift(
     instruction: &Instruction,
     depth: u8,
     truncate: bool,
     effect: StackEffect,
+    numbers: &[(u64, Vec<u8>)],
 ) -> Option<Vec<Effect>> {
-    let stack = Stack { depth, truncate };
+    let stack = Stack {
+        depth,
+        truncate,
+        numbers,
+    };
     let after = Stack {
         depth: (depth + effect.pushes).checked_sub(effect.pops)?,
         truncate,
+        numbers,
     };
     if effect.reads.max(effect.pops) > depth || after.depth > 8 {
         return None;
     }
-    Some(stack.modeled(instruction).unwrap_or_else(|| {
-        // An instruction of which only the stack effect is known: the slots
-        // it may write, and the status word, are unknown after it.
-        let mut registers = vec![X87_STATUS.to_owned()];
-        let lowest = after.depth.min(depth).saturating_sub(effect.reads);
-        for slot in lowest..after.depth {
-            registers.push(X87_SLOTS[usize::from(slot)].to_owned());
-        }
-        let mut reason = String::new();
-        iced_x86::Formatter::format(
-            &mut iced_x86::MasmFormatter::new(),
-            instruction,
-            &mut reason,
-        );
-        vec![Effect::BoundedOpaque {
-            reason,
-            registers,
-            segment_bases: Vec::new(),
-            flags: false,
-            direction_flag: false,
-            memory: instruction.op0_kind() == OpKind::Memory && effect.pops > 0,
-        }]
-    }))
+    stack.modeled(instruction)
 }
 
-struct Stack {
+struct Stack<'a> {
     depth: u8,
     truncate: bool,
+    numbers: &'a [(u64, Vec<u8>)],
 }
 
-impl Stack {
+impl Stack<'_> {
     fn slot(&self, index: i32) -> Option<Location> {
         let slot = i32::from(self.depth) - 1 - index;
         let root = *X87_SLOTS.get(usize::try_from(slot).ok()?)?;
@@ -87,6 +74,20 @@ impl Stack {
             OpKind::Register => self.read(i32::from(st_index(instruction.op_register(index))?)),
             OpKind::Memory => {
                 let (location, format) = memory(instruction)?;
+                if let Some(bytes) = self
+                    .number(instruction)
+                    .filter(|_| format != X87Format::F80)
+                {
+                    let mut value = [0; 8];
+                    value.get_mut(..bytes.len())?.copy_from_slice(bytes);
+                    return Some(X87Operand {
+                        format,
+                        value: Value::Constant {
+                            value: u64::from_le_bytes(value),
+                            bits: format.bits(),
+                        },
+                    });
+                }
                 Some(X87Operand {
                     format,
                     value: read(location),
@@ -94,6 +95,13 @@ impl Stack {
             }
             _ => None,
         }
+    }
+
+    /// The bytes of the constant the instruction reads in the code section.
+    fn number(&self, instruction: &Instruction) -> Option<&[u8]> {
+        let address = crate::x86_32_abi::number_operand(instruction)?;
+        let (_, bytes) = self.numbers.iter().find(|(at, _)| *at == address)?;
+        bytes.get(..instruction.memory_size().size())
     }
 
     fn modeled(&self, instruction: &Instruction) -> Option<Vec<Effect>> {
@@ -114,6 +122,18 @@ impl Stack {
         let mnemonic = instruction.mnemonic();
         match mnemonic {
             M::Wait | M::Fnop | M::Fnclex | M::Fclex => Some(vec![Effect::Nop]),
+            M::Fld
+                if instruction.memory_size() == MemorySize::Float80
+                    && let Some(bytes) = self.number(instruction) =>
+            {
+                let high = u16::from_le_bytes(bytes[8..10].try_into().ok()?);
+                let number = X87Op::Number {
+                    negative: high >> 15 != 0,
+                    exponent: high & 0x7fff,
+                    mantissa: u64::from_le_bytes(bytes[..8].try_into().ok()?),
+                };
+                push(number, vec![])
+            }
             M::Fld | M::Fild => push(X87Op::Move, vec![self.operand(instruction, 0)?]),
             M::Fld1 => push(X87Op::Move, vec![number(1)]),
             M::Fldz => push(X87Op::Move, vec![number(0)]),
