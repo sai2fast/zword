@@ -53,6 +53,14 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
             if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
                 continue;
             }
+            // A bare `wait` only delivers a fault that is already pending.
+            if bytes == [0x9b] {
+                instruction.effects = vec![Effect::Nop];
+                instruction.status = LiftStatus::Exact;
+                exact += 1;
+                bounded += 1;
+                continue;
+            }
             if let Some(effects) = crate::ir::i386_moves(&decoded) {
                 instruction.effects = effects;
                 instruction.status = LiftStatus::Exact;
@@ -265,5 +273,21 @@ mod tests {
         );
         bound_unmodeled(&mut ir);
         assert_eq!(write_count(&ir.blocks[0].instructions[2].effects), 0);
+    }
+
+    #[test]
+    fn a_bare_wait_is_exact_and_changes_nothing() {
+        let mut ir = run_of(&[(0x1000, "9b")], REASONS[0]);
+        assert_eq!(bound_unmodeled(&mut ir), 1);
+        let wait = &ir.blocks[0].instructions[0];
+        assert_eq!(wait.status, LiftStatus::Exact);
+        assert!(matches!(wait.effects.as_slice(), [Effect::Nop]));
+        // Outside Delphi the wait keeps its opaque effect.
+        let mut plain = sample(None);
+        plain.blocks[0].instructions = run_of(&[(0x1000, "9b")], REASONS[0]).blocks[0]
+            .instructions
+            .clone();
+        assert_eq!(bound_unmodeled(&mut plain), 0);
+        assert_eq!(plain.blocks[0].instructions[0].status, LiftStatus::Opaque);
     }
 }

@@ -1472,10 +1472,15 @@ impl Printer<'_> {
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             }
             Op::LiveIn(var) => {
-                let name = self
-                    .types
-                    .and_then(|types| types.param_name(*var))
-                    .map_or_else(|| function.var_name_ref(*var), std::borrow::Cow::Borrowed);
+                // Delphi: the x87 state the function starts with has no
+                // name of its own in the text.
+                let name = if function.delphi && function.var_name_ref(*var) == "fpu" {
+                    std::borrow::Cow::Borrowed("__x87_state()")
+                } else {
+                    self.types
+                        .and_then(|types| types.param_name(*var))
+                        .map_or_else(|| function.var_name_ref(*var), std::borrow::Cow::Borrowed)
+                };
                 let parameter = self
                     .summary
                     .params
