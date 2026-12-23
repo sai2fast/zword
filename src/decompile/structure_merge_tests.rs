@@ -797,3 +797,71 @@ fn shared_code_that_other_ways_reach_or_leave_stays() {
         assert_eq!(after, nodes);
     }
 }
+
+/// Folds `before` and checks that every way through it runs the same.
+fn folds_alike(before: &[Node], jumped: &[usize]) {
+    let mut nodes = before.to_vec();
+    let mut used = vec![false; 8];
+    for &label in jumped {
+        used[label] = true;
+    }
+    fold_delphi_chains(&mut nodes, &mut used, &[false; 8]);
+    for (outer, inner) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert_eq!(
+            trace(&nodes, outer, inner),
+            trace(before, outer, inner),
+            "{outer} {inner}: {nodes:?}"
+        );
+    }
+}
+
+/// `if (b) goto M; if (a) { L: 1 } else { 2; goto L; M: } 3`: the jump to
+/// `M` leaves the arm and must not run on into `L`.
+#[test]
+fn a_named_label_after_the_last_jump_stays_out_of_the_shared_code() {
+    let jump = |block, target| Node::Goto { block, target };
+    folds_alike(
+        &[
+            branch(2, 11, vec![jump(2, 6)]),
+            if_else(
+                0,
+                10,
+                false,
+                vec![Node::Label(5), effect(1)],
+                vec![effect(2), jump(0, 5), Node::Label(6)],
+            ),
+            effect(3),
+            Node::Exit { block: 7 },
+        ],
+        &[5, 6],
+    );
+}
+
+/// `... else { 2; if (b) { M: goto L } else { 4; return } }`: without its
+/// jump the inner arm prints nothing, and `M` still is that arm's.
+#[test]
+fn a_named_label_before_a_dropped_jump_keeps_its_arm() {
+    let jump = |block, target| Node::Goto { block, target };
+    let inner = if_else(
+        1,
+        11,
+        false,
+        vec![Node::Label(6), jump(1, 5)],
+        vec![effect(4), Node::Exit { block: 3 }],
+    );
+    folds_alike(
+        &[
+            branch(2, 11, vec![jump(2, 6)]),
+            if_else(
+                0,
+                10,
+                false,
+                vec![Node::Label(5), effect(1)],
+                vec![effect(2), inner],
+            ),
+            effect(3),
+            Node::Exit { block: 7 },
+        ],
+        &[5, 6],
+    );
+}

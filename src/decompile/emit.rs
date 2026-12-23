@@ -1742,6 +1742,7 @@ fn plan(
     coalesce(
         function,
         graph,
+        switches,
         &positions,
         &mut kind,
         &mut var_of,
@@ -1865,11 +1866,14 @@ fn inline_conversions(
 ///
 /// Two values can share a variable when neither is still needed at the
 /// point the other is defined. Liveness is taken from every HIR use,
-/// printed or not, which can only add conflicts.
+/// printed or not, which can only add conflicts. A `switch` reads its
+/// selector where it stands, although the jump may read only the row a byte
+/// map gives for it, or the value it was made from (Delphi only).
 #[allow(clippy::too_many_arguments)]
 fn coalesce(
     function: &Function,
     graph: &Graph,
+    switches: &Switches,
     positions: &Positions,
     kind: &mut [Kind],
     var_of: &mut [u32],
@@ -1953,6 +1957,11 @@ fn coalesce(
         block
             .term
             .for_each_operand(|operand| touch(operand, LAST, &mut uses));
+        if function.delphi
+            && let Some(switch) = switches.get(&(index as u32))
+        {
+            touch(switch.sel, LAST, &mut uses);
+        }
         // A value flowing into a successor's join is read at the very end
         // of this block.
         for &successor in &block.succs {

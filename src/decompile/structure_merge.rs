@@ -485,22 +485,26 @@ fn lone_goto(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
 /// Whether some way through an arm ends in `goto label`, when every other
 /// way never falls out of the arm: what runs on after it would run the code
 /// at the label too. The ways of an arm are those of its last `if`, or the
-/// arm itself. `None` when a way falls out.
-fn way_out(arm: &[Node], label: BlockId) -> Option<bool> {
+/// arm itself. `None` when a way falls out, a jump to a named label at the
+/// arm's end included.
+fn way_out(arm: &[Node], label: BlockId, label_used: &[bool]) -> Option<bool> {
     let last = arm
         .iter()
         .rposition(|node| shown(std::slice::from_ref(node)))?;
+    if names_labels(&arm[last + 1..], label_used) {
+        return None;
+    }
     match &arm[last] {
         Node::Goto { target, .. } if *target == label => Some(true),
         Node::If { then_, else_, .. } if last + 1 == arm.len() => {
-            Some(way_out(then_, label)? | way_out(else_, label)?)
+            Some(way_out(then_, label, label_used)? | way_out(else_, label, label_used)?)
         }
         _ => never_falls_through(arm).then_some(false),
     }
 }
 
 /// Drops the `goto label` each way through an arm ends in (`way_out`).
-fn drop_way_out(arm: &mut Vec<Node>, label: BlockId, dropped: &mut u32) {
+fn drop_way_out(arm: &mut Vec<Node>, label: BlockId, label_used: &[bool], dropped: &mut u32) {
     if let Some(at) = arm
         .iter()
         .rposition(|node| matches!(node, Node::Goto { .. }))
@@ -521,9 +525,9 @@ fn drop_way_out(arm: &mut Vec<Node>, label: BlockId, dropped: &mut u32) {
         else {
             unreachable!("an `if` stands here");
         };
-        drop_way_out(&mut then_, label, dropped);
-        drop_way_out(&mut else_, label, dropped);
-        arm.push(oriented(block, cond, then_, else_));
+        drop_way_out(&mut then_, label, label_used, dropped);
+        drop_way_out(&mut else_, label, label_used, dropped);
+        arm.push(oriented(block, cond, then_, else_, label_used));
     }
 }
 
@@ -535,8 +539,9 @@ fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> u32 {
         return 0;
     };
     let leads_to = |rest: &[Node], p: &[Node]| {
-        named_head(rest, label_used)
-            .filter(|&label| way_out(p, label) == Some(true) && lone_goto(p, label_used).is_none())
+        named_head(rest, label_used).filter(|&label| {
+            way_out(p, label, label_used) == Some(true) && lone_goto(p, label_used).is_none()
+        })
     };
     let (rest_in_then, label) = match (leads_to(then_, else_), leads_to(else_, then_)) {
         (Some(label), _) => (true, label),
@@ -558,7 +563,7 @@ fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> u32 {
         (else_, then_)
     };
     let mut dropped = 0;
-    drop_way_out(&mut p, label, &mut dropped);
+    drop_way_out(&mut p, label, label_used, &mut dropped);
     // The rest runs when the `if` is not taken into `p`.
     let outer = super::emit::Cond {
         value: cond.value,
@@ -1037,7 +1042,7 @@ fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
         };
         then_.truncate(i);
         let tail: Vec<Node> = else_.drain(j..).collect();
-        list.insert(at, oriented(block, cond, then_, else_));
+        list.insert(at, oriented(block, cond, then_, else_, label_used));
         list.splice(at + 1..at + 1, tail);
         return true;
     }
@@ -1072,14 +1077,21 @@ fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
     };
     then_.truncate(i);
     else_.extend(moved);
-    list.insert(at, oriented(block, cond, then_, else_));
+    list.insert(at, oriented(block, cond, then_, else_, label_used));
     true
 }
 
 /// `if (c) { then_ } else { else_ }`, as `if (!c) { else_ }` when the
-/// `then` arm prints nothing.
-fn oriented(block: BlockId, cond: super::emit::Cond, then_: Vec<Node>, else_: Vec<Node>) -> Node {
-    if !shown(&then_) && shown(&else_) {
+/// `then` arm prints nothing. A named label in that arm is a way out of the
+/// `if` for the jumps to it and stays there.
+fn oriented(
+    block: BlockId,
+    cond: super::emit::Cond,
+    then_: Vec<Node>,
+    else_: Vec<Node>,
+    label_used: &[bool],
+) -> Node {
+    if !shown(&then_) && shown(&else_) && !names_labels(&then_, label_used) {
         let mut arm = then_;
         arm.extend(else_);
         return Node::If {

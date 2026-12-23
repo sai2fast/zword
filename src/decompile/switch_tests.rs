@@ -314,6 +314,86 @@ fn delphi_two_level_case_table_is_a_switch() {
     assert!(text(&output).contains("__jump_indirect"));
 }
 
+/// ```text
+/// 0x00: rcx = (rcx & 7) + 17; rax = rcx - 17; if (rax > 3) goto 0x100
+/// 0x04: al = [map - 17 + rcx]; jmp [0x5000 + rax * 8]
+/// 0x10: goto 0x100
+/// 0x20: rax = 9; goto 0x100
+/// 0x30: rax = 8; goto 0x100
+/// 0x100: [0x6000] = rax; return
+/// ```
+/// The row takes the selector's register, and both reach 0x100: the
+/// `switch` reads the selector, so the two are not one variable.
+#[test]
+fn the_row_of_a_byte_map_does_not_overwrite_its_selector() {
+    let map = TABLE - 4;
+    let binary = |op, left, right| Value::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        bits: 64,
+    };
+    let row = Value::Read {
+        location: Box::new(Location::Memory {
+            address: based("rcx", map as i64 - 17),
+            bits: 8,
+        }),
+    };
+    let mut ir = table_dispatch();
+    ir.delphi = Some(0);
+    let masked = binary(BinaryOp::And, read("rcx"), constant(7));
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 4],
+        vec![
+            write("rcx", binary(BinaryOp::Add, masked, constant(17))),
+            write("rax", binary(BinaryOp::Subtract, read("rcx"), constant(17))),
+            compare(read("rax"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(
+        4,
+        &[0x10, 0x20, 0x30],
+        vec![
+            Effect::Write {
+                destination: location("rax", 0, 8),
+                value: row,
+                zero_extend_upper: false,
+            },
+            dispatch("rax"),
+        ],
+    );
+    ir.blocks[2] = block(0x10, &[0x100], vec![branch(0x100, None)]);
+    for (index, value) in [(3, 9), (4, 8)] {
+        let start = ir.blocks[index].start;
+        ir.blocks[index] = block(
+            start,
+            &[0x100],
+            vec![write("rax", constant(value)), branch(0x100, None)],
+        );
+    }
+    let address = EffectiveAddress::from(EffectiveAddressParts {
+        absolute: Some(0x6000),
+        ..based("rcx", 0).into_parts()
+    });
+    ir.blocks[5] = block(0x100, &[], vec![store(address, read("rax")), ret()]);
+    let mut proof = evidence(&[0x20, 0x10, 0x20, 0x30]);
+    proof.index_remap = Some(IndexRemapEvidence {
+        address: map,
+        file_offset: map,
+        bytes: "01000102".into(),
+    });
+    for (entry, slot) in proof.entries.iter_mut().zip([1, 0, 1, 2]) {
+        entry.entry_address = TABLE + slot * 8;
+        entry.file_offset = entry.entry_address;
+    }
+    let output = run(&ir, Some(pe_side(5, proof)));
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    traces(&ir, &output);
+}
+
 #[test]
 fn rounded_switch_checks_each_original_selector_before_rendering_cases() {
     let mut ir = table_dispatch();
