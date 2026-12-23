@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **DOS MZ programs.** A plain DOS `.exe` opens as an image (format `mz`, architecture `x86_16`) instead of being reported as a damaged PE. MZ files declare no segments, so Zword infers them from the relocations: a segment is code only when the entry point or a relocated far call or jump of known code leads to it, and every other one is data that is never decoded as instructions. Discovery follows far calls, returning DOS and BIOS interrupts and the cases of two Borland C switch forms, whose tables lie in the code segment. Far returns stay unsupported, so most functions are `partial`. See the [DOS notes](docs/dos-mz.md).
+- **Unpacking of DOS programs: `zword unpack-dos` (MCP `unpack_dos_program`).** `inspect` names the packer of a DOS program packed with EXEPACK or PKLITE (`dos_packer`), and the command writes the original program, with its relocations and registers, as a new file to analyze. No code of the program runs. PKLITE's extra compression and versions from 1.20 are refused. See the [DOS notes](docs/dos-mz.md#packed-programs).
+- **String search in DOS programs.** `find-string` and the string index accept DOS MZ programs and list the functions that use a string, and `xrefs` lists the uses of a data address. An address is reported only where the code joins an offset to a known segment: a fixed memory operand, or a far pointer it pushes or stores. Near pointers and far pointers in data are not matched. See the [DOS notes](docs/dos-mz.md#strings-and-data).
+
 ## 0.2.4 · 2026-12-22
 
 Zword lays out ARM32 relocatable objects and kernel modules, reads more Apple kernel caches (split and merged prelinked kernels, Intel kernel collections, iOS 12 kernel wrappers, mixed arm64e.x1 filesets) and arm64e.x1 dyld caches, and exports a decompiled function as C (`decompile --emit-c`). ELF x86-64 pseudocode prints C++ names decoded in full, and sweeps of Mach-O arm64, raw ARM32 firmware, Windows ARM64, COFF objects and Mach-O x86-64 now give the same status and text as `decompile`. This release recovers more parameter and variable types on x86-64 and ARM, shows the value an ARM return hands back where the text left it out, serves browser-based agents over HTTP and lets reference index builds raise their bounds. See the [release notes](docs/release-0.2.4.md) for upgrading and measurements, and [pseudocode semantics](docs/pseudocode-semantics.md) for the analysis rules and their limits.

@@ -1114,7 +1114,7 @@ struct Scanned {
 }
 
 /// Parse the layout and scan the bytes of one image. `Ok(None)` means the
-/// bytes are not an ELF, PE, or thin Mach-O image. A layout that cannot be
+/// bytes are not an ELF, PE, thin Mach-O, or DOS image. A layout that cannot be
 /// parsed is not an error: the rows then carry file offsets only.
 fn scan_image(source: &mut Source, limits: ScanLimits) -> Result<Option<Scanned>> {
     let mut warnings = Vec::new();
@@ -1192,7 +1192,7 @@ pub(crate) fn build_with_limits(
     else {
         return Ok(unsupported(
             binary_id,
-            "The stored object is not an ELF, PE, or thin Mach-O image. For archives and \
+            "The stored object is not an ELF, PE, thin Mach-O, or DOS image. For archives and \
              containers, materialize a member first.",
         ));
     };

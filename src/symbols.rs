@@ -880,6 +880,9 @@ fn page_from_source_bounded(
                  and read_pe_exports (CLI: pe-imports, pe-delay-imports, pe-exports).",
             ));
         }
+        Details::Dos => {
+            return Ok(unsupported(binary_id, "DOS programs have no symbol table."));
+        }
         Details::Elf(elf) => {
             if elf.relocatable {
                 address_kind = "section_offset";

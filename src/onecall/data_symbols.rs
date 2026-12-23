@@ -198,7 +198,7 @@ impl<'r, 'a> Reader<'r, 'a> {
                 self.little = mach.endian.little;
                 self.width = if mach.is_64 { 8 } else { 4 };
             }
-            Details::Pe => {}
+            Details::Pe | Details::Dos => {}
         }
         if self.sections.is_empty() {
             self.sections = layout

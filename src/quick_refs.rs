@@ -1097,11 +1097,22 @@ fn x86_static_memory(instruction: &Instruction) -> Option<u64> {
     .then(|| instruction.memory_displacement64())
 }
 
+/// What the scan of a DOS program knows beyond the bytes.
+struct DosScan<'a> {
+    /// The program, for the targets of relocated far calls and jumps.
+    image: &'a Image,
+    /// The segments its data addresses lie in.
+    segments: &'a crate::dos_data::Segments,
+}
+
+/// Record the references of one x86 function. `dos` is given for the code of
+/// a DOS program.
 fn scan_x86(
     scan: &mut Scan<'_>,
     window: &mut CodeWindow<'_>,
     bits: u32,
     info: &mut InstructionInfoFactory,
+    dos: Option<&DosScan<'_>>,
 ) -> bool {
     let mut cursor = scan.start;
     let mut instruction = Instruction::default();
@@ -1109,6 +1120,7 @@ fn scan_x86(
     // the instruction count then.
     let mut address_register: Option<(Register, u64, u32)> = None;
     let mut count = 0_u32;
+    let mut data = dos.map(|dos| crate::dos_data::Reader::new(dos.segments));
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
         let chunk = window.get(cursor, want);
@@ -1167,6 +1179,12 @@ fn scan_x86(
                 instruction.op0_kind(),
                 OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
             );
+            if let Some((kind, address)) = data
+                .as_mut()
+                .and_then(|data| data.read(&decoder, &instruction, info))
+            {
+                scan.data(kind, source, address, size);
+            }
             // 16-bit code (an NE segment) is linearized one segment per
             // 64 KiB window: a near branch stays in its instruction's window
             // (see `DecodedInstruction::direct_target`). Its memory operands
@@ -1194,6 +1212,16 @@ fn scan_x86(
                 }
                 FlowControl::ConditionalBranch if near => {
                     scan.transfer(RefKind::ConditionalBranch, source, near_target(), size)
+                }
+                FlowControl::Call | FlowControl::UnconditionalBranch if bits == 16 => {
+                    if let Some(target) = dos.and_then(|dos| dos.image.dos_far_target(source)) {
+                        let kind = if instruction.flow_control() == FlowControl::Call {
+                            RefKind::Call
+                        } else {
+                            RefKind::Jump
+                        };
+                        scan.transfer(kind, source, target, size);
+                    }
                 }
                 FlowControl::IndirectCall => {
                     if let Some(slot) = static_memory(&instruction) {
@@ -2693,6 +2721,11 @@ pub fn build(
     let layout = Layout::new(image);
     let mut window = CodeWindow::new(image);
     let mut info = InstructionInfoFactory::new();
+    let is_dos = image.info.format == crate::mz::FORMAT;
+    let dos_segments = image.dos_segments();
+    let dos = dos_segments
+        .as_ref()
+        .map(|segments| DosScan { image, segments });
     let fraction = |next: usize| {
         if function_count == 0 {
             1.0
@@ -2762,9 +2795,13 @@ pub fn build(
                 end,
             };
             let readable = match isa {
-                Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info),
-                Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
-                Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
+                Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info, None),
+                Some(InstructionSet::X86_32) => {
+                    scan_x86(&mut scan, &mut window, 32, &mut info, None)
+                }
+                Some(InstructionSet::X86_16) => {
+                    scan_x86(&mut scan, &mut window, 16, &mut info, dos.as_ref())
+                }
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) => scan_arm32(
                     &mut scan,
@@ -2818,9 +2855,10 @@ pub fn build(
     );
 
     // A 16-bit NE module's relocation records patch far pointers; the
-    // internal ones are data references at the places they patch.
-    if isa == Some(InstructionSet::X86_16) {
-        if let Ok(Some(relocations)) = image.ne_relocation_index() {
+    // internal ones are data references at the places they patch. Those of a
+    // DOS program are its far calls and jumps, recorded as such above.
+    if isa == Some(InstructionSet::X86_16) && !is_dos {
+        if let Ok(Some(relocations)) = image.far_relocation_index() {
             let ne_layout = Layout::new(image);
             let mut ne_scan = Scan {
                 layout: &ne_layout,
@@ -2897,6 +2935,13 @@ pub fn build(
             }
             Some(InstructionSet::X86_32) => {
                 "i386: absolute memory operands and immediates equal to a mapped address"
+            }
+            Some(InstructionSet::X86_16) if is_dos => {
+                "16-bit DOS: near calls and jumps within their segment's 64 KiB window, and far \
+                 calls and jumps whose pointer is relocated; fixed memory operands and far \
+                 pointers the code builds, with segments inferred from relocations and the \
+                 program's data segment; near pointers and far pointers in data are not matched \
+                 to addresses"
             }
             Some(InstructionSet::X86_16) => {
                 "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \
@@ -3055,6 +3100,21 @@ pub(crate) mod tests {
             BuildOutcome::Ready(refs) => refs,
             BuildOutcome::Preparing { .. } => panic!("no deadline was given"),
         }
+    }
+
+    /// A function of a DOS program that only a far call reaches is found, and
+    /// the call is a reference to it.
+    #[test]
+    fn a_far_call_of_a_dos_program_is_a_reference() {
+        const CALLEE: u64 = 0x1002_0004;
+        let built = prepare("qrefs-mz", &crate::mz::tests::three_segments());
+        assert!(built.index.at_entry(CALLEE).is_some());
+
+        let refs = ready(&built);
+        let (total, rows) = refs.references_to(CALLEE, CALLEE + 1, 0, 8);
+        let calls: Vec<_> = rows.iter().map(|row| (row.kind, row.source)).collect();
+        assert_eq!(total, 1);
+        assert_eq!(calls, [(RefKind::Call, 0x1000_0005)]);
     }
 
     #[cfg(windows)]

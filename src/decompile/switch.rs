@@ -219,6 +219,9 @@ struct Evaluate<'a> {
     /// only: comparisons and selections are evaluated too, so that the
     /// clamp `sel <= N ? sel : 0` reads the row it picks.
     selects: bool,
+    /// For a table read through `cs` ([`crate::jump_table_x86_16`]) only: the
+    /// address of offset 0 in the code segment.
+    code_base: Option<u64>,
 }
 
 /// Most operations compared when two address expressions are matched.
@@ -428,6 +431,13 @@ impl Evaluate<'_> {
                 }
                 loaded
             }
+            // Code runs in one segment, so `cs` keeps its base throughout,
+            // whatever a call leaves unknown.
+            Op::LiveIn(var) | Op::Unknown { var, .. }
+                if self.code_base.is_some() && self.function.var_is(*var, "cs_base") =>
+            {
+                u128::from(self.code_base?)
+            }
             _ => return None,
         };
         let result = result & mask(bits);
@@ -497,6 +507,9 @@ fn recover_one(
         .map(|entry| (u64::from(entry.index), entry.target_address))
         .collect();
     let table = table_bytes(evidence)?;
+    let code_base = (evidence.encoding == crate::jump_table_x86_16::DENSE_ENCODING)
+        .then_some(evidence.target_base)
+        .flatten();
     let reload = match function.value(sel).op {
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
@@ -524,8 +537,10 @@ fn recover_one(
             nodes: 0,
             memo: Default::default(),
             selects: clamped || clamps,
+            code_base,
         };
-        let address = evaluate.eval(*target)?;
+        // A 16-bit jump holds the offset in its segment.
+        let address = evaluate.eval(*target)? + u128::from(code_base.unwrap_or(0));
         read = evaluate.read;
         reloaded = evaluate.reloaded;
         if address != u128::from(expected) {
@@ -608,6 +623,7 @@ fn recover_masked(
             nodes: 0,
             memo: Default::default(),
             selects: false,
+            code_base: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

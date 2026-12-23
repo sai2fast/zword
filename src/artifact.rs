@@ -88,6 +88,8 @@ pub enum ArtifactKind {
     CoffObject,
     /// A 16-bit NE executable after an MZ stub (Windows 3.x, OS/2 1.x).
     Ne,
+    /// A plain DOS MZ program, with no new-style header.
+    Mz,
     /// An LE linear executable (Windows 3.x/9x VxD, OS/2 2.x).
     Le,
     /// A 32-bit LX executable (OS/2 2.x and later).
@@ -243,6 +245,19 @@ pub struct ArtifactInfo {
     /// The header fields of an NE, LE or LX executable, which is unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_executable: Option<crate::pe_header::legacy::LegacyExecutable>,
+    /// Present when a DOS program is packed, so that only its unpacker can be
+    /// analyzed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dos_packer: Option<DosPackerNote>,
+}
+
+/// What packed a DOS program, and what to do about it.
+#[derive(Debug, Serialize)]
+pub struct DosPackerNote {
+    /// The packer.
+    pub packer: crate::dos_unpack::Packer,
+    /// The next step, for a reader.
+    pub next_step: &'static str,
 }
 
 /// A relocatable object has no image layout until it is linked. `status`
@@ -578,6 +593,26 @@ pub struct MaterializedHfsFile {
     pub locator: HfsCursor,
 }
 
+/// A DOS program written by [`unpack_dos_program`].
+#[derive(Serialize)]
+pub struct UnpackedDosProgram {
+    /// Where the program was written.
+    pub path: PathBuf,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its SHA-256, in hexadecimal.
+    pub sha256: String,
+    /// Its kind, always [`ArtifactKind::Mz`].
+    pub kind: ArtifactKind,
+    /// What had packed it.
+    pub packer: crate::dos_unpack::Packer,
+    /// Entries in its relocation table.
+    pub relocation_count: u16,
+    /// Bytes after the packed program (overlays or appended data) that were
+    /// not copied.
+    pub trailing_bytes: u64,
+}
+
 #[derive(Serialize)]
 pub struct MaterializedApfsFile {
     pub path: PathBuf,
@@ -665,6 +700,7 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
             Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
             Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
+            None if crate::mz::probe(file)? => ArtifactKind::Mz,
             None => ArtifactKind::Pe,
         }
     } else if bytes.starts_with(psx::MAGIC) {
@@ -960,6 +996,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::MachO
         | ArtifactKind::PsxExe
             if fat.is_none() && image_status.is_none() =>
@@ -1241,7 +1278,22 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
         pe_header,
         legacy_executable,
+        dos_packer: dos_packer_note(path, kind)?,
     })
+}
+
+/// The packer of a DOS program, if it is packed with a known one.
+fn dos_packer_note(path: &Path, kind: ArtifactKind) -> Result<Option<DosPackerNote>> {
+    if kind != ArtifactKind::Mz {
+        return Ok(None);
+    }
+
+    let packer = crate::dos_unpack::identify(&mut File::open(path)?)?;
+    Ok(packer.map(|packer| DosPackerNote {
+        packer,
+        next_step: "only the unpacker is analyzed here: run `zword unpack-dos` \
+                    (MCP `unpack_dos_program`) and analyze the program it writes",
+    }))
 }
 
 /// How zword analyzes a relocatable object, read from its header.
@@ -1468,6 +1520,32 @@ pub fn materialize_hfs_file(
         size,
         sha256,
         locator,
+    })
+}
+
+/// Unpack a DOS program packed with EXEPACK or PKLITE into an immutable
+/// content-addressed file.
+///
+/// # Errors
+///
+/// When the program is not packed, is damaged or uses an unsupported variant
+/// ([`crate::dos_unpack::unpack`]), or when the file cannot be written.
+pub fn unpack_dos_program(path: &Path, output_dir: &Path) -> Result<UnpackedDosProgram> {
+    let unpacked = crate::dos_unpack::unpack(&mut File::open(path)?)?;
+    let limit = unpacked.program.len() as u64;
+    let (path, size, sha256, ()) = persist_generated(output_dir, limit, |output| {
+        output.write_all(&unpacked.program)?;
+        Ok(())
+    })?;
+
+    Ok(UnpackedDosProgram {
+        kind: kind(&path)?,
+        path,
+        size,
+        sha256,
+        packer: unpacked.packer,
+        relocation_count: unpacked.relocation_count,
+        trailing_bytes: unpacked.trailing_bytes,
     })
 }
 
