@@ -2007,7 +2007,12 @@ impl<S: Sink> Lower<'_, S> {
         let assumption = convention.map(|convention| {
             self.sink.issue(match convention {
                 CallConvention::GoUnresolved => IssueKind::UnresolvedCallAbi,
-                CallConvention::I386(call) if call.basis == crate::ir::I386Basis::CalleeReturns => {
+                CallConvention::I386(call)
+                    if matches!(
+                        call.basis,
+                        crate::ir::I386Basis::CalleeReturns | crate::ir::I386Basis::PendingPushes
+                    ) =>
+                {
                     IssueKind::UnprovenI386Stack
                 }
                 _ => IssueKind::InferredCallAbi,
@@ -2647,6 +2652,8 @@ impl<S: Sink> Lower<'_, S> {
             // A profiling call's clobbers are a rule of the call, in the
             // plan's bounded unknowns: nothing is run for them.
             effect if profiling_clobber(effect) => Ok(()),
+            // As above: the flags are unknown after it, and nothing else is.
+            Effect::BoundedOpaque { reason, .. } if reason == crate::ir::I386_WIDE_FLAGS => Ok(()),
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
                 let memory = match effect {
                     Effect::BoundedOpaque { memory, .. } => *memory,

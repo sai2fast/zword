@@ -8,7 +8,12 @@
 //! does (`crate::ir::i386_bounded_opaque`). The instruction itself stays
 //! opaque in the text. One that moves the stack pointer stays unbounded.
 
-use crate::ir::{Effect, FunctionIr, LiftStatus};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess,
+    Register,
+};
+
+use crate::ir::{DividendHigh, Effect, FunctionIr, LiftStatus};
 
 /// The reasons the i386 lifter gives for an instruction it does not model
 /// (`x86_32_ir`). Any other opaque effect is left alone.
@@ -17,35 +22,83 @@ const REASONS: [&str; 2] = [
     "atomic or repeat prefix semantics are not modeled",
 ];
 
-/// Bound every unmodeled instruction of a Delphi function. Returns how
-/// many effects changed; the lift counts stay as they are.
+/// Bound every unmodeled instruction of a Delphi function, and model its
+/// 32-bit multiplies and divides. Returns how many effects changed; the lift
+/// counts stay as they are.
 pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
-    if !ir.delphi {
+    if ir.delphi.is_none() {
         return 0;
     }
     let mut bounded = 0;
-    for instruction in ir
-        .blocks
-        .iter_mut()
-        .flat_map(|block| &mut block.instructions)
-    {
-        let [Effect::Opaque { reason }] = instruction.effects.as_slice() else {
-            continue;
-        };
-        if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
-            continue;
-        }
-        let Some(bytes) = crate::ir::decode_hex(instruction.bytes.as_str()) else {
-            continue;
-        };
-        if let Some(effect) =
-            crate::ir::i386_bounded_opaque(&bytes, instruction.address, reason.as_str())
-        {
-            instruction.effects = vec![effect];
-            bounded += 1;
+    let mut factory = InstructionInfoFactory::new();
+    for block in &mut ir.blocks {
+        // What the block has made EDX hold, for the divide it prepares.
+        let mut high = None;
+        for instruction in &mut block.instructions {
+            let decoded = crate::ir::decode_hex(instruction.bytes.as_str()).map(|bytes| {
+                let decoded =
+                    Decoder::with_ip(32, &bytes, instruction.address, DecoderOptions::NONE)
+                        .decode();
+                (bytes, decoded)
+            });
+            let Some((bytes, decoded)) = decoded else {
+                high = None;
+                continue;
+            };
+            let before = high;
+            high = dividend_high(&mut factory, &decoded, before);
+            let [Effect::Opaque { reason }] = instruction.effects.as_slice() else {
+                continue;
+            };
+            if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
+                continue;
+            }
+            if let Some(effects) = crate::ir::i386_wide_arithmetic(&decoded, before) {
+                instruction.effects = effects;
+                instruction.status = LiftStatus::Partial;
+                bounded += 1;
+            } else if let Some(effect) =
+                crate::ir::i386_bounded_opaque(&bytes, instruction.address, reason.as_str())
+            {
+                instruction.effects = vec![effect];
+                bounded += 1;
+            }
         }
     }
     bounded
+}
+
+/// What EDX holds after an instruction: `cdq` and `xor edx, edx` set it, any
+/// other write of it (or of EAX, for the sign) ends that.
+fn dividend_high(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    before: Option<DividendHigh>,
+) -> Option<DividendHigh> {
+    match instruction.code() {
+        Code::Cdq => return Some(DividendHigh::Sign),
+        Code::Xor_r32_rm32 | Code::Xor_rm32_r32
+            if instruction.op0_register() == Register::EDX
+                && instruction.op1_register() == Register::EDX =>
+        {
+            return Some(DividendHigh::Zero);
+        }
+        _ => {}
+    }
+    if instruction.is_invalid() || instruction.flow_control() != FlowControl::Next {
+        return None;
+    }
+    let ended = factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .filter(|used| !matches!(used.access(), OpAccess::Read | OpAccess::CondRead))
+        .any(|used| match used.register().full_register32() {
+            Register::EDX => true,
+            Register::EAX => before == Some(DividendHigh::Sign),
+            _ => false,
+        });
+    before.filter(|_| !ended)
 }
 
 #[cfg(test)]
@@ -69,7 +122,7 @@ mod tests {
 
     /// Three opaque instructions: `idiv ecx` and `enter` with the two listed
     /// reasons, and one with another reason that must stay as it is.
-    fn sample(delphi: bool) -> FunctionIr {
+    fn sample(delphi: Option<u8>) -> FunctionIr {
         FunctionIr {
             delphi,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
@@ -95,7 +148,7 @@ mod tests {
 
     #[test]
     fn delphi_bounds_only_the_two_listed_reasons() {
-        let mut ir = sample(true);
+        let mut ir = sample(Some(0));
         assert_eq!(bound_unmodeled(&mut ir), 1);
         let instructions = &ir.blocks[0].instructions;
         assert!(matches!(
@@ -105,11 +158,11 @@ mod tests {
         ));
         assert_eq!(
             instructions[1].effects,
-            sample(true).blocks[0].instructions[1].effects
+            sample(Some(0)).blocks[0].instructions[1].effects
         );
         assert_eq!(
             instructions[2].effects,
-            sample(true).blocks[0].instructions[2].effects
+            sample(Some(0)).blocks[0].instructions[2].effects
         );
         assert_eq!(instructions[0].status, LiftStatus::Opaque);
         assert_eq!(ir.opaque_count, 3);
@@ -117,11 +170,11 @@ mod tests {
 
     #[test]
     fn non_delphi_images_are_left_alone() {
-        let mut ir = sample(false);
+        let mut ir = sample(None);
         assert_eq!(bound_unmodeled(&mut ir), 0);
         assert_eq!(
             format!("{:?}", ir.blocks),
-            format!("{:?}", sample(false).blocks)
+            format!("{:?}", sample(None).blocks)
         );
     }
 }

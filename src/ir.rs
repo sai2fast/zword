@@ -6635,6 +6635,26 @@ fn decode_address(
     }))
 }
 
+/// A 32-bit x86 instruction or loop that moves the stack pointer by `bytes`
+/// and leaves these registers unknown (`x86_32_ir`).
+pub(crate) fn i386_stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Effect> {
+    x86_32_ir::stack_move(reason, registers, bytes)
+}
+
+pub(crate) use x86_32_ir::DividendHigh;
+
+/// Reason of the bounded effect that leaves the flags of a 32-bit multiply or
+/// divide unknown ([`i386_wide_arithmetic`]).
+pub(crate) const I386_WIDE_FLAGS: &str = "the flags of a wide multiply or divide are not modeled";
+
+/// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).
+pub(crate) fn i386_wide_arithmetic(
+    instruction: &Instruction,
+    high: Option<DividendHigh>,
+) -> Option<Vec<Effect>> {
+    x86_32_ir::wide_arithmetic(instruction, high)
+}
+
 /// What an unmodeled 32-bit x86 instruction may write, as a
 /// [`Effect::BoundedOpaque`] over the i386 register roots (`eax`, not the
 /// `rax` the x86-64 roots use). `None` keeps it unbounded: the bytes do not

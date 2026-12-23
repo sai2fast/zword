@@ -277,6 +277,79 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
     ))
 }
 
+/// How the high half of a dividend (EDX) follows from its low half (EAX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DividendHigh {
+    /// Zero, before `div`.
+    Zero,
+    /// The sign of EAX (`cdq`), before `idiv`.
+    Sign,
+}
+
+/// One-operand `mul`, `imul`, `div` and `idiv` of 32 bits. A divide needs a
+/// dividend that is EAX alone (`high`); then its quotient and remainder are
+/// the plain 32-bit ones, or it faults and nothing after it runs. The flags
+/// are left unknown: a divide leaves them undefined, and compilers do not
+/// use the ones a wide multiply sets.
+pub(super) fn wide_arithmetic(
+    instruction: &Instruction,
+    high: Option<DividendHigh>,
+) -> Option<Vec<Effect>> {
+    let operand = Operands {
+        instruction,
+        model_segments: true,
+    }
+    .value(0, 32)?;
+    let register = |root: &str| Location::Register {
+        slice: full_register(root),
+    };
+    let eax = || read(register("eax"));
+    let (low, upper) = match (instruction.code(), high) {
+        (Code::Mul_rm32 | Code::Imul_rm32, _) => {
+            let signed = instruction.code() == Code::Imul_rm32;
+            let wide = |value: Value| Value::Extend {
+                value: Box::new(value),
+                bits: 64,
+                signed,
+            };
+            let product = binary(BinaryOp::Multiply, wide(eax()), wide(operand.clone()), 64);
+            (
+                binary(BinaryOp::Multiply, eax(), operand, 32),
+                // The outer operation keeps the low 32 bits of the shift.
+                binary_constant(
+                    BinaryOp::Or,
+                    binary_constant(BinaryOp::ShiftRight, product, 32, 64),
+                    0,
+                    32,
+                ),
+            )
+        }
+        (Code::Div_rm32, Some(DividendHigh::Zero))
+        | (Code::Idiv_rm32, Some(DividendHigh::Sign)) => {
+            let half = |remainder| Value::MipsDivide {
+                left: Box::new(eax()),
+                right: Box::new(operand.clone()),
+                signed: instruction.code() == Code::Idiv_rm32,
+                remainder,
+            };
+            (half(false), half(true))
+        }
+        _ => return None,
+    };
+    Some(vec![
+        write(register("eax"), low),
+        write(register("edx"), upper),
+        Effect::BoundedOpaque {
+            reason: super::I386_WIDE_FLAGS.to_owned(),
+            registers: Vec::new(),
+            segment_bases: Vec::new(),
+            flags: true,
+            direction_flag: false,
+            memory: false,
+        },
+    ])
+}
+
 fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let first = operands.location(0)?;
     let second = operands.location(1)?;
@@ -480,6 +553,29 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
         stack_pointer.clone(),
         binary_constant(op, read(stack_pointer), bytes, 32),
     )
+}
+
+/// An instruction (or a loop) that writes the stack and these registers and
+/// moves the stack pointer by a known amount. One instruction can only store
+/// one value, so what it stores is not said.
+pub(super) fn stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Effect> {
+    let op = if bytes < 0 {
+        BinaryOp::Subtract
+    } else {
+        BinaryOp::Add
+    };
+    vec![
+        Effect::BoundedOpaque {
+            reason: reason.to_owned(),
+            registers: registers.iter().map(|&root| root.to_owned()).collect(),
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            // Only a push writes memory.
+            memory: bytes < 0,
+        },
+        adjust_stack_pointer(op, bytes.unsigned_abs()),
+    ]
 }
 
 fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {

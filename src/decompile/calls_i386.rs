@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use crate::ir::{CallConvention, I386Basis, I386Call, I386Kind};
 
-use super::super::hir::{ArgLoc, CallSite, Function, Op};
+use super::super::hir::{ArgLoc, CallSite, Function, Op, RetLoc};
 use super::super::origin::InsnIx;
 use super::{
     ArgPlace, Confidence, Frame, MAX_STACK_ARGUMENTS, MAX_STORE_WALK, RecoveredArg, Source,
@@ -38,6 +38,7 @@ pub(super) fn arguments(
     };
     let confidence = match call.basis {
         I386Basis::CallerCleanup | I386Basis::CalleeReturns => Confidence::Medium,
+        I386Basis::PendingPushes => Confidence::Low,
         _ => Confidence::High,
     };
     let mut args = Vec::new();
@@ -83,11 +84,32 @@ pub(super) fn arguments(
     // unknown.
     let mut slots: Vec<Option<Option<crate::decompile::hir::ValueId>>> = vec![None; wanted];
     let mut memory = site.mem;
+    // A Delphi routine pushes words for a call, makes another call, and
+    // pushes the rest. Nothing takes the address of a pushed word, so a call
+    // changes only its own argument words and a store through a pointer none.
+    let delphi = matches!(
+        call.kind,
+        I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
+    );
     for _ in 0..MAX_STORE_WALK {
-        let Some(Op::Store { mem_in, addr, v }) =
-            function.values.get(memory as usize).map(|value| &value.op)
-        else {
-            break;
+        let (mem_in, addr, v) = match function.values.get(memory as usize).map(|value| &value.op) {
+            Some(Op::Store { mem_in, addr, v }) => (mem_in, addr, v),
+            Some(Op::CallResult {
+                call: earlier,
+                loc: RetLoc::Memory(_),
+            }) if delphi => {
+                let Some((before, end)) = own_words_end(function, *earlier, frame) else {
+                    break;
+                };
+                // The words still looked for must lie above the call's own.
+                let missing = slots.iter().position(Option::is_none);
+                if missing.is_none_or(|slot| sp_at_call + 4 * (slot as i64) < end) {
+                    break;
+                }
+                memory = before;
+                continue;
+            }
+            _ => break,
         };
         if let Some(offset) = entry_stack_offset(function, *addr, frame.sp) {
             let relative = offset.wrapping_sub(sp_at_call);
@@ -99,7 +121,7 @@ pub(super) fn arguments(
                 }
                 *found = Some((relative == start && bytes == 4).then_some(*v));
             }
-        } else if call.stack_words.is_some() {
+        } else if call.stack_words.is_some() && !delphi {
             // A store to an address not known to be outside the words may
             // have changed one of them.
             break;
@@ -143,6 +165,28 @@ pub(super) fn arguments(
         });
     }
     (args, source)
+}
+
+/// For an earlier call with a known stack effect: the memory state before it
+/// and the entry-relative offset where its own argument words end.
+fn own_words_end(
+    function: &Function,
+    call: crate::decompile::hir::ValueId,
+    frame: &Frame,
+) -> Option<(crate::decompile::hir::MemId, i64)> {
+    let Op::Call(site) = &function.values.get(call as usize)?.op else {
+        return None;
+    };
+    let Some(CallConvention::I386(convention)) = site.convention else {
+        return None;
+    };
+    let sp = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))?;
+    let words = convention.stack_words.map_or(0, u16::from) * 4;
+    Some((site.mem, sp + i64::from(words.max(convention.callee_pops))))
 }
 
 /// The calls of a recovered table whose fixed argument count is not all
