@@ -1672,6 +1672,11 @@ pub enum FlagRule {
     /// 0 for `LSL` and `LSR` and the sign bit for `ASR` (the same shifts by
     /// the low byte of a register, schema 61), as the Arm ARM's `Shift_C`.
     Arm32ShiftCarry,
+    /// A 32-bit ARM32 logical operation whose shifter carry out is not
+    /// represented by the operand pair (for example `ANDS` or `TST` with a
+    /// shifted register operand, IR schema 61): N and Z derive from the
+    /// result, V is preserved, and C is left unmodeled (`None`).
+    Arm32LogicUnknownC,
 }
 
 impl FlagRule {
@@ -1684,6 +1689,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32LogicUnknownC
         )
     }
 
@@ -1703,6 +1709,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32LogicUnknownC
         )
     }
 
@@ -1735,6 +1742,7 @@ impl FlagRule {
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
                 | Self::Arm32ShiftCarry
+                | Self::Arm32LogicUnknownC
         )
     }
 }

@@ -256,6 +256,7 @@ pub(super) fn lift_record_with(
                             bitfield::a32(word)
                                 .or_else(|| a32_data_processing(word, record.address))
                                 .or_else(|| a32_register_shift(word))
+                                .or_else(|| a32_data_processing_flags_or_reg_shift(word))
                                 .or_else(|| a32_memory::lift(word, record.address))
                                 .or_else(|| multiply::lift(mode, bytes))
                                 .or_else(|| block::lift(mode, bytes))
@@ -1062,6 +1063,121 @@ fn a32_register_shift(word: u32) -> Option<Lifted> {
     Some((LiftStatus::Exact, effects))
 }
 
+/// A32 flag-setting data-processing instructions that earlier helpers
+/// leave unmodeled (schema 61): conditional compares/tests (`CMPcc`,
+/// `CMNcc`, `TSTcc`, `TEQcc`) and conditional flag-setting ALU ops via
+/// `Effect::Arm32GuardedFlags`, register-shifted register data-processing
+/// ops (after `a32_register_shift`, which keeps `FlagRule::Arm32ShiftCarry`
+/// for unconditional `MOVS` of `LSL`/`LSR`/`ASR`), and logical ops whose
+/// shifter carry out is not carried by the operand pair via
+/// `FlagRule::Arm32LogicUnknownC`.
+///
+/// `ADC`/`SBC`/`RSC`, writes to `PC`, `PC` as a register-shift operand,
+/// `RRX`, and `TST`/`TEQ`/`CMP`/`CMN` with `S == 0` stay unmodeled.
+fn a32_data_processing_flags_or_reg_shift(word: u32) -> Option<Lifted> {
+    let code = (word >> 28) as u8;
+    if code == 15 || word & 0x0c00_0000 != 0 {
+        return None;
+    }
+    let opcode = (word >> 21) & 15;
+    let sets_flags = word & 0x0010_0000 != 0;
+    let rd = (word >> 12) & 15;
+    let rn = (word >> 16) & 15;
+    if matches!(opcode, 5..=7) {
+        return None;
+    }
+    if matches!(opcode, 8..=11) {
+        if !sets_flags || rd != 0 || rn == 15 {
+            return None;
+        }
+    } else if rd == 15 {
+        return None;
+    } else if matches!(opcode, 13 | 15) {
+        if rn != 0 {
+            return None;
+        }
+    } else if rn == 15 {
+        return None;
+    }
+
+    let (right, logic_rule) = if word & 0x0200_0000 != 0 {
+        let rotation = ((word >> 8) & 0xf) * 2;
+        expanded_immediate((word & 0xff).rotate_right(rotation), rotation != 0)
+    } else if word & 0x10 == 0 {
+        immediate_shift(word & 0xf, (word >> 5) & 3, (word >> 7) & 0x1f)?
+    } else if word & 0x80 == 0 {
+        let rs = (word >> 8) & 15;
+        let rm = word & 15;
+        if rs == 15 || rm == 15 {
+            return None;
+        }
+        let op = [
+            BinaryOp::ShiftLeft,
+            BinaryOp::ShiftRight,
+            BinaryOp::ShiftArithmeticRight,
+            BinaryOp::RotateRight,
+        ][((word >> 5) & 3) as usize];
+        let count = binary(BinaryOp::And, read(rs), constant(0xff), 32);
+        (binary(op, read(rm), count, 32), None)
+    } else {
+        return None;
+    };
+
+    let not = |value: Value| binary(BinaryOp::Xor, value, constant(u32::MAX), 32);
+    if !sets_flags {
+        let value = match opcode {
+            0 => binary(BinaryOp::And, read(rn), right, 32),
+            1 => binary(BinaryOp::Xor, read(rn), right, 32),
+            2 => binary(BinaryOp::Subtract, read(rn), right, 32),
+            3 => binary(BinaryOp::Subtract, right, read(rn), 32),
+            4 => binary(BinaryOp::Add, read(rn), right, 32),
+            12 => binary(BinaryOp::Or, read(rn), right, 32),
+            13 => right,
+            14 => binary(BinaryOp::And, read(rn), not(right), 32),
+            15 => not(right),
+            _ => return None,
+        };
+        return conditional_write(rd, value, code);
+    }
+
+    let logic = logic_rule.unwrap_or(FlagRule::Arm32LogicUnknownC);
+    let (target, op, left, rhs, rule) = match opcode {
+        0 => (Some(rd), BinaryOp::And, read(rn), right, logic),
+        1 => (Some(rd), BinaryOp::Xor, read(rn), right, logic),
+        2 => (
+            Some(rd),
+            BinaryOp::Subtract,
+            read(rn),
+            right,
+            FlagRule::Arm32Subtract,
+        ),
+        3 => (
+            Some(rd),
+            BinaryOp::Subtract,
+            right,
+            read(rn),
+            FlagRule::Arm32Subtract,
+        ),
+        4 => (Some(rd), BinaryOp::Add, read(rn), right, FlagRule::Arm32Add),
+        8 => (None, BinaryOp::And, read(rn), right, logic),
+        9 => (None, BinaryOp::Xor, read(rn), right, logic),
+        10 => (
+            None,
+            BinaryOp::Subtract,
+            read(rn),
+            right,
+            FlagRule::Arm32Subtract,
+        ),
+        11 => (None, BinaryOp::Add, read(rn), right, FlagRule::Arm32Add),
+        12 => (Some(rd), BinaryOp::Or, read(rn), right, logic),
+        13 => (Some(rd), BinaryOp::Or, constant(0), right, logic),
+        14 => (Some(rd), BinaryOp::And, read(rn), not(right), logic),
+        15 => (Some(rd), BinaryOp::Or, constant(0), not(right), logic),
+        _ => return None,
+    };
+    write_flags_with_condition(target, op, left, rhs, rule, code)
+}
+
 fn conditional_write(rd: u32, value: Value, code: u8) -> Option<Lifted> {
     let value = if code == 14 {
         value
@@ -1102,24 +1218,48 @@ fn write_flags(
     right: Value,
     rule: FlagRule,
 ) -> Option<Lifted> {
+    write_flags_with_condition(rd, op, left, right, rule, 14)
+}
+
+fn write_flags_with_condition(
+    rd: Option<u32>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+    rule: FlagRule,
+    condition: u8,
+) -> Option<Lifted> {
     let mut effects = match rd {
         Some(rd) => {
-            let value = if op == BinaryOp::Or {
-                right.clone() // MOV is represented as 0 OR operand for the flags.
-            } else {
-                binary(op, left.clone(), right.clone(), 32)
-            };
-            write(rd, value, false)?.1
+            let value =
+                if op == BinaryOp::Or && matches!(left, Value::Constant { value: 0, bits: 32 }) {
+                    right.clone() // MOV/MVN is represented as 0 OR operand for the flags.
+                } else {
+                    binary(op, left.clone(), right.clone(), 32)
+                };
+            conditional_write(rd, value, condition)?.1
         }
         None => Vec::new(),
     };
-    effects.push(Effect::Flags {
-        op,
-        rule,
-        left,
-        right,
-        bits: 32,
-    });
+    let flags = if condition == 14 {
+        Effect::Flags {
+            op,
+            rule,
+            left,
+            right,
+            bits: 32,
+        }
+    } else {
+        Effect::Arm32GuardedFlags {
+            condition,
+            op,
+            rule,
+            left,
+            right,
+            bits: 32,
+        }
+    };
+    effects.push(flags);
     Some((LiftStatus::Exact, effects))
 }
 
@@ -1894,11 +2034,31 @@ mod tests {
             assert_eq!(instruction.effects, effects, "{hex}");
             assert_ne!(lifted(hex, SCHEMA - 1).status, LiftStatus::Exact, "{hex}");
         }
-        // adc, a register-shifted ADD (MOV and MVN of one are lifted by
-        // `a32_register_shift`) and a write of the PC stay unmodeled.
-        for hex in ["0100a0e0", "120381e0", "00f08fe0"] {
+        // adc and a write of the PC stay unmodeled.
+        for hex in ["0100a0e0", "00f08fe0"] {
             assert_ne!(lifted(hex, SCHEMA).status, LiftStatus::Exact, "{hex}");
         }
+        // Register-shifted ADD lifts from schema 61 only.
+        let reg_shift_add = lifted("120381e0", SCHEMA);
+        assert_eq!(reg_shift_add.status, LiftStatus::Exact);
+        assert_eq!(
+            reg_shift_add.effects,
+            write(
+                0,
+                binary(
+                    BinaryOp::Add,
+                    read(1),
+                    binary(
+                        BinaryOp::ShiftLeft,
+                        read(2),
+                        binary(BinaryOp::And, read(3), constant(0xff), 32),
+                        32,
+                    ),
+                    32,
+                ),
+            )
+        );
+        assert_ne!(lifted("120381e0", SCHEMA - 1).status, LiftStatus::Exact);
     }
 
     /// `lsl r2, ip, r3`, `asrne r0, r1, r2`, `mvn r0, r1, lsr r2` and
@@ -1987,10 +2147,194 @@ mod tests {
             assert_eq!(instruction.effects, effects, "{hex}");
             assert_ne!(lifted(hex, SCHEMA - 1).status, LiftStatus::Exact, "{hex}");
         }
-        // RORS, MVNS and a PC operand stay unmodeled.
-        for hex in ["7102b0e1", "3102f0e1", "1f02a0e1"] {
+        // A PC operand stays unmodeled.
+        assert_ne!(lifted("1f02a0e1", SCHEMA).status, LiftStatus::Exact);
+        // RORS and MVNS lift via `Arm32LogicUnknownC` from schema 61 only.
+        for (hex, rd, left, rhs) in [
+            (
+                "7102b0e1", // rors r0, r1, r2
+                0,
+                constant(0),
+                binary(BinaryOp::RotateRight, read(1), count(2), 32),
+            ),
+            (
+                "3102f0e1", // mvns r0, r1, lsr r2
+                0,
+                constant(0),
+                binary(
+                    BinaryOp::Xor,
+                    binary(BinaryOp::ShiftRight, read(1), count(2), 32),
+                    constant(u32::MAX),
+                    32,
+                ),
+            ),
+        ] {
+            let instruction = lifted(hex, SCHEMA);
+            assert_eq!(instruction.status, LiftStatus::Exact, "{hex}");
+            assert_eq!(
+                instruction.effects,
+                vec![
+                    write_of(rd, rhs.clone()),
+                    Effect::Flags {
+                        op: BinaryOp::Or,
+                        rule: FlagRule::Arm32LogicUnknownC,
+                        left,
+                        right: rhs,
+                        bits: 32,
+                    },
+                ],
+                "{hex}"
+            );
+            assert_ne!(lifted(hex, SCHEMA - 1).status, LiftStatus::Exact, "{hex}");
+        }
+    }
+
+    /// Issue #126: A32 conditional compares (`cmpgt r2, #3`, `cmpge r2, #4`,
+    /// `tstne`, `cmneq`), conditional flag-setting ALU ops, and
+    /// register-shifted logical/compare ops (`ands r3, r3, r1, lsl r2`,
+    /// `tst r3, r1, lsl r2`, `orrs`, `bics`, `cmp`) lift from schema 61.
+    #[test]
+    fn a32_conditional_flags_and_register_shifted_ops_lift_from_schema_61() {
+        use crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION as SCHEMA;
+        let lifted = |hex: &str, schema| {
+            let record = InstructionRecord {
+                address: 0x1000,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
+                text: String::new(),
+                flow: "next".into(),
+                successors: smallvec::smallvec![0x1004],
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+                thumb_it: None,
+            };
+            lift_record(&record, ArmMode::Arm, schema)
+        };
+        let count = |rs| binary(BinaryOp::And, read(rs), constant(0xff), 32);
+        let write_of = |rd: u32, value: Value| Effect::Write {
+            destination: Location::Register {
+                slice: register(rd),
+            },
+            value,
+            zero_extend_upper: false,
+        };
+        // cmpgt r2, #3 (c3520003 in LE: 03 00 52 c3)
+        let cmpgt = lifted("030052c3", SCHEMA);
+        assert_eq!(cmpgt.status, LiftStatus::Exact);
+        assert_eq!(
+            cmpgt.effects,
+            vec![Effect::Arm32GuardedFlags {
+                condition: 12,
+                op: BinaryOp::Subtract,
+                rule: FlagRule::Arm32Subtract,
+                left: read(2),
+                right: constant(3),
+                bits: 32,
+            }]
+        );
+        assert_ne!(lifted("030052c3", SCHEMA - 1).status, LiftStatus::Exact);
+        // cmpge r2, #4 (a3520004 in LE: 04 00 52 a3)
+        let cmpge = lifted("040052a3", SCHEMA);
+        assert_eq!(cmpge.status, LiftStatus::Exact);
+        assert_eq!(
+            cmpge.effects,
+            vec![Effect::Arm32GuardedFlags {
+                condition: 10,
+                op: BinaryOp::Subtract,
+                rule: FlagRule::Arm32Subtract,
+                left: read(2),
+                right: constant(4),
+                bits: 32,
+            }]
+        );
+        // ands r3, r3, r1, lsl r2 (e0133211 in LE: 11 32 13 e0)
+        let shifted = binary(BinaryOp::ShiftLeft, read(1), count(2), 32);
+        let ands = lifted("113213e0", SCHEMA);
+        assert_eq!(ands.status, LiftStatus::Exact);
+        assert_eq!(
+            ands.effects,
+            vec![
+                write_of(3, binary(BinaryOp::And, read(3), shifted.clone(), 32)),
+                Effect::Flags {
+                    op: BinaryOp::And,
+                    rule: FlagRule::Arm32LogicUnknownC,
+                    left: read(3),
+                    right: shifted.clone(),
+                    bits: 32,
+                },
+            ]
+        );
+        assert_ne!(lifted("113213e0", SCHEMA - 1).status, LiftStatus::Exact);
+        // tst r3, r1, lsl r2 (e1130211 in LE: 11 02 13 e1)
+        let tst = lifted("110213e1", SCHEMA);
+        assert_eq!(tst.status, LiftStatus::Exact);
+        assert_eq!(
+            tst.effects,
+            vec![Effect::Flags {
+                op: BinaryOp::And,
+                rule: FlagRule::Arm32LogicUnknownC,
+                left: read(3),
+                right: shifted.clone(),
+                bits: 32,
+            }]
+        );
+        // orrs r0, r3, r1, lsl r2 (e1930211 in LE: 11 02 93 e1) must write
+        // r3 | (r1 << (r2 & 0xff)), not just the shifted operand.
+        let orrs = lifted("110293e1", SCHEMA);
+        assert_eq!(orrs.status, LiftStatus::Exact);
+        assert_eq!(
+            orrs.effects,
+            vec![
+                write_of(0, binary(BinaryOp::Or, read(3), shifted.clone(), 32)),
+                Effect::Flags {
+                    op: BinaryOp::Or,
+                    rule: FlagRule::Arm32LogicUnknownC,
+                    left: read(3),
+                    right: shifted,
+                    bits: 32,
+                },
+            ]
+        );
+        // movsne r0, #1 (13b00001 in LE: 01 00 b0 13)
+        let movsne = lifted("0100b013", SCHEMA);
+        assert_eq!(movsne.status, LiftStatus::Exact);
+        assert_eq!(
+            movsne.effects,
+            vec![
+                write_of(
+                    0,
+                    Value::Select {
+                        condition: SelectCondition::Arm32 { code: 1 },
+                        when_true: Box::new(constant(1)),
+                        when_false: Box::new(read(0)),
+                        bits: 32,
+                    }
+                ),
+                Effect::Arm32GuardedFlags {
+                    condition: 1,
+                    op: BinaryOp::Or,
+                    rule: FlagRule::Arm32LogicKeepCv,
+                    left: constant(0),
+                    right: constant(1),
+                    bits: 32,
+                },
+            ]
+        );
+        // Non-zero rd on conditional TST/CMP, ADC, PC operands, RRX, and
+        // multiply-space encodings (bit 7 set) stay unmodeled by this helper.
+        for hex in [
+            "031052c3", // cmpgt with rd=1 (UNPREDICTABLE)
+            "0100a010", // adcne r0, r0, r1
+            "1f0253e1", // cmp r3, pc, lsl r2 (UNPREDICTABLE)
+            "110f53e1", // cmp r3, r1, lsl pc (UNPREDICTABLE)
+            "6100b0e1", // movs r0, r1, rrx
+            "010002e1", // tst encoding with S=0 (misc space)
+        ] {
             assert_ne!(lifted(hex, SCHEMA).status, LiftStatus::Exact, "{hex}");
         }
+        assert!(a32_data_processing_flags_or_reg_shift(0xe010_0090).is_none());
     }
 
     #[test]
