@@ -183,6 +183,11 @@ pub fn image_facts(
             .and_then(|segment| segment.address)
             .or_else(|| loaded.iter().filter_map(|region| region.address).min())
             .unwrap_or(0),
+        Details::Dos => loaded
+            .iter()
+            .filter_map(|region| region.address)
+            .min()
+            .unwrap_or(0),
     };
     let sections = layout
         .sections

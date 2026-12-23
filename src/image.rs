@@ -549,8 +549,12 @@ pub(crate) struct GoImageFunctions {
 
 pub(crate) type GoCallIndex = OnceLock<Result<Option<Arc<GoImageFunctions>>, String>>;
 pub(crate) type PeImportCache = OnceLock<Result<Option<Arc<PeImportIndex>>, String>>;
-/// The resolved far-pointer relocations of a 16-bit NE module, by the
-/// linearized address each one patches.
+/// Fewest relocations with which a DOS program's segments are taken as known:
+/// a program unpacked at run time carries almost none.
+const MIN_MZ_RELOCATIONS: u16 = 4;
+
+/// The resolved far-pointer relocations of a 16-bit NE module or DOS program,
+/// by the linearized address each one patches.
 pub(crate) type NeRelocationCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 /// What is read once of a linked ARM ELF and shared by the views of one
@@ -908,6 +912,78 @@ fn ne_image_info(module: &crate::ne::NeModule) -> ImageInfo {
     }
 }
 
+/// The image layout of a parsed DOS program. Its code segments are the
+/// executable ones; every other segment is readable, writable data.
+fn mz_image_info(program: &crate::mz::Program) -> ImageInfo {
+    ImageInfo {
+        format: crate::mz::FORMAT.to_owned(),
+        architecture: crate::ne::ARCHITECTURE.to_owned(),
+        entry: Some(program.entry),
+        segments: program
+            .segments
+            .iter()
+            .map(|segment| Segment {
+                name: Some(format!("segment {:04x}", segment.paragraph)),
+                address: segment.address(),
+                memory_size: u64::from(segment.memory_size),
+                file_offset: program.file_offset(segment),
+                file_size: u64::from(segment.file_size),
+                readable: true,
+                writable: !segment.is_code,
+                executable: segment.is_code,
+            })
+            .collect(),
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
+}
+
+/// What the layout of a DOS program rests on, and what it leaves out.
+fn mz_open_warnings(
+    program: &crate::mz::Program,
+    packer: Option<crate::dos_unpack::Packer>,
+) -> Vec<String> {
+    let mut warnings = vec![
+        "DOS code is addressed one segment per 64 KiB window, as if loaded at paragraph 0x1000: \
+         segment:offset is the address (segment << 16) | offset"
+            .to_owned(),
+        "MZ files declare no segments: segment bases are inferred from the relocated segment \
+         words, and a segment is code only when the entry point or a far call or jump of known \
+         code leads to it, other than through a jump slot in the data segment. Code reached only through a pointer is mapped as data"
+            .to_owned(),
+    ];
+    if let Some(packer) = packer {
+        warnings.push(format!(
+            "the program is packed with {}, so only its unpacker is analyzed: unpack it with \
+             `zword unpack-dos` (MCP `unpack_dos_program`) and analyze the result",
+            packer.name()
+        ));
+    } else if program.relocation_count < MIN_MZ_RELOCATIONS {
+        warnings.push(format!(
+            "the program has {} relocations, too few to tell its segments apart: it may be packed \
+             or use one segment for code and data",
+            program.relocation_count
+        ));
+    }
+    if program.unmapped_bytes != 0 {
+        warnings.push(format!(
+            "{} bytes of the program image lie more than 64 KiB after the last known segment base \
+             and are not mapped",
+            program.unmapped_bytes
+        ));
+    }
+    if program.trailing_bytes != 0 {
+        warnings.push(format!(
+            "{} bytes after the program image (overlays or appended data) are not mapped",
+            program.trailing_bytes
+        ));
+    }
+
+    warnings
+}
+
 struct ElfMetadataRegion {
     address: u64,
     offset: u64,
@@ -1215,6 +1291,15 @@ impl Image {
             );
             (
                 ne_image_info(&module),
+                ElfMetadata::default(),
+                BTreeSet::new(),
+            )
+        } else if crate::mz::probe(&mut source)? {
+            let program = crate::mz::parse(&mut source)?;
+            let packer = crate::dos_unpack::identify(&mut source)?;
+            open_warnings.extend(mz_open_warnings(&program, packer));
+            (
+                mz_image_info(&program),
                 ElfMetadata::default(),
                 BTreeSet::new(),
             )
@@ -4206,9 +4291,10 @@ impl Image {
             .map_err(String::as_str)
     }
 
-    /// The resolved far-pointer relocations of a 16-bit NE module, by the
-    /// linearized address each one patches. `None` for any other format.
-    pub(crate) fn ne_relocation_index(
+    /// The resolved far-pointer relocations of a 16-bit NE module, or of the
+    /// far calls and jumps of a DOS program, by the linearized address each
+    /// one patches. `None` for any other format.
+    pub(crate) fn far_relocation_index(
         &self,
     ) -> Result<Option<&BTreeMap<u64, crate::ne::NeRelocation>>, &str> {
         self.ne_relocations
@@ -4218,17 +4304,96 @@ impl Image {
             .map_err(String::as_str)
     }
 
+    /// The segments of a DOS program, read again from the file. `None` for any
+    /// other format.
+    pub(crate) fn dos_segments(&self) -> Option<crate::dos_data::Segments> {
+        if self.info.format != crate::mz::FORMAT {
+            return None;
+        }
+
+        let mut source = self.file.lock().ok()?.try_clone().ok()?;
+        let program = crate::mz::parse(&mut source).ok()?;
+        Some(crate::dos_data::Segments::new(self, program))
+    }
+
+    /// The relocated far calls and jumps in the code of a DOS program: the
+    /// address of each instruction and of its target. Empty for any other
+    /// format; an NE module's far transfers stay relocation evidence only.
+    pub(crate) fn dos_far_transfers(&self) -> impl Iterator<Item = (u64, u64)> {
+        let relocations = (self.info.format == crate::mz::FORMAT)
+            .then(|| self.far_relocation_index().ok().flatten())
+            .flatten();
+
+        relocations
+            .into_iter()
+            .flatten()
+            .filter_map(|(pointer, target)| Some((pointer - 1, target.internal()?)))
+    }
+
+    /// The target of the relocated far call or jump of a DOS program at
+    /// `address`.
+    pub(crate) fn dos_far_target(&self, address: u64) -> Option<u64> {
+        if self.info.format != crate::mz::FORMAT {
+            return None;
+        }
+
+        // The inline far pointer follows the opcode.
+        self.far_relocation_index()
+            .ok()??
+            .get(&(address + 1))?
+            .internal()
+    }
+
+    /// Whether the instruction at `address` is a software interrupt of a DOS
+    /// program that returns to the next instruction
+    /// ([`crate::mz::interrupt_returns`]).
+    pub(crate) fn dos_interrupt_returns(&self, address: u64) -> bool {
+        /// Bytes before the interrupt that may load its function number.
+        const SETUP_BYTES: u64 = 5;
+
+        if self.info.format != crate::mz::FORMAT {
+            return false;
+        }
+        let Ok(code) = self.read_code(address, 2) else {
+            return false;
+        };
+        let &[0xcd, vector] = code.as_slice() else {
+            return false;
+        };
+
+        let start = (address - SETUP_BYTES..address)
+            .find(|&start| self.is_executable_address(start))
+            .unwrap_or(address);
+        let before = self.read_code(start, (address - start) as usize);
+        crate::mz::interrupt_returns(vector, before.as_deref().unwrap_or_default())
+    }
+
+    /// Whether this is an NE module or a DOS program: 16-bit code with one
+    /// segment per 64 KiB window.
+    pub(crate) fn is_segmented_x86_16(&self) -> bool {
+        matches!(
+            self.info.format.as_str(),
+            crate::ne::FORMAT | crate::mz::FORMAT
+        )
+    }
+
     fn open_ne_relocations(
         &self,
     ) -> Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String> {
-        if self.info.format != "ne" {
+        if !self.is_segmented_x86_16() {
             return Ok(None);
         }
+
         let file = self
             .file
             .lock()
             .map_err(|_| "image file lock poisoned".to_owned())?;
         let mut source = file.try_clone().map_err(|error| format!("{error:#}"))?;
+        if self.info.format == crate::mz::FORMAT {
+            let program = crate::mz::parse(&mut source).map_err(|error| format!("{error:#}"))?;
+            return Ok(Some(Arc::new(program.far_transfers)));
+        }
+
         let offset = crate::ne::probe(&mut source)
             .map_err(|error| format!("{error:#}"))?
             .ok_or_else(|| "the NE image has no NE header".to_owned())?;

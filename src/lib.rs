@@ -136,6 +136,8 @@ pub mod img4_decode;
 pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
+pub mod dos_com;
+mod dos_data;
 pub mod firmware_base;
 pub mod i64;
 pub mod iboot;
@@ -152,6 +154,7 @@ pub mod ir;
 pub mod iso9660;
 pub mod isolation;
 pub mod jump_table;
+mod jump_table_x86_16;
 pub mod jvm;
 mod jvm_archive;
 mod jvm_dynamic;
@@ -293,6 +296,8 @@ mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
+pub mod dos_unpack;
+pub mod mz;
 pub mod ne;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;

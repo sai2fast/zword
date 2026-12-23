@@ -3734,6 +3734,20 @@ struct HfsFileRequest {
     max_bytes: Option<u64>,
 }
 
+/// The packed program `unpack_dos_program` works on.
+#[derive(Deserialize, JsonSchema)]
+struct UnpackDosRequest {
+    /// SHA-256 of the imported DOS program.
+    binary_id: String,
+}
+
+/// The `.COM` program `wrap_com_program` works on.
+#[derive(Deserialize, JsonSchema)]
+struct WrapComRequest {
+    /// SHA-256 of the imported .COM program.
+    binary_id: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct ApfsDirectoryRequest {
     /// SHA-256 of an imported APFS container, including a materialized UDIF child.
@@ -6635,7 +6649,8 @@ impl Zword {
                 // A 16-bit NE module whose image opens has a segment-
                 // linearized layout, but inspection does not list its entry,
                 // import and resource tables: partial.
-                artifact::ArtifactKind::Ne => {
+                // A DOS program declares no segments: its layout is inferred.
+                artifact::ArtifactKind::Ne | artifact::ArtifactKind::Mz => {
                     if info.image.is_some() {
                         "partial"
                     } else {
@@ -9665,6 +9680,77 @@ impl Zword {
         .await
     }
 
+    /// Unpack a DOS program into the store.
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Unpack a DOS program packed with EXEPACK or PKLITE (inspect_artifact reports dos_packer) into the store and return the unpacked program's binary_id. Nothing is executed. Analyze the returned program: the packed one holds only its unpacker as code."
+    )]
+    async fn unpack_dos_program(
+        &self,
+        Parameters(request): Parameters<UnpackDosRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let staging = store::Materialization::new(&state.store)?;
+            let child = artifact::unpack_dos_program(&path, staging.directory())?;
+            let snapshot = store::adopt_materialized(staging, &child.sha256, child.size)?;
+            state.remember_snapshot(&snapshot.binary_id, snapshot.path);
+            Ok(json!({
+                "status": "complete",
+                "binary_id": snapshot.binary_id,
+                "parent_binary_id": id,
+                "packer": child.packer,
+                "kind": child.kind,
+                "size": snapshot.size,
+                "relocation_count": child.relocation_count,
+                "trailing_bytes": child.trailing_bytes,
+            }))
+        })
+        .await
+    }
+
+    /// Write a `.COM` program as an MZ program into the store.
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Wrap a DOS .COM program in an MZ header and return the binary_id of the result, which the analysis tools open. Nothing is executed. A .COM file is bare code without a signature, so inspect_artifact reports kind unknown: call this only when the file name or its source says that it is a .COM program. Offsets in the segment match the running program: the code starts at 0x0ff00100."
+    )]
+    async fn wrap_com_program(
+        &self,
+        Parameters(request): Parameters<WrapComRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Heavy, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let staging = store::Materialization::new(&state.store)?;
+            let child = artifact::wrap_com_program(&path, staging.directory())?;
+            let snapshot = store::adopt_materialized(staging, &child.sha256, child.size)?;
+            state.remember_snapshot(&snapshot.binary_id, snapshot.path);
+            Ok(json!({
+                "status": "complete",
+                "binary_id": snapshot.binary_id,
+                "parent_binary_id": id,
+                "kind": child.kind,
+                "size": snapshot.size,
+            }))
+        })
+        .await
+    }
+
     async fn materialize_child(
         &self,
         request: MaterializeRequest,
@@ -11075,7 +11161,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string or search_strings, which build the index when it is missing. Scan an imported ELF, PE, thin Mach-O image or Mach-O slice for ASCII, UTF-8 and UTF-16LE strings of 4 or more visible characters. For a fileset member, the scan covers its entire parent collection. Returns index_id and coverage counts. One pass scans data before executable regions, up to 1,000,000 rows and 2 GiB. When the budget leaves runs out, status is partial. Coverage gives the first missing file offsets for data (data_complete_before_file_offset) and code (executable_complete_before_file_offset). Building again returns the same index_id. Other artifact kinds return status unsupported. Use search_strings to page the results."
+        description = "Prefer find_string or search_strings, which build the index when it is missing. Scan an imported ELF, PE, thin Mach-O image, DOS program or Mach-O slice for ASCII, UTF-8 and UTF-16LE strings of 4 or more visible characters. For a fileset member, the scan covers its entire parent collection. Returns index_id and coverage counts. One pass scans data before executable regions, up to 1,000,000 rows and 2 GiB. When the budget leaves runs out, status is partial. Coverage gives the first missing file offsets for data (data_complete_before_file_offset) and code (executable_complete_before_file_offset). Building again returns the same index_id. Other artifact kinds return status unsupported. Use search_strings to page the results."
     )]
     async fn build_string_index(
         &self,
@@ -14270,18 +14356,21 @@ const IMPORT_NEXT_NATIVE: &str = "Query by binary_id: find_string for a text clu
 const IMPORT_NEXT_INSPECT: &str =
     "inspect_artifact reports members, slices, segments or why the image is unavailable.";
 
+/// The next step for a packed DOS program.
+const IMPORT_NEXT_UNPACK: &str = "This DOS program is packed, and only its unpacker is code: call unpack_dos_program and analyze the binary_id it returns.";
+
 /// Header facts for the import reply, so that a single executable needs no
 /// inspect_artifact call before analysis: the artifact kind and, for a native
 /// image, the architecture, entry and segment extent its headers state.
 /// Only headers are read. No index is built and no code is decoded. A file
 /// whose kind cannot be read gets no summary: the import itself succeeded.
 fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
-    use artifact::ArtifactKind::{Elf, MachO, Pe, PsxExe};
+    use artifact::ArtifactKind::{Elf, MachO, Mz, Pe, PsxExe};
     let Ok(kind) = artifact::kind(path) else {
         return (None, IMPORT_NEXT_INSPECT);
     };
     let mut observed = json!({ "kind": kind });
-    if !matches!(kind, Elf | Pe | MachO | PsxExe) {
+    if !matches!(kind, Elf | Pe | MachO | Mz | PsxExe) {
         return (Some(observed), IMPORT_NEXT_INSPECT);
     }
     // The same header read as inspect_artifact, with no member or table page.
@@ -14305,6 +14394,10 @@ fn import_summary(path: &Path) -> (Option<Value>, &'static str) {
     }
     if let Some(unavailable) = &info.image_status {
         observed["image_status"] = json!(unavailable.status);
+    }
+    if let Some(note) = &info.dos_packer {
+        observed["dos_packer"] = json!(note.packer);
+        return (Some(observed), IMPORT_NEXT_UNPACK);
     }
     // An encrypted image, a managed assembly, a universal file and a
     // relocatable object each need a detail only inspect_artifact reports.
@@ -25272,6 +25365,31 @@ mod tests {
 
     /// The import reply alone tells an agent what the file is and which
     /// call comes next, without an inspect_artifact round.
+    /// A synthetic EXEPACK program: 16 bytes kept as they are, then 16 filled
+    /// ones, and an empty relocation table.
+    fn exepack_program() -> Vec<u8> {
+        let words = |words: &[u16]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let mut image = vec![0x90; 16];
+        image.extend([0xcc, 16, 0, 0xb1]);
+        image.resize(32, 0xff);
+        image.extend(words(&[0, 0, 0, 70, 0x100, 0, 2]));
+        image.extend(b"RB");
+        image.extend(b"Packed file is corrupt");
+        image.extend([0; 32]);
+
+        let size = 32 + image.len() as u16;
+        let mut file = b"MZ".to_vec();
+        file.extend(words(&[
+            size, 1, 0, 2, 1, 0xffff, 0, 0x80, 0, 16, 2, 0x1c, 0,
+        ]));
+        file.resize(32, 0);
+        file.extend(image);
+
+        file
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn import_artifact_summarizes_observed_headers_and_names_the_next_call() -> Result<()> {
         let import = |service: Zword| async move {
@@ -25334,6 +25452,41 @@ mod tests {
         let (reply, _, _service) = import(cold_service(&scratch.0, &object, 1 << 20)).await;
         assert_eq!(reply["observed"]["kind"], "elf", "{reply}");
         assert_eq!(reply["next"], IMPORT_NEXT_INSPECT);
+
+        // A packed DOS program leads to the unpacker, and what that returns is
+        // a DOS program ready for analysis.
+        let scratch = native_fixtures::Scratch::new("mcp-import-summary-packed");
+        let packed = exepack_program();
+        let (reply, size, service) = import(cold_service(&scratch.0, &packed, 1 << 20)).await;
+        assert_eq!(reply["observed"]["dos_packer"], "exepack", "{reply}");
+        assert_eq!(reply["next"], IMPORT_NEXT_UNPACK);
+        assert!(size <= 512, "{size} bytes: {reply}");
+        let unpacked = structured(
+            service
+                .unpack_dos_program(Parameters(UnpackDosRequest {
+                    binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
+                }))
+                .await,
+        );
+        assert_eq!(unpacked["status"], "complete", "{unpacked}");
+        assert_eq!(unpacked["parent_binary_id"], reply["binary_id"]);
+        assert_eq!(unpacked["kind"], "mz");
+        assert_ne!(unpacked["binary_id"], reply["binary_id"]);
+
+        // A `.COM` program is unknown until the caller says what it is.
+        let scratch = native_fixtures::Scratch::new("mcp-import-summary-com");
+        let (reply, _, service) = import(cold_service(&scratch.0, b"\xcd\x20", 1 << 20)).await;
+        assert_eq!(reply["observed"], json!({ "kind": "unknown" }));
+        let wrapped = structured(
+            service
+                .wrap_com_program(Parameters(WrapComRequest {
+                    binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
+                }))
+                .await,
+        );
+        assert_eq!(wrapped["status"], "complete", "{wrapped}");
+        assert_eq!(wrapped["parent_binary_id"], reply["binary_id"]);
+        assert_eq!(wrapped["kind"], "mz");
 
         // An unrecognized file imports, is named unknown, and gets no
         // image facts or direct analysis route.

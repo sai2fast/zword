@@ -1555,6 +1555,18 @@ enum Command {
         #[arg(long, default_value_t = 1_073_741_824)]
         max_bytes: u64,
     },
+    /// Unpack a DOS program packed with EXEPACK or PKLITE.
+    UnpackDos {
+        path: PathBuf,
+        #[arg(long, default_value = ".zword/objects")]
+        output_dir: PathBuf,
+    },
+    /// Write a DOS .COM program as an MZ program, which the other commands open.
+    WrapCom {
+        path: PathBuf,
+        #[arg(long, default_value = ".zword/objects")]
+        output_dir: PathBuf,
+    },
     /// Capture an immutable input once and return its content ID.
     Import {
         path: PathBuf,
@@ -4072,6 +4084,14 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_hfs_file(&path, locator, &output_dir, max_bytes)?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::UnpackDos { path, output_dir } => {
+            let result = artifact::unpack_dos_program(&path, &output_dir)?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Command::WrapCom { path, output_dir } => {
+            let result = artifact::wrap_com_program(&path, &output_dir)?;
             println!("{}", serde_json::to_string(&result)?);
         }
         Command::Import {
