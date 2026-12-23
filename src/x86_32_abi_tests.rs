@@ -697,6 +697,7 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
         effects_of(&now.ir.blocks, 0x401002).as_slice(),
         [Effect::AbiCall {
             convention: CallConvention::I386(I386Call {
+                keeps: 0,
                 basis: I386Basis::CallerCleanup,
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
@@ -783,6 +784,7 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
     assert_eq!(
         *call,
         I386Call {
+            keeps: 0,
             kind: I386Kind::Stdcall,
             callee_pops: 8,
             stack_words: Some(2),
@@ -836,6 +838,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
             [Effect::AbiCall {
                 target: ControlTarget::Indirect { .. },
                 convention: CallConvention::I386(I386Call {
+                    keeps: 0,
                     kind: I386Kind::Cdecl,
                     callee_pops: 0,
                     stack_words: Some(1),
@@ -860,6 +863,7 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
 fn the_header_names_each_convention_with_its_basis() {
     let call = |kind, basis| {
         Some(CallConvention::I386(I386Call {
+            keeps: 0,
             kind,
             callee_pops: 0,
             stack_words: None,

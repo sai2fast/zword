@@ -350,6 +350,27 @@ pub(super) fn wide_arithmetic(
     ])
 }
 
+/// `xchg` of a register and memory. The implicit lock is not modeled: a
+/// Delphi prologue uses it to save a register argument and end up with the
+/// register it borrowed as a counter.
+pub(super) fn exchange_memory(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.mnemonic() != Mnemonic::Xchg || instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let operands = Operands {
+        instruction,
+        model_segments: true,
+    };
+    let memory @ Location::Memory { .. } = operands.location(0)? else {
+        return None;
+    };
+    let register = operands.location(1)?;
+    Some(vec![
+        write(memory.clone(), read(register.clone())),
+        write(register, read(memory)),
+    ])
+}
+
 /// A move, store, load, compare or scan of a string, by EDI and ESI. One
 /// plain move or store is a load and a store; its direction is up, which
 /// every Delphi routine finds and leaves.

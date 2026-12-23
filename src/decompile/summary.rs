@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::CallConvention;
+use crate::ir::{CallConvention, I386Kind};
 use crate::ssa::Variable;
 
 use super::calls::{
@@ -338,6 +338,32 @@ pub(super) fn real_uses(
 /// two stack words as one value, so an argument of 64 bits is not told from
 /// two of 32.
 pub(crate) fn argument_slots(
+    summary: &mut FunctionSummary,
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+) {
+    list_argument_slots(summary, function, calls, call_boundaries);
+    // A Delphi routine's arguments are pushed left to right: the first one
+    // on the stack is the farthest from the return address.
+    if let Some(CallConvention::I386(call)) = summary.convention
+        && matches!(
+            call.kind,
+            I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
+        )
+        && let Some(first) = summary
+            .params
+            .iter()
+            .position(|param| matches!(param.place, ParamPlace::Stack { .. }))
+    {
+        summary.params[first..].sort_by_key(|param| match param.place {
+            ParamPlace::Stack { offset } => std::cmp::Reverse(offset),
+            _ => std::cmp::Reverse(u32::MAX),
+        });
+    }
+}
+
+fn list_argument_slots(
     summary: &mut FunctionSummary,
     function: &Function,
     calls: &CallTable,

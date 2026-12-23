@@ -53,7 +53,7 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
             if instruction.status != LiftStatus::Opaque || !REASONS.contains(&reason.as_str()) {
                 continue;
             }
-            if let Some(effects) = crate::ir::i386_string(&decoded) {
+            if let Some(effects) = crate::ir::i386_moves(&decoded) {
                 instruction.effects = effects;
                 instruction.status = LiftStatus::Exact;
                 exact += 1;

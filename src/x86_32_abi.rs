@@ -194,6 +194,26 @@ pub struct I386Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_words: Option<u8>,
     pub basis: I386Basis,
+    /// ECX and EDX (bits 1 and 2) when the callee's code hands them back as
+    /// they were: Delphi's constructor helper does.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub keeps: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+impl I386Call {
+    /// Whether the callee hands back this register, which its convention
+    /// does not promise.
+    pub(crate) fn keeps_register(self, root: &str) -> bool {
+        match root {
+            "ecx" => self.keeps & 2 != 0,
+            "edx" => self.keeps & 4 != 0,
+            _ => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,10 +262,13 @@ pub(crate) struct CalleeStack {
     /// is a Delphi binary and the callee's code takes its arguments in
     /// registers).
     pub delphi: bool,
-    /// EAX, ECX and EDX (by [`REGISTERS`] bit) that may still hold their
-    /// entry value at a return of a Delphi routine: the run-time library's
-    /// constructor helper saves the arguments of the constructor calling it.
+    /// EAX, ECX and EDX (by [`REGISTERS`] bit) that hold their entry value at
+    /// every return of a Delphi routine: the run-time library's constructor
+    /// helper saves the arguments of the constructor calling it.
     kept: u8,
+    /// EAX, ECX and EDX whose entry value a Delphi routine only pushes, and
+    /// then uses ([`State::used`]). Not kept past [`summarize_uncached`].
+    pushed: u8,
     /// A Delphi routine that removes as many stack words as EDX says
     /// ([`pops_counted_words`]).
     counted: bool,
@@ -275,6 +298,7 @@ impl Default for CalleeStack {
             eax: false,
             delphi: false,
             kept: 0,
+            pushed: 0,
             counted: false,
             straight: None,
             guard: false,
@@ -358,6 +382,9 @@ impl CalleeStack {
             if self.counted {
                 words.push("counted".to_owned());
             }
+            if self.kept != 0 {
+                words.push(format!("keeps={}", self.kept));
+            }
         }
         if let Some(other) = self.other {
             words.push(format!("in={other}"));
@@ -403,6 +430,8 @@ impl CalleeStack {
                             return None;
                         }
                         summary.inferred_pops = Some(bytes);
+                    } else if let Some(registers) = word.strip_prefix("keeps=") {
+                        summary.kept = registers.parse::<u8>().ok()? & VOLATILE;
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -601,6 +630,7 @@ fn attribute_import_slots(graph: &mut FunctionGraph, imports: &crate::pe_metadat
     let mut loaded: HashMap<u64, (u64, u64)> = HashMap::new();
     let _ = walk(
         graph,
+        false,
         &mut |_, _, _| CallStep::Unknown,
         &mut |record, instruction, state| {
             if !matches!(record.flow.as_str(), "indirect_call" | "indirect_branch")
@@ -833,12 +863,14 @@ fn summarize_uncached(
             })
             .clone()
     };
+    let delphi = image.pe32_delphi();
     let mut summary = if profile == AnalysisProfile::I386Abi {
-        summarize_graph(&graph, &is_slot, &import_pops, &mut nested_of)
+        summarize_with_kept(&graph, delphi, &is_slot, &import_pops, &mut nested_of)
     } else {
-        summarize_with_returns(
+        summarize_image_with_returns(
             profile,
             &graph,
+            delphi,
             &is_slot,
             &import_pops,
             &mut nested_of,
@@ -861,15 +893,16 @@ fn summarize_uncached(
             },
         )
     };
-    if !image.pe32_delphi() {
-        summary.kept = 0;
-    }
-    if image.pe32_delphi() {
+    if delphi {
         // A Delphi routine takes its first arguments in EAX, EDX and ECX,
         // so those reads are its inputs, not unknown registers.
         summary.delphi = true;
         summary.counted = pops_counted_words(&graph);
         summary.others &= !1;
+        let pushed = std::mem::take(&mut summary.pushed);
+        summary.eax |= pushed & 1 != 0;
+        summary.ecx |= pushed & 2 != 0;
+        summary.edx |= pushed & 4 != 0;
         if summary.other == Some("eax") {
             summary.other = (0..REGISTERS.len())
                 .find(|index| summary.others & (1 << index) != 0)
@@ -937,16 +970,14 @@ pub(crate) fn summarize_graph(
     import_pops: &dyn Fn(u64) -> Option<u16>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> CalleeStack {
-    CalleeStack {
-        // Only a Delphi image uses it (`summarize_uncached`).
-        kept: 0,
-        ..summarize_with_kept(graph, is_slot, import_pops, nested_of)
-    }
+    summarize_with_kept(graph, false, is_slot, import_pops, nested_of)
 }
 
-/// [`summarize_graph`] with [`CalleeStack::kept`].
+/// [`summarize_graph`], for a Delphi image with [`CalleeStack::kept`] and
+/// [`CalleeStack::pushed`].
 fn summarize_with_kept(
     graph: &FunctionGraph,
+    delphi: bool,
     is_slot: &dyn Fn(u64) -> bool,
     import_pops: &dyn Fn(u64) -> Option<u16>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
@@ -955,9 +986,13 @@ fn summarize_with_kept(
     // Which nested callees take ECX or EDX, for the entry values a body
     // hands on.
     let mut forwarded: Vec<(u8, u64)> = Vec::new();
+    // A Delphi callee whose own depth is only inferred was stepped over: so
+    // is the depth here.
+    let mut inferred = false;
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
         graph,
+        delphi,
         &mut |_record, instruction, state| {
             if let Some(slot) = call_slot(instruction, state)
                 && let Some(pops) = import_pops(slot)
@@ -980,15 +1015,28 @@ fn summarize_with_kept(
                 if callee.probe {
                     return CallStep::Unknown;
                 }
+                let pops = match (callee.pops, callee.inferred_pops) {
+                    (Ok(pops), _) => Some(pops),
+                    (Err(_), Some(pops)) if delphi => {
+                        inferred = true;
+                        Some(pops)
+                    }
+                    _ => None,
+                };
                 if callee.delphi && callee.kept != 0 {
                     return CallStep::Keeps {
-                        pops: callee.pops.ok().map(i64::from),
+                        pops: pops.map(i64::from),
                         registers: callee.kept,
                     };
                 }
-                if let Ok(pops) = callee.pops {
+                if let Some(pops) = pops {
                     return CallStep::Pops(i64::from(pops));
                 }
+            }
+            if delphi && state.esp == Some(0) {
+                // Nothing is pushed: the callee has no word to remove but
+                // this function's own return address.
+                return CallStep::Pops(0);
             }
             CallStep::Unknown
         },
@@ -1009,10 +1057,20 @@ fn summarize_with_kept(
     if report.conflict {
         problem = Some("join");
     }
-    for exit in &report.exits {
-        if matches!(exit.kind, ExitKind::Return(_)) {
-            summary.kept |= exit.entry & VOLATILE;
+    if delphi {
+        summary.pushed = report.used;
+        summary.kept = report
+            .exits
+            .iter()
+            .fold(VOLATILE, |kept, exit| match exit.kind {
+                ExitKind::Return(_) => kept & exit.same,
+                _ => 0,
+            });
+        if report.exits.is_empty() {
+            summary.kept = 0;
         }
+    }
+    for exit in &report.exits {
         let found = match exit.kind {
             ExitKind::Return(bytes) => Some(bytes),
             ExitKind::TailImport(slot) => {
@@ -1062,12 +1120,16 @@ fn summarize_with_kept(
         (None, Some(pops)) => Ok(pops),
         (None, None) => Err("no-return".to_owned()),
     };
+    if inferred && summary.pops.is_ok() {
+        summary.pops = Err("depth-unknown".to_owned());
+    }
     summary
 }
 
 /// Keep the first walk's evidence intact. In particular, replacing a
 /// nonreturning import's conventional pop with an unknown value could
 /// hide a conflicting join. Veto the retry instead, also through thunks.
+#[cfg(test)]
 fn summarize_with_returns(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
@@ -1076,9 +1138,30 @@ fn summarize_with_returns(
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     noreturn_slot: &dyn Fn(u64) -> bool,
 ) -> CalleeStack {
+    summarize_image_with_returns(
+        profile,
+        graph,
+        false,
+        is_slot,
+        import_pops,
+        nested_of,
+        noreturn_slot,
+    )
+}
+
+fn summarize_image_with_returns(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    delphi: bool,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    noreturn_slot: &dyn Fn(u64) -> bool,
+) -> CalleeStack {
     let blocked = std::cell::Cell::new(false);
     let mut summary = summarize_with_kept(
         graph,
+        delphi,
         is_slot,
         &|slot| {
             if noreturn_slot(slot) {
@@ -1136,6 +1219,7 @@ fn infer_return_pops(
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
         graph,
+        false,
         &mut |_, instruction, state| {
             match instruction.code() {
                 Code::Call_rm32 => {
@@ -1240,6 +1324,7 @@ fn delphi_return_pops(
 ) -> Option<u16> {
     let report = walk(
         graph,
+        true,
         &mut |_, instruction, state| {
             if let Some(pops) = call_slot(instruction, state).and_then(import_pops) {
                 return CallStep::Pops(i64::from(pops));
@@ -1306,7 +1391,7 @@ fn observe_body(
     let skipped = reads_not_counted(instruction);
     for used in info.used_registers() {
         // PUSHAD saves every register: it takes none as an argument.
-        if instruction.code() == Code::Pushad
+        if state.delphi && instruction.code() == Code::Pushad
             || !matches!(
                 used.access(),
                 OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
@@ -1489,6 +1574,17 @@ pub(crate) struct State {
     /// Registers that may still hold their value from entry (bit per
     /// [`REGISTERS`] entry).
     entry: u8,
+    /// The function is one of a Delphi image; the three fields below are
+    /// only followed there.
+    delphi: bool,
+    /// Registers that hold their entry value on every path.
+    same: u8,
+    /// Where EAX, ECX and EDX were pushed with their entry value, relative to
+    /// the entry stack pointer, while the word is still theirs.
+    saved: [Option<i64>; 3],
+    /// EAX, ECX and EDX whose pushed entry value was used: passed to a call
+    /// or loaded back. Restoring the register is no use.
+    used: u8,
     /// Bytes of each register written on every path, by [`byte_mask`]: a
     /// read of only those bytes reads no entry value. `mov cl, ...` marks
     /// the low byte, `mov ch, ...` the high one, `mov cx, ...` both.
@@ -1499,12 +1595,16 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn entry() -> Self {
+    fn entry(delphi: bool) -> Self {
         Self {
             esp: Some(0),
             ebp: None,
             pushad_ebp: None,
             entry: 0xff,
+            delphi,
+            same: 0xff,
+            saved: [None; 3],
+            used: 0,
             written_bytes: [0; 8],
             slots: [None; 8],
         }
@@ -1533,6 +1633,12 @@ impl State {
                     None
                 },
                 entry: self.entry | other.entry,
+                delphi: self.delphi,
+                same: self.same & other.same,
+                saved: std::array::from_fn(|index| {
+                    self.saved[index].filter(|_| self.saved[index] == other.saved[index])
+                }),
+                used: self.used | other.used,
                 written_bytes,
                 slots,
             },
@@ -1569,12 +1675,14 @@ enum ExitKind {
 struct Exit {
     kind: ExitKind,
     esp: Option<i64>,
-    /// [`State::entry`] at the exit.
-    entry: u8,
+    /// [`State::same`] at the exit.
+    same: u8,
 }
 
 #[derive(Debug, Default)]
 struct Report {
+    /// [`State::used`] on any path.
+    used: u8,
     exits: Vec<Exit>,
     /// Paths that join disagree about a known stack pointer.
     conflict: bool,
@@ -1648,6 +1756,7 @@ pub(crate) fn clearing_loops(graph: &FunctionGraph) -> HashMap<u64, ClearingLoop
 /// state before it, the last time with the final one.
 fn walk(
     graph: &FunctionGraph,
+    delphi: bool,
     call_step: &mut dyn FnMut(&InstructionRecord, &Instruction, &State) -> CallStep,
     visit: &mut dyn FnMut(&InstructionRecord, &Instruction, &State),
     is_slot: &dyn Fn(u64) -> bool,
@@ -1668,10 +1777,14 @@ fn walk(
         .iter()
         .map(|block| block.instructions.iter().map(decode).collect())
         .collect();
-    let loops = clearing_loops(graph);
+    let loops = if delphi {
+        clearing_loops(graph)
+    } else {
+        HashMap::new()
+    };
     let mut factory = InstructionInfoFactory::new();
     let mut states: Vec<Option<State>> = vec![None; graph.blocks.len()];
-    states[entry] = Some(State::entry());
+    states[entry] = Some(State::entry(delphi));
     let mut work = vec![entry];
     let mut exits: BTreeMap<u64, Exit> = BTreeMap::new();
     // Each block's state can only lose information, a bounded number of
@@ -1719,7 +1832,7 @@ fn walk(
                     Exit {
                         kind,
                         esp: state.esp,
-                        entry: state.entry,
+                        same: state.same,
                     },
                 );
                 report.returns.insert(record.address, state.esp);
@@ -1734,6 +1847,7 @@ fn walk(
                 record.address,
             );
             report.lost |= known && step.is_none() && state.esp.is_none();
+            report.used |= state.used;
             last = Some((record, *instruction));
         }
         // A jump that leaves the graph: a tail call.
@@ -1767,7 +1881,7 @@ fn walk(
                 Exit {
                     kind,
                     esp: state.esp,
-                    entry: state.entry,
+                    same: state.same,
                 },
             );
         }
@@ -1803,6 +1917,96 @@ fn walk(
     report
 }
 
+/// The register a pop gives back the entry value it was pushed with.
+fn restored_register(state: &State, instruction: &Instruction) -> Option<usize> {
+    if instruction.code() != Code::Pop_r32 {
+        return None;
+    }
+    let index = index_of(instruction.op0_register()).filter(|index| *index < 3)?;
+    (state.saved[index].is_some() && state.saved[index] == state.esp).then_some(index)
+}
+
+/// Follow the pushed entry values of EAX, ECX and EDX through one instruction
+/// of a Delphi function: [`State::saved`] and [`State::used`].
+///
+/// Delphi makes room for one local with `push ecx`, so a pushed ECX counts
+/// only when a call is known to take the word or something loads it. It never
+/// does that with EAX or EDX.
+fn follow_saved(
+    factory: &mut InstructionInfoFactory,
+    state: &mut State,
+    instruction: &Instruction,
+    step: Option<CallStep>,
+) {
+    const ECX_INDEX: usize = 1;
+    if let (Some(step), Some(esp)) = (step, state.esp) {
+        let pops = match step {
+            CallStep::Pops(pops) => Some(pops),
+            CallStep::Keeps { pops, .. } => pops,
+            CallStep::Frame { .. } => Some(0),
+            CallStep::Unknown => None,
+        };
+        for index in 0..3 {
+            let Some(slot) = state.saved[index] else {
+                continue;
+            };
+            let taken = match pops {
+                Some(pops) => slot >= esp && slot < esp + pops,
+                None => index != ECX_INDEX && slot >= esp,
+            };
+            if taken {
+                state.used |= 1 << index;
+                state.saved[index] = None;
+            }
+        }
+        return;
+    }
+    if restored_register(state, instruction).is_some() {
+        return;
+    }
+    let popped = (instruction.code() == Code::Pop_r32)
+        .then_some(state.esp)
+        .flatten();
+    let stack_only = matches!(
+        instruction.mnemonic(),
+        Mnemonic::Pop | Mnemonic::Popad | Mnemonic::Ret | Mnemonic::Leave | Mnemonic::Push
+    );
+    let accesses: Vec<(i64, bool, bool)> = factory
+        .info(instruction)
+        .used_memory()
+        .iter()
+        .filter_map(|memory| {
+            let offset = frame_offset(state, memory.base(), memory.index(), memory.displacement())?;
+            let reads = !matches!(memory.access(), OpAccess::Write | OpAccess::CondWrite);
+            let writes = !matches!(memory.access(), OpAccess::Read | OpAccess::CondRead);
+            Some((offset, reads, writes))
+        })
+        .collect();
+    for index in 0..3 {
+        let Some(slot) = state.saved[index] else {
+            continue;
+        };
+        for &(offset, reads, writes) in &accesses {
+            if !(offset..offset + 4).contains(&slot) {
+                continue;
+            }
+            if reads && !stack_only || popped == Some(slot) && index != ECX_INDEX {
+                state.used |= 1 << index;
+            }
+            if writes || popped == Some(slot) {
+                state.saved[index] = None;
+            }
+        }
+    }
+    if instruction.code() == Code::Push_r32
+        && let Some(index) = index_of(instruction.op0_register())
+        && index < 3
+        && state.same & (1 << index) != 0
+    {
+        state.saved[index] = state.esp.map(|esp| esp - 4);
+    }
+}
+
 /// The state after one instruction.
 fn transfer(
     factory: &mut InstructionInfoFactory,
@@ -1812,6 +2016,10 @@ fn transfer(
     is_slot: &dyn Fn(u64) -> bool,
     address: u64,
 ) {
+    if state.delphi {
+        follow_saved(factory, state, instruction, step);
+    }
+    let restored = restored_register(state, instruction);
     let info = factory.info(instruction);
     // Entry values and loaded slots of the registers written.
     let mut written: u8 = 0;
@@ -1846,6 +2054,7 @@ fn transfer(
         }
     }
     state.entry &= !written;
+    state.same &= !(written | partly);
     for index in 0..8 {
         if written & (1 << index) != 0 {
             // No byte of the entry value is left on this path. The mask
@@ -1857,6 +2066,12 @@ fn transfer(
         if (written | partly) & (1 << index) != 0 {
             state.slots[index] = None;
         }
+    }
+    if let Some(index) = restored {
+        state.entry |= 1 << index;
+        state.same |= 1 << index;
+        state.written_bytes[index] = 0;
+        state.saved[index] = None;
     }
     if instruction.mnemonic() == Mnemonic::Mov
         && instruction.op0_kind() == OpKind::Register
@@ -1958,8 +2173,8 @@ fn transfer(
         state.ebp = None;
     }
     match instruction.code() {
-        Code::Pushad => state.pushad_ebp = Some(ebp_before),
-        Code::Popad => state.ebp = state.pushad_ebp.take().flatten(),
+        Code::Pushad if state.delphi => state.pushad_ebp = Some(ebp_before),
+        Code::Popad if state.delphi => state.ebp = state.pushad_ebp.take().flatten(),
         _ => {}
     }
 }
@@ -2144,6 +2359,7 @@ pub(crate) fn model_calls(
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
                 _ => match counted_words(target, &callees, block, index) {
                     Some(words) => Ok(Decision::Call(I386Call {
+                        keeps: 0,
                         kind: I386Kind::Register2,
                         callee_pops: u16::from(words) * 4,
                         stack_words: Some(words),
@@ -2155,6 +2371,15 @@ pub(crate) fn model_calls(
             if matches!(decision, Ok(Decision::Inline(..))) {
                 pushed.insert(record.address, pushes_before(block, index));
             }
+            let decision = match (decision, target) {
+                (Ok(Decision::Call(call)), ControlTarget::Direct { address }) if delphi => {
+                    Ok(Decision::Call(I386Call {
+                        keeps: callees.get(address).map_or(0, |callee| callee.kept & 0b110),
+                        ..call
+                    }))
+                }
+                (decision, _) => decision,
+            };
             decisions.insert(record.address, decision);
         }
     }
@@ -2188,6 +2413,7 @@ pub(crate) fn model_calls(
         }
         let trial = walk(
             graph,
+            true,
             &mut |record, _, _| match decisions.get(&record.address) {
                 Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => {
                     CallStep::Pops(i64::from(call.callee_pops))
@@ -2224,6 +2450,7 @@ pub(crate) fn model_calls(
             decisions.insert(
                 address,
                 Ok(Decision::Call(I386Call {
+                    keeps: 0,
                     kind,
                     callee_pops: bytes,
                     stack_words: (kind != I386Kind::Unresolved)
@@ -2240,6 +2467,7 @@ pub(crate) fn model_calls(
     let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
     let report = walk(
         graph,
+        delphi,
         &mut |record, instruction, state| match decisions.get(&record.address) {
             Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
                 CallStep::Unknown
@@ -2397,6 +2625,7 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
     let mut keeps_frame: BTreeMap<u64, bool> = BTreeMap::new();
     walk(
         &graph,
+        true,
         &mut |_, _, _| CallStep::Unknown,
         &mut |record, instruction, state| {
             if instruction.code() == Code::Popad {
@@ -2752,6 +2981,7 @@ fn decide(
             ));
         }
         return Ok(I386Call {
+            keeps: 0,
             kind: evidence.kind,
             callee_pops: evidence.pops,
             stack_words: evidence.words,
@@ -2764,6 +2994,7 @@ fn decide(
         };
         if callee.probe {
             return Ok(I386Call {
+                keeps: 0,
                 kind: I386Kind::StackProbe,
                 callee_pops: 0,
                 stack_words: Some(0),
@@ -2807,6 +3038,7 @@ fn decide(
                     None
                 };
                 return Ok(I386Call {
+                    keeps: 0,
                     kind,
                     callee_pops: *pops,
                     stack_words,
@@ -2816,6 +3048,7 @@ fn decide(
             Err(reason) if reason == "no-return" || !returns => {
                 // A callee that never returns: what it pops is never seen.
                 return Ok(I386Call {
+                    keeps: 0,
                     kind: kind_for(0),
                     callee_pops: 0,
                     stack_words: (!callee.escapes)
@@ -2844,6 +3077,7 @@ fn decide(
                     // Reads after an unknown call can be missing. For
                     // caller-clean returns only use the caller's evidence.
                     return Ok(I386Call {
+                        keeps: 0,
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if callee.delphi {
@@ -2858,6 +3092,7 @@ fn decide(
                 }
                 if let Some(bytes) = caller_cleanup {
                     return Ok(I386Call {
+                        keeps: 0,
                         kind: I386Kind::Cdecl,
                         callee_pops: 0,
                         stack_words: words(bytes),
@@ -2876,6 +3111,7 @@ fn decide(
         && callees.get(&slot).is_some_and(|callee| callee.guard)
     {
         return Ok(I386Call {
+            keeps: 0,
             kind: I386Kind::Thiscall,
             callee_pops: 0,
             stack_words: Some(0),
@@ -2884,6 +3120,7 @@ fn decide(
     }
     if !returns {
         return Ok(I386Call {
+            keeps: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: None,
@@ -2892,6 +3129,7 @@ fn decide(
     }
     match cleanup {
         Some(bytes) => Ok(I386Call {
+            keeps: 0,
             kind: I386Kind::Cdecl,
             callee_pops: 0,
             stack_words: words(bytes),
@@ -2999,6 +3237,7 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         (None, Some((false, false)) | None) => (by_returns, I386Basis::OwnReturns),
     };
     CallConvention::I386(I386Call {
+        keeps: 0,
         kind,
         callee_pops: pops,
         stack_words: None,

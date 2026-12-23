@@ -2329,7 +2329,9 @@ impl CallConvention {
             // are callee-saved ("Argument passing and naming conventions",
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            Self::I386(call) => {
+                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp") || call.keeps_register(root)
+            }
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
@@ -6657,9 +6659,9 @@ pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Ve
     x86_32_ir::fpu_effects(instruction, bounded)
 }
 
-/// A 32-bit string instruction (`x86_32_ir`).
-pub(crate) fn i386_string(instruction: &Instruction) -> Option<Vec<Effect>> {
-    x86_32_ir::string(instruction)
+/// A 32-bit string instruction or exchange with memory (`x86_32_ir`).
+pub(crate) fn i386_moves(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::string(instruction).or_else(|| x86_32_ir::exchange_memory(instruction))
 }
 
 /// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).

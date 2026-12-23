@@ -350,15 +350,18 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
     let min = i32::MIN as u32;
     let signed_overflow = *signed && left_word == Some(min) && right_word == Some(u32::MAX);
     let undefined = right_word == Some(0) || signed_overflow;
+    // An x86 divide faults on those operands: nothing after it runs.
+    let faults = function.delphi;
     Some(RenderedMipsDivision {
         left: *left,
         right: *right,
         signed: *signed,
         remainder: *remainder,
         undefined,
-        check_zero: right_word.is_none() && !undefined,
+        check_zero: right_word.is_none() && !undefined && !faults,
         check_overflow: *signed
             && !undefined
+            && !faults
             && left_word.is_none_or(|word| word == min)
             && right_word.is_none_or(|word| word == u32::MAX),
     })
