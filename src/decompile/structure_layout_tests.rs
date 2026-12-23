@@ -452,9 +452,24 @@ fn nested_two_test_conditions_keep_the_tree_bounded() {
 
 /// As `checked`, under the readable twin of the native profile.
 fn checked_readable(name: &str, ir: &FunctionIr) -> (Output, String) {
-    let readable = crate::decompile::profile::with_readable(crate::decompile::profile::native());
+    use crate::decompile::profile::{native, with_readable};
+    checked_profile(name, ir, with_readable(native()))
+}
+
+/// As `checked_readable`, with the readable-structure layer, whose passes
+/// fold jumps after the layout.
+fn checked_structured(name: &str, ir: &FunctionIr) -> (Output, String) {
+    use crate::decompile::profile::{native, with_readable, with_readable_structure};
+    checked_profile(name, ir, with_readable_structure(with_readable(native())))
+}
+
+fn checked_profile(
+    name: &str,
+    ir: &FunctionIr,
+    profile: &'static crate::decompile::profile::SemanticProfile,
+) -> (Output, String) {
     let output =
-        crate::decompile::emit::tests::run_profile(ir, Some(side("pe", "x86_64")), readable);
+        crate::decompile::emit::tests::run_profile(ir, Some(side("pe", "x86_64")), profile);
     assert_eq!(check_traces(name, ir, &output), 6, "{name}: tree seeds");
     match check(ir, &output, 1..9) {
         TextCheck::Passed { compared } => assert_eq!(compared, 8, "{name}: text seeds"),
@@ -872,4 +887,77 @@ fn the_labels_of_copied_blocks_are_not_repeated_labels() {
     let nodes = [2, copy, 1, copy, 2, 1].map(Node::Label);
     let repeated = repeated_labels(&nodes, &[false, true, false]);
     assert_eq!(repeated.into_iter().collect::<Vec<_>>(), [1]);
+}
+
+/// ```c
+/// if (rcx != 0) { b[0] = rdx; if (rdx < 4) goto body; }    // 0, 3
+/// if (rsi != 0) { b[1] = rdi; if (rdi < 4) goto body; }    // 7, 10
+/// if (r8 != 0) { b[2] = r9; if (r9 < 4) goto body; }       // 14, 17
+/// goto out;
+/// body: rbx = 3;                 // 21
+/// do rax += 2; while (--rbx);    // 0x20
+/// out: rax += rcx; 48 stores; return;    // 0x30
+/// ```
+/// A chain of links whose second test does something first, as a call
+/// would, so that no two tests make one condition of the layout.
+fn chain_of_three_links(delphi: bool) -> FunctionIr {
+    let first = |start: u64, root: &str, to| {
+        block(
+            start,
+            &[to, start + 3],
+            vec![
+                masked(root, 7),
+                compare(read(root), constant(0)),
+                branch(to, Some("e")),
+            ],
+        )
+    };
+    let second = |start: u64, root: &str, slot: u64, to, flag| {
+        block(
+            start,
+            &[to, start + 4],
+            vec![
+                masked(root, 7),
+                store(absolute(0xb000 + slot * 8), read(root)),
+                compare(read(root), constant(4)),
+                branch(to, Some(flag)),
+            ],
+        )
+    };
+    let mut ir = function(vec![
+        first(0, "rcx", 7),
+        second(3, "rdx", 0, 21, "b"),
+        first(7, "rsi", 14),
+        second(10, "rdi", 1, 21, "b"),
+        first(14, "r8", 0x30),
+        second(17, "r9", 2, 0x30, "ae"),
+        block(
+            21,
+            &[0x20],
+            vec![write("rbx", constant(3)), branch(0x20, None)],
+        ),
+        block(
+            0x20,
+            &[0x20, 0x24],
+            vec![
+                write("rax", add(read("rax"), constant(2))),
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(0x20, Some("ne")),
+            ],
+        ),
+        block(0x24, &[0x30], vec![branch(0x30, None)]),
+        block(0x30, &[], long_return()),
+    ]);
+    ir.delphi = delphi.then_some(0);
+    ir
+}
+
+#[test]
+fn a_chain_of_links_prints_without_jumps_between_them() {
+    let (_, other) = checked_structured("chain_of_three_links", &chain_of_three_links(false));
+    let (_, printed) = checked_structured("chain_of_three_links", &chain_of_three_links(true));
+    // The two jumps to the next link go; the others are as they were.
+    let jumps = |text: &str| text.matches("goto ").count();
+    assert_eq!(jumps(&printed) + 2, jumps(&other), "{printed}\n{other}");
 }

@@ -381,3 +381,145 @@ fn tails_stay_where_moving_them_would_change_what_runs() {
     assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
     assert_eq!(nodes, before);
 }
+
+/// One step of a tree laid out as straight code.
+enum Step {
+    Effect(u32),
+    Label(u32),
+    Goto(u32),
+    /// Skip to the mark unless the condition holds.
+    Unless(u32, bool, usize),
+    Skip(usize),
+    Mark(usize),
+    Exit(u32),
+}
+
+fn flatten(nodes: &[Node], steps: &mut Vec<Step>, marks: &mut usize) {
+    for node in nodes {
+        match node {
+            Node::Stmt(Stmt::Effect { value, .. }) => steps.push(Step::Effect(*value)),
+            Node::Label(block) => steps.push(Step::Label(*block)),
+            Node::Goto { target, .. } => steps.push(Step::Goto(*target)),
+            Node::Exit { block } => steps.push(Step::Exit(*block)),
+            Node::If {
+                cond, then_, else_, ..
+            } => {
+                let (other, end) = (*marks, *marks + 1);
+                *marks += 2;
+                steps.push(Step::Unless(cond.value, cond.negate, other));
+                flatten(then_, steps, marks);
+                steps.push(Step::Skip(end));
+                steps.push(Step::Mark(other));
+                flatten(else_, steps, marks);
+                steps.push(Step::Mark(end));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The effects and the exit the tree runs when condition 10 is `outer` and
+/// condition 11 is `inner`.
+fn trace(nodes: &[Node], outer: bool, inner: bool) -> Vec<u32> {
+    let mut steps = Vec::new();
+    flatten(nodes, &mut steps, &mut 0);
+    let label = |block: u32| {
+        let mut found = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| matches!(step, Step::Label(at) if *at == block));
+        let (at, _) = found.next().unwrap();
+        assert!(found.next().is_none(), "label {block} stands twice");
+        at
+    };
+    let mark = |id: usize| {
+        let mark = |step: &Step| matches!(step, Step::Mark(at) if *at == id);
+        steps.iter().position(mark).unwrap()
+    };
+    let (mut at, mut ran) = (0, Vec::new());
+    while let Some(step) = steps.get(at) {
+        at += 1;
+        match step {
+            Step::Effect(value) => ran.push(*value),
+            Step::Label(_) | Step::Mark(_) => {}
+            Step::Goto(block) => at = label(*block),
+            Step::Skip(id) => at = mark(*id),
+            Step::Unless(value, negate, id) => {
+                let holds = if *value == 10 { outer } else { inner };
+                if holds == *negate {
+                    at = mark(*id);
+                }
+            }
+            Step::Exit(block) => {
+                ran.push(100 + block);
+                break;
+            }
+        }
+    }
+    ran
+}
+
+/// `if (a) { L: 1 } else { 2; if (b) { body } else { goto L; } } 3; exit`,
+/// with the arms of either `if` exchanged on request.
+fn sibling(swap_outer: bool, swap_inner: bool, body: Vec<Node>) -> Vec<Node> {
+    let pair = |block, value, swap: bool, yes: Vec<Node>, no: Vec<Node>| {
+        let (then_, else_) = if swap { (no, yes) } else { (yes, no) };
+        Node::If {
+            block,
+            cond: Cond {
+                value,
+                negate: swap,
+            },
+            then_,
+            else_,
+        }
+    };
+    // Label 6 is named by no jump and prints nothing.
+    let jump = Node::Goto {
+        block: 1,
+        target: 5,
+    };
+    let inner = pair(1, 11, swap_inner, body, vec![Node::Label(6), jump]);
+    let rest = vec![Node::Label(5), effect(1)];
+    vec![
+        pair(0, 10, swap_outer, rest, vec![effect(2), inner]),
+        effect(3),
+        Node::Exit { block: 7 },
+    ]
+}
+
+#[test]
+fn a_jump_into_the_sibling_arm_falls_through_to_it() {
+    for (swap_outer, swap_inner) in [(false, false), (false, true), (true, false), (true, true)] {
+        let body = vec![effect(4), Node::Exit { block: 4 }];
+        let before = sibling(swap_outer, swap_inner, body);
+        let mut nodes = before.clone();
+        let mut used = vec![false; 8];
+        used[5] = true;
+        assert_eq!(fold_delphi_chains(&mut nodes, &mut used, &[false; 8]), 1);
+        assert!(!used[5]);
+        assert!(!format!("{nodes:?}").contains("Goto"), "{nodes:?}");
+        for (outer, inner) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(
+                trace(&nodes, outer, inner),
+                trace(&before, outer, inner),
+                "{swap_outer} {swap_inner} {outer} {inner}: {nodes:?}"
+            );
+        }
+    }
+}
+
+/// A body that runs on goes past the `if`; with the other arm moved there
+/// it would run that arm too.
+#[test]
+fn a_jump_beside_a_body_that_runs_on_stays() {
+    for (swap_outer, swap_inner) in [(false, false), (false, true), (true, false), (true, true)] {
+        let before = sibling(swap_outer, swap_inner, vec![effect(4)]);
+        let mut nodes = before.clone();
+        let mut used = vec![false; 8];
+        used[5] = true;
+        assert_eq!(fold_delphi_chains(&mut nodes, &mut used, &[false; 8]), 0);
+        assert_eq!(nodes, before);
+        assert!(used[5]);
+    }
+}

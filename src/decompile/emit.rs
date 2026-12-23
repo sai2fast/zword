@@ -5861,7 +5861,12 @@ fn build_inner(
                 }
             }
         }
-        let folded = super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        let mut folded =
+            super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        if function.delphi {
+            folded +=
+                super::structure_merge::fold_delphi_chains(&mut nodes, &mut label_used, &kept);
+        }
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }

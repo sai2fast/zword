@@ -165,15 +165,197 @@ pub(crate) fn fold_forward_jumps(
         }
     }
     if folded > 0 {
-        let mut named = vec![false; label_used.len()];
-        goto_targets(nodes, &mut named);
-        for (block, used) in label_used.iter_mut().enumerate() {
-            if *used && !named[block] && !kept.get(block).copied().unwrap_or(true) {
-                *used = false;
-            }
-        }
+        unname_unjumped(nodes, label_used, kept);
     }
     folded
+}
+
+/// Labels no `goto` names any more, and that no indirect jump reaches, stop
+/// being named.
+fn unname_unjumped(nodes: &mut [Node], label_used: &mut [bool], kept: &[bool]) {
+    let mut named = vec![false; label_used.len()];
+    goto_targets(nodes, &mut named);
+    for (block, used) in label_used.iter_mut().enumerate() {
+        if *used && !named[block] && !kept.get(block).copied().unwrap_or(true) {
+            *used = false;
+        }
+    }
+}
+
+/// Delphi chains `(a && f(a)) || (b && f(b)) || ...` reach the tree as a
+/// `goto` to the next link. Only for Delphi functions, innermost lists
+/// first:
+/// `if (c) { L: REST } else { P; if (d) { X } else { goto L; } }` is `if
+/// (!c) { P; if (d) { X } } L: REST`, with the arms of either `if` swapped
+/// too, when `X` never falls through. Returns the `goto`s dropped.
+pub(crate) fn fold_delphi_chains(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    kept: &[bool],
+) -> u32 {
+    let mut folded = 0;
+    for _ in 0..MAX_FOLD_ROUNDS {
+        let before = folded;
+        delphi_list(nodes, label_used, 0, &mut folded);
+        if folded == before {
+            break;
+        }
+    }
+    if folded > 0 {
+        unname_unjumped(nodes, label_used, kept);
+    }
+    folded
+}
+
+fn delphi_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &mut u32) {
+    if depth > MAX_FOLD_DEPTH {
+        return;
+    }
+    for node in list.iter_mut() {
+        for_each_list(node, |_, inner| {
+            delphi_list(inner, label_used, depth + 1, folded)
+        });
+    }
+    let mut at = 0;
+    while at < list.len() {
+        if sibling_jump(list, at, label_used) {
+            *folded += 1;
+        }
+        at += 1;
+    }
+}
+
+fn is_named(block: BlockId, label_used: &[bool]) -> bool {
+    label_used.get(block as usize).copied().unwrap_or(false)
+}
+
+/// The first named label of an arm, when only unnamed labels and memory
+/// joins stand before it.
+fn named_head(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
+    for node in arm {
+        match node {
+            Node::Stmt(Stmt::MemJoin { .. }) => {}
+            Node::Label(block) if is_named(*block, label_used) => return Some(*block),
+            Node::Label(_) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The target of an arm that holds one `goto` and nothing else but unnamed
+/// labels and memory joins.
+fn lone_goto(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
+    let mut target = None;
+    for node in arm {
+        match node {
+            Node::Stmt(Stmt::MemJoin { .. }) => {}
+            Node::Label(block) if !is_named(*block, label_used) => {}
+            Node::Goto { target: to, .. } if target.is_none() => target = Some(*to),
+            _ => return None,
+        }
+    }
+    target
+}
+
+/// `L`, for an arm `P; if (d) { X } else { goto L; }` (or with the inner
+/// arms swapped). `X` must print something and never fall through: what
+/// runs on after it would run the rest of the other arm too.
+fn goto_arm(arm: &[Node], label_used: &[bool]) -> Option<BlockId> {
+    let Some(Node::If { then_, else_, .. }) = arm.last() else {
+        return None;
+    };
+    let (target, body) = match (lone_goto(then_, label_used), lone_goto(else_, label_used)) {
+        (Some(to), None) => (to, else_),
+        (None, Some(to)) => (to, then_),
+        _ => return None,
+    };
+    (shown(body) && never_falls_through(body)).then_some(target)
+}
+
+/// Rewrites the `if` at `at` as a sibling jump when it has that shape; the
+/// rest of it moves after the `if`. Returns whether it did.
+fn sibling_jump(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
+    let Node::If { then_, else_, .. } = &list[at] else {
+        return false;
+    };
+    let mut found = None;
+    for in_then in [true, false] {
+        let (rest, p) = if in_then {
+            (then_, else_)
+        } else {
+            (else_, then_)
+        };
+        if let (Some(label), Some(to)) = (named_head(rest, label_used), goto_arm(p, label_used))
+            && label == to
+        {
+            found = Some(in_then);
+            break;
+        }
+    }
+    let Some(rest_in_then) = found else {
+        return false;
+    };
+    let Node::If {
+        block,
+        cond,
+        then_,
+        else_,
+    } = list.remove(at)
+    else {
+        unreachable!("an `if` stands here");
+    };
+    let (rest, mut p) = if rest_in_then {
+        (then_, else_)
+    } else {
+        (else_, then_)
+    };
+    let Some(Node::If {
+        block: inner_block,
+        cond: inner_cond,
+        then_: inner_then,
+        else_: inner_else,
+    }) = p.pop()
+    else {
+        unreachable!("the arm ends in an `if`");
+    };
+    // The arm that is not the goto runs as the inner `if`'s body; what
+    // else the goto arm holds falls out of the new `if`, where the jump
+    // used to go.
+    let goto_in_then = lone_goto(&inner_then, label_used).is_some();
+    let (body, goto_arm, negate) = if goto_in_then {
+        (inner_else, inner_then, !inner_cond.negate)
+    } else {
+        (inner_then, inner_else, inner_cond.negate)
+    };
+    p.push(Node::If {
+        block: inner_block,
+        cond: super::emit::Cond {
+            value: inner_cond.value,
+            negate,
+        },
+        then_: body,
+        else_: Vec::new(),
+    });
+    p.extend(
+        goto_arm
+            .into_iter()
+            .filter(|node| !matches!(node, Node::Goto { .. })),
+    );
+    // The rest runs when the `if` is not taken into `p`.
+    let outer = super::emit::Cond {
+        value: cond.value,
+        negate: cond.negate != rest_in_then,
+    };
+    let mut after = vec![Node::If {
+        block,
+        cond: outer,
+        then_: p,
+        else_: Vec::new(),
+    }];
+    after.extend(rest);
+    list.splice(at..at, after);
+    true
 }
 
 fn fold_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, folded: &mut u32) {
