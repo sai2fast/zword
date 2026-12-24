@@ -252,7 +252,7 @@ fn flags_dead_from(ir: &FunctionIr, index: &HashMap<u64, usize>, start: u64) -> 
             if decoded.is_invalid() || decoded.rflags_read() & SIX_FLAGS != 0 {
                 return false;
             }
-            if decoded.rflags_written() & SIX_FLAGS == SIX_FLAGS {
+            if decoded.rflags_modified() & SIX_FLAGS == SIX_FLAGS {
                 killed = true;
                 break;
             }
@@ -640,6 +640,17 @@ mod tests {
             ir.blocks[0].instructions[0].effects.get(1),
             Some(Effect::Flags { op: BinaryOp::X86ShiftArithmeticRight, .. })
         ));
+    }
+
+    #[test]
+    fn a_test_that_clears_the_flags_also_ends_their_reach() {
+        // `test eax,eax` clears CF and OF and sets the rest, so the adc's
+        // flags are dead and the pair folds.
+        let mut ir = halving("d1f8", "eax", "83d000", "85c0", false);
+        assert_eq!(bound_unmodeled(&mut ir), 1);
+        let (sar, adc) = halved(&ir);
+        assert!(matches!(sar, Effect::Write { value: Value::MipsDivide { .. }, .. }));
+        assert!(matches!(adc, Effect::Nop));
     }
 
     #[test]
