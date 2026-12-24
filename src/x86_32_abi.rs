@@ -3375,7 +3375,9 @@ fn transfer(
         }
     }
     state.entry &= !written;
-    state.same &= !(written | partly);
+    if state.delphi {
+        state.same &= !(written | partly);
+    }
     for index in 0..8 {
         if written & (1 << index) != 0 {
             // No byte of the entry value is left on this path. The mask
