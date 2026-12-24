@@ -31,7 +31,10 @@
 //! a method is declared once, where its slot first appears, and every class
 //! below overrides it with the same parameters ([`Classes::declared`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -51,7 +54,7 @@ const MAX_ROUNDS: usize = 24;
 /// Bounds on what one image may make this do. Past any of them there are no
 /// classes, or no class for any object: part of an answer could be wrong.
 const MAX_CLASSES: usize = 1 << 14;
-/// Entries of all class tables together.
+/// Rows of all class tables together.
 const MAX_ENTRIES: usize = 1 << 20;
 /// Instructions, and ways between them, of all functions together.
 const MAX_CODE: usize = 1 << 23;
@@ -169,21 +172,17 @@ impl Classes {
     /// The class tables of the image's code.
     fn read(memory: &Memory) -> Self {
         let mut by_address = BTreeMap::new();
-        let mut entries = 0;
+        let mut budget = MAX_ENTRIES;
         for (start, bytes) in &memory.code {
             for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let address = (*start as u32).wrapping_add(at as u32 * 4);
                 let class = u32::from_le_bytes(*word);
+                if budget == 0 || by_address.len() > MAX_CLASSES {
+                    return Self::default();
+                }
                 if class == address.wrapping_add(SELF_POINTER)
-                    && let Some(table) = read_class(memory, class)
+                    && let Some(table) = read_class(memory, class, &mut budget)
                 {
-                    entries += table.virtuals.len()
-                        + table.dynamics.len()
-                        + table.fields.len()
-                        + table.published.len();
-                    if by_address.len() == MAX_CLASSES || entries > MAX_ENTRIES {
-                        return Self::default();
-                    }
                     by_address.insert(class, table);
                 }
             }
@@ -359,7 +358,14 @@ impl Classes {
     }
 }
 
-fn read_class(memory: &Memory, class: u32) -> Option<Class> {
+/// The table of a class. Every row looked at is taken from `budget`, also
+/// those of a table that turns out to be none.
+fn read_class(memory: &Memory, class: u32, budget: &mut usize) -> Option<Class> {
+    let mut rows = |count: u32| {
+        *budget = budget.saturating_sub(1 + count as usize);
+        (*budget > 0).then_some(count)
+    };
+    rows(0)?;
     let entry = |back: u32| {
         memory
             .word(class.wrapping_sub(back))
@@ -380,6 +386,7 @@ fn read_class(memory: &Memory, class: u32) -> Option<Class> {
         .min()?;
     let is_code = |address: &u32| memory.at(*address).is_some();
     let mut virtuals = BTreeMap::new();
+    rows((end - class).min(MAX_TABLE) / 4)?;
     for offset in (-32..(end - class).min(MAX_TABLE) as i32).step_by(4) {
         if let Some(method) = memory
             .word(class.wrapping_add_signed(offset))
@@ -392,7 +399,7 @@ fn read_class(memory: &Memory, class: u32) -> Option<Class> {
     if let Some(table) = entry(56) {
         let classes = memory.word(table + 2)?;
         let mut at = table + 6;
-        for _ in 0..memory.half(table)? {
+        for _ in 0..rows(u32::from(memory.half(table)?))? {
             let (offset, index) = (memory.word(at)?, memory.half(at + 4)?);
             // An unused class (never linked) has a pointer to nothing.
             if let Some(of) = memory
@@ -407,7 +414,7 @@ fn read_class(memory: &Memory, class: u32) -> Option<Class> {
     let mut published = Vec::new();
     if let Some(table) = entry(52) {
         let mut at = table + 2;
-        for _ in 0..memory.half(table)? {
+        for _ in 0..rows(u32::from(memory.half(table)?))? {
             let (length, method) = (memory.half(at)?, memory.word(at + 2)?);
             if let Some(name) = memory.name(at + 6).filter(|_| is_code(&method)) {
                 published.push((method, name));
@@ -417,7 +424,7 @@ fn read_class(memory: &Memory, class: u32) -> Option<Class> {
     }
     let mut dynamics = BTreeMap::new();
     if let Some(table) = entry(48) {
-        let count = u32::from(memory.half(table)?);
+        let count = rows(u32::from(memory.half(table)?))?;
         for index in 0..count {
             let number = memory.half(table + 2 + 2 * index)?;
             let method = memory.word(table + 2 + 2 * count + 4 * index)?;
@@ -523,7 +530,7 @@ struct Program<'a> {
     places: HashMap<Place, Known>,
     changed: bool,
     /// What is left of [`MAX_WORK`].
-    work: usize,
+    work: Cell<usize>,
     sites: HashMap<u64, Site>,
     /// `@CallDynaInst` and the like: the method's number is in SI.
     by_number: HashSet<u32>,
@@ -535,6 +542,16 @@ struct Program<'a> {
 }
 
 impl Program<'_> {
+    fn spend(&self, work: usize) {
+        self.work.set(self.work.get().saturating_sub(work));
+    }
+
+    /// The nearest class both derive from.
+    fn nearest(&self, one: u32, other: u32) -> Option<u32> {
+        self.spend(MAX_PARENTS);
+        self.classes.nearest(one, other)
+    }
+
     fn join(&self, one: Known, other: Known) -> Known {
         use Known::{Class, Mixed, Nil, Object, Other, Unseen};
         match (one, other) {
@@ -542,8 +559,8 @@ impl Program<'_> {
             (Other, known) | (known, Other) => known,
             (one, other) if one == other => one,
             (Nil, known @ (Object(_) | Class(_))) | (known @ (Object(_) | Class(_)), Nil) => known,
-            (Object(one), Object(other)) => self.classes.nearest(one, other).map_or(Mixed, Object),
-            (Class(one), Class(other)) => self.classes.nearest(one, other).map_or(Mixed, Class),
+            (Object(one), Object(other)) => self.nearest(one, other).map_or(Mixed, Object),
+            (Class(one), Class(other)) => self.nearest(one, other).map_or(Mixed, Class),
             _ => Mixed,
         }
     }
@@ -735,7 +752,11 @@ impl Program<'_> {
         if let Some(site) = site {
             let reached = self.classes.reached(site);
             let derived = self.classes.derived.get(&site.class).map_or(0, Vec::len);
-            self.work = self.work.saturating_sub(derived);
+            let each = match site.slot {
+                Slot::Virtual(_) => 1,
+                Slot::Dynamic(_) => MAX_PARENTS,
+            };
+            self.spend(derived * each);
             if !reached.is_empty() {
                 self.sites.insert(instruction.ip(), site);
                 for &method in &reached {
@@ -872,13 +893,15 @@ impl Program<'_> {
             let Some(mut state) = states[at].clone() else {
                 continue;
             };
-            self.work = self.work.saturating_sub(8 + state.frame.len());
-            if self.work == 0 {
-                return;
-            }
+            self.spend(8 + state.frame.len());
             self.step(factory, function, &mut state, &function.code[at]);
             for &next in &function.next[at] {
                 let next = next as usize;
+                let known = states[next].as_ref().map_or(0, |old| old.frame.len());
+                self.spend(8 + state.frame.len() + known);
+                if self.work.get() == 0 {
+                    return;
+                }
                 let joined = match &states[next] {
                     None => state.clone(),
                     Some(old) => {
@@ -1118,7 +1141,7 @@ impl Model {
             functions: Vec::new(),
             places: HashMap::new(),
             changed: false,
-            work: MAX_WORK,
+            work: Cell::new(MAX_WORK),
             sites: HashMap::new(),
         };
         program.functions = functions;
@@ -1142,7 +1165,7 @@ impl Model {
                 program.follow(&mut factory, &function);
                 program.functions[index] = function;
             }
-            if program.work == 0 {
+            if program.work.get() == 0 {
                 break;
             }
             if !program.changed {
