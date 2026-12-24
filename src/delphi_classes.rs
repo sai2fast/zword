@@ -41,6 +41,7 @@ use iced_x86::{
     OpAccess, OpKind, Register,
 };
 
+use crate::directx7::INTERFACES;
 use crate::image::Image;
 
 /// From the pointer to itself a class table starts with to the address that
@@ -66,6 +67,16 @@ const MAX_INSTRUCTIONS: usize = 1 << 15;
 const MAX_ROWS: u32 = 1024;
 /// Frame slots known at one place of a function; others are forgotten.
 const MAX_SLOTS: usize = 256;
+
+/// How many pushed values are kept for the arguments of a call.
+const MAX_PUSHES: usize = 16;
+
+/// `@IntfClear`: it releases the interface at `[eax]`, clears it, and gives
+/// EAX and the pushes back.
+const INTF_CLEAR: &[u8] = &[
+    0x8b, 0x10, 0x85, 0xd2, 0x74, 0x0e, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x52, 0x8b, 0x02,
+    0xff, 0x50, 0x08, 0x58, 0xc3,
+];
 /// Parents of one class.
 const MAX_PARENTS: usize = 64;
 
@@ -792,6 +803,13 @@ enum Known {
     Address(u32),
     /// The number of a dynamic method.
     Number(u16),
+    /// The IID of one of the DirectX 7 interfaces, by its index.
+    Iid(u8),
+    /// An object of one of those interfaces, by its index.
+    Interface(u8),
+    /// The method table of one of those interfaces: what its object starts
+    /// with.
+    Table(u8),
     /// A value nothing is known about.
     Other,
     /// Values that are no objects of related classes.
@@ -812,6 +830,8 @@ enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
     registers: [Known; 8],
+    /// The values pushed since the last call, the last one last.
+    pushes: Vec<Known>,
     /// Frame slots by their distance from EBP; nothing is known about the
     /// others.
     frame: BTreeMap<i32, Known>,
@@ -821,6 +841,7 @@ const EAX: usize = 0;
 const ECX: usize = 1;
 const EDX: usize = 2;
 const ESI: usize = 6;
+const ESP: usize = 4;
 
 fn index_of(register: Register) -> Option<usize> {
     [
@@ -875,6 +896,8 @@ struct Program<'a> {
     /// The registers (EAX, ECX and EDX, bits 0 to 2) routines hand back as
     /// they were.
     kept: HashMap<u32, u8>,
+    /// `@IntfClear`: it hands EAX and the pushes back.
+    intf_clear: HashSet<u32>,
 }
 
 impl Program<'_> {
@@ -889,12 +912,13 @@ impl Program<'_> {
     }
 
     fn join(&self, one: Known, other: Known) -> Known {
-        use Known::{Class, Mixed, Nil, Object, Other, Unseen};
+        use Known::{Class, Interface, Mixed, Nil, Object, Other, Unseen};
         match (one, other) {
             (Unseen, known) | (known, Unseen) => known,
             (Other, known) | (known, Other) => known,
             (one, other) if one == other => one,
-            (Nil, known @ (Object(_) | Class(_))) | (known @ (Object(_) | Class(_)), Nil) => known,
+            (Nil, known @ (Object(_) | Class(_) | Interface(_)))
+            | (known @ (Object(_) | Class(_) | Interface(_)), Nil) => known,
             (Object(one), Object(other)) => self.nearest(one, other).map_or(Mixed, Object),
             (Class(one), Class(other)) => self.nearest(one, other).map_or(Mixed, Class),
             _ => Mixed,
@@ -905,7 +929,7 @@ impl Program<'_> {
         let before = self.places.get(&place).copied().unwrap_or(Known::Unseen);
         // A variable's address or a method's number is of no use elsewhere.
         let known = match known {
-            Known::Address(_) | Known::Number(_) => Known::Other,
+            Known::Address(_) | Known::Number(_) | Known::Iid(_) | Known::Table(_) => Known::Other,
             known => known,
         };
         let after = self.join(before, known);
@@ -965,6 +989,7 @@ impl Program<'_> {
             Known::Unseen => Known::Unseen,
             Known::Object(class) if displacement == 0 => Known::Class(class),
             Known::Object(class) => self.field(class, displacement),
+            Known::Interface(interface) if displacement == 0 => Known::Table(interface),
             Known::Address(at) => self.global(at.wrapping_add(displacement)),
             _ => Known::Other,
         }
@@ -1014,13 +1039,85 @@ impl Program<'_> {
         }
     }
 
+    /// What a value written as an immediate is: a class, nil, an IID, the
+    /// address of data, or nothing known.
+    fn immediate(&self, value: u32) -> Known {
+        if self.classes.get(value).is_some() {
+            Known::Class(value)
+        } else if value == 0 {
+            Known::Nil
+        } else if let Some(interface) = self.iid_at(value) {
+            Known::Iid(interface)
+        } else if self.memory.is_data(value) {
+            Known::Address(value)
+        } else {
+            Known::Other
+        }
+    }
+
+    /// The DirectX 7 interface whose IID is at `address`.
+    fn iid_at(&self, address: u32) -> Option<u8> {
+        let bytes = self.memory.at(address)?.get(..16)?;
+        INTERFACES
+            .iter()
+            .position(|interface| interface.iid[..] == *bytes)
+            .and_then(|index| u8::try_from(index).ok())
+    }
+
+    /// The DirectX 7 calls of `instruction`. For every call, direct or
+    /// indirect, an IID and the address of a global pushed next to each other,
+    /// in either order, give the global an object of that interface. A method
+    /// called through the table of an interface, with the object first pushed,
+    /// gives the globals its out parameters pass; its words are the fixed ones.
+    fn interface_call(&mut self, state: &State, instruction: &Instruction) -> Option<Fixed> {
+        // The arguments, the first one first.
+        let args: Vec<Known> = state.pushes.iter().rev().copied().collect();
+        self.spend(args.len() + 1);
+        for pair in args.windows(2) {
+            let (interface, global) = match (pair[0], pair[1]) {
+                (Known::Iid(interface), Known::Address(global))
+                | (Known::Address(global), Known::Iid(interface)) => (interface, global),
+                _ => continue,
+            };
+            self.give(Place::Global(global), Known::Interface(interface));
+        }
+        if instruction.op0_kind() == OpKind::NearBranch32 {
+            return None;
+        }
+        if instruction.op0_kind() != OpKind::Memory || instruction.memory_index() != Register::None
+        {
+            return None;
+        }
+        let Known::Table(interface) = state.registers[index_of(instruction.memory_base())?] else {
+            return None;
+        };
+        let method = INTERFACES[usize::from(interface)]
+            .methods
+            .iter()
+            .find(|method| method.slot == instruction.memory_displacement32())?;
+        if args.len() < usize::from(method.words) || args[0] != Known::Interface(interface) {
+            return None;
+        }
+        for &(param, out) in method.out {
+            if let Some(&Known::Address(global)) = args.get(usize::from(param)) {
+                self.give(Place::Global(global), Known::Interface(out));
+            }
+        }
+        Some(Fixed {
+            words: method.words,
+            known_class: true,
+            stdcall: true,
+        })
+    }
+
     fn call(&mut self, function: &Function, state: &mut State, instruction: &Instruction) {
+        let interface = self.interface_call(state, instruction);
         if function.creates == Some(instruction.ip()) {
             // EAX is the new object now, of the class it was; the other two
             // are handed back.
             return;
         }
-        use Known::{Class, Nil, Number, Object, Other, Unseen};
+        use Known::{Class, Nil, Number, Object, Other, Table, Unseen};
         let registers = state.registers;
         let mut result = Other;
         // `Application.CreateForm(TMain, Main)` makes the object itself.
@@ -1098,7 +1195,7 @@ impl Program<'_> {
             // `call [obj+N]` of an event: the handler's words, if EAX is
             // loaded from `[obj+N+4]`.
             let offset = instruction.memory_displacement32();
-            if !matches!(registers[base], Class(_))
+            if !matches!(registers[base], Class(_) | Table(_))
                 && offset != 0
                 && let Some(index) = index
             {
@@ -1120,11 +1217,12 @@ impl Program<'_> {
                     fixed = words.map(|words| Fixed {
                         words,
                         known_class: object.is_some(),
+                        stdcall: false,
                     });
                 }
             }
         }
-        match fixed {
+        match interface.or(fixed) {
             Some(fixed) => {
                 self.fixed.insert(instruction.ip(), fixed);
             }
@@ -1162,7 +1260,7 @@ impl Program<'_> {
         } else {
             self.sites.remove(&instruction.ip());
         }
-        let kept = if instruction.op0_kind() == OpKind::NearBranch32 {
+        let mut kept = if instruction.op0_kind() == OpKind::NearBranch32 {
             self.kept
                 .get(&instruction.near_branch32())
                 .copied()
@@ -1170,6 +1268,12 @@ impl Program<'_> {
         } else {
             0
         };
+        // `@IntfClear` hands EAX back whatever `kept` says.
+        if instruction.op0_kind() == OpKind::NearBranch32
+            && self.intf_clear.contains(&instruction.near_branch32())
+        {
+            kept |= 1 << EAX;
+        }
         for index in [EAX, ECX, EDX] {
             if kept & (1 << index) == 0 {
                 state.registers[index] = if index == EAX { result } else { Other };
@@ -1187,6 +1291,13 @@ impl Program<'_> {
         match instruction.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => {
                 self.call(function, state, instruction);
+                // The arguments are taken, except by `@IntfClear`, which
+                // leaves them.
+                let keeps = instruction.op0_kind() == OpKind::NearBranch32
+                    && self.intf_clear.contains(&instruction.near_branch32());
+                if !keeps {
+                    state.pushes.clear();
+                }
                 return;
             }
             FlowControl::Return => {
@@ -1194,6 +1305,35 @@ impl Program<'_> {
                 return;
             }
             _ => {}
+        }
+        if instruction.mnemonic() == Mnemonic::Push {
+            let known = match instruction.op0_kind() {
+                OpKind::Register => index_of(instruction.op0_register())
+                    .filter(|_| instruction.op0_register().size() == 4)
+                    .map_or(Known::Other, |index| state.registers[index]),
+                OpKind::Memory => self.load(function, state, instruction),
+                OpKind::Immediate32 => self.immediate(instruction.immediate32()),
+                OpKind::Immediate8to32 if instruction.immediate8to32() == 0 => Known::Nil,
+                _ => Known::Other,
+            };
+            if state.pushes.len() >= MAX_PUSHES {
+                state.pushes.clear();
+            }
+            state.pushes.push(known);
+            return;
+        }
+        // Any other instruction that moves ESP takes the pushes off the stack.
+        if !state.pushes.is_empty()
+            && factory
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    index_of(used.register()) == Some(ESP)
+                        && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                })
+        {
+            state.pushes.clear();
         }
         let register = (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register)
             .then(|| index_of(instruction.op0_register()))
@@ -1206,18 +1346,7 @@ impl Program<'_> {
                         .filter(|_| instruction.op1_register().size() == 4)
                         .map_or(Known::Other, |index| state.registers[index]),
                     OpKind::Memory => self.load(function, state, instruction),
-                    OpKind::Immediate32 => {
-                        let value = instruction.immediate32();
-                        if self.classes.get(value).is_some() {
-                            Known::Class(value)
-                        } else if value == 0 {
-                            Known::Nil
-                        } else if self.memory.is_data(value) {
-                            Known::Address(value)
-                        } else {
-                            Known::Other
-                        }
-                    }
+                    OpKind::Immediate32 => self.immediate(instruction.immediate32()),
                     OpKind::Immediate16 if instruction.op0_register() == Register::SI => {
                         Known::Number(instruction.immediate16())
                     }
@@ -1243,7 +1372,7 @@ impl Program<'_> {
                 state.registers[register.unwrap_or(0)] = Known::Nil;
                 return;
             }
-            (Mnemonic::Push | Mnemonic::Cmp | Mnemonic::Test, _) => return,
+            (Mnemonic::Cmp | Mnemonic::Test, _) => return,
             _ => {}
         }
         for used in factory.info(instruction).used_registers() {
@@ -1272,6 +1401,7 @@ impl Program<'_> {
         }
         states[0] = Some(State {
             registers,
+            pushes: Vec::new(),
             frame: BTreeMap::new(),
         });
         let mut work = vec![0usize];
@@ -1297,6 +1427,9 @@ impl Program<'_> {
                         let mut joined = old.clone();
                         for (known, other) in joined.registers.iter_mut().zip(state.registers) {
                             *known = self.join(*known, other);
+                        }
+                        if joined.pushes != state.pushes {
+                            joined.pushes.clear();
                         }
                         for (&slot, &other) in &state.frame {
                             if let Some(known) = joined.frame.get_mut(&slot) {
@@ -1432,6 +1565,13 @@ fn read_function(memory: &Memory, entry: u32, end: u32, budget: &mut usize) -> O
     })
 }
 
+/// Whether the routine at `entry` is `@IntfClear`.
+fn is_intf_clear(memory: &Memory, entry: u32) -> bool {
+    memory
+        .at(entry)
+        .is_some_and(|bytes| bytes.starts_with(INTF_CLEAR))
+}
+
 /// Whether the code at `entry` is `@CallDynaInst` or `@CallDynaClass`: it
 /// looks the method numbered SI up and jumps to it with EAX, EDX and ECX as
 /// they came.
@@ -1485,6 +1625,8 @@ pub(crate) struct Fixed {
     /// Whether the object's class is known; otherwise every class with an
     /// event at the offset agrees.
     pub(crate) known_class: bool,
+    /// Whether the handler is stdcall: the words are pushed and it pops them.
+    pub(crate) stdcall: bool,
 }
 
 /// How many instructions back the load of an event's Self may be.
@@ -1614,6 +1756,11 @@ impl Model {
                 .iter()
                 .copied()
                 .filter(|&entry| is_cast(memory, entry))
+                .collect(),
+            intf_clear: entries
+                .iter()
+                .copied()
+                .filter(|&entry| is_intf_clear(memory, entry))
                 .collect(),
             kept: called
                 .iter()

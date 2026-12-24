@@ -478,7 +478,8 @@ fn an_event_of_two_and_of_five_words_is_fixed_by_its_handler() {
             model.fixed.get(&call),
             Some(&Fixed {
                 words,
-                known_class: false
+                known_class: false,
+                stdcall: false
             }),
             "{params} parameters"
         );
@@ -553,7 +554,8 @@ fn an_event_on_an_object_of_known_class_says_so() {
         model.fixed.get(&call),
         Some(&Fixed {
             words: 2,
-            known_class: true
+            known_class: true,
+            stdcall: false
         })
     );
 }
@@ -569,7 +571,8 @@ fn an_event_of_a_base_class_is_the_known_classes_when_it_holds_the_field() {
         model.fixed.get(&call),
         Some(&Fixed {
             words: 2,
-            known_class: true
+            known_class: true,
+            stdcall: false
         })
     );
 }
@@ -661,4 +664,283 @@ fn many_properties_of_one_type_keep_one_name() {
     assert_eq!(kinds.by_name.get("tcolor"), Some(&2));
     // The table's rows, and one for the name.
     assert_eq!(charged, COUNT + 1);
+}
+
+const FACTORY: u32 = BASE + 0xa00;
+const CLEAR: u32 = BASE + 0xb00;
+const IID: u32 = BASE + 0xc00;
+const OTHER_IID: u32 = BASE + 0xd00;
+const OTHER: u32 = VARIABLE + 0x10;
+
+/// The index, slot and words of a method of a DirectX 7 interface.
+fn dx_method(interface: &str, method: &str) -> (u8, u32, u8) {
+    let (index, found) = crate::directx7::INTERFACES
+        .iter()
+        .enumerate()
+        .find(|(_, found)| found.name == interface)
+        .expect("interface");
+    let found = found
+        .methods
+        .iter()
+        .find(|found| found.name == method)
+        .expect("method");
+    (index as u8, found.slot, found.words)
+}
+
+/// The IID of a DirectX 7 interface, as the bytes in memory.
+fn dx_iid(interface: &str) -> Vec<u8> {
+    crate::directx7::INTERFACES
+        .iter()
+        .find(|found| found.name == interface)
+        .expect("interface")
+        .iid
+        .to_vec()
+}
+
+/// Machine code written from `at` one piece at a time.
+struct Asm {
+    at: u32,
+    bytes: Vec<u8>,
+}
+
+impl Asm {
+    fn new(at: u32) -> Self {
+        Self {
+            at,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn here(&self) -> u32 {
+        self.at + self.bytes.len() as u32
+    }
+
+    /// `push imm32`.
+    fn push(&mut self, value: u32) {
+        self.bytes.push(0x68);
+        self.bytes.extend(value.to_le_bytes());
+    }
+
+    /// `push 0`.
+    fn zero(&mut self) {
+        self.bytes.extend([0x6a, 0]);
+    }
+
+    /// `mov eax, [global]`.
+    fn load_eax(&mut self, global: u32) {
+        self.bytes.push(0xa1);
+        self.bytes.extend(global.to_le_bytes());
+    }
+
+    /// `mov eax, imm32`.
+    fn mov_eax(&mut self, value: u32) {
+        self.bytes.push(0xb8);
+        self.bytes.extend(value.to_le_bytes());
+    }
+
+    /// `push eax`.
+    fn push_eax(&mut self) {
+        self.bytes.push(0x50);
+    }
+
+    /// A direct call; the call's address.
+    fn call(&mut self, target: u32) -> u64 {
+        let ip = self.here();
+        self.bytes.push(0xe8);
+        self.bytes.extend(target.wrapping_sub(ip + 5).to_le_bytes());
+        u64::from(ip)
+    }
+
+    /// `mov eax, [eax]; call [eax+slot]`; the call's address.
+    fn method(&mut self, slot: u32) -> u64 {
+        self.bytes.extend([0x8b, 0x00]);
+        let ip = self.here();
+        self.bytes.extend([0xff, 0x90]);
+        self.bytes.extend(slot.to_le_bytes());
+        u64::from(ip)
+    }
+
+    /// A stdcall method of the object in `global`: `words - 1` zeros, then
+    /// the object pushed last, then the call through its table.
+    fn on(&mut self, global: u32, slot: u32, words: u8) -> u64 {
+        self.load_eax(global);
+        for _ in 1..words {
+            self.zero();
+        }
+        self.push_eax();
+        self.method(slot)
+    }
+
+    /// `ret` at the end, written at `at` into `code`.
+    fn finish(mut self, code: &mut Code) {
+        self.bytes.push(0xc3);
+        code.put(self.at, &self.bytes);
+    }
+}
+
+/// The factory of DirectX objects: `ret`. `@IntfClear` at `CLEAR`.
+fn dx_code() -> Code {
+    let mut code = Code::new();
+    code.put(FACTORY, &[0xc3]);
+    code.put(CLEAR, INTF_CLEAR);
+    code.put(IID, &dx_iid("IDirectDraw7"));
+    code.put(OTHER_IID, &dx_iid("IDirect3D7"));
+    code
+}
+
+#[test]
+fn a_direct_call_with_an_iid_and_a_global_types_the_global() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    // The global first, then the IID: the IID is the first argument.
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    let (_, slot, words) = dx_method("IDirectDraw7", "CreateClipper");
+    let call = asm.on(VARIABLE, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(
+        model.fixed.get(&call),
+        Some(&Fixed {
+            words: 4,
+            known_class: true,
+            stdcall: true,
+        })
+    );
+    assert!(!model.sites.contains_key(&call));
+}
+
+#[test]
+fn an_object_given_through_intf_clear_still_types_the_global() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    // `@IntfClear` gets the global's address in EAX and hands it back.
+    asm.mov_eax(VARIABLE);
+    asm.call(CLEAR);
+    asm.push_eax();
+    asm.push(IID);
+    asm.call(FACTORY);
+    let (_, slot, words) = dx_method("IDirectDraw7", "CreateClipper");
+    let call = asm.on(VARIABLE, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(model.fixed.get(&call).map(|fixed| fixed.words), Some(4));
+}
+
+#[test]
+fn a_surface_made_through_a_global_types_the_global_it_is_given_to() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    // CreateSurface(desc, &OTHER, nil) through the table of the global.
+    let (_, create_slot, create_words) = dx_method("IDirectDraw7", "CreateSurface");
+    asm.load_eax(VARIABLE);
+    asm.zero();
+    asm.push(OTHER);
+    asm.zero();
+    asm.push_eax();
+    let create = asm.method(create_slot);
+    let (_, blt_slot, blt_words) = dx_method("IDirectDrawSurface7", "Blt");
+    let blt = asm.on(OTHER, blt_slot, blt_words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(
+        model.fixed.get(&create).map(|fixed| fixed.words),
+        Some(create_words)
+    );
+    assert_eq!(model.fixed.get(&blt).map(|fixed| fixed.words), Some(6));
+}
+
+#[test]
+fn a_global_given_two_interfaces_is_of_no_known_one() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    asm.push(VARIABLE);
+    asm.push(OTHER_IID);
+    asm.call(FACTORY);
+    let (_, slot, words) = dx_method("IDirectDraw7", "CreateClipper");
+    let call = asm.on(VARIABLE, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert!(!model.fixed.contains_key(&call));
+}
+
+#[test]
+fn a_method_whose_object_is_not_the_last_argument_is_no_call_through_it() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    // The object is pushed first, so it is the last argument.
+    asm.load_eax(VARIABLE);
+    asm.push_eax();
+    asm.zero();
+    asm.zero();
+    asm.zero();
+    let call = asm.method(0x10);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert!(!model.fixed.contains_key(&call));
+}
+
+#[test]
+fn the_address_first_then_the_iid_of_a_direct_call_types_the_global() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    // The IID pushed first is the second argument, the global the first.
+    asm.push(IID);
+    asm.push(VARIABLE);
+    asm.call(FACTORY);
+    let (_, slot, words) = dx_method("IDirectDraw7", "CreateClipper");
+    let call = asm.on(VARIABLE, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(model.fixed.get(&call).map(|fixed| fixed.words), Some(4));
+}
+
+#[test]
+fn a_query_interface_through_a_table_types_the_out_global_by_its_iid() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    // QueryInterface(self, IID of IDirect3D7, &OTHER): the IID first, then
+    // the address.
+    asm.push(OTHER);
+    asm.push(OTHER_IID);
+    asm.load_eax(VARIABLE);
+    asm.push_eax();
+    asm.method(0x0);
+    let (_, slot, words) = dx_method("IDirect3D7", "CreateDevice");
+    let call = asm.on(OTHER, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(model.fixed.get(&call).map(|fixed| fixed.words), Some(words));
+}
+
+#[test]
+fn a_full_push_buffer_keeps_the_arguments_of_the_next_call() {
+    let mut code = dx_code();
+    let mut asm = Asm::new(MAIN);
+    asm.push(VARIABLE);
+    asm.push(IID);
+    asm.call(FACTORY);
+    // Sixteen pushes fill the buffer; the first argument of the call is
+    // the seventeenth push.
+    for _ in 0..16 {
+        asm.zero();
+    }
+    let (_, slot, words) = dx_method("IDirectDraw7", "CreateClipper");
+    let call = asm.on(VARIABLE, slot, words);
+    asm.finish(&mut code);
+    let model = code.model(&[FACTORY, CLEAR]);
+    assert_eq!(model.fixed.get(&call).map(|fixed| fixed.words), Some(4));
 }
