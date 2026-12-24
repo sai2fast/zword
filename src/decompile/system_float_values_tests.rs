@@ -320,6 +320,83 @@ fn a_packed_value_at_a_return_is_reported_not_shown() {
     assert!(!run.text().contains("/*"), "{}", run.text());
 }
 
+/// `for (i = 0; i != n; i++) if (q[i] >= 0) sum += p[i];` with the sum in
+/// XMM0, returned: `add` is the instruction that adds.
+/// The skip and the addition meet in a join inside the loop, whose value
+/// goes back into the join at the loop's head.
+fn sum_with_skipped_iterations(add: &[u8]) -> FunctionGraph {
+    // The displacements below hold for an addition of this size.
+    assert_eq!(add.len(), 5);
+    graph(
+        "elf",
+        "x86_64",
+        ENTRY,
+        &[
+            // xor eax, eax; pxor xmm0, xmm0
+            (&[&[0x31, 0xc0], &[0x66, 0x0f, 0xef, 0xc0]], &[1]),
+            // cmp dword ptr [rsi + rax*4], 0; js to the counter
+            (&[&[0x83, 0x3c, 0x86, 0x00], &[0x78, 0x05]], &[2, 3]),
+            (&[add], &[3]),
+            // add rax, 1; cmp rdx, rax; jne to the comparison
+            (
+                &[
+                    &[0x48, 0x83, 0xc0, 0x01],
+                    &[0x48, 0x39, 0xc2],
+                    &[0x75, 0xec],
+                ],
+                &[1, 4],
+            ),
+            (&[RET], &[]),
+        ],
+    )
+}
+
+#[test]
+fn a_sum_that_skips_iterations_is_shown_as_the_return() {
+    for (add, lane, bits) in [
+        // addsd xmm0, qword ptr [rdi + rax*8]
+        (&[0xf2, 0x0f, 0x58, 0x04, 0xc7], "/*double*/", 64),
+        // addss xmm0, dword ptr [rdi + rax*4]
+        (&[0xf3, 0x0f, 0x58, 0x04, 0x87], "/*float*/", 32),
+    ] {
+        let run = run(&sum_with_skipped_iterations(add));
+        let text = run.text();
+        assert_eq!(run.float_issues(), [], "{text}");
+        assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+        assert!(
+            run.signature()
+                .starts_with(&format!("{lane} uint{bits}_t ")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("__x86_float_bits{bits}_add")),
+            "{text}"
+        );
+        assert!(
+            run.body()
+                .iter()
+                .any(|line| line.starts_with(&format!("return {lane}"))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_packed_sum_that_skips_iterations_is_reported_not_shown() {
+    // addpd xmm0, xmmword ptr [rdi + rax*8]: the join holds a vector on
+    // the path that adds, so the loop's register is no scalar.
+    let run = run(&sum_with_skipped_iterations(&[
+        0x66, 0x0f, 0x58, 0x04, 0xc7,
+    ]));
+    assert_eq!(run.status(), DecompilationStatus::Partial);
+    assert!(
+        run.float_issues().iter().any(|(kind, _)| *kind == Return),
+        "{}",
+        run.text()
+    );
+    assert!(!run.text().contains("/*double*/"), "{}", run.text());
+}
+
 #[test]
 fn the_plain_native_row_keeps_the_old_bytes() {
     // The same double is void under the row before 83, and complete: the

@@ -1697,7 +1697,19 @@ impl FloatLane {
 /// Where paths meet, a scalar lane one path wrote is the lane of the join
 /// when the other paths hand the register on whole; two different scalar
 /// lanes leave the join a register.
-fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatLane> {
+fn written_lane(function: &Function, value: ValueId) -> Option<FloatLane> {
+    written_lane_within(function, value, 0, &mut 256)
+}
+
+/// [`written_lane`] for a value `depth` operations and joins below the one
+/// asked for. `fuel` is how many more values the whole walk may visit.
+fn written_lane_within(
+    function: &Function,
+    value: ValueId,
+    depth: u8,
+    fuel: &mut u32,
+) -> Option<FloatLane> {
+    *fuel = fuel.checked_sub(1)?;
     match &function.value(value).op {
         Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. } => {
             FloatLane::of_bits(function.value(*v).bits)
@@ -1706,8 +1718,8 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
         Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 4 => {
             let scalar = |lane: Option<FloatLane>| lane.filter(|lane| *lane != FloatLane::Register);
             match (
-                scalar(written_lane(function, *a, depth + 1)),
-                scalar(written_lane(function, *b, depth + 1)),
+                scalar(written_lane_within(function, *a, depth + 1, fuel)),
+                scalar(written_lane_within(function, *b, depth + 1, fuel)),
             ) {
                 (Some(left), Some(right)) => (left == right).then_some(left),
                 (lane, None) | (None, lane) => lane,
@@ -1751,7 +1763,8 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                             .find(|&(&var, _)| function.var_name(var).starts_with("xmm"))
                             .map(|(_, &arg)| arg)?;
                         return (depth < 4
-                            && written_lane(function, source, depth + 1) == Some(from))
+                            && written_lane_within(function, source, depth + 1, fuel)
+                                == Some(from))
                         .then(|| FloatLane::of_bits(*bits))
                         .flatten();
                     }
@@ -1774,22 +1787,51 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                 _ => None,
             }
         }
-        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
-            let mut lane = None;
-            for &(_, input) in inputs.iter() {
-                if input == value {
-                    continue;
-                }
-                let here = written_lane(function, input, depth + 1)?;
-                lane = Some(match lane {
-                    Some(FloatLane::Register) | None => here,
-                    Some(known) if here == FloatLane::Register || here == known => known,
-                    Some(_) => return Some(FloatLane::Register),
-                });
-            }
-            lane
-        }
+        Op::Phi { .. } if depth < 4 => joined_lane(function, value, depth, fuel),
         _ => None,
+    }
+}
+
+/// [`written_lane`] of a join: the lane of the values that reach it, also
+/// through other joins. Joins can lead back to each other (a loop that
+/// skips its addition on some iterations joins the old and the new sum
+/// before the join at its head), and one met again adds nothing. `None`
+/// when a value is a vector, or when there are too many to follow.
+fn joined_lane(
+    function: &Function,
+    value: ValueId,
+    depth: u8,
+    fuel: &mut u32,
+) -> Option<FloatLane> {
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[ValueId; 16]> = smallvec::smallvec![value];
+    let mut lane = None;
+    let mut mixed = false;
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == 64 {
+            return None;
+        }
+        seen.push(id);
+        if let Op::Phi { inputs, .. } = &function.value(id).op {
+            if inputs.len() > 16 {
+                return None;
+            }
+            work.extend(inputs.iter().map(|&(_, input)| input));
+            continue;
+        }
+        let here = written_lane_within(function, id, depth + 1, fuel)?;
+        match lane {
+            Some(FloatLane::Register) | None => lane = Some(here),
+            Some(known) => mixed |= here != FloatLane::Register && here != known,
+        }
+    }
+    if mixed {
+        Some(FloatLane::Register)
+    } else {
+        lane
     }
 }
 
@@ -1810,7 +1852,7 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
     {
         return Some((*v, lane));
     }
-    Some((value, written_lane(function, value, 0)?))
+    Some((value, written_lane(function, value)?))
 }
 
 /// [`held`] for an XMM argument register: a value the function moved
