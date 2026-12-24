@@ -62,7 +62,7 @@ impl CalleeNames {
     /// A value of everything the census reads of these tables, whatever
     /// order the maps iterate in: a census kept for other tables is not
     /// this image's.
-    fn census_fingerprint(&self) -> u64 {
+    pub(super) fn census_fingerprint(&self) -> u64 {
         // SplitMix64's finalizer over a row's parts; the rows are summed.
         fn row(kind: u64, key: u64, text: u64, more: u64) -> u64 {
             let mut value = kind

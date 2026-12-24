@@ -208,6 +208,15 @@ pub(super) struct Pointees {
 }
 
 impl Pointees {
+    pub(super) fn encode(&self, writer: &mut super::Writer) {
+        super::encode_named(&self.entries, &self.table, writer);
+    }
+
+    pub(super) fn decode(reader: &mut super::Reader<'_>) -> Option<Self> {
+        let (entries, table) = super::decode_named(reader)?;
+        Some(Self { entries, table })
+    }
+
     pub(super) fn of(&self, entry: u64) -> CallerStructs {
         let mut out = CallerStructs::default();
         let Ok(at) = self.entries.binary_search_by_key(&entry, |row| row.0) else {

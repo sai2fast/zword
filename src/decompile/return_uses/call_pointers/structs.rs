@@ -55,6 +55,15 @@ pub(super) struct Structs {
 }
 
 impl Structs {
+    pub(super) fn encode(&self, writer: &mut super::Writer) {
+        super::encode_named(&self.entries, &self.table, writer);
+    }
+
+    pub(super) fn decode(reader: &mut super::Reader<'_>) -> Option<Self> {
+        let (entries, table) = super::decode_named(reader)?;
+        Some(Self { entries, table })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

@@ -101,6 +101,7 @@ pub mod go_recovery;
 pub(crate) mod graph_facts;
 pub mod hir;
 pub mod id_hash;
+pub(crate) mod image_tables;
 pub mod inferred_types;
 pub(crate) mod itanium_names;
 pub mod library_types;

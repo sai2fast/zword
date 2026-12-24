@@ -46,6 +46,33 @@ pub(super) struct Candidates {
     answers: Mutex<Option<Box<[u8]>>>,
 }
 
+impl Candidates {
+    /// The candidates; the answers to them are found again when asked for.
+    pub(super) fn encode(&self, writer: &mut super::Writer) {
+        writer.list(&self.entries, |writer, candidate| {
+            writer.u64(candidate.entry);
+            writer.u8(candidate.position);
+            writer.u8(u8::from(candidate.wrapper));
+        });
+    }
+
+    pub(super) fn decode(reader: &mut super::Reader<'_>) -> Option<Self> {
+        let entries = reader.list(10, |reader| {
+            Some(Candidate {
+                entry: reader.u64()?,
+                position: reader.u8()?,
+                wrapper: reader.flag()?,
+            })
+        })?;
+        (entries.len() <= LIMIT && entries.iter().all(|row| usize::from(row.position) < ARGS)).then(
+            || Self {
+                entries,
+                ..Self::default()
+            },
+        )
+    }
+}
+
 /// Only one potential slot per body. Keep the original solver's vetoes,
 /// including conflicts from observed callers. One incoming edge can
 /// suggest a wrapper, but only the wrapper's own walk can confirm it.

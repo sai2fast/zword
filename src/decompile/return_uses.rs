@@ -65,6 +65,7 @@
 //! `callers`). A function the image's own name tables give a documented
 //! prototype keeps it.
 
+use super::image_tables::{Reader as TableReader, TableStore, Writer as TableWriter, ascending};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Mutex;
@@ -853,6 +854,72 @@ impl Sites {
         });
     }
 
+    fn encode(&self, writer: &mut TableWriter) {
+        match self {
+            Self::Packed(table) => {
+                writer.u8(0);
+                writer.u64(table.base);
+                writer.list(&table.starts, |writer, &start| writer.u32(start));
+                writer.list(&table.rows, |writer, &row| writer.u32(row));
+            }
+            Self::Narrow { base, span, rows } => {
+                writer.u8(1);
+                writer.u64(*base);
+                writer.u32(*span);
+                writer.list(rows, |writer, &[target, address]| {
+                    writer.u32(target);
+                    writer.u32(address);
+                });
+            }
+            Self::Wide(rows) => {
+                writer.u8(2);
+                writer.list(rows, |writer, &(target, address)| {
+                    writer.u64(target);
+                    writer.u64(address);
+                });
+            }
+        }
+    }
+
+    /// The rows [`encode`](Self::encode) wrote, when they have the form the
+    /// lookups rely on: sorted, and a directory that stays in the rows.
+    fn decode(reader: &mut TableReader<'_>) -> Option<Self> {
+        match reader.u8()? {
+            0 => {
+                let base = reader.u64()?;
+                let starts = reader.list(4, TableReader::u32)?;
+                let rows = reader.list(4, TableReader::u32)?;
+                let whole = starts.first() == Some(&0)
+                    && starts.last().is_some_and(|&end| end as usize == rows.len())
+                    && starts.windows(2).all(|pair| pair[0] <= pair[1]);
+                let sorted = || {
+                    starts
+                        .windows(2)
+                        .all(|pair| rows[pair[0] as usize..pair[1] as usize].is_sorted())
+                };
+                (whole && sorted()).then(|| {
+                    Self::Packed(PackedSites {
+                        base,
+                        starts: starts.into_boxed_slice(),
+                        rows: rows.into_boxed_slice(),
+                    })
+                })
+            }
+            1 => {
+                let base = reader.u64()?;
+                let span = reader.u32()?;
+                let rows = reader.list(8, |reader| Some([reader.u32()?, reader.u32()?]))?;
+                (base.checked_add(u64::from(u32::MAX)).is_some() && rows.is_sorted())
+                    .then_some(Self::Narrow { base, span, rows })
+            }
+            2 => {
+                let rows = reader.list(16, |reader| Some((reader.u64()?, reader.u64()?)))?;
+                rows.is_sorted().then_some(Self::Wide(rows))
+            }
+            _ => None,
+        }
+    }
+
     fn all(&self) -> Rows<'_> {
         match self {
             Self::Packed(table) => Rows::Packed(table, 0, 0, table.rows.len()),
@@ -1375,6 +1442,81 @@ impl CallerIndex {
         }
         let (index, taken) = Self::build_held(image, pe.as_ref())?;
         Self::finish_build(image, pe.as_ref(), index, taken)
+    }
+
+    /// [`build`](Self::build), with the scanned rows kept in `store` for the
+    /// next process. The code's bytes are not kept: they are read from the
+    /// image again. The rows of an x86-64 image only; the handlers of an
+    /// ARM32 image cost less to find than a file does to read.
+    pub(crate) fn build_kept(image: &Image, store: Option<&TableStore>) -> Option<Self> {
+        let store =
+            store.filter(|_| image.info.architecture == "x86_64" && image.code_capture().is_none());
+        let Some(store) = store else {
+            return Self::build(image);
+        };
+        if let Some(mut index) = store.load("callers", 0, Self::decode)
+            && let Some(code) = Self::held_code(image)
+        {
+            index.code = Code::Held(code);
+            return Some(index);
+        }
+        let index = Self::build(image)?;
+        if image.capture_failure().is_none() {
+            store.save("callers", 0, |writer| index.encode(writer));
+        }
+        Some(index)
+    }
+
+    /// The executable segments' bytes, as [`build_held`](Self::build_held)
+    /// holds them.
+    fn held_code(image: &Image) -> Option<Vec<(u64, Vec<u8>)>> {
+        let mut code: Vec<(u64, Vec<u8>)> = Vec::new();
+        for range in Self::whole_code(image) {
+            let backed = range.end - range.start;
+            let mut bytes = Vec::with_capacity(usize::try_from(backed).ok()?);
+            while (bytes.len() as u64) < backed {
+                let at = range.start.checked_add(bytes.len() as u64)?;
+                let want = (backed - bytes.len() as u64).min(64 * 1024) as usize;
+                let chunk = image.read_code(at, want).ok()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            code.push((range.start, bytes));
+        }
+        code.sort_by_key(|(start, _)| *start);
+        Some(code)
+    }
+
+    fn encode(&self, writer: &mut TableWriter) {
+        self.calls.encode(writer);
+        self.jumps.encode(writer);
+        writer.list(&self.tail_jumps, |writer, &word| writer.u64(word));
+        writer.list(&self.taken, |writer, &address| writer.u64(address));
+        writer.list(&self.functions, |writer, &(start, end)| {
+            writer.u64(start);
+            writer.u64(end);
+        });
+    }
+
+    fn decode(reader: &mut TableReader<'_>) -> Option<Self> {
+        let calls = Sites::decode(reader)?;
+        let jumps = Sites::decode(reader)?;
+        let tail_jumps = reader.list(8, TableReader::u64)?;
+        let taken = reader.list(8, TableReader::u64)?;
+        let functions = reader.list(16, |reader| Some((reader.u64()?, reader.u64()?)))?;
+        (tail_jumps.len() == jumps.all().len().div_ceil(64)
+            && ascending(&taken, |address| *address)
+            && ascending(&functions, |row| row.0))
+        .then(|| Self {
+            calls,
+            jumps,
+            tail_jumps,
+            taken,
+            functions,
+            ..Self::default()
+        })
     }
 
     /// The lowest mapped address of `image`.
