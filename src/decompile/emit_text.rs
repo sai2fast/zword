@@ -4555,6 +4555,7 @@ impl Printer<'_> {
             return;
         }
         let suffix = self.valid_c_suffix(&names);
+        let delphi_string = self.delphi_string_call(effect, reads, args, &names);
         let mut first = true;
         if let Effect::Aarch64LoadTag {
             base,
@@ -4785,11 +4786,23 @@ impl Printer<'_> {
                 }
                 other => format!("__{}{suffix}", label(other)),
             };
+            let (text, delphi_operands) = match delphi_string {
+                Some((name, operands)) => (name, Some(operands)),
+                None => (text, None),
+            };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The operand-roles layer: the operands of an ARM effect in the
             // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            if let Some(operands) = &delphi_operands {
+                for (index, &arg) in operands.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.operand(line, arg, TERNARY + 1);
+                }
+                first = false;
+            } else if self.operand_roles
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;

@@ -615,3 +615,42 @@ fn a_signed_divide_by_a_positive_constant_prints_the_plain_constant() {
     assert!(shown.contains("(int32_t)eax / 2"), "{shown}");
     assert!(!shown.contains("(int32_t)2"), "{shown}");
 }
+
+/// rep movsd, then `lea eax, [esi+edi]; ret`: the advanced ESI and EDI are
+/// read, so the helper names both.
+#[test]
+fn a_rep_movsd_whose_advanced_registers_are_read_is_a_copy_helper() {
+    let code = [0xf3, 0xa5, 0x8d, 0x04, 0x3e, 0xc3];
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("__copy32__esi__edi("), "{shown}");
+    assert!(!shown.contains("__x86_string"), "{shown}");
+}
+
+/// rep movsd and `ret`: nothing it leaves is read, so the helper takes only
+/// its inputs.
+#[test]
+fn a_rep_movsd_whose_advanced_registers_are_unused_is_a_plain_copy_helper() {
+    let code = [0xf3, 0xa5, 0xc3];
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("__copy32("), "{shown}");
+    assert!(!shown.contains("__x86_string"), "{shown}");
+}
+
+/// rep stosd, then `mov eax, edi; ret`: EDI is read after the fill.
+#[test]
+fn a_rep_stosd_whose_edi_is_read_is_a_fill_helper() {
+    let code = [0xf3, 0xab, 0x89, 0xf8, 0xc3];
+    let shown = text(&image(&[(0, &code)]), true);
+    assert!(shown.contains("__fill32__edi("), "{shown}");
+    assert!(!shown.contains("__x86_string"), "{shown}");
+}
+
+/// The same rep movsd in a program that is not Delphi stays opaque, as it
+/// was before: no helper name is printed for it.
+#[test]
+fn a_rep_movsd_outside_delphi_stays_opaque_without_a_helper() {
+    let code = [0xb9, 0x76, 0x00, 0x00, 0x00, 0xf3, 0xa5, 0x8d, 0x04, 0x3e, 0xc3];
+    let shown = text(&image(&[(0, &code)]), false);
+    assert!(shown.contains("__opaque(\"atomic or repeat prefix"), "{shown}");
+    assert!(!shown.contains("__copy32") && !shown.contains("__fill"), "{shown}");
+}

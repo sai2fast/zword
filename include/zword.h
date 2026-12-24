@@ -963,6 +963,53 @@ static zw_state zw_effect(const char *name, zw_state s) {
     zr_stop(name);
 }
 
+/* --------------------------------------------- i386 REP MOVS and REP STOS
+ * Delphi's `rep movs` and `rep stos` printed as calls, where the function
+ * uses their registers: `__copy32__esi__edi(dst, src, count, &esi, &edi)`,
+ * `__fill8__edi(dst, value, count)` (one result is the return value). Each
+ * moves one element of 8, 16 or 32 bits at a time, upward, reading the
+ * element before writing it, so overlapping ranges behave as the
+ * instruction does (memcpy would not). Addresses and the count are the
+ * 32-bit registers; the outputs are the advanced ESI and EDI and zero ECX,
+ * through the pointers the name gives, in the order it gives them. */
+static inline uint32_t zw_i386_rep(int size, int store, uint32_t dst, uint32_t src,
+                                   uint32_t count, uint32_t *esi, uint32_t *edi,
+                                   uint32_t *ecx) {
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t element[4];
+        for (int k = 0; k < size; k++)
+            element[k] = store ? (uint8_t)(src >> (8 * k))
+                               : ((uint8_t *)(uintptr_t)src)[k];
+        for (int k = 0; k < size; k++)
+            ((uint8_t *)(uintptr_t)dst)[k] = element[k];
+        if (!store) src += (uint32_t)size;
+        dst += (uint32_t)size;
+    }
+    if (esi) *esi = src;
+    if (edi) *edi = dst;
+    if (ecx) *ecx = 0;
+    return dst;
+}
+#define ZW_I386_REP(n, size) \
+static inline void __copy##n(uint32_t dst, uint32_t src, uint32_t count) { \
+    zw_i386_rep(size, 0, dst, src, count, 0, 0, 0); } \
+static inline void __copy##n##__esi__edi(uint32_t dst, uint32_t src, uint32_t count, \
+                                         uint32_t *esi, uint32_t *edi) { \
+    zw_i386_rep(size, 0, dst, src, count, esi, edi, 0); } \
+static inline void __copy##n##__esi__edi__ecx(uint32_t dst, uint32_t src, uint32_t count, \
+                                              uint32_t *esi, uint32_t *edi, uint32_t *ecx) { \
+    zw_i386_rep(size, 0, dst, src, count, esi, edi, ecx); } \
+static inline void __fill##n(uint32_t dst, uint32_t value, uint32_t count) { \
+    zw_i386_rep(size, 1, dst, value, count, 0, 0, 0); } \
+static inline uint32_t __fill##n##__edi(uint32_t dst, uint32_t value, uint32_t count) { \
+    return zw_i386_rep(size, 1, dst, value, count, 0, 0, 0); } \
+static inline void __fill##n##__edi__ecx(uint32_t dst, uint32_t value, uint32_t count, \
+                                         uint32_t *edi, uint32_t *ecx) { \
+    zw_i386_rep(size, 1, dst, value, count, 0, edi, ecx); }
+ZW_I386_REP(8, 1)
+ZW_I386_REP(16, 2)
+ZW_I386_REP(32, 4)
+
 #define zw_unknown(name) (zr_stop("unknown value " name), (uint64_t)0)
 
 /* A 16-byte result returned in a register pair (pair-results layer,
