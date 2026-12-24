@@ -4741,14 +4741,30 @@ pub(crate) fn model_stack_moves(ir: &mut crate::ir::FunctionIr) {
         if let Some(clearing) = loops.get(&block.start) {
             let start = block.start;
             let bytes = i64::from(clearing.bytes) * i64::from(clearing.count);
-            let (reason, counter) = if clearing.bytes > 8 {
-                ("touches the pages of the frame", "eax")
+            let clears = clearing.bytes <= 8;
+            let (reason, counter): (&str, &[&str]) = if clears {
+                ("sets the locals to 0", &[])
             } else {
-                ("sets the locals to 0", "ecx")
+                ("touches the pages of the frame", &["eax"])
             };
             for (index, instruction) in block.instructions.iter_mut().enumerate() {
                 instruction.effects = if index == 0 {
-                    crate::ir::i386_stack_move(reason, &[counter], -bytes)
+                    let mut effects = crate::ir::i386_stack_move(reason, counter, -bytes);
+                    if clears {
+                        // The loop counts ECX down to 0 and leaves it there.
+                        effects.push(Effect::Write {
+                            destination: Location::Register {
+                                slice: RegisterSlice {
+                                    root: "ecx".into(),
+                                    low_bit: 0,
+                                    bits: 32,
+                                },
+                            },
+                            value: Value::Constant { value: 0, bits: 32 },
+                            zero_extend_upper: false,
+                        });
+                    }
+                    effects
                 } else {
                     vec![Effect::Nop]
                 };

@@ -960,3 +960,19 @@ fn an_object_call_whose_methods_pop_different_words_keeps_its_mark() {
     );
     assert!(shown.contains("/*?*/"), "{shown}");
 }
+
+/// mov ecx, 2; push 0; push 0; dec ecx; jnz loop; push ecx; mov eax, ecx;
+/// pop ecx; ret: the loop that clears two words leaves ECX at 0.
+#[test]
+fn the_prologue_loop_that_clears_the_locals_leaves_ecx_zero() {
+    let code = [
+        0xb9, 0x02, 0x00, 0x00, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x49, 0x75, 0xf9, 0x51, 0x8b, 0xc1,
+        0x59, 0xc3,
+    ];
+    let shown = text(&code, true);
+    assert!(!shown.contains("unknown_ecx"), "{shown}");
+    assert!(shown.contains("sets the locals to 0"), "{shown}");
+    // The pushed ECX and the `mov eax, ecx` after the loop are both 0.
+    assert!(shown.contains("local_14 = 0;"), "{shown}");
+    assert!(shown.contains("return 0;"), "{shown}");
+}
