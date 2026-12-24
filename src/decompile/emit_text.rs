@@ -3142,7 +3142,15 @@ impl Printer<'_> {
             value.basis,
         );
         line.text.push(' ');
-        self.cast(line, id, operand_type);
+        // Delphi's signed divide by a positive constant reads as the plain
+        // constant: the dividend's cast already makes the operator signed.
+        let positive_divisor = matches!(
+            self.function.value(divide.right).op,
+            Op::Const(constant) if (1..=0x7fff_ffff).contains(&constant.get())
+        );
+        if !(self.function.delphi && divide.signed && positive_divisor) {
+            self.cast(line, id, operand_type);
+        }
         self.operand(line, divide.right, UNARY);
         line.text.push(')');
         if divide.guarded() {
@@ -4547,6 +4555,7 @@ impl Printer<'_> {
             return;
         }
         let suffix = self.valid_c_suffix(&names);
+        let delphi_string = self.delphi_string_call(effect, reads, args, &names);
         let mut first = true;
         if let Effect::Aarch64LoadTag {
             base,
@@ -4777,11 +4786,23 @@ impl Printer<'_> {
                 }
                 other => format!("__{}{suffix}", label(other)),
             };
+            let (text, delphi_operands) = match delphi_string {
+                Some((name, operands)) => (name, Some(operands)),
+                None => (text, None),
+            };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The operand-roles layer: the operands of an ARM effect in the
             // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            if let Some(operands) = &delphi_operands {
+                for (index, &arg) in operands.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.operand(line, arg, TERNARY + 1);
+                }
+                first = false;
+            } else if self.operand_roles
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;
