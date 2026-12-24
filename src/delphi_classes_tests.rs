@@ -944,3 +944,86 @@ fn a_full_push_buffer_keeps_the_arguments_of_the_next_call() {
     let model = code.model(&[FACTORY, CLEAR]);
     assert_eq!(model.fixed.get(&call).map(|fixed| fixed.words), Some(4));
 }
+
+/// An object type at `OBJECT`, where its methods run.
+const OBJECT: u32 = BASE + 0xa00;
+
+impl Code {
+    /// An object type at `cell`: the size of its objects, the table pointer
+    /// and the methods.
+    fn object(&mut self, cell: u32, size: u32, pointer: u32, methods: &[u32]) {
+        self.word(cell, cell + 12);
+        self.word(cell + 4, size);
+        self.word(cell + 8, pointer);
+        for (index, &method) in methods.iter().enumerate() {
+            self.word(cell + 12 + 4 * index as u32, method);
+        }
+    }
+}
+
+#[test]
+fn an_object_type_is_read() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    let model = code.model(&[]);
+    assert_eq!(
+        model.classes.objects,
+        vec![ObjectType {
+            pointer: 4,
+            methods: vec![DRAW, CLICK],
+        }]
+    );
+}
+
+#[test]
+fn a_cell_with_a_wrong_size_pointer_or_method_is_no_object_type() {
+    let cases: [(u32, u32, &[u32]); 6] = [
+        (2, 4, &[DRAW]),
+        (MAX_OBJECT_SIZE + 4, 4, &[DRAW]),
+        (8, 5, &[DRAW]),
+        (8, u32::MAX, &[DRAW]),
+        (8, 4, &[0x1234]),
+        (8, 4, &[]),
+    ];
+    for (size, pointer, methods) in cases {
+        let mut code = Code::new();
+        code.object(OBJECT, size, pointer, methods);
+        let model = code.model(&[]);
+        assert!(model.classes.objects.is_empty(), "{size} {pointer:x}");
+    }
+}
+
+#[test]
+fn a_call_through_an_object_type_is_recorded() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    // mov edx, [eax+4]; call [edx+4]; ret
+    code.put(MAIN, &[0x8b, 0x50, 4, 0xff, 0x52, 4, 0xc3]);
+    let model = code.model(&[]);
+    assert_eq!(
+        model.by_table,
+        HashMap::from([(u64::from(MAIN) + 3, (4, 4))])
+    );
+}
+
+#[test]
+fn eax_rewritten_after_the_load_is_not_a_table_call() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    // mov edx, [eax+4]; mov eax, ebx; call [edx+4]; ret
+    code.put(MAIN, &[0x8b, 0x50, 4, 0x8b, 0xc3, 0xff, 0x52, 4, 0xc3]);
+    let model = code.model(&[]);
+    assert!(model.by_table.is_empty());
+}
+
+#[test]
+fn an_object_of_a_known_class_is_no_table_call() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    constructor(&mut code);
+    let at = create(&mut code, MAIN, CELLS);
+    // mov edx, [eax+4]; call [edx+4]; ret
+    code.put(at, &[0x8b, 0x50, 4, 0xff, 0x52, 4, 0xc3]);
+    let model = code.model(&[NEW, HELPER]);
+    assert!(model.by_table.is_empty());
+}

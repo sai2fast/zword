@@ -135,15 +135,65 @@ pub(crate) enum Slot {
     Dynamic(u16),
 }
 
+/// An object type: its cell holds the cell's address + 12, then the size of
+/// an object, the table pointer `P` (the object's word at `P`, which the
+/// code loads to call the methods) and the methods by slot / 4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectType {
+    pointer: u32,
+    methods: Vec<u32>,
+}
+
+/// Most methods of one object type.
+const MAX_OBJECT_METHODS: usize = 256;
+/// Largest object of an object type.
+const MAX_OBJECT_SIZE: u32 = 1 << 20;
+
 #[derive(Debug, Default)]
 pub(crate) struct Classes {
     by_address: BTreeMap<u32, Class>,
+    /// The object types of the code, in address order.
+    objects: Vec<ObjectType>,
     derived: HashMap<u32, Vec<u32>>,
     /// Routines in virtual slots at different offsets.
     shared: HashSet<u32>,
     /// The words of the event at each offset, when every class with one
     /// there agrees (`None` when they do not).
     events: HashMap<u32, Option<u8>>,
+}
+
+/// The object type whose cell is at `cell`, if the cell and its words are
+/// one: the methods run from `cell + 12` up to a none word (0 or -1) or to
+/// the next cell. Every word read is charged to the budget.
+fn read_object(memory: &Memory, cell: u32, budget: &mut usize) -> Option<ObjectType> {
+    let at = |offset: u32| cell.wrapping_add(offset);
+    if memory.word(cell)? != at(12) {
+        return None;
+    }
+    let size = memory.word(at(4))?;
+    let pointer = memory.word(at(8))?;
+    if !(4..=MAX_OBJECT_SIZE).contains(&size)
+        || (pointer as i32) < 0
+        || u64::from(pointer) + 4 > u64::from(size)
+    {
+        return None;
+    }
+    let mut methods = Vec::new();
+    let mut method_at = at(12);
+    loop {
+        let word = memory.word(method_at)?;
+        if word == method_at.wrapping_add(12) || word == 0 || word == u32::MAX {
+            break;
+        }
+        memory.at(word)?;
+        methods.push(word);
+        if methods.len() > MAX_OBJECT_METHODS {
+            return None;
+        }
+        method_at = method_at.wrapping_add(4);
+    }
+    *budget = budget.saturating_sub(methods.len() + 1);
+    (!methods.is_empty()).then_some(ObjectType { pointer, methods })
 }
 
 /// The mapped bytes of the image that classes and code are read from.
@@ -199,6 +249,7 @@ impl Classes {
         let mut pending = Vec::new();
         let mut budget = MAX_ENTRIES;
         let mut kinds = Kinds::default();
+        let mut objects = Vec::new();
         for (start, bytes) in &memory.code {
             for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let address = (*start as u32).wrapping_add(at as u32 * 4);
@@ -213,11 +264,15 @@ impl Classes {
                     by_address.insert(class, table);
                     pending.push((class, properties));
                 }
+                if let Some(object) = read_object(memory, address, &mut budget) {
+                    objects.push(object);
+                }
             }
         }
         let events = settle_events(&mut by_address, pending, &kinds.by_name);
         let mut classes = Self {
             by_address,
+            objects,
             derived: HashMap::new(),
             shared: HashSet::new(),
             events,
@@ -241,6 +296,36 @@ impl Classes {
 
     pub(crate) fn get(&self, class: u32) -> Option<&Class> {
         self.by_address.get(&class)
+    }
+
+    /// The methods at `slot` of the object types whose table pointer is
+    /// `pointer`; empty when one of them has no method there.
+    pub(crate) fn object_methods(&self, pointer: u32, slot: u32) -> BTreeSet<u32> {
+        if slot % 4 != 0 {
+            return BTreeSet::new();
+        }
+        let index = (slot / 4) as usize;
+        let mut found = BTreeSet::new();
+        for object in self
+            .objects
+            .iter()
+            .filter(|object| object.pointer == pointer)
+        {
+            match object.methods.get(index) {
+                Some(&method) => {
+                    found.insert(method);
+                }
+                None => return BTreeSet::new(),
+            }
+        }
+        found
+    }
+
+    /// The methods of every object type, which the pass reads.
+    fn object_method_addresses(&self) -> impl Iterator<Item = u32> + '_ {
+        self.objects
+            .iter()
+            .flat_map(|object| object.methods.iter().copied())
     }
 
     /// The words of the event field at `offset` of an object of `class`.
@@ -884,6 +969,9 @@ struct Program<'a> {
     /// The calls by number whose object has no known class: the number is
     /// in SI and EAX is no object ([`Model::by_number_only`]).
     by_number_only: HashMap<u64, u16>,
+    /// The calls `call [r+slot]` of a method of an object type, by address:
+    /// the table pointer and the slot ([`Model::by_table`]).
+    by_table: HashMap<u64, (u32, u32)>,
     /// `@CallDynaInst` and the like: the method's number is in SI.
     by_number: HashSet<u32>,
     /// `@AsClass`, the `as` operator.
@@ -1126,6 +1214,7 @@ impl Program<'_> {
             self.give(Place::Global(at), Object(class));
         }
         self.by_number_only.remove(&instruction.ip());
+        self.by_table.remove(&instruction.ip());
         let mut site = None;
         let mut fixed: Option<Fixed> = None;
         let index = function
@@ -1216,6 +1305,28 @@ impl Program<'_> {
                     });
                 }
             }
+        }
+        // `mov edx,[eax+P]; call [edx+slot]` of an object of no known class.
+        if site.is_none()
+            && interface.is_none()
+            && fixed.is_none()
+            && !matches!(registers[EAX], Object(_))
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement32() % 4 == 0
+            && let Some(index) = index
+            && let Some(pointer) = loads_object_table(function, index, instruction.memory_base())
+            && self
+                .classes
+                .objects
+                .iter()
+                .any(|object| object.pointer == pointer)
+        {
+            self.spend(MAX_RUN);
+            self.by_table.insert(
+                instruction.ip(),
+                (pointer, instruction.memory_displacement32()),
+            );
         }
         match interface.or(fixed) {
             Some(fixed) => {
@@ -1609,6 +1720,10 @@ pub(crate) struct Model {
     /// The calls by number (`@CallDynaInst`) whose object has no known class,
     /// with the number: their methods are every one with the number.
     pub(crate) by_number_only: HashMap<u64, u16>,
+    /// The calls `call [r+slot]` of a method of an object type, whose object
+    /// has no known class and whose table pointer `P` (loaded by
+    /// `mov r,[EAX+P]`) is one of the types': by address, `(P, slot)`.
+    pub(crate) by_table: HashMap<u64, (u32, u32)>,
 }
 
 /// A call of an event handler: `call [obj+N]` with EAX loaded from
@@ -1657,6 +1772,37 @@ fn writes(
                     | OpAccess::ReadCondWrite
             ) && used.register().full_register32() == family
         })
+}
+
+/// The table pointer `P` when the code before the call, in one straight run,
+/// loads `base` by `mov base, [EAX+P]` and does not write EAX after that
+/// load. Not when `base` is EAX itself.
+fn loads_object_table(function: &Function, call: usize, base: Register) -> Option<u32> {
+    if base == Register::None || base.full_register32() == Register::EAX {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut at = call;
+    for _ in 0..MAX_RUN {
+        if at == 0 || is_target(function, at) || function.next[at - 1] != [at as u32] {
+            return None;
+        }
+        let previous = &function.code[at - 1];
+        let is_load = previous.mnemonic() == Mnemonic::Mov
+            && previous.op0_kind() == OpKind::Register
+            && previous.op0_register() == base
+            && previous.op1_kind() == OpKind::Memory
+            && previous.memory_base() == Register::EAX
+            && previous.memory_index() == Register::None;
+        if is_load {
+            return Some(previous.memory_displacement32());
+        }
+        if writes(&mut factory, previous, Register::EAX) || writes(&mut factory, previous, base) {
+            return None;
+        }
+        at -= 1;
+    }
+    None
 }
 
 /// Whether the code before the call, in one straight run, last writes EAX
@@ -1714,16 +1860,18 @@ impl Model {
 
     fn of(memory: &Memory, entry: Option<u32>, called: &[u64], kept: &dyn Fn(u64) -> u8) -> Self {
         let classes = Classes::read(memory);
-        if classes.by_address.is_empty() {
+        if classes.by_address.is_empty() && classes.objects.is_empty() {
             return Self {
                 classes,
                 sites: HashMap::new(),
                 fixed: HashMap::new(),
                 by_number_only: HashMap::new(),
+                by_table: HashMap::new(),
             };
         }
         let mut entries: BTreeSet<u32> = called.iter().map(|&entry| entry as u32).collect();
         entries.extend(classes.methods().into_keys());
+        entries.extend(classes.object_method_addresses());
         entries.extend(entry);
         let entries: Vec<u32> = entries.into_iter().collect();
         let mut budget = MAX_CODE;
@@ -1772,6 +1920,7 @@ impl Model {
             sites: HashMap::new(),
             fixed: HashMap::new(),
             by_number_only: HashMap::new(),
+            by_table: HashMap::new(),
         };
         program.functions = functions;
         let mut factory = InstructionInfoFactory::new();
@@ -1819,11 +1968,17 @@ impl Model {
         } else {
             HashMap::new()
         };
+        let by_table = if settled {
+            std::mem::take(&mut program.by_table)
+        } else {
+            HashMap::new()
+        };
         Self {
             classes,
             sites,
             fixed,
             by_number_only,
+            by_table,
         }
     }
 }
