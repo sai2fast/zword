@@ -310,10 +310,10 @@ fn every_x86_recipe_equals_the_flag_formula_on_all_8_bit_operands() {
     }
     // Subtract 12, Decrement 10, Add 6, Increment 6, Logic 14 for each of
     // 18 operators, SignedMultiply 12, Rotate 6 for each of 2, StoreAh 2,
-    // Andn 6, Blsi 4, Blsr 4, Bzhi 4, Blsmsk 6, Bextr 12.
+    // Andn 6, Blsi 4, Blsr 4, Bzhi 4, Blsmsk 6, Bextr 12, TestedBit 14.
     assert_eq!(
         rows,
-        12 + 10 + 6 + 6 + 14 * 18 + 12 + 6 * 2 + 2 + 6 + 4 + 4 + 4 + 6 + 12
+        12 + 10 + 6 + 6 + 14 * 18 + 12 + 6 * 2 + 2 + 6 + 4 + 4 + 4 + 6 + 12 + 14
     );
     assert!(kept > 0);
     assert!(compared > 10_000_000 / (RIGHT_STEP as u64), "{compared}");
