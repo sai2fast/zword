@@ -2970,18 +2970,32 @@ fn is_class_create(graph: &FunctionGraph) -> bool {
 /// into EDX, pushes the registers and the exception frame of the run-time
 /// library, and jumps through an import slot. Its bytes up to that slot.
 fn is_raise(graph: &FunctionGraph) -> bool {
-    let code: String = graph
+    let mut records: Vec<_> = graph
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
+        .collect();
+    records.sort_by_key(|record| record.address);
+    let code: String = records
+        .iter()
         .map(|record| record.bytes.as_str().to_owned())
         .collect();
-    code.contains(RAISE_BODY)
+    raises_from_start(&code)
 }
 
 /// The hex of the @RaiseExcept body, from its `pop edx` to `jmp [slot]`
 /// (the slot's address is left out).
 pub(crate) const RAISE_BODY: &str = "5a54555756535052546a076a0168defaed0e52ff25";
+
+/// Whether code in hex is @RaiseExcept from its first byte: the body, or the
+/// check for a nil object before it (`or eax,eax; jne; mov eax,0xd8; call`).
+pub(crate) fn raises_from_start(hex: &str) -> bool {
+    hex.starts_with(RAISE_BODY)
+        || hex
+            .strip_prefix("0bc0750ab8d8000000e8")
+            .and_then(|rest| rest.get(8..))
+            .is_some_and(|rest| rest.starts_with(RAISE_BODY))
+}
 
 /// Follow the stack pointer, the frame pointer, entry values and loaded
 /// import slots over the graph from its entry. `call_step` says what each

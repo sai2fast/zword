@@ -5867,7 +5867,7 @@ fn is_raise_target(image: &Image, target: u64) -> bool {
         return false;
     };
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    hex.contains(crate::x86_32_abi::RAISE_BODY)
+    crate::x86_32_abi::raises_from_start(&hex)
 }
 
 /// Why a call to `target` does not return, if evidence says so, and whether

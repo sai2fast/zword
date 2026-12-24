@@ -1939,3 +1939,12 @@ fn methods_of_one_declaration_are_read_together() {
     assert_eq!(methods_together(&[odd]), None);
     assert_eq!(methods_together(&[known, method(Some(8), None)]), None);
 }
+
+#[test]
+fn raise_body_from_the_start_is_a_raise() {
+    assert!(raises_from_start(RAISE_BODY));
+    let check = "0bc0750ab8d8000000e8";
+    assert!(raises_from_start(&format!("{check}11223344{RAISE_BODY}")));
+    assert!(raises_from_start(&format!("{check}00000000{RAISE_BODY}")));
+    assert!(!raises_from_start(&format!("c3{RAISE_BODY}")));
+}
