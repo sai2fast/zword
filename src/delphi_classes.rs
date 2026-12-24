@@ -192,6 +192,7 @@ impl Classes {
         let mut by_address = BTreeMap::new();
         let mut pending = Vec::new();
         let mut budget = MAX_ENTRIES;
+        let mut kinds = Kinds::default();
         for (start, bytes) in &memory.code {
             for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let address = (*start as u32).wrapping_add(at as u32 * 4);
@@ -200,14 +201,15 @@ impl Classes {
                     return Self::default();
                 }
                 if class == address.wrapping_add(SELF_POINTER)
-                    && let Some((table, properties)) = read_class(memory, class, &mut budget)
+                    && let Some((table, properties)) =
+                        read_class(memory, class, &mut budget, &mut kinds)
                 {
                     by_address.insert(class, table);
                     pending.push((class, properties));
                 }
             }
         }
-        let events = settle_events(&mut by_address, pending);
+        let events = settle_events(&mut by_address, pending, &kinds.by_name);
         let mut classes = Self {
             by_address,
             derived: HashMap::new(),
@@ -439,7 +441,12 @@ impl Classes {
 
 /// The table of a class. Every row looked at is taken from `budget`, also
 /// those of a table that turns out to be none.
-fn read_class(memory: &Memory, class: u32, budget: &mut usize) -> Option<(Class, Properties)> {
+fn read_class(
+    memory: &Memory,
+    class: u32,
+    budget: &mut usize,
+    kinds: &mut Kinds,
+) -> Option<(Class, Properties)> {
     let mut rows = |count: u32| {
         *budget = budget.saturating_sub(1 + count as usize);
         (*budget > 0).then_some(count)
@@ -515,7 +522,7 @@ fn read_class(memory: &Memory, class: u32, budget: &mut usize) -> Option<(Class,
     // Read after the rest: a bad property table leaves the class without
     // events, and only an exhausted budget loses the class.
     let properties = match entry(60) {
-        Some(info) => read_properties(memory, info, &mut rows).ok()?,
+        Some(info) => read_properties(memory, info, kinds, &mut rows).ok()?,
         None => Properties::default(),
     };
     Some((
@@ -539,8 +546,18 @@ fn read_class(memory: &Memory, class: u32, budget: &mut usize) -> Option<(Class,
 struct Properties {
     /// The event fields: their offset in the object and their method type.
     events: Vec<(u32, Signature)>,
-    /// The kind of every property type that has type info, by its name.
-    kinds: Vec<(String, u8)>,
+}
+
+/// What the type infos of an image say, shared by all its classes: the
+/// kind of each type info read, and the kind of each identifier name, the
+/// first kept.
+#[derive(Default)]
+struct Kinds {
+    /// By address, the kind of the type info, or `None` where it does not
+    /// read as a name.
+    read: HashMap<u32, Option<u8>>,
+    /// By lowercase name, the kind of the first type info of that name.
+    by_name: HashMap<String, u8>,
 }
 
 /// A method type: its parameters' flags and type names, and a function's
@@ -572,6 +589,7 @@ macro_rules! or_empty {
 fn read_properties(
     memory: &Memory,
     info: u32,
+    kinds: &mut Kinds,
     rows: &mut dyn FnMut(u32) -> Option<u32>,
 ) -> Result<Properties, ()> {
     let mut properties = Properties::default();
@@ -593,15 +611,9 @@ fn read_properties(
         let Some(ti) = memory.word(pointer).filter(|&ti| ti != 0) else {
             continue;
         };
-        let Some(&kind) = memory.at(ti).and_then(|bytes| bytes.first()) else {
+        let Some(kind) = type_kind(memory, ti, kinds, rows)? else {
             continue;
         };
-        let Some((name, _)) = short(memory, ti.wrapping_add(1)) else {
-            continue;
-        };
-        properties
-            .kinds
-            .push((String::from_utf8_lossy(&name).to_ascii_lowercase(), kind));
         if kind == 8 && getter >> 24 == 0xff {
             if let Some(signature) = read_signature(memory, ti, rows)? {
                 properties.events.push((getter & 0xff_ffff, signature));
@@ -609,6 +621,37 @@ fn read_properties(
         }
     }
     Ok(properties)
+}
+
+/// The kind of the type info at `ti`, read once per image, or `None` where
+/// it does not read. A name that is an identifier is kept in `kinds`, its
+/// first kept of the name, and charged to the budget. `Err` when the budget
+/// is gone.
+fn type_kind(
+    memory: &Memory,
+    ti: u32,
+    kinds: &mut Kinds,
+    rows: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<Option<u8>, ()> {
+    if let Some(&kind) = kinds.read.get(&ti) {
+        return Ok(kind);
+    }
+    let kind = memory
+        .at(ti)
+        .and_then(|bytes| bytes.first())
+        .copied()
+        .filter(|_| short(memory, ti.wrapping_add(1)).is_some());
+    if let Some(kind) = kind
+        && let Some(name) = memory.name(ti.wrapping_add(1))
+    {
+        let name = name.to_ascii_lowercase();
+        if !kinds.by_name.contains_key(&name) {
+            rows(1).ok_or(())?;
+            kinds.by_name.insert(name, kind);
+        }
+    }
+    kinds.read.insert(ti, kind);
+    Ok(kind)
 }
 
 /// The method type at `ti`, or `None` where it does not read. `Err` when the
@@ -658,20 +701,8 @@ fn read_signature(
 /// The names of the types a handler's parameters and result may have, as
 /// Delphi has them: a result may not be a string.
 const PLAIN: [&str; 14] = [
-    "integer",
-    "cardinal",
-    "longint",
-    "longword",
-    "word",
-    "smallint",
-    "byte",
-    "shortint",
-    "boolean",
-    "wordbool",
-    "longbool",
-    "char",
-    "string",
-    "pointer",
+    "integer", "cardinal", "longint", "longword", "word", "smallint", "byte", "shortint",
+    "boolean", "wordbool", "longbool", "char", "string", "pointer",
 ];
 
 /// The words of an event's handler, when its arguments are passed as the
@@ -708,13 +739,8 @@ fn event_words(kinds: &HashMap<String, u8>, signature: &Signature) -> Option<u8>
 fn settle_events(
     by_address: &mut BTreeMap<u32, Class>,
     pending: Vec<(u32, Properties)>,
+    kinds: &HashMap<String, u8>,
 ) -> HashMap<u32, Option<u8>> {
-    let mut kinds = HashMap::new();
-    for (_, properties) in &pending {
-        for (name, kind) in &properties.kinds {
-            kinds.entry(name.clone()).or_insert(*kind);
-        }
-    }
     let mut events: HashMap<u32, Option<u8>> = HashMap::new();
     for (class, properties) in pending {
         let Some(table) = by_address.get_mut(&class) else {
@@ -731,7 +757,7 @@ fn settle_events(
             let words = if named[offset] > 1 {
                 None
             } else {
-                event_words(&kinds, signature)
+                event_words(kinds, signature)
             };
             table.events.insert(*offset, words);
             events
@@ -818,6 +844,9 @@ struct Function {
     next: Vec<Vec<u32>>,
     /// Whether EBP is the frame pointer.
     framed: bool,
+    /// Whether the instruction at each index is a jump target, other than
+    /// from the instruction before it.
+    targets: Vec<bool>,
     /// The call of a constructor that makes the object when EAX is a class:
     /// `test dl, dl; je L; add esp, -16; call @ClassCreate`.
     creates: Option<u64>,
@@ -1071,22 +1100,28 @@ impl Program<'_> {
             let offset = instruction.memory_displacement32();
             if !matches!(registers[base], Class(_))
                 && offset != 0
-                && index.is_some_and(|index| loads_event_self(function, index, instruction.memory_base(), offset))
+                && let Some(index) = index
             {
+                // The event is looked up first: the walk back is charged
+                // only for an event that is there.
                 let object = match registers[base] {
                     Object(class) => Some(class),
                     _ => None,
                 };
                 let words = match object {
-                    Some(class) => {
-                        self.classes.event(class, offset, |work| self.spend(work))
-                    }
+                    Some(class) => self.classes.event(class, offset, |work| self.spend(work)),
                     None => self.classes.any_event(offset),
                 };
-                fixed = words.map(|words| Fixed {
-                    words,
-                    known_class: object.is_some(),
-                });
+                let walks = words.is_some() && {
+                    self.spend(MAX_RUN);
+                    loads_event_self(function, index, instruction.memory_base(), offset)
+                };
+                if walks {
+                    fixed = words.map(|words| Fixed {
+                        words,
+                        known_class: object.is_some(),
+                    });
+                }
             }
         }
         match fixed {
@@ -1377,12 +1412,23 @@ fn read_function(memory: &Memory, entry: u32, end: u32, budget: &mut usize) -> O
                 && code[3].flow_control() == FlowControl::Call
         })
         .map(|code| code[3].ip());
+    let mut targets = vec![false; code.len()];
+    for (from, next) in next.iter().enumerate() {
+        for &to in next {
+            if from + 1 != to as usize
+                && let Some(target) = targets.get_mut(to as usize)
+            {
+                *target = true;
+            }
+        }
+    }
     Some(Function {
         entry,
         code,
         next,
         framed,
         creates,
+        targets,
     })
 }
 
@@ -1447,27 +1493,33 @@ const MAX_RUN: usize = 32;
 /// Whether the instruction at `at` is a jump target, other than from the
 /// instruction before it.
 fn is_target(function: &Function, at: usize) -> bool {
-    function
-        .next
-        .iter()
-        .enumerate()
-        .any(|(from, next)| from + 1 != at && next.contains(&(at as u32)))
+    function.targets.get(at).copied().unwrap_or(false)
 }
 
 /// Whether the instruction may write the register, or one of its family.
-fn writes(instruction: &Instruction, register: Register) -> bool {
-    use Mnemonic::*;
-    let family = register.full_register32();
-    match instruction.mnemonic() {
-        Cmp | Test | Push | Nop => false,
-        // Implicit writes: taken to write any register.
-        Mul | Imul | Div | Idiv | Cdq | Cwde | Xchg | Cmpxchg | Lodsb | Lodsw | Lodsd | Cpuid | Rdtsc
-        | Pop | Popad | Popfd | Call | Leave | Xadd => true,
-        _ => {
-            instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register().full_register32() == family
-        }
+fn writes(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    register: Register,
+) -> bool {
+    // A call may write any register.
+    if instruction.mnemonic() == Mnemonic::Call {
+        return true;
     }
+    let family = register.full_register32();
+    factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .any(|used| {
+            matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) && used.register().full_register32() == family
+        })
 }
 
 /// Whether the code before the call, in one straight run, last writes EAX
@@ -1477,6 +1529,7 @@ fn loads_event_self(function: &Function, call: usize, base: Register, offset: u3
         return false;
     }
     let wanted = offset.wrapping_add(4);
+    let mut factory = InstructionInfoFactory::new();
     let mut at = call;
     for _ in 0..MAX_RUN {
         if at == 0 || is_target(function, at) || function.next[at - 1] != [at as u32] {
@@ -1493,7 +1546,7 @@ fn loads_event_self(function: &Function, call: usize, base: Register, offset: u3
         if is_load {
             return true;
         }
-        if writes(previous, Register::EAX) || writes(previous, base) {
+        if writes(&mut factory, previous, Register::EAX) || writes(&mut factory, previous, base) {
             return false;
         }
         at -= 1;
@@ -1595,6 +1648,7 @@ impl Model {
                         next: Vec::new(),
                         framed: false,
                         creates: None,
+                        targets: Vec::new(),
                     },
                 );
                 // A call to itself asks whether it is a constructor.

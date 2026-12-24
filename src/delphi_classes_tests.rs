@@ -591,3 +591,74 @@ fn classes_that_disagree_about_a_base_classs_field_give_no_event() {
     let call = event_on_new(&mut code, CELLS);
     assert!(!code.model(&[NEW, HELPER]).fixed.contains_key(&call));
 }
+
+#[test]
+fn a_string_load_between_the_load_and_the_call_is_no_event() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    let call = event_call(&mut code, 8);
+    assert!(code.model(&[]).fixed.contains_key(&call));
+    // `lodsd` loads EAX between the load of the event's Self and the call.
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    code.put(MAIN, &[0x8b, 0x42, 0x0c, 0xad, 0xff, 0x52, 0x08, 0xc3]);
+    let call = u64::from(MAIN) + 4;
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+}
+
+#[test]
+fn a_jump_to_the_call_from_elsewhere_is_no_event() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    // `test ecx, ecx; je call; mov eax, [edx+12]; call [edx+8]; ret`: the
+    // `je` reaches the call without the load.
+    code.put(
+        MAIN,
+        &[
+            0x85, 0xc9, 0x74, 0x03, 0x8b, 0x42, 0x0c, 0xff, 0x52, 0x08, 0xc3,
+        ],
+    );
+    let call = u64::from(MAIN) + 7;
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+}
+
+#[test]
+fn many_properties_of_one_type_keep_one_name() {
+    // A class with `COUNT` properties, all of the type info at `TI`.
+    const COUNT: u32 = 20;
+    const CELL: u32 = BASE + 0xe00;
+    const TI: u32 = BASE + 0xe80;
+    let info = BASE;
+    let mut code = Code::new();
+    code.word(CELL, TI);
+    code.put(info, &[7, 6]);
+    code.put(info + 2, b"TChild");
+    code.put(info + 18, &[1, b'U']);
+    code.put(info + 20, &(COUNT as u16).to_le_bytes());
+    for index in 0..COUNT {
+        let at = info + 22 + 28 * index;
+        code.word(at, CELL);
+        code.word(at + 4, 0xff00_0000 | (0x10 + index));
+        code.put(at + 26, &[1, b'E']);
+    }
+    code.put(TI, &[2, 6]);
+    code.put(TI + 2, b"TColor");
+    let memory = Memory {
+        code: vec![(u64::from(BASE), code.0)],
+        data: vec![],
+    };
+    let mut kinds = Kinds::default();
+    let mut charged = 0;
+    let mut rows = |count: u32| {
+        charged += count;
+        Some(count)
+    };
+    let properties = read_properties(&memory, info, &mut kinds, &mut rows)
+        .ok()
+        .unwrap();
+    assert!(properties.events.is_empty());
+    assert_eq!(kinds.by_name.len(), 1);
+    assert_eq!(kinds.by_name.get("tcolor"), Some(&2));
+    // The table's rows, and one for the name.
+    assert_eq!(charged, COUNT + 1);
+}
