@@ -1904,3 +1904,38 @@ fn eax_and_float_arguments_only_count_on_delphi_helpers() {
     let float = parse(&["ret=4", "delphi", "float=1"]).expect("a Delphi float parses");
     assert_eq!(float.floats, 1);
 }
+
+#[test]
+fn methods_of_one_declaration_are_read_together() {
+    let method = |pops: Option<u16>, inferred: Option<u16>| CalleeStack {
+        pops: pops.ok_or_else(|| "depth-unknown".to_owned()),
+        inferred_pops: inferred,
+        delphi: true,
+        eax: true,
+        ..CalleeStack::default()
+    };
+    let known = method(Some(4), None);
+    // What one of them reads is an argument of all, and a register one of
+    // them spoils may be gone.
+    let second = CalleeStack {
+        edx: true,
+        kept: 1 << 3,
+        ..method(None, Some(4))
+    };
+    let together = methods_together(&[known.clone(), second.clone()]).unwrap();
+    assert_eq!(together.pops, Ok(4));
+    assert!(together.eax && together.edx && !together.ecx);
+    assert_eq!(together.kept, 1 << 3);
+    // The return of one alone is enough, also where its depth is not proven.
+    assert_eq!(methods_together(&[second]).unwrap().pops, Ok(4));
+    // One that reads EBX at its entry is not understood, and has no say.
+    let odd = CalleeStack {
+        other: Some("ebx"),
+        ecx: true,
+        ..method(Some(8), None)
+    };
+    let together = methods_together(&[known.clone(), odd.clone()]).unwrap();
+    assert!(together.pops == Ok(4) && !together.ecx);
+    assert_eq!(methods_together(&[odd]), None);
+    assert_eq!(methods_together(&[known, method(Some(8), None)]), None);
+}

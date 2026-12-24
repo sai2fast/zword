@@ -102,12 +102,16 @@ impl Code {
     }
 
     fn model(self, called: &[u32]) -> Model {
+        self.model_keeping(called, &|_| 0)
+    }
+
+    fn model_keeping(self, called: &[u32], kept: &dyn Fn(u64) -> u8) -> Model {
         let memory = Memory {
             code: vec![(u64::from(BASE), self.0)],
             data: vec![(VARIABLE, 0x1000)],
         };
         let called: Vec<u64> = called.iter().map(|&at| u64::from(at)).collect();
-        Model::of(&memory, Some(MAIN), &called, &|_| 0)
+        Model::of(&memory, Some(MAIN), &called, kept)
     }
 }
 
@@ -337,4 +341,88 @@ fn a_frame_slot_keeps_its_object() {
     let call = call_method(&mut code, MORE + 20, 0);
     let model = code.model(&[]);
     assert_eq!(model.sites, HashMap::from([(call, virtual_site(CHILD, 0))]));
+}
+
+/// The class of the object of the call at the end of `start`, code of a
+/// method of the child behind its frame's prologue.
+fn in_a_frame(start: &[u8]) -> Option<Site> {
+    let mut code = Code::new();
+    code.word(CHILD, MORE);
+    code.put(MORE, &[0x55, 0x8b, 0xec]);
+    code.put(MORE + 3, start);
+    let call = call_method(&mut code, MORE + 3 + start.len() as u32, 0);
+    code.model(&[]).sites.get(&call).copied()
+}
+
+#[test]
+fn a_frame_slot_holds_what_was_written_last() {
+    // test edx, edx; je L; mov [ebp-4], eax; L: mov eax, [ebp-4]
+    let one_way = [0x85, 0xd2, 0x74, 3, 0x89, 0x45, 0xfc, 0x8b, 0x45, 0xfc];
+    assert_eq!(in_a_frame(&one_way), Some(virtual_site(CHILD, 0)));
+    // mov [ebp-4], eax; mov ecx, [esi]; mov [ebp-4], ecx; mov eax, [ebp-4]
+    let written = [
+        0x89, 0x45, 0xfc, 0x8b, 0x0e, 0x89, 0x4d, 0xfc, 0x8b, 0x45, 0xfc,
+    ];
+    assert_eq!(in_a_frame(&written), None);
+}
+
+#[test]
+fn a_constructor_goes_on_with_an_object() {
+    let mut code = Code::new();
+    constructor(&mut code);
+    // Behind @ClassCreate the constructor calls a method of the object.
+    let call = call_method(&mut code, NEW + 12, 0);
+    let end = create(&mut code, MAIN, CELLS + 4);
+    code.put(end, &[0xc3]);
+    let model = code.model(&[NEW, HELPER]);
+    assert_eq!(model.sites, HashMap::from([(call, virtual_site(CHILD, 0))]));
+}
+
+#[test]
+fn a_helper_may_hand_the_object_back() {
+    let sites = |kept: u8| {
+        let mut code = Code::new();
+        code.call(DRAW_CHILD, HELPER);
+        // mov eax, [esi]; ret: only `kept` can tell.
+        code.put(HELPER, &[0x8b, 0x06, 0xc3]);
+        call_method(&mut code, DRAW_CHILD + 5, 0);
+        code.model_keeping(&[HELPER], &|_| kept).sites.len()
+    };
+    assert_eq!((sites(1), sites(0b110)), (1, 0));
+}
+
+#[test]
+fn a_method_belongs_to_the_highest_class_that_has_it() {
+    let mut code = Code::new();
+    // The parent derives from the stranger, which stands behind it.
+    code.word(PARENT - 36, CELLS + 12);
+    for class in [PARENT, STRANGER] {
+        code.word(class - 52, class + 0x90);
+        code.put(class + 0x90, &[1, 0, 12, 0]);
+        code.word(class + 0x94, CLICK);
+        code.put(class + 0x98, b"\x05Click");
+    }
+    let call = call_method(&mut code, DRAW, 0);
+    let model = code.model(&[]);
+    assert_eq!(
+        model.sites,
+        HashMap::from([(call, virtual_site(STRANGER, 0))])
+    );
+    assert_eq!(model.classes.published_names()[&CLICK], "TStranger.Click");
+}
+
+#[test]
+fn a_method_gets_the_objects_its_calls_pass() {
+    let mut code = Code::new();
+    // The child's method passes itself: mov edx, eax; then the call. The
+    // sibling's calls a method of what it gets: mov eax, edx; then the call.
+    code.put(DRAW_CHILD, &[0x8b, 0xd0]);
+    call_method(&mut code, DRAW_CHILD + 2, 0);
+    code.put(DRAW_SIBLING, &[0x8b, 0xc2]);
+    let call = call_method(&mut code, DRAW_SIBLING + 2, 0);
+    code.word(CHILD, DRAW_SIBLING);
+    code.word(SIBLING, DRAW);
+    code.word(CHILD + 4, DRAW_CHILD);
+    let model = code.model(&[]);
+    assert_eq!(model.sites.get(&call), Some(&virtual_site(CHILD, 0)));
 }

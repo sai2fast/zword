@@ -1,7 +1,7 @@
 //! Whole Delphi functions, from the bytes to the text: results that callers
 //! read, and constructors.
 
-use super::x87_values::tests::{text, text_at, text_importing};
+use super::x87_values::tests::{delphi_image, text, text_at, text_importing};
 
 /// `code` at each offset, with `nop` between.
 fn image(parts: &[(usize, &[u8])]) -> Vec<u8> {
@@ -591,4 +591,18 @@ fn methods_that_remove_different_words_say_nothing() {
     let shown = text_at(&code, true, 0x40_1020);
     assert!(!shown.contains("methods of the object's class"), "{shown}");
     assert!(shown.contains("/*?*/"), "{shown}");
+}
+
+#[test]
+fn a_method_only_the_class_table_names_is_a_function() {
+    let image = delphi_image(&overridden(&[0x89, 0x50, 4, 0xc3]));
+    let found = crate::discovery::discover(&image, Default::default());
+    let method = found
+        .candidates
+        .iter()
+        .find(|candidate| candidate.address == 0x40_1040);
+    assert_eq!(
+        method.unwrap().evidence,
+        [crate::discovery::CandidateEvidence::DataPointer { slot: 0x40_1118 }]
+    );
 }

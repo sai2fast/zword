@@ -35,7 +35,13 @@ pub(crate) fn text_importing(name: &str, code: &[u8], delphi: bool) -> String {
     text_in(bytes, code, delphi, 0x401000)
 }
 
-fn text_in(mut bytes: Vec<u8>, code: &[u8], delphi: bool, address: u64) -> String {
+/// The image of `code` (see [`text`]).
+pub(crate) fn delphi_image(code: &[u8]) -> Image {
+    let bytes = crate::sweep::pe32_fixture::Pe32::new().finish(false);
+    image_in(bytes, code, true)
+}
+
+fn image_in(mut bytes: Vec<u8>, code: &[u8], delphi: bool) -> Image {
     bytes[0x400..0x400 + code.len()].copy_from_slice(code);
     if delphi {
         bytes[0x9a] = 2;
@@ -48,8 +54,11 @@ fn text_in(mut bytes: Vec<u8>, code: &[u8], delphi: bool, address: u64) -> Strin
             bytes[at..at + 8].copy_from_slice(name);
         }
     }
-    let image =
-        Image::open_snapshot_bytes(std::path::Path::new("float.exe"), bytes.into()).unwrap();
+    Image::open_snapshot_bytes(std::path::Path::new("float.exe"), bytes.into()).unwrap()
+}
+
+fn text_in(bytes: Vec<u8>, code: &[u8], delphi: bool, address: u64) -> String {
+    let image = image_in(bytes, code, delphi);
     let limits = Limits {
         max_blocks: 64,
         max_instructions: 256,
