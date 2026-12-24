@@ -961,6 +961,47 @@ impl Code {
     }
 }
 
+/// The routine at `ROUTINE`, which only `MAIN` stores as a method pointer
+/// into an object field: `mov eax, VARIABLE; mov ecx, [eax+4]; call [ecx+4]`,
+/// the object of the table pointer at offset 4.
+const ROUTINE: u32 = BASE + 0x700;
+
+/// The object-field store `mov dword [eax+0x43], at; ret` in `MAIN`.
+fn store_of(at: u32) -> Vec<u8> {
+    let mut store = vec![0xc7, 0x40, 0x43];
+    store.extend(at.to_le_bytes());
+    store.push(0xc3);
+    store
+}
+
+/// `mov eax, VARIABLE; mov ecx, [eax+4]; call [ecx+4]; ret`.
+fn stored_routine() -> Vec<u8> {
+    let mut body = vec![0xb8];
+    body.extend(VARIABLE.to_le_bytes());
+    body.extend([0x8b, 0x48, 0x04, 0xff, 0x51, 0x04, 0xc3]);
+    body
+}
+
+#[test]
+fn a_call_in_a_routine_only_stored_as_a_pointer_is_read() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    code.put(MAIN, &store_of(ROUTINE));
+    code.put(ROUTINE, &stored_routine());
+    let model = code.model(&[]);
+    assert_eq!(model.by_table.get(&(u64::from(ROUTINE) + 8)), Some(&(4, 4)));
+}
+
+#[test]
+fn a_stored_constant_not_aligned_to_four_is_no_entry() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    code.put(MAIN, &store_of(ROUTINE + 2));
+    code.put(ROUTINE + 2, &stored_routine());
+    let model = code.model(&[]);
+    assert!(model.by_table.is_empty());
+}
+
 #[test]
 fn an_object_type_is_read() {
     let mut code = Code::new();

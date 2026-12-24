@@ -1819,6 +1819,58 @@ fn loads_object_table(function: &Function, call: usize, base: Register) -> Optio
     None
 }
 
+/// The code addresses that a routine stores into memory (`mov [m], imm32`),
+/// such as the method pointer of an object field: such a routine is called
+/// through the field, not by a direct call, so it is an entry of its own.
+/// Each code byte is tried once as the start of one instruction, so the
+/// work is linear in the size of the code; data between routines is not
+/// decoded as a run.
+fn stored_code(memory: &Memory, classes: &Classes) -> Vec<u32> {
+    const LIMIT: usize = 1 << 16;
+    let mut found = Vec::new();
+    if classes.by_address.is_empty() && classes.objects.is_empty() {
+        return found;
+    }
+    for (start, bytes) in &memory.code {
+        for i in 0..bytes.len() {
+            if found.len() >= LIMIT {
+                return found;
+            }
+            // C7 /0 with a memory operand: mov r/m32, imm32.
+            let Some(&modrm) = bytes.get(i + 1) else {
+                break;
+            };
+            if bytes[i] != 0xc7 || (modrm >> 3) & 7 != 0 || modrm >> 6 == 3 {
+                continue;
+            }
+            let end = (i + 15).min(bytes.len());
+            let mut decoder =
+                Decoder::with_ip(32, &bytes[i..end], *start + i as u64, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.mnemonic() != Mnemonic::Mov
+                || instruction.op0_kind() != OpKind::Memory
+                || instruction.op1_kind() != OpKind::Immediate32
+            {
+                continue;
+            }
+            let address = instruction.immediate32();
+            if address % 4 != 0 || memory.at(address).is_none() {
+                continue;
+            }
+            // An object type or a class cell is data, not a routine.
+            if classes.by_address.contains_key(&address)
+                || classes.objects.contains_key(&address)
+                || memory.word(address) == Some(address.wrapping_add(4))
+                || memory.word(address) == Some(address.wrapping_add(12))
+            {
+                continue;
+            }
+            found.push(address);
+        }
+    }
+    found
+}
+
 /// Whether the code before the call, in one straight run, last writes EAX
 /// by `mov eax, [base+offset+4]`, and `base` is not written after it.
 fn loads_event_self(function: &Function, call: usize, base: Register, offset: u32) -> bool {
@@ -1886,6 +1938,7 @@ impl Model {
         let mut entries: BTreeSet<u32> = called.iter().map(|&entry| entry as u32).collect();
         entries.extend(classes.methods().into_keys());
         entries.extend(classes.object_method_addresses());
+        entries.extend(stored_code(memory, &classes));
         entries.extend(entry);
         let entries: Vec<u32> = entries.into_iter().collect();
         let mut budget = MAX_CODE;
