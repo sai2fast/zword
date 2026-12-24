@@ -91,7 +91,9 @@ impl Printer<'_> {
                 "esi",
                 ["", "__esi__edi", "__esi__edi__ecx"].as_slice(),
             ),
-            crate::ir::X86StringOp::Store => ("fill", "eax", ["", "__edi", "__edi__ecx"].as_slice()),
+            crate::ir::X86StringOp::Store => {
+                ("fill", "eax", ["", "__edi", "__edi__ecx"].as_slice())
+            }
             _ => return None,
         };
         if !allowed.contains(&suffix.as_str()) {
@@ -100,10 +102,7 @@ impl Printer<'_> {
         let dst = self.input_of(reads, args, "edi")?;
         let src = self.input_of(reads, args, source)?;
         let count = self.input_of(reads, args, "ecx")?;
-        Some((
-            format!("__{helper}{bits}{suffix}"),
-            vec![dst, src, count],
-        ))
+        Some((format!("__{helper}{bits}{suffix}"), vec![dst, src, count]))
     }
 
     /// The value whose low `bits` bits `id` is: through zero and sign

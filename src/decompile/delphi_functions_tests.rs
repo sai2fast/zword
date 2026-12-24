@@ -649,8 +649,16 @@ fn a_rep_stosd_whose_edi_is_read_is_a_fill_helper() {
 /// was before: no helper name is printed for it.
 #[test]
 fn a_rep_movsd_outside_delphi_stays_opaque_without_a_helper() {
-    let code = [0xb9, 0x76, 0x00, 0x00, 0x00, 0xf3, 0xa5, 0x8d, 0x04, 0x3e, 0xc3];
+    let code = [
+        0xb9, 0x76, 0x00, 0x00, 0x00, 0xf3, 0xa5, 0x8d, 0x04, 0x3e, 0xc3,
+    ];
     let shown = text(&image(&[(0, &code)]), false);
-    assert!(shown.contains("__opaque(\"atomic or repeat prefix"), "{shown}");
-    assert!(!shown.contains("__copy32") && !shown.contains("__fill"), "{shown}");
+    assert!(
+        shown.contains("__opaque(\"atomic or repeat prefix"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("__copy32") && !shown.contains("__fill"),
+        "{shown}"
+    );
 }

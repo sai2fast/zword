@@ -141,7 +141,8 @@ fn fold_halving(ir: &mut FunctionIr) -> usize {
         let [.., sar, jns] = first.instructions.as_slice() else {
             continue;
         };
-        let Some(register) = (0u8..8).find(|&r| sar.bytes.as_str() == format!("d1{:02x}", 0xf8 | r))
+        let Some(register) =
+            (0u8..8).find(|&r| sar.bytes.as_str() == format!("d1{:02x}", 0xf8 | r))
         else {
             continue;
         };
@@ -175,12 +176,13 @@ fn fold_halving(ir: &mut FunctionIr) -> usize {
         let [
             Effect::Write {
                 destination: Location::Register { slice },
-                value: Value::Binary {
-                    op: BinaryOp::X86ShiftArithmeticRight,
-                    left,
-                    right,
-                    bits: 32,
-                },
+                value:
+                    Value::Binary {
+                        op: BinaryOp::X86ShiftArithmeticRight,
+                        left,
+                        right,
+                        bits: 32,
+                    },
                 ..
             },
             Effect::Flags { .. },
@@ -578,17 +580,18 @@ mod tests {
         let mut blocks = vec![
             block(
                 sar,
-                vec![
-                    exact(sar, sar_hex, sar_effects("eax")),
-                    jns_inst,
-                ],
+                vec![exact(sar, sar_hex, sar_effects("eax")), jns_inst],
                 vec![adc, target],
             ),
             block(adc, vec![adc_inst], vec![target]),
             block(
                 target,
                 vec![exact(target, after_hex, vec![Effect::Nop])],
-                if after_hex == "c3" { Vec::new() } else { vec![target + 2] },
+                if after_hex == "c3" {
+                    Vec::new()
+                } else {
+                    vec![target + 2]
+                },
             ),
         ];
         if after_hex != "c3" {
@@ -638,7 +641,10 @@ mod tests {
         // The sar keeps its flags on the old value.
         assert!(matches!(
             ir.blocks[0].instructions[0].effects.get(1),
-            Some(Effect::Flags { op: BinaryOp::X86ShiftArithmeticRight, .. })
+            Some(Effect::Flags {
+                op: BinaryOp::X86ShiftArithmeticRight,
+                ..
+            })
         ));
     }
 
@@ -649,7 +655,13 @@ mod tests {
         let mut ir = halving("d1f8", "eax", "83d000", "85c0", false);
         assert_eq!(bound_unmodeled(&mut ir), 1);
         let (sar, adc) = halved(&ir);
-        assert!(matches!(sar, Effect::Write { value: Value::MipsDivide { .. }, .. }));
+        assert!(matches!(
+            sar,
+            Effect::Write {
+                value: Value::MipsDivide { .. },
+                ..
+            }
+        ));
         assert!(matches!(adc, Effect::Nop));
     }
 
@@ -689,7 +701,11 @@ mod tests {
         // The lifted sar and adc, with the carry the shift leaves.
         let original = |x: i32| {
             let shifted = x >> 1;
-            if shifted < 0 { shifted + (x & 1) } else { shifted }
+            if shifted < 0 {
+                shifted + (x & 1)
+            } else {
+                shifted
+            }
         };
         for x in [0, 1, -1, -2, -3, i32::MIN, i32::MAX] {
             assert_eq!(original(x), x / 2, "x = {x}");
