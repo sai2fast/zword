@@ -397,6 +397,60 @@ fn a_packed_sum_that_skips_iterations_is_reported_not_shown() {
     assert!(!run.text().contains("/*double*/"), "{}", run.text());
 }
 
+/// Three paths that each write XMM0 and meet at the return.
+fn return_of_three_paths(writes: [&[u8]; 3]) -> FunctionGraph {
+    // The displacements below hold for writes of this size.
+    assert!(writes.iter().all(|write| write.len() == 4));
+    graph(
+        "elf",
+        "x86_64",
+        ENTRY,
+        &[
+            (&[&[0x85, 0xff], &[0x78, 0x08]], &[1, 3]), // test edi, edi; js
+            (&[&[0x74, 0x0c]], &[2, 4]),                // je
+            (&[writes[0], &[0xeb, 0x0a]], &[5]),
+            (&[writes[1], &[0xeb, 0x04]], &[5]),
+            (&[writes[2]], &[5]),
+            (&[RET], &[]),
+        ],
+    )
+}
+
+#[test]
+fn the_order_of_the_paths_into_a_join_does_not_matter() {
+    const DOUBLE: &[u8] = &[0xf2, 0x0f, 0x2a, 0xc6]; // cvtsi2sd xmm0, esi
+    const FLOAT: &[u8] = &[0xf3, 0x0f, 0x2a, 0xc6]; // cvtsi2ss xmm0, esi
+    const VECTOR: &[u8] = &[0x66, 0x0f, 0x10, 0x02]; // movupd xmm0, [rdx]
+    // A vector on one path is reported, whatever scalars the others bring.
+    for writes in [
+        [DOUBLE, FLOAT, VECTOR],
+        [DOUBLE, VECTOR, FLOAT],
+        [FLOAT, DOUBLE, VECTOR],
+        [FLOAT, VECTOR, DOUBLE],
+        [VECTOR, DOUBLE, FLOAT],
+        [VECTOR, FLOAT, DOUBLE],
+    ] {
+        let run = run(&return_of_three_paths(writes));
+        assert!(
+            run.float_issues().iter().any(|(kind, _)| *kind == Return),
+            "{writes:x?}\n{}",
+            run.text()
+        );
+        assert_eq!(run.status(), DecompilationStatus::Partial);
+    }
+    // Two different scalars leave the whole register, with no lane.
+    for writes in [
+        [DOUBLE, FLOAT, DOUBLE],
+        [FLOAT, DOUBLE, DOUBLE],
+        [DOUBLE, DOUBLE, FLOAT],
+    ] {
+        let run = run(&return_of_three_paths(writes));
+        let text = run.text();
+        assert_eq!(run.float_issues(), [], "{writes:x?}\n{text}");
+        assert!(run.signature().starts_with("/*xmm0*/ "), "{text}");
+    }
+}
+
 #[test]
 fn the_plain_native_row_keeps_the_old_bytes() {
     // The same double is void under the row before 83, and complete: the
