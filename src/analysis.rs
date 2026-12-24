@@ -5860,6 +5860,16 @@ fn raises_catchable(evidence: &str) -> bool {
     .any(|word| evidence.contains(word))
 }
 
+/// Whether the first bytes at `target` are Delphi's @RaiseExcept body
+/// ([`crate::x86_32_abi::RAISE_BODY`]).
+fn is_raise_target(image: &Image, target: u64) -> bool {
+    let Ok(bytes) = image.read_code(target, 40) else {
+        return false;
+    };
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.contains(crate::x86_32_abi::RAISE_BODY)
+}
+
 /// Why a call to `target` does not return, if evidence says so, and whether
 /// that evidence also needs the call site to show that nothing continues
 /// after the call (see [`NoReturnProof::call_free`]).
@@ -5886,6 +5896,9 @@ fn named_noreturn_target(
     target: u64,
     isa: InstructionSet,
 ) -> Option<(String, bool)> {
+    if image.pe32_delphi() && is_raise_target(image, target) {
+        return Some(("@RaiseExcept does not return".to_owned(), false));
+    }
     if let Some(name) = image.noreturn_names().entries.get(&target) {
         return Some((format!("{name} does not return"), false));
     }

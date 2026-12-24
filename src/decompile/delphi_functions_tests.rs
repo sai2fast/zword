@@ -606,3 +606,28 @@ fn a_method_only_the_class_table_names_is_a_function() {
         [crate::discovery::CandidateEvidence::DataPointer { slot: 0x40_1118 }]
     );
 }
+
+/// The body of @RaiseExcept as the run-time library has it: pop edx; push
+/// the registers; push 7 and 1 and the handler; push edx; jmp [0x402000].
+const RAISE: &[u8] = &[
+    0x5a, 0x54, 0x55, 0x57, 0x56, 0x53, 0x50, 0x52, 0x54, 0x6a, 0x07, 0x6a, 0x01, 0x68, 0xde, 0xfa,
+    0xed, 0x0e, 0x52, 0xff, 0x25, 0x00, 0x20, 0x40, 0x00,
+];
+
+/// mov eax, 1; call @RaiseExcept; mov eax, 2; ret: the code after the call
+/// is dead, so the result is 1 and no return of 2 is shown.
+fn raising(body: &[u8]) -> Vec<u8> {
+    let mut code = vec![0xb8, 0x01, 0x00, 0x00, 0x00];
+    code.extend(call(code.len(), 0x80));
+    code.extend([0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+    image(&[(0, &code), (0x80, body)])
+}
+
+#[test]
+fn a_call_to_raise_does_not_return() {
+    let shown = text(&raising(RAISE), true);
+    assert!(!shown.contains("return 2"), "{shown}");
+    // A routine that returns: its code after the call runs.
+    let shown = text(&raising(&[0x90, 0xc3]), true);
+    assert!(shown.contains("return 2"), "{shown}");
+}

@@ -2093,6 +2093,16 @@ fn summarize_image_with_returns(
         summary.kept |= 0b110;
         summary.pops = Ok(0);
     }
+    if delphi && is_raise(graph) {
+        // @RaiseExcept reads its exception record in EAX and never returns.
+        summary.eax = true;
+        summary.ecx = false;
+        summary.edx = false;
+        summary.other = None;
+        summary.others = 0;
+        summary.stack_read = 0;
+        summary.pops = Err("no-return".to_owned());
+    }
     if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
     {
         summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_pops, nested_of);
@@ -2865,6 +2875,23 @@ fn is_class_create(graph: &FunctionGraph) -> bool {
             .split_once("31d28d4c2410648b1a8919896908c74104")
             .is_some_and(|(_, rest)| rest.get(8..) == Some("89410c64890a5b595ac3"))
 }
+
+/// Whether the code is Delphi's @RaiseExcept: it pops the return address
+/// into EDX, pushes the registers and the exception frame of the run-time
+/// library, and jumps through an import slot. Its bytes up to that slot.
+fn is_raise(graph: &FunctionGraph) -> bool {
+    let code: String = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|record| record.bytes.as_str().to_owned())
+        .collect();
+    code.contains(RAISE_BODY)
+}
+
+/// The hex of the @RaiseExcept body, from its `pop edx` to `jmp [slot]`
+/// (the slot's address is left out).
+pub(crate) const RAISE_BODY: &str = "5a54555756535052546a076a0168defaed0e52ff25";
 
 /// Follow the stack pointer, the frame pointer, entry values and loaded
 /// import slots over the graph from its entry. `call_step` says what each
