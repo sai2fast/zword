@@ -2992,7 +2992,7 @@ pub(crate) const RAISE_BODY: &str = "5a54555756535052546a076a0168defaed0e52ff25"
 pub(crate) fn raises_from_start(hex: &str) -> bool {
     hex.starts_with(RAISE_BODY)
         || hex
-            .strip_prefix("0bc0750ab8d8000000e8")
+            .strip_prefix("09c0750ab8d8000000e8")
             .and_then(|rest| rest.get(8..))
             .is_some_and(|rest| rest.starts_with(RAISE_BODY))
 }
