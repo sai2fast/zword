@@ -3142,7 +3142,15 @@ impl Printer<'_> {
             value.basis,
         );
         line.text.push(' ');
-        self.cast(line, id, operand_type);
+        // Delphi's signed divide by a positive constant reads as the plain
+        // constant: the dividend's cast already makes the operator signed.
+        let positive_divisor = matches!(
+            self.function.value(divide.right).op,
+            Op::Const(constant) if (1..=0x7fff_ffff).contains(&constant.get())
+        );
+        if !(self.function.delphi && divide.signed && positive_divisor) {
+            self.cast(line, id, operand_type);
+        }
         self.operand(line, divide.right, UNARY);
         line.text.push(')');
         if divide.guarded() {

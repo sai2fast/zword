@@ -606,3 +606,12 @@ fn a_method_only_the_class_table_names_is_a_function() {
         [crate::discovery::CandidateEvidence::DataPointer { slot: 0x40_1118 }]
     );
 }
+
+/// sar eax, 1; jns +3; adc eax, 0; ret: Delphi's signed halving.
+#[test]
+fn a_signed_divide_by_a_positive_constant_prints_the_plain_constant() {
+    let halving = [0xd1, 0xf8, 0x79, 0x03, 0x83, 0xd0, 0x00, 0xc3];
+    let shown = text(&image(&[(0, &halving)]), true);
+    assert!(shown.contains("(int32_t)eax / 2"), "{shown}");
+    assert!(!shown.contains("(int32_t)2"), "{shown}");
+}
