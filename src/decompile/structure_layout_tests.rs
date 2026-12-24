@@ -452,9 +452,24 @@ fn nested_two_test_conditions_keep_the_tree_bounded() {
 
 /// As `checked`, under the readable twin of the native profile.
 fn checked_readable(name: &str, ir: &FunctionIr) -> (Output, String) {
-    let readable = crate::decompile::profile::with_readable(crate::decompile::profile::native());
+    use crate::decompile::profile::{native, with_readable};
+    checked_profile(name, ir, with_readable(native()))
+}
+
+/// As `checked_readable`, with the readable-structure layer, whose passes
+/// fold jumps after the layout.
+fn checked_structured(name: &str, ir: &FunctionIr) -> (Output, String) {
+    use crate::decompile::profile::{native, with_readable, with_readable_structure};
+    checked_profile(name, ir, with_readable_structure(with_readable(native())))
+}
+
+fn checked_profile(
+    name: &str,
+    ir: &FunctionIr,
+    profile: &'static crate::decompile::profile::SemanticProfile,
+) -> (Output, String) {
     let output =
-        crate::decompile::emit::tests::run_profile(ir, Some(side("pe", "x86_64")), readable);
+        crate::decompile::emit::tests::run_profile(ir, Some(side("pe", "x86_64")), profile);
     assert_eq!(check_traces(name, ir, &output), 6, "{name}: tree seeds");
     match check(ir, &output, 1..9) {
         TextCheck::Passed { compared } => assert_eq!(compared, 8, "{name}: text seeds"),
@@ -708,4 +723,442 @@ fn a_region_copy_that_returns_to_its_own_blocks_stops() {
         check_traces("a_region_copy_that_returns_to_its_own_blocks", &ir, &output),
         6
     );
+}
+
+/// ```c
+/// if (rcx < 4 || rdx < 4) {          // 0 and 4 both go to 0x20
+///     rax = 1; rbx = 3;
+///     if (rcx >= 2) {
+///         if (rdx >= 2) goto out;    // 0x26
+///         rbx = 5;                   // 0x30
+///     }
+///     do rax += 2; while (--rbx);    // 0x40, entered from 0x20 and 0x30
+/// } else {
+///     rax = 2;                       // 6
+/// }
+/// out:                               // 0x60
+/// if (rsi < 4 || rdi < 4) {          // 0x60 and 0x64 both go to 0x80
+///     rax += 1; while (rsi != 0) rsi--;
+/// } else {
+///     rax += 4;                      // 0x66
+/// }
+/// rax += rcx; 48 stores; return;     // 0xa0
+/// ```
+/// A jump into the first loop stands in the region the first two tests
+/// share, beside the label it names; the second two tests share a plain
+/// region.
+fn one_condition_repeats_a_label(delphi: bool) -> FunctionIr {
+    let mut ir = function(vec![
+        block(
+            0,
+            &[0x20, 4],
+            vec![
+                masked("rcx", 7),
+                masked("rdx", 7),
+                compare(read("rcx"), constant(4)),
+                branch(0x20, Some("b")),
+            ],
+        ),
+        block(
+            4,
+            &[0x20, 6],
+            vec![compare(read("rdx"), constant(4)), branch(0x20, Some("b"))],
+        ),
+        block(
+            6,
+            &[0x60],
+            vec![write("rax", constant(2)), branch(0x60, None)],
+        ),
+        block(
+            0x20,
+            &[0x40, 0x24],
+            vec![
+                write("rax", constant(1)),
+                write("rbx", constant(3)),
+                compare(read("rcx"), constant(2)),
+                branch(0x40, Some("b")),
+            ],
+        ),
+        block(
+            0x24,
+            &[0x30, 0x26],
+            vec![compare(read("rdx"), constant(2)), branch(0x30, Some("b"))],
+        ),
+        block(0x26, &[0x60], vec![branch(0x60, None)]),
+        block(
+            0x30,
+            &[0x40],
+            vec![write("rbx", constant(5)), branch(0x40, None)],
+        ),
+        block(
+            0x40,
+            &[0x40, 0x44],
+            vec![
+                write("rax", add(read("rax"), constant(2))),
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(0x40, Some("ne")),
+            ],
+        ),
+        block(0x44, &[0x60], vec![branch(0x60, None)]),
+        block(
+            0x60,
+            &[0x80, 0x64],
+            vec![
+                masked("rsi", 7),
+                masked("rdi", 7),
+                compare(read("rsi"), constant(4)),
+                branch(0x80, Some("b")),
+            ],
+        ),
+        block(
+            0x64,
+            &[0x80, 0x66],
+            vec![compare(read("rdi"), constant(4)), branch(0x80, Some("b"))],
+        ),
+        block(
+            0x66,
+            &[0xa0],
+            vec![
+                write("rax", add(read("rax"), constant(4))),
+                branch(0xa0, None),
+            ],
+        ),
+        block(
+            0x80,
+            &[0x90],
+            vec![
+                write("rax", add(read("rax"), constant(1))),
+                branch(0x90, None),
+            ],
+        ),
+        block(
+            0x90,
+            &[0xa0, 0x92],
+            vec![compare(read("rsi"), constant(0)), branch(0xa0, Some("e"))],
+        ),
+        block(0x92, &[0x90], vec![decrement("rsi"), branch(0x90, None)]),
+        block(0xa0, &[], long_return()),
+    ]);
+    ir.delphi = delphi.then_some(0);
+    ir
+}
+
+/// Every label a `goto` names stands in the text exactly once.
+fn assert_labels_stand_once(printed: &str) {
+    let mut jumps = 0;
+    for part in printed.split("goto ").skip(1) {
+        let label = part.split(';').next().unwrap();
+        let lines = printed
+            .lines()
+            .filter(|line| line.trim() == format!("{label}:"));
+        assert_eq!(lines.count(), 1, "{label}: {printed}");
+        jumps += 1;
+    }
+    assert!(jumps > 0, "{printed}");
+}
+
+/// In a Delphi function a condition stays joined when every jump to the
+/// label comes from the shared region: that region prints once, and the
+/// label with it.
+#[test]
+fn a_label_named_only_in_its_own_region_keeps_the_condition() {
+    let ir = one_condition_repeats_a_label(true);
+    let (_, printed) = checked_readable("one_condition_repeats_a_label", &ir);
+    assert_eq!(printed.matches(" || ").count(), 2, "{printed}");
+    assert_labels_stand_once(&printed);
+}
+
+/// In any other function such a label takes every joined condition apart.
+#[test]
+fn a_repeated_label_takes_every_condition_apart_outside_delphi() {
+    let ir = one_condition_repeats_a_label(false);
+    let (_, printed) = checked_readable("one_condition_repeats_a_label", &ir);
+    assert!(!printed.contains(" || "), "{printed}");
+    assert_labels_stand_once(&printed);
+}
+
+/// A copied block's label, marked past every block of the function, is no
+/// label a `goto` names, however often it stands in the tree.
+#[test]
+fn the_labels_of_copied_blocks_are_not_repeated_labels() {
+    use crate::decompile::emit::{Node, repeated_labels};
+    let copy = 1 | crate::decompile::structure_merge::COPY_MARK;
+    let nodes = [2, copy, 1, copy, 2, 1].map(Node::Label);
+    let repeated = repeated_labels(&nodes, &[false, true, false]);
+    assert_eq!(repeated.into_iter().collect::<Vec<_>>(), [1]);
+}
+
+/// ```c
+/// if (rcx != 0) { b[0] = rdx; if (rdx < 4) goto body; }    // 0, 3
+/// if (rsi != 0) { b[1] = rdi; if (rdi < 4) goto body; }    // 7, 10
+/// if (r8 != 0) { b[2] = r9; if (r9 < 4) goto body; }       // 14, 17
+/// goto out;
+/// body: rbx = 3;                 // 21
+/// do rax += 2; while (--rbx);    // 0x20
+/// out: rax += rcx; 48 stores; return;    // 0x30
+/// ```
+/// A chain of links whose second test does something first, as a call
+/// would, so that no two tests make one condition of the layout.
+/// Without `stores` the second tests do nothing else.
+fn chain_of_three_links(delphi: bool, stores: bool) -> FunctionIr {
+    let first = |start: u64, root: &str, to| {
+        block(
+            start,
+            &[to, start + 3],
+            vec![
+                masked(root, 7),
+                compare(read(root), constant(0)),
+                branch(to, Some("e")),
+            ],
+        )
+    };
+    let second = |start: u64, root: &str, slot: u64, to, flag| {
+        block(
+            start,
+            &[to, start + 4],
+            vec![
+                masked(root, 7),
+                if stores {
+                    store(absolute(0xb000 + slot * 8), read(root))
+                } else {
+                    masked(root, 7)
+                },
+                compare(read(root), constant(4)),
+                branch(to, Some(flag)),
+            ],
+        )
+    };
+    let mut ir = function(vec![
+        first(0, "rcx", 7),
+        second(3, "rdx", 0, 21, "b"),
+        first(7, "rsi", 14),
+        second(10, "rdi", 1, 21, "b"),
+        first(14, "r8", 0x30),
+        second(17, "r9", 2, 0x30, "ae"),
+        block(
+            21,
+            &[0x20],
+            vec![write("rbx", constant(3)), branch(0x20, None)],
+        ),
+        block(
+            0x20,
+            &[0x20, 0x24],
+            vec![
+                write("rax", add(read("rax"), constant(2))),
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(0x20, Some("ne")),
+            ],
+        ),
+        block(0x24, &[0x30], vec![branch(0x30, None)]),
+        block(0x30, &[], long_return()),
+    ]);
+    ir.delphi = delphi.then_some(0);
+    ir
+}
+
+#[test]
+fn a_chain_of_links_prints_without_jumps_between_them() {
+    let (_, other) = checked_structured("chain_of_three_links", &chain_of_three_links(false, true));
+    let (_, printed) =
+        checked_structured("chain_of_three_links", &chain_of_three_links(true, true));
+    // The two jumps to the next link go; the others are as they were.
+    let jumps = |text: &str| text.matches("goto ").count();
+    assert_eq!(jumps(&printed) + 2, jumps(&other), "{printed}\n{other}");
+}
+
+/// Links that only test print as one condition over the one body they
+/// share, and no label is left that nothing jumps to.
+#[test]
+fn a_chain_of_plain_links_is_one_condition() {
+    let ir = chain_of_three_links(true, false);
+    let (_, printed) = checked_structured("chain_of_three_links", &ir);
+    assert_eq!(printed.matches(" = 3;").count(), 1, "{printed}");
+    assert_eq!(printed.matches(" || ").count(), 3, "{printed}");
+    assert_eq!(printed.matches(" && ").count(), 2, "{printed}");
+    for line in printed.lines() {
+        if let Some(label) = line.trim().strip_suffix(':') {
+            assert!(printed.contains(&format!("goto {label};")), "{printed}");
+        }
+    }
+}
+
+/// Only a label that stands on two lines counts, wherever it is indented.
+#[test]
+fn a_label_on_two_lines_is_found() {
+    use crate::decompile::emit_text::label_printed_twice;
+    let twice = ["  L_10:", "goto L_10;", "    L_10:"];
+    assert!(label_printed_twice(twice.into_iter()));
+    let once = [
+        "L_10:",
+        "goto L_10;",
+        "goto L_10;",
+        "L_10_from_8:",
+        "default:",
+        "default:",
+    ];
+    assert!(!label_printed_twice(once.into_iter()));
+}
+
+/// Branches as the `and`s and `or`s of Delphi code leave them, made from
+/// `seed`: a block tests a register and jumps ahead, or just jumps, and
+/// about half of them add their own power of two to `rax` first. With `cycle`, one block near
+/// the end counts `rbx` down and jumps back.
+fn tangle(seed: u64, blocks: usize, cycle: bool) -> FunctionIr {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % below
+    };
+    let last = blocks - 1;
+    let back = (cycle && blocks > 4).then(|| (last - 1, 1 + random(last - 2)));
+    // Three of four tests jump to one of two places, as shared bodies are.
+    let shared = [last / 2 + 1, last];
+    // The statements of each block: a test, a jump, or a count.
+    let kinds: Vec<(usize, usize, bool)> = (0..last)
+        .map(|at| {
+            let near = shared[random(2)];
+            let target = if random(4) > 0 && near > at {
+                near
+            } else {
+                at + 1 + random(last - at)
+            };
+            (
+                usize::from(at > 0 && random(5) == 0),
+                target,
+                random(2) == 0,
+            )
+        })
+        .collect();
+    let size = |at: usize| match back {
+        _ if at == 0 => 6,
+        Some((from, _)) if from == at => 4,
+        _ if kinds[at].0 == 1 => 2,
+        _ if kinds[at].2 => 3,
+        _ => 2,
+    };
+    let mut starts = vec![0u64];
+    for at in 0..last {
+        starts.push(starts[at] + size(at));
+    }
+    let mut out = Vec::new();
+    for at in 0..last {
+        let (jumps, target, marked) = kinds[at];
+        let mark = write("rax", add(read("rax"), constant(1 << at)));
+        let mut effects = Vec::new();
+        if at == 0 {
+            effects.extend([
+                masked("rcx", 7),
+                masked("rdx", 7),
+                write("rbx", constant(3)),
+            ]);
+        }
+        let mut next = vec![starts[at + 1]];
+        if let Some((from, to)) = back
+            && from == at
+        {
+            effects.extend([
+                mark,
+                decrement("rbx"),
+                compare(read("rbx"), constant(0)),
+                branch(starts[to], Some("ne")),
+            ]);
+            next.insert(0, starts[to]);
+        } else if jumps == 1 {
+            effects.extend([mark, branch(starts[target], None)]);
+            next = vec![starts[target]];
+        } else {
+            let register = ["rcx", "rdx"][random(2)];
+            let test = ["b", "e", "ne", "ae"][random(4)];
+            if at > 0 && marked {
+                effects.push(mark);
+            }
+            effects.extend([
+                compare(read(register), constant(1 + random(6) as u64)),
+                branch(starts[target], Some(test)),
+            ]);
+            if at == 0 {
+                effects.insert(3, mark_first());
+            }
+            if target != at + 1 {
+                next.insert(0, starts[target]);
+            }
+        }
+        out.push(block(starts[at], &next, effects));
+    }
+    out.push(block(starts[last], &[], long_return()));
+    let mut ir = function(out);
+    ir.delphi = Some(0);
+    ir
+}
+
+fn mark_first() -> Effect {
+    write("rax", constant(1))
+}
+
+/// Whatever the jumps are, the printed text runs what the code runs: the
+/// passes that move code to the jumps that lead to it lose and add nothing.
+#[test]
+fn tangled_delphi_branches_print_what_they_run() {
+    for seed in 1..=240 {
+        let (blocks, cycle) = (5 + seed as usize % 9, seed % 3 == 0);
+        let name = format!("tangle {seed}");
+        let (_, printed) = checked_structured(&name, &tangle(seed, blocks, cycle));
+        for line in printed.lines() {
+            if let Some(label) = line.trim().strip_suffix(':')
+                && label.starts_with("L_")
+            {
+                assert!(
+                    printed.contains(&format!("goto {label};")),
+                    "{name}: {label} is idle\n{printed}"
+                );
+            }
+        }
+    }
+}
+
+/// ```c
+/// if (rcx != 0 && rdx == 3) goto L; // 0, 5
+/// if (rdx != 5) goto out;           // 7
+/// L: *0x9000 = 7;                   // 9
+/// out:                              // 10
+/// ```
+/// Merged tests never leave an empty arm before an `else`: the condition
+/// is negated instead.
+#[test]
+fn merged_tests_with_an_empty_arm_are_negated() {
+    for (first, second, third) in [("e", "e", "ne"), ("ne", "e", "ne"), ("e", "ne", "e")] {
+        let mut ir = function(vec![
+            block(
+                0,
+                &[7, 5],
+                vec![
+                    masked("rcx", 1),
+                    masked("rdx", 7),
+                    write("rax", constant(1)),
+                    compare(read("rcx"), constant(0)),
+                    branch(7, Some(first)),
+                ],
+            ),
+            block(
+                5,
+                &[9, 7],
+                vec![compare(read("rdx"), constant(3)), branch(9, Some(second))],
+            ),
+            block(
+                7,
+                &[10, 9],
+                vec![compare(read("rdx"), constant(5)), branch(10, Some(third))],
+            ),
+            block(9, &[10], vec![store(absolute(0x9000), constant(7))]),
+            block(10, &[], long_return()),
+        ]);
+        ir.delphi = Some(0);
+        let (_, printed) = checked_structured("empty_arm", &ir);
+        assert!(!printed.contains("goto"), "{printed}");
+        assert!(!printed.contains("{\n    } else"), "{printed}");
+    }
 }

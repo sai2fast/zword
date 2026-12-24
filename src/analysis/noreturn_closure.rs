@@ -61,10 +61,14 @@ const KEPT_GRAPHS: usize = 64;
 const PIECE: usize = 1024;
 
 /// Whether the closure answers for this image and instruction set: an
-/// A64 or x86-64 function outside an ARM64X scope. The caller decides
-/// which images use it at all (`AnalysisProfile::Current` on ELF).
+/// A64, x86-64 or i386 function outside an ARM64X scope. The caller decides
+/// which images use it at all (`AnalysisProfile::Current` on ELF, Delphi
+/// programs).
 pub(super) fn applies(isa: InstructionSet) -> bool {
-    matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) && !hybrid_scope::active()
+    matches!(
+        isa,
+        InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::Aarch64
+    ) && !hybrid_scope::active()
 }
 
 /// Calls in `graph` that evidence says do not return, as
@@ -469,8 +473,16 @@ impl Search<'_> {
 /// and no chain, or in none (`Image::pe_x64_handler_cover`). What a call
 /// raises then leaves the function, so no landing pad or exception filter
 /// of its own can turn a path that ends in a call that does not return
-/// into one that returns.
+/// into one that returns. In a Delphi program the code itself shows it.
 fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
+    if image.pe32_delphi() {
+        // i386 code installs its handlers itself, through FS (prefix 64).
+        return graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .all(|record| !record.bytes.as_str().starts_with("64"));
+    }
     let Some(cover) = image
         .unwind_cover()
         .or_else(|| image.pe_x64_handler_cover().map(|pe| &pe.cover))

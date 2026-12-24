@@ -128,3 +128,38 @@ fn a_register_only_a_later_call_could_take_is_not_a_result() {
     assert!(!printed.contains("unknown"), "{printed}");
     assert!(printed.contains("sub_9000(1);"), "{printed}");
 }
+
+#[test]
+fn a_delphi_call_leaves_its_flags_as_a_result() {
+    // Delphi's run-time helpers answer in the flags. A cdecl call on
+    // 32-bit x86, then the flags stored; the same code outside Delphi
+    // names nothing.
+    let convention = CallConvention::I386(crate::x86_32_abi::I386Call {
+        keeps: 0,
+        narrow: 0,
+        x87: None,
+        x87_base: 0,
+        floats: 0,
+        kind: crate::x86_32_abi::I386Kind::Cdecl,
+        callee_pops: 0,
+        stack_words: None,
+        basis: crate::x86_32_abi::I386Basis::CallerCleanup,
+    });
+    let mut ir = after_call(convention, None, "flags");
+    ir.delphi = Some(0);
+    let printed = text(&run(&ir, Some(side("pe", "i386"))));
+    let call_line = printed
+        .lines()
+        .position(|line| line.contains("sub_9000("))
+        .expect("the call is printed");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert!(
+        lines[call_line + 1].contains("= __result_flags();"),
+        "flags right after the call: {printed}"
+    );
+
+    let plain = after_call(convention, None, "flags");
+    let printed = text(&run(&plain, Some(side("pe", "i386"))));
+    assert!(!printed.contains("__result_flags"), "{printed}");
+    assert!(printed.contains("unknown_flags"), "{printed}");
+}

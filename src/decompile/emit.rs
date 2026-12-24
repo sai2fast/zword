@@ -36,7 +36,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -300,6 +300,9 @@ pub struct Tree {
     /// frame (`source_returns`): the text prints the statements a test runs
     /// first in its condition.
     pub source_returns: bool,
+    /// Some label a jump names stands in two copies of a region. The text
+    /// is right only if both print as one.
+    pub twins: bool,
 }
 
 impl Tree {
@@ -350,15 +353,18 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
     let min = i32::MIN as u32;
     let signed_overflow = *signed && left_word == Some(min) && right_word == Some(u32::MAX);
     let undefined = right_word == Some(0) || signed_overflow;
+    // An x86 divide faults on those operands: nothing after it runs.
+    let faults = function.delphi;
     Some(RenderedMipsDivision {
         left: *left,
         right: *right,
         signed: *signed,
         remainder: *remainder,
         undefined,
-        check_zero: right_word.is_none() && !undefined,
+        check_zero: right_word.is_none() && !undefined && !faults,
         check_overflow: *signed
             && !undefined
+            && !faults
             && left_word.is_none_or(|word| word == min)
             && right_word.is_none_or(|word| word == u32::MAX),
     })
@@ -815,6 +821,36 @@ fn is_trivial(function: &Function, id: ValueId) -> bool {
     let leaf = |id: ValueId| matches!(function.value(id).op, Op::Const(_) | Op::LiveIn(_));
     match &function.value(id).op {
         Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => leaf(*a) && leaf(*b),
+        _ => is_x87_constant(function, id),
+    }
+}
+
+/// Whether the value is an x87 number in the format of a store.
+fn is_x87_conversion(function: &Function, id: ValueId) -> bool {
+    let Op::Intrinsic { name, .. } = function.value(id).op else {
+        return false;
+    };
+    matches!(
+        function.intrinsics.get(name as usize),
+        Some(IntrinsicDef::Value {
+            op: super::hir::ValueOp::X87To { .. },
+        })
+    )
+}
+
+/// A floating-point constant of x87 code: a literal at each use.
+fn is_x87_constant(function: &Function, id: ValueId) -> bool {
+    use super::hir::ValueOp;
+    let Op::Intrinsic { name, args } = &function.value(id).op else {
+        return false;
+    };
+    match function.intrinsics.get(*name as usize) {
+        Some(IntrinsicDef::Value {
+            op: ValueOp::X87From { .. },
+        }) => matches!(args[..], [arg] if matches!(function.value(arg).op, Op::Const(_))),
+        Some(IntrinsicDef::Value {
+            op: ValueOp::X87 { .. },
+        }) => args.is_empty(),
         _ => false,
     }
 }
@@ -1706,6 +1742,7 @@ fn plan(
     coalesce(
         function,
         graph,
+        switches,
         &positions,
         &mut kind,
         &mut var_of,
@@ -1829,11 +1866,14 @@ fn inline_conversions(
 ///
 /// Two values can share a variable when neither is still needed at the
 /// point the other is defined. Liveness is taken from every HIR use,
-/// printed or not, which can only add conflicts.
+/// printed or not, which can only add conflicts. A `switch` reads its
+/// selector where it stands, although the jump may read only the row a byte
+/// map gives for it, or the value it was made from (Delphi only).
 #[allow(clippy::too_many_arguments)]
 fn coalesce(
     function: &Function,
     graph: &Graph,
+    switches: &Switches,
     positions: &Positions,
     kind: &mut [Kind],
     var_of: &mut [u32],
@@ -1917,6 +1957,11 @@ fn coalesce(
         block
             .term
             .for_each_operand(|operand| touch(operand, LAST, &mut uses));
+        if function.delphi
+            && let Some(switch) = switches.get(&(index as u32))
+        {
+            touch(switch.sel, LAST, &mut uses);
+        }
         // A value flowing into a successor's join is read at the very end
         // of this block.
         for &successor in &block.succs {
@@ -2315,6 +2360,11 @@ struct Builder<'a> {
     compound_copied: u32,
     /// The copies went past their bound: this tree is not used.
     compound_overflow: bool,
+    /// The first tests of the two-test conditions this tree has, each with
+    /// the labels in its copied region and the targets of the jumps there.
+    compounds: Vec<(BlockId, Vec<BlockId>, Vec<BlockId>)>,
+    /// First tests that are not joined with a second one in this tree.
+    compound_refused: BTreeSet<BlockId>,
     depth: usize,
     pending: Vec<Pending>,
     /// Which plain stores a pending load may be read past.
@@ -2322,6 +2372,8 @@ struct Builder<'a> {
     stats: TreeStats,
     budget: Budget,
     scratch: Vec<ValueId>,
+    /// The size of tree the statement being formed may have.
+    room: u32,
     goto_causes: Vec<GotoCause>,
     /// The readability layer of the profile.
     readable: bool,
@@ -2460,7 +2512,7 @@ impl Builder<'_> {
                     return Err(EmitError::Internal("a folded value is read out of place"));
                 };
                 let entry = self.pending.remove(position);
-                if reads.size + entry.size <= MAX_TREE_NODES {
+                if reads.size + entry.size <= self.room {
                     reads.size += entry.size;
                     reads.loads.extend(entry.loads);
                     for var in entry.reads {
@@ -2519,6 +2571,12 @@ impl Builder<'_> {
             }
             let mut operands = std::mem::take(&mut self.scratch);
             printed_operands(function, self.calls, id, &mut operands);
+            // An x87 number stored in memory is one assignment: its
+            // conversion says nothing on a line of its own.
+            self.room = match function.value(id).op {
+                Op::Store { v, .. } if is_x87_conversion(function, v) => 2 * MAX_TREE_NODES,
+                _ => MAX_TREE_NODES,
+            };
             let mut reads = Reads {
                 size: 1,
                 loads: TreeLoads::new(),
@@ -4016,7 +4074,7 @@ impl Builder<'_> {
         else_: BlockId,
         follow: Option<BlockId>,
     ) -> Option<Compound> {
-        if !self.compound_ok || self.compound_overflow {
+        if !self.compound_ok || self.compound_overflow || self.compound_refused.contains(&block) {
             return None;
         }
         let function = self.function;
@@ -4236,6 +4294,9 @@ impl Builder<'_> {
         let remaining = MAX_COMPOUND_COPIED_NODES.saturating_sub(self.compound_copied);
         let size = count_nodes_up_to(&region, remaining.saturating_add(1));
         self.budget.spend(u64::from(size))?;
+        let (mut labels, mut jumps) = (Vec::new(), Vec::new());
+        labels_in(&region, &mut labels, &mut jumps);
+        self.compounds.push((block, labels, jumps));
         if size > remaining {
             self.compound_overflow = true;
         } else {
@@ -4435,6 +4496,10 @@ impl Builder<'_> {
                 .map(|&(next, _)| next)
                 .filter(|&next| {
                     exit != Some(next)
+                        // Only the dispatch leads there: no case falls into
+                        // it, and what this case nests must not end at it.
+                        && !(self.function.delphi
+                            && self.function.blocks[next as usize].preds.as_slice() == [block])
                         && self.reserved[next as usize] == 1
                         && !self.emitted[next as usize]
                         && self.dominated_child(block, next)
@@ -4877,6 +4942,9 @@ const MAX_SHARED_TAIL_COST: u32 = 40;
 /// Most tree nodes the shared regions of two-test conditions may copy in
 /// one function, nested copies included.
 const MAX_COMPOUND_COPIED_NODES: u32 = 2_048;
+/// Most times a function is laid out again with fewer two-test conditions
+/// before it is laid out without any.
+const MAX_COMPOUND_ROUNDS: u32 = 16;
 /// Most lines a copied region may print along all of its paths. A region
 /// is only copied where a `goto` would otherwise stand.
 const MAX_REGION_COST: u32 = 64;
@@ -5310,7 +5378,7 @@ pub fn build_declared(
 ) -> Result<Tree, EmitError> {
     build_shaped(
         function, calls, convention, switches, budget, readable, structured, declared, use_types,
-        false, false, false, false, None, false,
+        false, false, false, false, None, false, true,
     )
 }
 
@@ -5342,6 +5410,9 @@ pub fn build_declared(
 /// (`PassSet::FRAME_INDEX_ALIASES`): a load or store through a frame
 /// address plus an index may touch any byte of the frame
 /// (`condense_alias`).
+///
+/// `twins`: a Delphi layout may keep two copies of a region that holds a
+/// named label, which the printer joins into one (`Tree::twins`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_shaped(
     function: &Function,
@@ -5359,6 +5430,7 @@ pub fn build_shaped(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    twins: bool,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
@@ -5379,6 +5451,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         );
     }
     if source_returns {
@@ -5399,6 +5472,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5424,6 +5498,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5449,6 +5524,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            twins,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5475,6 +5551,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5496,6 +5573,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5517,6 +5595,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        twins,
     )
 }
 
@@ -5538,6 +5617,7 @@ fn build_inner(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    twins: bool,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
     let mut budget = budget;
@@ -5672,6 +5752,9 @@ fn build_inner(
     // that region, the text would hold its label twice: the tree is then
     // built again without such conditions.
     let mut compound_ok = true;
+    let mut kept_twins = false;
+    let mut compound_refused: BTreeSet<BlockId> = BTreeSet::new();
+    let mut compound_rounds = 0;
     // Half the statements the function prints once, and at least one
     // longer copy.
     let extra_copy_budget = if readable {
@@ -5713,12 +5796,15 @@ fn build_inner(
             compound_ok,
             compound_copied: 0,
             compound_overflow: false,
+            compounds: Vec::new(),
+            compound_refused: compound_refused.clone(),
             depth: 0,
             pending: Vec::new(),
             aliasing: &aliasing,
             stats: TreeStats::default(),
             budget: budget.clone(),
             scratch: Vec::new(),
+            room: MAX_TREE_NODES,
             goto_causes: Vec::new(),
             readable,
             extra_copied: 0,
@@ -5740,7 +5826,41 @@ fn build_inner(
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))
         {
-            compound_ok = false;
+            // Delphi: only the conditions that copy such a label, or the
+            // one past the bound, are laid out apart.
+            let before = compound_refused.len();
+            if function.delphi && twins && compound_rounds < MAX_COMPOUND_ROUNDS {
+                compound_rounds += 1;
+                if builder.compound_overflow {
+                    compound_refused.extend(builder.compounds.last().map(|(block, ..)| *block));
+                } else {
+                    let repeated = repeated_labels(&nodes, &builder.label_used);
+                    let (mut labels, mut jumps) = (Vec::new(), Vec::new());
+                    labels_in(&nodes, &mut labels, &mut jumps);
+                    let count = |list: &[BlockId], label: BlockId| {
+                        list.iter().filter(|&&block| block == label).count()
+                    };
+                    for (block, own_labels, own_jumps) in &builder.compounds {
+                        // A label named only from its own region stands
+                        // once in the text, as the region does: every copy
+                        // has the same jumps for each label.
+                        let named_from_outside = repeated.iter().any(|&label| {
+                            let own = count(own_labels, label);
+                            own != 0
+                                && count(&jumps, label) * own
+                                    != count(own_jumps, label) * count(&labels, label)
+                        });
+                        if named_from_outside {
+                            compound_refused.insert(*block);
+                        }
+                    }
+                    if compound_refused.len() == before {
+                        kept_twins = true;
+                        break (builder, nodes);
+                    }
+                }
+            }
+            compound_ok = compound_refused.len() > before;
             budget = builder.budget;
             continue;
         }
@@ -5767,7 +5887,35 @@ fn build_inner(
                 }
             }
         }
-        let folded = super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        // Delphi: a loop's top label moves out, so a `goto` to it can fold.
+        if function.delphi {
+            super::structure_merge::lift_loop_labels(&mut nodes, &label_used, &kept);
+        }
+        let mut folded =
+            super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        // Each of these can leave jumps for the others. A round without a
+        // dropped `goto` is the last, so there are at most as many rounds
+        // as `goto`s.
+        if function.delphi {
+            loop {
+                let dropped =
+                    super::structure_merge::fold_delphi_chains(&mut nodes, &mut label_used, &kept)
+                        + super::structure_merge::settle_shared_arms(
+                            &mut nodes,
+                            &mut label_used,
+                            &kept,
+                        );
+                if dropped == 0 {
+                    break;
+                }
+                folded += dropped
+                    + super::structure_merge::fold_forward_jumps(
+                        &mut nodes,
+                        &mut label_used,
+                        &kept,
+                    );
+            }
+        }
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }
@@ -5806,6 +5954,7 @@ fn build_inner(
         hidden_pushes: builder.plan.hidden_pushes,
         stats,
         source_returns,
+        twins: kept_twins,
     })
 }
 
@@ -5843,6 +5992,47 @@ fn count_nodes_up_to(nodes: &[Node], limit: u32) -> u32 {
     let mut count = 0;
     walk(nodes, limit, &mut count);
     count.min(limit)
+}
+
+/// The labels in the tree and the targets of its jumps, repeats included.
+fn labels_in(nodes: &[Node], out: &mut Vec<BlockId>, jumps: &mut Vec<BlockId>) {
+    for node in nodes {
+        match node {
+            Node::Label(block) => out.push(*block),
+            Node::If { then_, else_, .. } => {
+                labels_in(then_, out, jumps);
+                labels_in(else_, out, jumps);
+            }
+            Node::While { prelude, body, .. } => {
+                labels_in(prelude, out, jumps);
+                labels_in(body, out, jumps);
+            }
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } => labels_in(body, out, jumps),
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    labels_in(&case.body, out, jumps);
+                }
+                if let Some(body) = default {
+                    labels_in(body, out, jumps);
+                }
+            }
+            Node::Goto { target, .. } => jumps.push(*target),
+            _ => {}
+        }
+    }
+}
+
+/// The labels some jump names that stand in the tree more than once. The
+/// label of a copied block is past the end of `label_used`: none names it.
+pub(super) fn repeated_labels(nodes: &[Node], label_used: &[bool]) -> BTreeSet<BlockId> {
+    let mut seen = Vec::new();
+    labels_in(nodes, &mut seen, &mut Vec::new());
+    seen.retain(|&block| label_used.get(block as usize).copied().unwrap_or(false));
+    seen.sort_unstable();
+    seen.windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect()
 }
 
 /// Whether a label some jump names stands in the tree more than once.

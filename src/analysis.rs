@@ -2065,6 +2065,50 @@ mod darwin_syscalls {
     }
 }
 
+/// How far after its `finally` code a Delphi `try` may continue.
+const MAX_FINALLY_SKIP: u64 = 64 * 1024;
+
+/// Where a Delphi `try`/`finally` `ret` at `ret_at` continues, or `None`
+/// when the bytes are not that shape. The shape is `ret`, `jmp` to the
+/// `@HandleFinally` code, then `jmp` (short or near) to the finally body at
+/// `B`, which must lie before `ret_at` and be preceded by `push L`, with `L`
+/// the byte after the second jump or, when a jump would stand there, where
+/// that jump goes. Only the image's Delphi form uses it.
+fn delphi_try_finally_continuation(source: &dyn CodeSource, ret_at: u64) -> Option<u64> {
+    let bytes = source.read_code(ret_at, 11).ok()?;
+    if bytes.len() < 11 || bytes[0] != 0xc3 || bytes[1] != 0xe9 {
+        return None;
+    }
+    // The second jump ends where the continuation begins.
+    let (continuation, displacement) = match bytes[6] {
+        0xeb => (ret_at.checked_add(8)?, i64::from(bytes[7] as i8)),
+        0xe9 => (
+            ret_at.checked_add(11)?,
+            i64::from(i32::from_le_bytes([
+                bytes[7], bytes[8], bytes[9], bytes[10],
+            ])),
+        ),
+        _ => return None,
+    };
+    let body = u64::try_from(
+        i64::try_from(continuation)
+            .ok()?
+            .checked_add(displacement)?,
+    )
+    .ok()?;
+    if body < 5 || body > ret_at {
+        return None;
+    }
+    let push = source.read_code(body - 5, 5).ok()?;
+    if push.len() != 5 || push[0] != 0x68 {
+        return None;
+    }
+    // The code after the two jumps, or further on when that code would only
+    // jump there.
+    let pushed = u64::from(u32::from_le_bytes([push[1], push[2], push[3], push[4]]));
+    (pushed >= continuation && pushed - continuation <= MAX_FINALLY_SKIP).then_some(pushed)
+}
+
 trait CodeSource {
     fn is_executable_address(&self, address: u64) -> bool;
     fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>>;
@@ -2113,6 +2157,12 @@ trait CodeSource {
         false
     }
 
+    /// Whether this code comes from a PE32 i386 image linked by Borland's
+    /// Delphi compiler, whose `try`/`finally` leaves a `ret` that jumps on.
+    fn pe32_delphi_image(&self) -> bool {
+        false
+    }
+
     /// The x1 decoder for A64 code, if selected by the image or its view.
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
         None
@@ -2122,6 +2172,10 @@ trait CodeSource {
 impl CodeSource for Image {
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
+    }
+
+    fn pe32_delphi_image(&self) -> bool {
+        Image::pe32_delphi(self)
     }
 
     fn arm64e_x1_decoder(&self) -> Option<aarch64::X1Decoder> {
@@ -3675,7 +3729,9 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
-            noreturn_closure,
+            // Delphi's range and overflow errors end in `Halt`, several calls
+            // down.
+            noreturn_closure || image.pe32_delphi(),
             arm32_elf_core,
             unoptimized_dispatch,
             linux_syscalls,
@@ -5633,6 +5689,7 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        ("pe", "i386") if image.pe32_delphi() => crate::jump_table::i386::infer_all(image, graph),
         _ => Vec::new(),
     }
 }
@@ -5803,6 +5860,16 @@ fn raises_catchable(evidence: &str) -> bool {
     .any(|word| evidence.contains(word))
 }
 
+/// Whether the first bytes at `target` are Delphi's @RaiseExcept body
+/// ([`crate::x86_32_abi::RAISE_BODY`]).
+fn is_raise_target(image: &Image, target: u64) -> bool {
+    let Ok(bytes) = image.read_code(target, 40) else {
+        return false;
+    };
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    crate::x86_32_abi::raises_from_start(&hex)
+}
+
 /// Why a call to `target` does not return, if evidence says so, and whether
 /// that evidence also needs the call site to show that nothing continues
 /// after the call (see [`NoReturnProof::call_free`]).
@@ -5829,6 +5896,9 @@ fn named_noreturn_target(
     target: u64,
     isa: InstructionSet,
 ) -> Option<(String, bool)> {
+    if image.pe32_delphi() && is_raise_target(image, target) {
+        return Some(("@RaiseExcept does not return".to_owned(), false));
+    }
     if let Some(name) = image.noreturn_names().entries.get(&target) {
         return Some((format!("{name} does not return"), false));
     }
@@ -6111,6 +6181,16 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.is_ip_rel_memory_operand())
             .then(|| instruction.ip_rel_memory_address())?
+        }
+        // Delphi calls every import through such a stub.
+        InstructionSet::X86_32 if image.pe32_delphi() => {
+            let instruction = Decoder::with_ip(32, bytes, target, DecoderOptions::NONE).decode();
+            (instruction.code() == Code::Jmp_rm32
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == iced_x86::Register::None
+                && instruction.memory_index() == iced_x86::Register::None
+                && instruction.segment_prefix() == iced_x86::Register::None)
+                .then(|| u64::from(instruction.memory_displacement32()))?
         }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {
@@ -6458,6 +6538,24 @@ impl FunctionGraph {
     }
 }
 
+/// The target of the branch into the middle of an instruction that `warning`
+/// is of, for a Delphi table whose guarded dispatch it does not enter. The
+/// code a patch added to an image has such branches. Where they go on is as
+/// unknown as where an unresolved indirect branch goes, and says as little
+/// about the table.
+fn enters_elsewhere(warning: &str, dispatch: &crate::jump_table::Dispatch) -> Option<u64> {
+    if dispatch.evidence.encoding != crate::jump_table::i386::ENCODING {
+        return None;
+    }
+    let (target, _) = warning
+        .strip_prefix("branch target 0x")?
+        .split_once(" enters instruction at ")?;
+    let target = u64::from_str_radix(target, 16).ok()?;
+    // No instruction is longer than 15 bytes.
+    let end = dispatch.jump_address.saturating_add(15);
+    (!(dispatch.compare_address..end).contains(&target)).then_some(target)
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
 /// that is partial only because other indirect transfers stay unresolved.
@@ -6475,6 +6573,7 @@ fn verified_dispatch(
                     || warning.starts_with("unresolved indirect call at")
                     || warning.starts_with("unresolved indirect branch at")
                     || warning.starts_with("interrupt or exception at")
+                    || enters_elsewhere(warning, dispatch).is_some()
             }));
     if !acceptable {
         return None;
@@ -6513,10 +6612,19 @@ fn verified_dispatch(
     {
         return None;
     }
+    let elsewhere: Vec<u64> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| enters_elsewhere(warning, dispatch))
+        .collect();
     let mut reentries = Vec::new();
     let mut owner = None;
     for block in &graph.blocks {
-        if !block.successors.iter().copied().all(is_block_start) {
+        if !block
+            .successors
+            .iter()
+            .all(|&next| is_block_start(next) || elsewhere.contains(&next))
+        {
             return None;
         }
         for record in &block.instructions {
@@ -7333,7 +7441,19 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                                 );
                             }
                             if let Some(evidence) = noreturn.get(&current) {
-                                push_warning(&mut warnings, evidence.clone());
+                                // Delphi checks every array index: one
+                                // warning a callee leaves room for others.
+                                let told = source.pe32_delphi_image()
+                                    && target.is_some_and(|target| {
+                                        let callee = format!(" to 0x{target:x}: ");
+                                        warnings.iter().any(|warning: &String| {
+                                            warning.starts_with(NORETURN_WARNING_PREFIX)
+                                                && warning.contains(&callee)
+                                        })
+                                    });
+                                if !told {
+                                    push_warning(&mut warnings, evidence.clone());
+                                }
                                 stop = true;
                             } else if let Some(slots) = early_stack_failure
                                 && isa == InstructionSet::X86
@@ -7446,6 +7566,21 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             }
                             stop = true;
                             "indirect_branch"
+                        }
+                        // A Delphi `try`/`finally` leaves its `ret` as a jump
+                        // to the code after the block (see
+                        // `delphi_try_finally_continuation`): the function
+                        // goes on there.
+                        FlowControl::Return
+                            if source_bytes == [0xc3]
+                                && source.pe32_delphi_image()
+                                && delphi_try_finally_continuation(source, current).is_some() =>
+                        {
+                            if let Some(target) = delphi_try_finally_continuation(source, current) {
+                                successors.push(target);
+                            }
+                            stop = true;
+                            "branch"
                         }
                         FlowControl::Return => {
                             stop = true;
@@ -10006,6 +10141,56 @@ mod tests {
                 .decode();
         assert_eq!(decoded.direct_target(0xffff_fffe), Some(0x0e));
         assert_eq!(decoded.next_ip(0xffff_fffe), 0);
+    }
+
+    /// Only a Delphi table outlives a branch into the middle of an
+    /// instruction, and only one that lands outside its own dispatch.
+    #[test]
+    fn a_branch_into_an_instruction_elsewhere_leaves_a_delphi_table() {
+        use crate::jump_table::{Dispatch, JumpTableEvidence};
+
+        let dispatch = |encoding: &str| Dispatch {
+            jump_address: 0x1010,
+            protected_start: 0x1001,
+            compare_address: 0x1000,
+            evidence: JumpTableEvidence {
+                encoding: encoding.to_owned(),
+                selector: "eax".to_owned(),
+                guard_address: 0x1003,
+                alternate_guard_address: None,
+                index_remap: None,
+                selector_proof: None,
+                reentry_guards: Vec::new(),
+                default_address: Some(0x1100),
+                table_address: 0x1017,
+                table_file_offset: 0x1017,
+                target_base: None,
+                entries: Vec::new(),
+                assumptions: Vec::new(),
+            },
+        };
+        let delphi = dispatch(crate::jump_table::i386::ENCODING);
+        let warning = |target: u64| {
+            format!(
+                "branch target 0x{target:x} enters instruction at 0x{:x}",
+                target - 1
+            )
+        };
+        for target in [0xfff, 0x5000] {
+            assert_eq!(enters_elsewhere(&warning(target), &delphi), Some(target));
+        }
+        for target in [0x1000, 0x1008, 0x1012] {
+            assert_eq!(enters_elsewhere(&warning(target), &delphi), None);
+        }
+        assert_eq!(
+            enters_elsewhere(
+                "control flow at 0x5000 enters instruction at 0x4fff",
+                &delphi
+            ),
+            None
+        );
+        let other = dispatch("x86_64_rip_relative_i32");
+        assert_eq!(enters_elsewhere(&warning(0x5000), &other), None);
     }
 
     #[test]

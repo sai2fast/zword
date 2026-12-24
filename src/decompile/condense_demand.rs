@@ -17,9 +17,13 @@
 //! simplification folds the merges it was part of. An unknown of which
 //! some bit is demanded stays as it is. Every value takes part, including
 //! values nothing reads any more, so the demand is an over-approximation.
+//!
+//! On a Delphi image a merge of which only the merged low part is demanded
+//! becomes that part ([`drop_merges`]): `mov dl, 1` before a callee that
+//! reads only DL sets a byte, whatever EDX held.
 
-use super::hir::{Class, Function, IntrinsicDef, Op, ValueId};
-use crate::ir::{BinaryOp, Effect, Location, RegisterSlice, Value};
+use super::hir::{ArgLoc, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId};
+use crate::ir::{BinaryOp, CallConvention, Effect, Location, RegisterSlice, Value};
 use crate::ssa::Variable;
 
 /// Rounds of demand propagation over the function at most; joins around
@@ -51,17 +55,21 @@ fn low_fill(demand: u128) -> u128 {
 /// operation to demand only the operand slices of the registers it reads
 /// as operands ([`slice_reads`]).
 pub fn run(function: &mut Function, float_slices: bool) -> bool {
-    if !function
-        .values
-        .iter()
-        .any(|value| matches!(value.op, Op::Unknown { .. }))
+    if !function.delphi
+        && !function
+            .values
+            .iter()
+            .any(|value| matches!(value.op, Op::Unknown { .. }))
     {
         return false;
+    }
+    if function.delphi && function.result_bits.is_none() {
+        function.result_bits = narrow_result(function);
     }
     let Some(demand) = demanded_bits(function, float_slices) else {
         return false;
     };
-    let mut replaced = false;
+    let mut replaced = function.delphi && drop_merges(function, &demand);
     for (value, wanted) in function.values.iter_mut().zip(demand) {
         if matches!(value.op, Op::Unknown { .. })
             && value.class == Class::Int
@@ -72,7 +80,57 @@ pub fn run(function: &mut Function, float_slices: bool) -> bool {
             replaced = true;
         }
     }
-    replaced
+    replaced | (function.delphi && super::x87_split_stores::run(function))
+}
+
+/// Turn each merge into the low part of a value nothing demands the rest of
+/// into a zero extension of that part.
+fn drop_merges(function: &mut Function, demand: &[u128]) -> bool {
+    let mut changed = false;
+    for (index, &demanded) in demand.iter().enumerate() {
+        let value = &function.values[index];
+        let Op::Insert { lo: 0, v, .. } = value.op else {
+            continue;
+        };
+        let part = &function.values[v as usize];
+        if value.uses > 0
+            && value.class == Class::Int
+            && part.class == Class::Int
+            && part.bits < value.bits
+            && demanded & !mask(part.bits) == 0
+        {
+            function.values[index].op = Op::Ext { signed: false, v };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The width of the result when every return of a Delphi function finds only
+/// the low 8 or 16 bits of EAX set over something else: a Boolean, Byte or
+/// Word function (`mov al, [ebp-5]`). Its callers read no more.
+fn narrow_result(function: &Function) -> Option<u16> {
+    let mut width = None;
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let (_, value) = values
+            .iter()
+            .find(|(loc, _)| matches!(loc, RetLoc::Integer(_)))?;
+        let Op::Insert { lo: 0, v, .. } = function.value(*value).op else {
+            return None;
+        };
+        let part = function.value(v);
+        if part.class != Class::Int
+            || !matches!(part.bits, 8 | 16)
+            || width.is_some_and(|width| width != part.bits)
+        {
+            return None;
+        }
+        width = Some(part.bits);
+    }
+    width
 }
 
 /// Bits each value's readers can observe. A landing pad also needs these
@@ -95,6 +153,21 @@ pub(super) fn demanded_bits(function: &Function, float_slices: bool) -> Option<V
     };
     // Exits observe their values whole.
     for block in &function.blocks {
+        if let Some(width) = function.result_bits
+            && let Terminator::Return { values, target, .. } = &block.term
+        {
+            for &(loc, value) in values {
+                let wanted = match loc {
+                    RetLoc::Integer(_) => mask(width),
+                    _ => u128::MAX,
+                };
+                add(&mut demand, value, wanted);
+            }
+            if let Some(target) = target {
+                add(&mut demand, *target, u128::MAX);
+            }
+            continue;
+        }
         block.term.for_each_operand(|operand| {
             if (operand as usize) < count {
                 add(&mut demand, operand, u128::MAX);
@@ -215,6 +288,28 @@ pub(super) fn demanded_bits(function: &Function, float_slices: bool) -> Option<V
                                 .unwrap_or(u128::MAX);
                             changed |= add(&mut demand, operand, wanted);
                         }
+                    }
+                }
+                // A Delphi callee reads only the low part of a byte or word
+                // argument (`I386Call::narrow`).
+                Op::Call(site) if function.delphi => {
+                    let call = match site.convention {
+                        Some(CallConvention::I386(call)) => Some(call),
+                        _ => None,
+                    };
+                    if let Target::Indirect { value } = site.target {
+                        changed |= add(&mut demand, value, u128::MAX);
+                    }
+                    if (site.mem as usize) < count {
+                        changed |= add(&mut demand, site.mem, u128::MAX);
+                    }
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        let bits = ["eax", "ecx", "edx"]
+                            .into_iter()
+                            .find(|root| function.var_is(var, root))
+                            .and_then(|root| call?.narrow_bits(root));
+                        changed |= add(&mut demand, arg.value, bits.map_or(u128::MAX, mask));
                     }
                 }
                 // Everything else reads its operands whole.
@@ -353,6 +448,76 @@ mod tests {
             low_bit: 0,
             bits: 128,
         }
+    }
+
+    /// `mov dl, [byte]` over an incoming EDX: read only as DL, the merge is
+    /// the byte; read whole, or outside a Delphi image, it stays.
+    #[test]
+    fn a_merge_read_only_in_its_low_part_is_that_part() {
+        for (delphi, whole, dropped) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let mut sketch = Sketch::new();
+            sketch.function.delphi = delphi;
+            let before = sketch.int(32);
+            let byte = sketch.int(8);
+            let merged = sketch.op(
+                Op::Insert {
+                    lo: 0,
+                    into: before,
+                    v: byte,
+                },
+                32,
+            );
+            let read = if whole {
+                sketch.op(Op::Not(merged), 32)
+            } else {
+                sketch.op(Op::Extract { lo: 0, v: merged }, 8)
+            };
+            sketch.function.blocks[0].term = Terminator::Return {
+                values: vec![(RetLoc::Preserved(0), read)],
+                target: None,
+                stack_pop_bytes: 0,
+            };
+            sketch.function.recount();
+            run(&mut sketch.function, false);
+            assert_eq!(
+                matches!(sketch.function.value(merged).op, Op::Ext { signed: false, v } if v == byte),
+                dropped,
+                "delphi {delphi}, whole {whole}"
+            );
+        }
+    }
+
+    /// `mov al, [byte]; ret` returns a byte.
+    #[test]
+    fn a_result_set_only_in_its_low_byte_is_a_byte() {
+        let mut sketch = Sketch::new();
+        sketch.function.delphi = true;
+        let before = sketch.int(32);
+        let byte = sketch.int(8);
+        let merged = sketch.op(
+            Op::Insert {
+                lo: 0,
+                into: before,
+                v: byte,
+            },
+            32,
+        );
+        sketch.function.blocks[0].term = Terminator::Return {
+            values: vec![(RetLoc::Integer(0), merged)],
+            target: None,
+            stack_pop_bytes: 0,
+        };
+        sketch.function.recount();
+        assert!(run(&mut sketch.function, false));
+        assert_eq!(sketch.function.result_bits, Some(8));
+        assert!(matches!(
+            sketch.function.value(merged).op,
+            Op::Ext { signed: false, .. }
+        ));
     }
 
     /// V8 after a call: its low half kept, its upper half unknown, as SSA

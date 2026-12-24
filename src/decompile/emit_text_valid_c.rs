@@ -56,6 +56,55 @@ impl Printer<'_> {
             .map(|(_, &arg)| arg)
     }
 
+    /// Delphi's `rep movs` and `rep stos` as the helpers `include/zword.h`
+    /// defines: the name (`__copy32__esi__edi`, `__fill8__edi__ecx`) and the
+    /// inputs in the order the name takes them, dst, src or value, then
+    /// count. The results follow as the caller prints them. Only the forms
+    /// whose result names the helper has, and only when a repeat is set.
+    pub(super) fn delphi_string_call(
+        &self,
+        effect: &Effect,
+        reads: &[crate::decompile::hir::VarId],
+        args: &[ValueId],
+        names: &[String],
+    ) -> Option<(String, Vec<ValueId>)> {
+        if !self.function.delphi || !self.valid_c {
+            return None;
+        }
+        let Effect::X86String {
+            op,
+            element_bits,
+            repeat: crate::ir::X86Repeat::Count,
+            i386: true,
+        } = effect
+        else {
+            return None;
+        };
+        let suffix = self.valid_c_suffix(names);
+        let bits = match element_bits {
+            8 | 16 | 32 => element_bits,
+            _ => return None,
+        };
+        let (helper, source, allowed) = match op {
+            crate::ir::X86StringOp::Move => (
+                "copy",
+                "esi",
+                ["", "__esi__edi", "__esi__edi__ecx"].as_slice(),
+            ),
+            crate::ir::X86StringOp::Store => {
+                ("fill", "eax", ["", "__edi", "__edi__ecx"].as_slice())
+            }
+            _ => return None,
+        };
+        if !allowed.contains(&suffix.as_str()) {
+            return None;
+        }
+        let dst = self.input_of(reads, args, "edi")?;
+        let src = self.input_of(reads, args, source)?;
+        let count = self.input_of(reads, args, "ecx")?;
+        Some((format!("__{helper}{bits}{suffix}"), vec![dst, src, count]))
+    }
+
     /// The value whose low `bits` bits `id` is: through zero and sign
     /// extensions of a value at least that wide and extractions of bit 0.
     fn low_part(&self, mut id: ValueId, bits: u16) -> ValueId {

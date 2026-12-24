@@ -42,6 +42,11 @@ pub(crate) fn block(start: u64, successors: &[u64], effects: Vec<Effect>) -> IrB
 
 pub(crate) fn function(blocks: Vec<IrBlock>) -> FunctionIr {
     FunctionIr {
+        delphi: None,
+        x87: None,
+        x87_numbers: Vec::new(),
+        float_args: 0,
+        result_read: false,
         schema_version: crate::ir::IR_SCHEMA_VERSION,
         source_schema_version: 1,
         entry: 0,
@@ -527,16 +532,19 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::Count,
+                    i386: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Scan,
                     element_bits: 8,
                     repeat: X86Repeat::WhileNotEqual,
+                    i386: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Load,
                     element_bits: 32,
                     repeat: X86Repeat::None,
+                    i386: false,
                 },
                 Effect::X86System {
                     op: X86SystemOp::Cpuid,
@@ -579,6 +587,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Store,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    i386: false,
                 },
             ],
         )]),
@@ -2694,6 +2703,7 @@ fn both_x86_64_conventions_return_with_the_direction_flag_clear() {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    i386: false,
                 },
             ],
         )]);

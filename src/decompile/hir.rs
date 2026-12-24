@@ -445,6 +445,13 @@ pub enum ValueOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exceptions: bool,
     },
+    /// An operation of `Effect::X87` on 80-bit numbers. A compare gives the
+    /// 16 bits of the status word.
+    X87 { op: crate::ir::X87Op },
+    /// The 80-bit number that a number stored in `format` is.
+    X87From { format: crate::ir::X87Format },
+    /// An 80-bit number rounded to `format`: the bits stored.
+    X87To { format: crate::ir::X87Format },
 }
 
 /// An operation without a first-class `Op`. LDG retains its known input
@@ -1021,6 +1028,25 @@ pub struct Block {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Function {
     pub entry: u64,
+    /// The function is one of a Delphi image (`FunctionIr::delphi`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delphi: bool,
+    /// Numbers of the code section are shown as what the file holds there
+    /// (`FunctionIr::x87_numbers`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_numbers: bool,
+    /// The stack argument dwords read only as x87 single floats, as
+    /// `FunctionIr::float_args` has them.
+    #[serde(default, skip_serializing_if = "crate::ir::is_zero_floats")]
+    pub float_args: u64,
+    /// `FunctionIr::result_read`: EAX as the function received it is a
+    /// result too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_read: bool,
+    /// The width of a Delphi function's result when every return sets only
+    /// the low byte or word of EAX (`condense_demand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_bits: Option<u16>,
     pub source_schema_version: u32,
     pub status: Status,
     pub boundary_confidence: BoundaryConfidence,

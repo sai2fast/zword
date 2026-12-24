@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
@@ -1175,8 +1177,11 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root == X87_STATUS {
         return 16;
+    }
+    if x87_slot(root).is_some() {
+        return 80;
     }
     if root.starts_with("xmm")
         || root.starts_with("r5900_r")
@@ -1664,6 +1669,10 @@ pub enum FlagRule {
     /// SAHF: the 8-bit left operand is AH (right is zero). SF, ZF, AF, PF
     /// and CF load from its bits 7, 6, 4, 2 and 0. OF is preserved.
     X86StoreAh,
+    /// BT, BTS, BTR and BTC on memory: the right operand is a mask of one
+    /// bit, and CF is whether that bit of the left operand is set. ZF is
+    /// preserved; OF, SF, AF and PF become undefined.
+    X86TestedBit,
     /// A 32-bit ARM32 shift of the left operand by the right operand, as
     /// `op` (`ShiftLeft`, `ShiftRight` or `ShiftArithmeticRight`) gives
     /// it: N and Z from the result, V preserved, and C the last bit shifted
@@ -1697,6 +1706,7 @@ impl FlagRule {
                 | Self::X86SubtractBorrow
                 | Self::X86Rotate
                 | Self::X86StoreAh
+                | Self::X86TestedBit
                 | Self::Aarch64AddCarry
                 | Self::Aarch64SubtractCarry
                 | Self::Arm32LogicKeepCv
@@ -1718,6 +1728,7 @@ impl FlagRule {
                 | Self::X86Bextr
                 | Self::X86Bzhi
                 | Self::X86StoreAh
+                | Self::X86TestedBit
         )
     }
 
@@ -2082,6 +2093,14 @@ impl CallConvention {
         }
     }
 
+    /// The x87 slots a call under this convention passes values in.
+    pub(crate) fn x87_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::I386(call) => call.x87_arguments(),
+            _ => &[],
+        }
+    }
+
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
             Self::M68kGcc => matches!(
@@ -2327,7 +2346,12 @@ impl CallConvention {
             // are callee-saved ("Argument passing and naming conventions",
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            Self::I386(call) => {
+                matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp") && !call.spoils_register(root)
+                    || call.keeps_register(root)
+                    || x87_slot(root).is_some_and(|slot| call.keeps_x87_slot(slot))
+                    || root == X87_CONTROL
+            }
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
@@ -2865,6 +2889,123 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// The pseudo-registers that stand for the x87 stack, the deepest first
+/// (`decompile::x87_values`), and for the last compare in the status word.
+pub(crate) const X87_SLOTS: [&str; 8] = ["fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7"];
+pub(crate) const X87_STATUS: &str = "x87_sw";
+/// The pseudo-register of the x87 control word.
+pub(crate) const X87_CONTROL: &str = "x87_cw";
+
+/// The slot of the x87 stack a pseudo-register stands for.
+pub(crate) fn x87_slot(root: &str) -> Option<u8> {
+    X87_SLOTS
+        .iter()
+        .position(|slot| *slot == root)
+        .map(|slot| slot as u8)
+}
+
+/// How a number an x87 instruction reads or writes is stored.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87Format {
+    F32,
+    F64,
+    F80,
+    I16,
+    I32,
+    I64,
+}
+
+impl X87Format {
+    pub(crate) fn bits(self) -> u16 {
+        match self {
+            Self::I16 => 16,
+            Self::F32 | Self::I32 => 32,
+            Self::F64 | Self::I64 => 64,
+            Self::F80 => 80,
+        }
+    }
+}
+
+/// An operand of an x87 operation, converted to extended precision, which
+/// is exact for every format.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X87Operand {
+    pub format: X87Format,
+    pub value: Value,
+}
+
+/// An operation of [`Effect::X87`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum X87Op {
+    /// The operand as it is.
+    Move,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Negate,
+    Absolute,
+    SquareRoot,
+    RoundInteger,
+    /// Rounded to an integer toward zero, as the control word then says.
+    Truncate,
+    /// Below 2^63 either way. The instruction leaves a larger operand as it
+    /// is: compiled code tests for that (`OutOfRange`) and drops the value.
+    Sine,
+    Cosine,
+    /// The status word after a sine or cosine of the operand: C2 is set, and
+    /// the operand left as it is, when it is 2^63 or more either way.
+    OutOfRange,
+    /// `2^x - 1`.
+    PowerMinusOne,
+    /// The first operand times two to the second, cut to an integer.
+    Scale,
+    /// A number in extended precision: `mantissa * 2^(exponent - 16446)`.
+    Number {
+        negative: bool,
+        exponent: u16,
+        mantissa: u64,
+    },
+    Pi,
+    Log2E,
+    Log2Ten,
+    Log10Two,
+    LnTwo,
+    /// The status word's condition bits after a compare of two numbers.
+    Compare,
+}
+
+impl X87Op {
+    pub(crate) fn operands(self) -> usize {
+        match self {
+            Self::Pi
+            | Self::Log2E
+            | Self::Log2Ten
+            | Self::Log10Two
+            | Self::LnTwo
+            | Self::Number { .. } => 0,
+            Self::Move
+            | Self::Negate
+            | Self::Absolute
+            | Self::SquareRoot
+            | Self::RoundInteger
+            | Self::Truncate
+            | Self::Sine
+            | Self::Cosine
+            | Self::OutOfRange
+            | Self::PowerMinusOne => 1,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::Compare
+            | Self::Scale => 2,
+        }
+    }
+}
+
 /// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
 /// Arm ARM (Armv7-A/R and Armv7-M) defines its instruction. `d`, `n` and
 /// `m` are the instruction's Vd, Vn and Vm operands; FPMul, FPAdd, FPMulAdd
@@ -3292,6 +3433,17 @@ pub enum Effect {
         operands: Vec<Value>,
         destination: Option<RegisterSlice>,
     },
+    /// An x87 operation of a Delphi image: `op` of `operands`, computed in
+    /// extended precision, converted to `format` and written to
+    /// `destination`. A compare writes 16 bits of status word. It rounds as
+    /// the control word the run-time library sets says (64-bit precision,
+    /// to nearest); an unmasked exception is outside the successful path.
+    X87 {
+        op: X87Op,
+        operands: Vec<X87Operand>,
+        format: X87Format,
+        destination: Location,
+    },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
     Aarch64Bti {
@@ -3461,6 +3613,10 @@ pub enum Effect {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        /// The 32-bit form: ESI, EDI, ECX and EAX in place of the 64-bit
+        /// registers named above.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        i386: bool,
     },
     X86System {
         op: X86SystemOp,
@@ -4420,6 +4576,30 @@ pub struct FunctionIr {
     /// Present from the x86-64 core schema onwards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lift_coverage: Vec<MnemonicLiftCoverage>,
+    /// For a function of a Delphi PE32 image, how many arguments it takes in
+    /// registers: EAX, EDX and ECX in that order (`crate::x86_32_abi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delphi: Option<u8>,
+    /// For a Delphi function whose code proves it takes or leaves values on
+    /// the x87 register stack, how many it takes and leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x87: Option<(u8, u8)>,
+    /// For a Delphi function, the bytes of the numbers its x87 instructions
+    /// read in the code section, by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x87_numbers: Vec<(u64, Vec<u8>)>,
+    /// For a Delphi function, the stack argument dwords its code reads only
+    /// as x87 single floats (bit 0 is the first stack argument).
+    #[serde(default, skip_serializing_if = "is_zero_floats")]
+    pub float_args: u64,
+    /// For a Delphi function, whether some direct caller reads what it leaves
+    /// in EAX, also where that is its first argument as it came.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_read: bool,
+}
+
+pub(crate) fn is_zero_floats(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5272,6 +5452,11 @@ fn lift_function_with_layers(
                 },
             )
             .collect(),
+        delphi: crate::x86_32_abi::delphi_registers(graph),
+        x87: crate::x86_32_abi::delphi_x87(graph),
+        float_args: crate::x86_32_abi::delphi_floats(graph),
+        result_read: crate::x86_32_abi::delphi_result_read(graph),
+        x87_numbers: crate::x86_32_abi::delphi_numbers(graph),
     }
 }
 
@@ -6626,6 +6811,99 @@ fn decode_address(
         address_bits,
         absolute: None,
     }))
+}
+
+/// A 32-bit x86 instruction or loop that moves the stack pointer by `bytes`
+/// and leaves these registers unknown (`x86_32_ir`).
+pub(crate) fn i386_stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Effect> {
+    x86_32_ir::stack_move(reason, registers, bytes)
+}
+
+pub(crate) use x86_32_ir::DividendHigh;
+
+/// Reason of the bounded effect that leaves the flags of a 32-bit multiply or
+/// divide unknown ([`i386_wide_arithmetic`]).
+pub(crate) const I386_WIDE_FLAGS: &str = "the flags of a wide multiply or divide are not modeled";
+
+/// The effects of an x87 instruction whose bounded effect is known
+/// (`x86_32_ir`).
+pub(crate) fn i386_fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
+    x86_32_ir::fpu_effects(instruction, bounded)
+}
+
+/// An x87 instruction as values of the slots `fp0` to `fp7`, `depth` of them
+/// in use before it (`x87_ir`). `truncate`: the control word then says to
+/// round toward zero. `numbers` are those of the code section.
+pub(crate) fn i386_x87(
+    instruction: &Instruction,
+    depth: u8,
+    truncate: bool,
+    numbers: &[(u64, Vec<u8>)],
+) -> Option<Vec<Effect>> {
+    x86_32_ir::x87(instruction, depth, truncate, numbers)
+}
+
+/// `sahf` (`x86_32_ir`).
+pub(crate) fn i386_store_flags(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::store_flags(instruction)
+}
+
+/// A 32-bit string instruction or exchange with memory (`x86_32_ir`).
+pub(crate) fn i386_moves(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::string(instruction).or_else(|| x86_32_ir::exchange_memory(instruction))
+}
+
+/// A 32-bit bit test with a register or an immediate index (`x86_32_ir`).
+pub(crate) fn i386_bit_test(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::bit_test(instruction)
+}
+
+/// A `lock inc` or `lock dec` on memory, as the same instruction without
+/// the prefix (`x86_32_ir`).
+pub(crate) fn i386_locked_counter(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::locked_counter(instruction)
+}
+
+/// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).
+pub(crate) fn i386_wide_arithmetic(
+    instruction: &Instruction,
+    high: Option<DividendHigh>,
+) -> Option<Vec<Effect>> {
+    x86_32_ir::wide_arithmetic(instruction, high)
+}
+
+/// What an unmodeled 32-bit x86 instruction may write, as a
+/// [`Effect::BoundedOpaque`] over the i386 register roots (`eax`, not the
+/// `rax` the x86-64 roots use). `None` keeps it unbounded: the bytes do not
+/// decode to one instruction, it changes control flow, or it writes the
+/// stack pointer or a register with no i386 root.
+pub(crate) fn i386_bounded_opaque(bytes: &[u8], address: u64, reason: &str) -> Option<Effect> {
+    let mut decoder = Decoder::with_ip(32, bytes, address, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    if instruction.is_invalid() || instruction.len() != bytes.len() {
+        return None;
+    }
+    let (_, effects) = x86_core::bounded_opaque(&instruction, reason);
+    let [mut effect] = <[Effect; 1]>::try_from(effects).ok()?;
+    let Effect::BoundedOpaque { registers, .. } = &mut effect else {
+        return None;
+    };
+    for register in registers.iter_mut() {
+        let root = match register.as_str() {
+            "rax" => "eax",
+            "rcx" => "ecx",
+            "rdx" => "edx",
+            "rbx" => "ebx",
+            "rbp" => "ebp",
+            "rsi" => "esi",
+            "rdi" => "edi",
+            xmm if xmm.starts_with("xmm") => continue,
+            // The stack pointer included.
+            _ => return None,
+        };
+        *register = root.to_owned();
+    }
+    Some(effect)
 }
 
 fn register_slice(register: Register) -> Option<RegisterSlice> {
@@ -8253,6 +8531,142 @@ mod tests {
             crate::analysis::RecordBytes::from_hex(&format!("c4e37916c0{}", "90".repeat(11)))
                 .unwrap();
         assert!(!graph_has_x86_vex_extract(&graph(&record)));
+    }
+
+    /// `(registers, flags, memory)` of the bounded effect for `bytes` at
+    /// 0x1000, or `None` when it stays unbounded. No register may be an
+    /// x86-64 root (`r...`).
+    fn i386_bounded_parts(bytes: &[u8]) -> Option<(Vec<String>, bool, bool)> {
+        let reason = "instruction or operand form is not modeled for 32-bit x86";
+        let Effect::BoundedOpaque {
+            registers,
+            segment_bases,
+            flags,
+            direction_flag,
+            memory,
+            reason: effect_reason,
+        } = i386_bounded_opaque(bytes, 0x1000, reason)?
+        else {
+            panic!("bounded effect expected for {bytes:02x?}");
+        };
+        assert_eq!(effect_reason, reason);
+        assert!(segment_bases.is_empty() && !direction_flag);
+        assert!(
+            registers.iter().all(|name| !name.starts_with('r')),
+            "{registers:?}"
+        );
+        Some((registers, flags, memory))
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn i386_bounded_opaque_limits_effects_to_what_the_decoder_writes() {
+        // idiv ecx: eax and edx written, ecx only read, flags undefined.
+        assert_eq!(
+            i386_bounded_parts(&[0xf7, 0xf9]),
+            Some((names(&["eax", "edx"]), true, false))
+        );
+        // fnstsw ax: AX is the i386 root eax; no arithmetic flags.
+        assert_eq!(
+            i386_bounded_parts(&[0xdf, 0xe0]),
+            Some((names(&["eax"]), false, false))
+        );
+        // fistp dword [eax]: the store is memory, the address register is read.
+        assert_eq!(
+            i386_bounded_parts(&[0xdb, 0x18]),
+            Some((names(&[]), false, true))
+        );
+        // rep movsd: ecx counts, esi and edi advance; memory is written.
+        assert_eq!(
+            i386_bounded_parts(&[0xf3, 0xa5]),
+            Some((names(&["ecx", "edi", "esi"]), false, true))
+        );
+        // sahf: writes the arithmetic flags from ah, no register.
+        assert_eq!(i386_bounded_parts(&[0x9e]), Some((names(&[]), true, false)));
+        // fldz: only x87 state, which is not tracked.
+        assert_eq!(
+            i386_bounded_parts(&[0xd9, 0xee]),
+            Some((names(&[]), false, false))
+        );
+        // Stack-pointer writers and frame setup stay unbounded.
+        assert_eq!(i386_bounded_parts(&[0x60]), None);
+        assert_eq!(i386_bounded_parts(&[0x61]), None);
+        assert_eq!(i386_bounded_parts(&[0xc8, 0x10, 0x00, 0x00]), None);
+        // Two instructions in the bytes, or bytes that do not decode: no bound.
+        assert_eq!(i386_bounded_parts(&[0xf7, 0xf9, 0x90]), None);
+        assert_eq!(i386_bounded_parts(&[0xf7]), None);
+        assert_eq!(i386_bounded_parts(&[0x0f, 0x04]), None);
+    }
+
+    fn decode_i386(bytes: &[u8]) -> Instruction {
+        Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE).decode()
+    }
+
+    /// The register roots an instruction list writes, in order.
+    fn written_roots(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } => Some(slice.root.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A bounded effect that may write memory, as the lifter gives an x87 store.
+    fn bounded_memory() -> Effect {
+        Effect::BoundedOpaque {
+            reason: "not modeled".into(),
+            registers: Vec::new(),
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: true,
+        }
+    }
+
+    #[test]
+    fn a_wide_divide_writes_quotient_and_remainder_only_with_its_high_half_known() {
+        // idiv ecx after cdq: the sign of EAX is the high half, so EAX and EDX are written.
+        let idiv = decode_i386(&[0xf7, 0xf9]);
+        let effects = i386_wide_arithmetic(&idiv, Some(DividendHigh::Sign)).expect("modeled");
+        assert_eq!(written_roots(&effects), ["eax", "edx"]);
+        // idiv ecx with an unknown high half is not modeled.
+        assert!(i386_wide_arithmetic(&idiv, None).is_none());
+        // div ecx after xor edx, edx: the zero high half is modeled the same way.
+        let div = decode_i386(&[0xf7, 0xf1]);
+        let effects = i386_wide_arithmetic(&div, Some(DividendHigh::Zero)).expect("modeled");
+        assert_eq!(written_roots(&effects), ["eax", "edx"]);
+    }
+
+    #[test]
+    fn an_x87_store_writes_only_its_slot_unless_it_is_wider_than_64_bits() {
+        // fstp dword [ebp-8]: the one modeled write replaces the memory effect.
+        let store = decode_i386(&[0xd9, 0x5d, 0xf8]);
+        let effects = i386_fpu_effects(&store, bounded_memory());
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::BoundedOpaque { memory: false, .. },
+                Effect::Write {
+                    destination: Location::Memory { bits: 32, .. },
+                    ..
+                },
+            ]
+        ));
+        // fstp tbyte [ebp-8]: an 80-bit store is not modeled, so memory stays written.
+        let wide = decode_i386(&[0xdb, 0x7d, 0xf8]);
+        let effects = i386_fpu_effects(&wide, bounded_memory());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::BoundedOpaque { memory: true, .. }]
+        ));
     }
 }
 

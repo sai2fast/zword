@@ -390,6 +390,12 @@ impl Evaluate<'_> {
                 }
             }
             Op::Extract { lo, v } => self.eval(*v)?.checked_shr(u32::from(*lo))?,
+            // Delphi loads a row number into the low byte of the selector.
+            Op::Insert { lo, into, v } if self.function.delphi => {
+                let part = mask(self.function.value(*v).bits).checked_shl(u32::from(*lo))?;
+                let v = self.eval(*v)?.checked_shl(u32::from(*lo))?;
+                (self.eval(*into)? & !part) | (v & part)
+            }
             Op::Cmp { pred, a, b } if self.selects => {
                 let (a, b) = (self.eval(*a)?, self.eval(*b)?);
                 u128::from(match pred {
@@ -434,6 +440,25 @@ impl Evaluate<'_> {
         self.memo.insert(id, result);
         Some(result)
     }
+}
+
+/// Delphi: the `x` and `c` of a selector `x + c`. `case x of 17..67` tests
+/// `x - 17`, and simplification adds the 17 to the table's address, so the
+/// target reads `x` itself. A selector gives that `x` exactly.
+fn shifted_selector(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
+    if !function.delphi {
+        return None;
+    }
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    let (base, added) = match function.value(sel).op {
+        Op::Bin(BinaryOp::Add, x, c) => (x, constant(c)?),
+        Op::Bin(BinaryOp::Subtract, x, c) => (x, constant(c)?.wrapping_neg()),
+        _ => return None,
+    };
+    (function.value(base).bits == function.value(sel).bits).then_some((base, added))
 }
 
 /// The switch of one dispatch block, if it is shown as described above.
@@ -501,6 +526,7 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    let shifted = shifted_selector(function, sel);
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -525,6 +551,11 @@ fn recover_one(
             memo: Default::default(),
             selects: clamped || clamps,
         };
+        if let Some((base, added)) = shifted {
+            let bits = function.value(base).bits;
+            let whole = u128::from(value).wrapping_sub(added) & mask(bits);
+            evaluate.memo.insert(base, whole);
+        }
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
         reloaded = evaluate.reloaded;

@@ -1394,8 +1394,23 @@ impl<S: Sink> Lower<'_, S> {
                     sum = Some(self.fit(base, bits)?);
                 }
                 if let Some(index) = &address.index {
-                    let mut index = self.read_slice(index)?;
-                    index = if address.index_signed && index.bits < bits {
+                    // The upper bits of a whole register, sign-extended, are
+                    // its arithmetic shift.
+                    let shift = index.low_bit;
+                    let upper = address.index_signed
+                        && shift != 0
+                        && u16::from(shift) + u16::from(index.bits) == bits
+                        && Self::check_slice(index)? == bits;
+                    let mut index = if upper {
+                        let var = self.sink.register(&index.root)?;
+                        self.sink.read(var)?
+                    } else {
+                        self.read_slice(index)?
+                    };
+                    index = if upper {
+                        let count = self.sink.constant(u128::from(shift), bits)?;
+                        self.binary(BinaryOp::ShiftArithmeticRight, index, count)?
+                    } else if address.index_signed && index.bits < bits {
                         self.sink.emit(
                             Op::Ext {
                                 signed: true,
@@ -2007,7 +2022,12 @@ impl<S: Sink> Lower<'_, S> {
         let assumption = convention.map(|convention| {
             self.sink.issue(match convention {
                 CallConvention::GoUnresolved => IssueKind::UnresolvedCallAbi,
-                CallConvention::I386(call) if call.basis == crate::ir::I386Basis::CalleeReturns => {
+                CallConvention::I386(call)
+                    if matches!(
+                        call.basis,
+                        crate::ir::I386Basis::CalleeReturns | crate::ir::I386Basis::PendingPushes
+                    ) =>
+                {
                     IssueKind::UnprovenI386Stack
                 }
                 _ => IssueKind::InferredCallAbi,
@@ -2647,6 +2667,8 @@ impl<S: Sink> Lower<'_, S> {
             // A profiling call's clobbers are a rule of the call, in the
             // plan's bounded unknowns: nothing is run for them.
             effect if profiling_clobber(effect) => Ok(()),
+            // As above: the flags are unknown after it, and nothing else is.
+            Effect::BoundedOpaque { reason, .. } if reason == crate::ir::I386_WIDE_FLAGS => Ok(()),
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
                 let memory = match effect {
                     Effect::BoundedOpaque { memory, .. } => *memory,
@@ -2686,7 +2708,58 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
+            Effect::X87 {
+                op,
+                operands,
+                format,
+                destination,
+            } => self.x87(*op, operands, *format, destination),
             _ => self.intrinsic_effect(effect),
+        }
+    }
+
+    /// An x87 operation as pure values: each operand as an 80-bit number,
+    /// the operation, and the conversion to what is stored.
+    fn x87(
+        &mut self,
+        op: crate::ir::X87Op,
+        operands: &[crate::ir::X87Operand],
+        format: crate::ir::X87Format,
+        destination: &Location,
+    ) -> Result<(), Stop> {
+        use crate::ir::{X87Format, X87Op};
+        if operands.len() != op.operands() {
+            return Err(Stop::Malformed);
+        }
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let value = self.value(&operand.value, 0)?;
+            if value.bits != operand.format.bits() {
+                return Err(Stop::Malformed);
+            }
+            args.push(match operand.format {
+                X87Format::F80 => value,
+                format => self.value_op(ValueOp::X87From { format }, &[value], 80)?,
+            });
+        }
+        let result = match (op, &args[..]) {
+            (X87Op::Move, [value]) => *value,
+            (X87Op::Compare | X87Op::OutOfRange, _) => {
+                self.value_op(ValueOp::X87 { op }, &args, 16)?
+            }
+            _ => self.value_op(ValueOp::X87 { op }, &args, 80)?,
+        };
+        let result = match format {
+            X87Format::F80 => result,
+            format => self.value_op(ValueOp::X87To { format }, &[result], format.bits())?,
+        };
+        match destination {
+            Location::Register { slice } => self.write_slice(slice, result, false),
+            Location::Memory { address, bits } if *bits == result.bits => {
+                let address = self.address(address)?;
+                self.store(address, result)
+            }
+            Location::Memory { .. } => Err(Stop::Malformed),
         }
     }
 
@@ -3257,6 +3330,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.push(register("fpsr"));
             }
         }
+        Effect::X87 {
+            operands,
+            destination,
+            ..
+        } => {
+            value_reads(operands.iter().map(|operand| &operand.value), &mut reads)?;
+            let variable = location_variable(destination, &mut reads);
+            if variable == Variable::Memory {
+                reads.insert(Variable::Memory);
+            }
+            writes.push(variable);
+        }
         // A VFP operation reads its operands and FPSCR's controls, and
         // writes the root of its destination (keeping the other word of an
         // S register, so reading it too) or FPSCR.NZCV, then adds to the
@@ -3432,32 +3517,42 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            i386,
         } => {
             if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
                 return Err(Stop::Malformed);
             }
+            let [rsi, rdi, rcx, rax] = if *i386 {
+                ["esi", "edi", "ecx", "eax"]
+            } else {
+                ["rsi", "rdi", "rcx", "rax"]
+            };
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
             };
-            reads.insert(Variable::DirectionFlag);
+            // The 32-bit form is only used where the direction is known to be
+            // up (`x86_32_ir::string`).
+            if !*i386 {
+                reads.insert(Variable::DirectionFlag);
+            }
             if op.compares() {
                 reads.insert(Variable::Flags);
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(rsi, &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(rdi, &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(rcx, &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(rax, &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(rax));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -4148,7 +4243,11 @@ impl Sink for Recorder<'_> {
             // variable is known.
             self.go_call = true;
         } else {
-            for root in convention.input_registers() {
+            for root in convention
+                .input_registers()
+                .iter()
+                .chain(convention.x87_arguments())
+            {
                 let var = self.register(root)?;
                 if convention == CallConvention::MipsO32 {
                     self.read_after_slot(var)?;
@@ -4289,6 +4388,11 @@ impl<'a> Builder<'a> {
             call_masks: Vec::new(),
             function: Function {
                 entry: ir.entry,
+                delphi: ir.delphi.is_some(),
+                code_numbers: !ir.x87_numbers.is_empty(),
+                float_args: ir.float_args,
+                result_read: ir.result_read,
+                result_bits: None,
                 source_schema_version: ir.schema_version,
                 status: Status::Complete,
                 boundary_confidence: ir.boundary_confidence,
@@ -4739,7 +4843,13 @@ impl<'a> Builder<'a> {
                     .last()
                     .and_then(return_kind)
                     .unwrap_or(ReturnKind::X86);
+                // A Delphi function that leaves a number on the x87 stack
+                // returns that number: EAX then holds nothing of its result.
+                let float = matches!(self.ir.x87, Some((_, 1..)))
+                    .then(|| lookup("fp0"))
+                    .flatten();
                 let integer = match kind {
+                    ReturnKind::X86 if float.is_some() => float,
                     ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
                     ReturnKind::Mips => lookup("mips_r2"),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
@@ -6094,7 +6204,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoUnresolved
         | CallConvention::GoMorestackAmd64
         | CallConvention::GoMorestackArm64 => None,
-        CallConvention::I386(_) => Some("eax"),
+        CallConvention::I386(call) => Some(call.x87_result().unwrap_or("eax")),
     }
 }
 
@@ -6269,6 +6379,7 @@ impl Sink for Builder<'_> {
         for root in convention
             .input_registers()
             .iter()
+            .chain(convention.x87_arguments())
             .chain(carried.iter())
             .chain(float)
         {

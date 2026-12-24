@@ -38,6 +38,11 @@ impl Sketch {
         let mut sketch = Self {
             function: Function {
                 entry: 0x1000,
+                delphi: false,
+                code_numbers: false,
+                float_args: 0,
+                result_read: false,
+                result_bits: None,
                 source_schema_version: IR_SCHEMA_VERSION,
                 status: Status::Complete,
                 boundary_confidence: BoundaryConfidence::Unknown,
@@ -1230,7 +1235,7 @@ fn compare_cases() -> Vec<Case> {
 
 const LOGIC_OPS: [BinaryOp; 3] = [BinaryOp::And, BinaryOp::Or, BinaryOp::Xor];
 
-const X86_RULES: [FlagRule; 16] = [
+const X86_RULES: [FlagRule; 17] = [
     FlagRule::X86Add,
     FlagRule::X86Subtract,
     FlagRule::X86AddCarry,
@@ -1247,6 +1252,7 @@ const X86_RULES: [FlagRule; 16] = [
     FlagRule::X86Bextr,
     FlagRule::X86Bzhi,
     FlagRule::X86StoreAh,
+    FlagRule::X86TestedBit,
 ];
 
 const NZCV_RULES: [FlagRule; 10] = [
@@ -1298,6 +1304,7 @@ fn rule_operators(rule: FlagRule) -> Vec<BinaryOp> {
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
         | FlagRule::Arm32LogicSetC => LOGIC_OPS.to_vec(),
+        FlagRule::X86TestedBit => vec![BinaryOp::And],
         FlagRule::X86Rotate => vec![BinaryOp::RotateLeft, BinaryOp::RotateRight],
         FlagRule::X86Subtract
         | FlagRule::X86SubtractBorrow

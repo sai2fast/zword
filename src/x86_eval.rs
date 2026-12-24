@@ -430,6 +430,7 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
+                ..
             } => self.string(after, *op, *element_bits, *repeat),
             other => panic!("effect is not evaluated: {other:?}"),
         }
@@ -614,6 +615,15 @@ impl Machine {
                     Some(msb(result, bits)),
                 )
             }
+            FlagRule::X86TestedBit => Flags {
+                cf: Some(left & right != 0),
+                pf: None,
+                af: None,
+                zf: self.flags.zf,
+                sf: None,
+                of: None,
+                df: self.flags.df,
+            },
             FlagRule::X86StoreAh => Flags {
                 cf: Some(left & 1 != 0),
                 pf: Some(left & 4 != 0),

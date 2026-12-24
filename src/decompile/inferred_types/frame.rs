@@ -1,6 +1,8 @@
 //! Frame slots and named globals: `Named`, and the frame and escape
 //! analysis of `Pass::named_memory`.
 
+use std::collections::BTreeMap;
+
 use super::super::calls::{self, CallTable};
 use super::super::hir::{Class, IntrinsicDef, Op, Pred, ValueId, VarId};
 use super::structs::StructField;
@@ -303,6 +305,105 @@ struct ObjectPlan {
 /// The bytes of the largest frame object declared.
 const MAX_OBJECT_BYTES: i64 = 0x10000;
 
+/// An address in a frame object that prints as an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectBase {
+    /// The object's slot in [`Inferred::named`].
+    pub slot: usize,
+    /// Bytes from the object's start.
+    pub within: i64,
+    /// What is added to that.
+    pub index: Option<ValueId>,
+}
+
+impl ObjectBase {
+    fn at(slot: usize, within: i64) -> Self {
+        Self {
+            slot,
+            within,
+            index: None,
+        }
+    }
+}
+
+/// A frame address a Delphi function computes with.
+#[derive(Debug, Clone, Copy)]
+struct Indexed {
+    /// Where the object starts, from the entry stack pointer.
+    start: i64,
+    /// The value: the object's start, `within` bytes and `index`.
+    value: ValueId,
+    within: i64,
+    index: Option<ValueId>,
+}
+
+/// The bytes and fields of the largest frame object of a Delphi function (its
+/// default stack is a megabyte), and how many such objects one declares: a routine without optimization keeps every
+/// variable in the frame.
+const MAX_DELPHI_OBJECT_BYTES: i64 = 0x10_0000;
+const MAX_DELPHI_FIELDS: usize = 512;
+const MAX_DELPHI_OBJECTS: usize = 256;
+
+/// The fields of the frame object from `offset` to `end` of a Delphi
+/// function, whose every use of the frame is one of an address, an access or
+/// an index: the object may be a buffer the function only hands on, and an
+/// access that shares its bytes with another of a different width is no
+/// field, but memory at an offset in the object ([`Inferred::object_base`]).
+/// `None` when an access straddles an end of the object.
+fn delphi_frame_object(
+    offset: i64,
+    end: i64,
+    accesses: &[FrameAccess],
+) -> Option<Vec<StructField>> {
+    let bytes = end.checked_sub(offset)?;
+    if bytes <= 0 || bytes > MAX_DELPHI_OBJECT_BYTES || end > 0 {
+        return None;
+    }
+    // By offset in the object: the widest access and the narrowest store.
+    let mut places: BTreeMap<u64, (u16, u16)> = BTreeMap::new();
+    for access in accesses {
+        let last = access.offset + i64::from(access.bits.div_ceil(8));
+        if last <= offset || access.offset >= end {
+            continue;
+        }
+        if access.offset < offset || last > end {
+            return None;
+        }
+        if access.silent {
+            continue;
+        }
+        let place = places
+            .entry((access.offset - offset) as u64)
+            .or_insert((0, u16::MAX));
+        place.0 = place.0.max(access.bits);
+        if access.store {
+            place.1 = place.1.min(access.bits);
+        }
+    }
+    let spans: Vec<(u64, u64, u16, bool)> = places
+        .iter()
+        .map(|(&at, &(bits, store))| (at, at + u64::from(bits.div_ceil(8)), bits, store < bits))
+        .collect();
+    let mut reach = 0;
+    let mut fields = Vec::new();
+    for (index, &(at, last, bits, mixed)) in spans.iter().enumerate() {
+        let clear = at >= reach && spans.get(index + 1).is_none_or(|next| next.0 >= last);
+        reach = reach.max(last);
+        if clear
+            && !mixed
+            && matches!(bits, 8 | 16 | 32 | 64 | 80 | 128)
+            && fields.len() < MAX_DELPHI_FIELDS
+        {
+            fields.push(StructField {
+                offset: at,
+                bits,
+                pointee: None,
+            });
+        }
+    }
+    Some(fields)
+}
+
 /// The use-types layer: the fields of the frame object from `offset` to
 /// `end`, when the object can be one C object of that many bytes:
 ///
@@ -354,7 +455,7 @@ fn frame_object(
         if access.silent {
             continue;
         }
-        if !matches!(access.bits, 8 | 16 | 32 | 64 | 128) {
+        if !matches!(access.bits, 8 | 16 | 32 | 64 | 80 | 128) {
             return None;
         }
         let at = (access.offset - offset) as u64;
@@ -439,6 +540,74 @@ impl Inferred {
 }
 
 impl Pass<'_> {
+    /// The places `reader`, arithmetic on the frame address `id` at `offset`,
+    /// computes in a Delphi function. An element of a local array is
+    /// `[ebp + index - 0x24]`, whose sum may be read as `(ebp + index) - 0x24`:
+    /// the array starts at `ebp - 0x24`, not at `ebp`.
+    fn indexed_places(&self, reader: ValueId, id: ValueId, offset: i64, places: &mut Vec<Indexed>) {
+        let function = self.function;
+        let index = match function.value(reader).op {
+            Op::Bin(BinaryOp::Add, a, b) if a == id && b != id => b,
+            Op::Bin(BinaryOp::Add, a, b) if b == id && a != id => a,
+            _ => {
+                places.push(Indexed {
+                    start: offset,
+                    value: id,
+                    within: 0,
+                    index: None,
+                });
+                return;
+            }
+        };
+        let constant = |value: ValueId| match function.value(value).op {
+            Op::Const(constant) => Some(i64::from(constant.get() as u32 as i32)),
+            _ => None,
+        };
+        // The constant steps from the sum, and whether something reads the
+        // sum itself.
+        let mut steps: Vec<(ValueId, i64)> = Vec::new();
+        let mut whole = false;
+        for &user in self.printed.of(reader) {
+            let step = match user {
+                User::Value(user) => match function.value(user).op {
+                    Op::Bin(BinaryOp::Add, a, b) if a == reader => constant(b),
+                    Op::Bin(BinaryOp::Add, a, b) if b == reader => constant(a),
+                    Op::Bin(BinaryOp::Subtract, a, b) if a == reader => {
+                        constant(b).map(|step| -step)
+                    }
+                    _ => None,
+                }
+                .map(|step| (user, step)),
+                _ => None,
+            };
+            match step {
+                Some(step) => steps.push(step),
+                None => whole = true,
+            }
+        }
+        if self.tree.var(reader).is_none() && !whole {
+            places.extend(steps.into_iter().map(|(value, step)| Indexed {
+                start: offset + step,
+                value,
+                within: 0,
+                index: Some(index),
+            }));
+            return;
+        }
+        let step = steps
+            .iter()
+            .map(|&(_, step)| step)
+            .chain(whole.then_some(0))
+            .min()
+            .unwrap_or(0);
+        places.push(Indexed {
+            start: offset + step,
+            value: reader,
+            within: -step,
+            index: Some(index),
+        });
+    }
+
     /// Semantic bit 126: the frame read of effect `id`, when it is an x86
     /// divide, one-operand multiply or SSE scalar operation whose explicit
     /// operand is memory at a frame address plus a constant, and it writes
@@ -587,6 +756,9 @@ impl Pass<'_> {
         let mut taken: Vec<(i64, u16, ValueId)> = Vec::new();
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
+        let mut hands_on_frame = false;
+        // Those a Delphi function computes with.
+        let mut indexed: Vec<Indexed> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
         // The use-types layer: the Microsoft x64 home space is this
         // function's own frame too.
@@ -734,7 +906,22 @@ impl Pass<'_> {
                                 Op::Phi { .. } => true,
                                 _ => self.passes(reader, id),
                             };
+                            // An element of an array of a Delphi function
+                            // (`[ebp + eax*4 - 0x24]`), or arithmetic on
+                            // what a register still holds of the address.
+                            if function.delphi
+                                && matches!(
+                                    function.value(reader).op,
+                                    Op::Bin(..) | Op::Insert { .. } | Op::Ext { .. }
+                                )
+                            {
+                                self.indexed_places(reader, id, offset, &mut indexed);
+                                continue;
+                            }
                             if kept {
+                                hands_on_frame |= function.delphi
+                                    && offset == -4
+                                    && matches!(function.value(reader).op, Op::Call(_));
                                 if !(frame.in_buffer)(id) {
                                     escapes.push((offset, id));
                                     if !self.passes(reader, id) {
@@ -760,20 +947,40 @@ impl Pass<'_> {
             }
             // A slot promoted to a value of its own is no plain memory, and
             // an instruction whose effects are not modeled may write any.
-            if function
-                .values
-                .iter()
-                .any(|value| matches!(value.op, Op::SlotAddr(_) | Op::OpaqueEffect { .. }))
-            {
+            // In a Delphi function, where most are x87 arithmetic and block
+            // copies, the slots stay named: the statement is in the text, says
+            // when it writes memory, and every slot is read again after it.
+            if function.values.iter().any(|value| match value.op {
+                Op::SlotAddr(_) => true,
+                Op::OpaqueEffect { .. } => !function.delphi,
+                _ => false,
+            }) {
                 frame_ok = false;
             }
         }
+        escapes.extend(indexed.iter().map(|place| (place.start, place.value)));
+        // The saved frame pointer's slot is where EBP points. A Delphi
+        // function that hands on that address calls a procedure nested in
+        // it, which reaches every local.
+        inferred.frame_passed = frame_ok
+            && hands_on_frame
+            && sp.is_some_and(|sp| {
+                function.values.iter().any(|value| match value.op {
+                    Op::Store { addr, v, .. } => {
+                        calls::entry_stack_offset(function, addr, sp) == Some(-4)
+                            && matches!(function.value(v).op, Op::LiveIn(var)
+                                if super::super::summary::register(function, "ebp") == Some(var))
+                    }
+                    _ => false,
+                })
+            });
         if frame_ok && object_passed {
             inferred.escapes_assumed = true;
         }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
             escapes.clear();
+            indexed.clear();
             touches.clear();
             effect_reads.clear();
         }
@@ -885,8 +1092,10 @@ impl Pass<'_> {
                     .fold(end, i64::min)
             };
             // The use-types layer over the struct-types layer: stores of 0
-            // that write several fields or objects, as their pieces.
-            if use_types && structs.is_some() {
+            // that write several fields or objects, as their pieces. Delphi
+            // clears one variable at a time: a store of 0 is one of its own
+            // width, also where the low byte alone is read later.
+            if use_types && structs.is_some() && !function.delphi {
                 let extents: Vec<(i64, i64)> = lets_go
                     .iter()
                     .filter(|&&offset| outer_of(offset).is_none())
@@ -956,11 +1165,13 @@ impl Pass<'_> {
                         elsewhere = true;
                     }
                 }
+                let is_indexed = indexed.iter().any(|place| place.start == offset);
                 match width {
                     // The slot is the whole object: C passes the address
                     // of an object of exactly the bytes the callee may use.
                     Some(bits)
                         if !elsewhere
+                            && !is_indexed
                             && offset + i64::from(bits / 8) == end
                             && inner.is_empty() =>
                     {
@@ -1007,7 +1218,9 @@ impl Pass<'_> {
                         let fits = !sized
                             .iter()
                             .any(|&(from, to)| from > offset && from < end && to > end);
-                        let plan = if fits {
+                        let plan = if fits && function.delphi {
+                            delphi_frame_object(offset, end, &touches)
+                        } else if fits {
                             frame_object(offset, end, home, uses, &touches, &compared, &inner)
                         } else {
                             None
@@ -1016,7 +1229,8 @@ impl Pass<'_> {
                             // One slot that is the whole object, read
                             // also at its low bits.
                             Some(fields)
-                                if fields.len() == 1
+                                if !is_indexed
+                                    && fields.len() == 1
                                     && fields[0].offset == 0
                                     && fields[0].bits <= 64
                                     && offset + i64::from(fields[0].bits / 8) == end =>
@@ -1049,6 +1263,7 @@ impl Pass<'_> {
                 }
             }
             inferred.escapes_assumed = true;
+            inferred.indexed_assumed |= !indexed.is_empty();
         }
         // The candidate places, each with one width.
         let mut named: Vec<Named> = Vec::new();
@@ -1168,8 +1383,17 @@ impl Pass<'_> {
         let overlaps = |a: (i128, i128), b: (i128, i128)| a.0 < b.1 && b.0 < a.1;
         let frame_part = |named: &Named| matches!(named.place, Place::Frame(_));
         let all = named.clone();
+        // Delphi: a place is a local at every width it is used at, or at
+        // none. Named at one and memory at a wider one, the text would show
+        // the wider load without the store it reads.
+        let delphi = self.function.delphi;
         named.retain(|candidate| {
-            let bytes = candidate.bytes();
+            let mut bytes = candidate.bytes();
+            if delphi {
+                for same in all.iter().filter(|other| other.place == candidate.place) {
+                    bytes.1 = bytes.1.max(same.bytes().1);
+                }
+            }
             let below = match candidate.place {
                 // A home-space slot the text only stores to is kept as
                 // memory: what reads it is outside the text, such as the
@@ -1186,7 +1410,7 @@ impl Pass<'_> {
             // The use-types layer: a slot of 128 bits (a spilled vector
             // register) is a `uint128_t` local by the same rules.
             below
-                && (matches!(candidate.bits, 8 | 16 | 32 | 64)
+                && (matches!(candidate.bits, 8 | 16 | 32 | 64 | 80)
                     || (use_types && candidate.bits == 128))
                 && !refused.iter().any(|&other| overlaps(bytes, other))
                 && !all.iter().any(|other| {
@@ -1203,7 +1427,14 @@ impl Pass<'_> {
         } else {
             self.read_before_written(&named, sp, effects)
         };
-        named.retain(|candidate| candidate.taken || !uninitialised.contains(&candidate.place));
+        // A slot of a Delphi function that some path reads first is a variable
+        // the source left unset there. One of several widths stays memory: its
+        // load may read what a store of another width left.
+        named.retain(|candidate| {
+            candidate.taken
+                || function.delphi && !candidate.split
+                || !uninitialised.contains(&candidate.place)
+        });
         // The use-types layer: the objects that overlap nothing else, and
         // the split stores of 0 every piece of which is one of their
         // fields or a whole taken slot. A store with a piece that is
@@ -1324,7 +1555,7 @@ impl Pass<'_> {
             }
         }
         if let Some(entry) = structs {
-            self.declare_objects(entry, objects, &touches, &compared, inferred);
+            self.declare_objects(entry, objects, &touches, &compared, &indexed, inferred);
             // Each piece of a split store of 0: a taken slot, or a field
             // of an object.
             for split in &zero_splits {
@@ -1338,7 +1569,8 @@ impl Pass<'_> {
                 }
             }
         }
-        if use_types && let Some(frame) = frame {
+        // A nested procedure may write the slot of a saved argument.
+        if use_types && let Some(frame) = frame.filter(|_| !inferred.frame_passed) {
             self.forward_spills(frame, &narrowed, inferred);
             if let Some(library_slot) = frame.library_slot {
                 for index in 0..inferred.named.len() {
@@ -1397,7 +1629,12 @@ impl Pass<'_> {
             .iter()
             .map(|object| (object.offset, object.end))
             .collect();
-        let room = super::structs::MAX_STRUCTS.saturating_sub(declared);
+        let most = if self.function.delphi {
+            MAX_DELPHI_OBJECTS
+        } else {
+            super::structs::MAX_STRUCTS
+        };
+        let room = most.saturating_sub(declared);
         objects
             .into_iter()
             .enumerate()
@@ -1423,6 +1660,7 @@ impl Pass<'_> {
         objects: Vec<ObjectPlan>,
         accesses: &[FrameAccess],
         compared: &[(i64, ValueId)],
+        indexed: &[Indexed],
         inferred: &mut Inferred,
     ) {
         for object in objects {
@@ -1448,8 +1686,37 @@ impl Pass<'_> {
                     if access.piece == 0 {
                         let at = (access.offset - object.offset) as u64;
                         inferred.object_at.insert(access.address, (index, at));
+                        if self.function.delphi
+                            && !object
+                                .fields
+                                .iter()
+                                .any(|field| field.offset == at && field.bits >= access.bits)
+                        {
+                            inferred
+                                .object_base
+                                .insert(access.address, ObjectBase::at(index, at as i64));
+                        }
                     }
                     printed += usize::from(access.piece < 2);
+                }
+            }
+            for place in indexed {
+                if place.start == object.offset {
+                    inferred.object_base.insert(
+                        place.value,
+                        ObjectBase {
+                            slot: index,
+                            within: place.within,
+                            index: place.index,
+                        },
+                    );
+                }
+            }
+            for &(at, address) in compared {
+                if self.function.delphi && at > object.offset && at < object.end {
+                    inferred
+                        .object_base
+                        .insert(address, ObjectBase::at(index, at - object.offset));
                 }
             }
             for &address in object.escapes.iter().chain(
@@ -1458,6 +1725,9 @@ impl Pass<'_> {
                     .filter(|&&(at, _)| at == object.offset)
                     .map(|(_, address)| address),
             ) {
+                if inferred.object_base.contains_key(&address) {
+                    continue;
+                }
                 inferred.named_at.insert(address, index);
                 inferred.taken.insert(address);
             }
@@ -1807,13 +2077,13 @@ impl Pass<'_> {
             return Vec::new();
         };
         let function = self.function;
-        // Filtering above kept only power-of-two widths through 128.
+        // Filtering above kept only widths `width_bit` tells apart.
         let mut places: Vec<(i64, u16)> = Vec::new();
         for candidate in named.iter().filter(|candidate| !candidate.taken) {
             if let Place::Frame(offset) = candidate.place {
                 match places.iter_mut().find(|(at, _)| *at == offset) {
-                    Some((_, widths)) => *widths |= candidate.bits,
-                    None => places.push((offset, candidate.bits)),
+                    Some((_, widths)) => *widths |= width_bit(candidate.bits),
+                    None => places.push((offset, width_bit(candidate.bits))),
                 }
             }
         }
@@ -1821,6 +2091,7 @@ impl Pass<'_> {
             return Vec::new();
         }
         let place_of = |address: ValueId, bits: u16| {
+            let bits = width_bit(bits);
             if !bits.is_power_of_two() {
                 return None;
             }
@@ -2100,5 +2371,14 @@ impl Pass<'_> {
             .filter(|(_, bad)| *bad)
             .map(|(&(offset, _), _)| Place::Frame(offset))
             .collect()
+    }
+}
+
+/// A width as one bit of a set: a power of two through 128 is its own, the
+/// 80 bits of an x87 number are the next.
+fn width_bit(bits: u16) -> u16 {
+    match bits {
+        80 => 256,
+        bits => bits,
     }
 }

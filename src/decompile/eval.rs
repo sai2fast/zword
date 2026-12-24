@@ -425,6 +425,11 @@ pub fn flags(
                 Some(msb(result, bits)),
             )
         }
+        FlagRule::X86TestedBit => FlagsValue {
+            cf: Some(left & right & all != 0),
+            zf: previous.zf,
+            ..FlagsValue::default()
+        },
         FlagRule::X86StoreAh => FlagsValue {
             cf: Some(left & 1 != 0),
             pf: Some(left & 4 != 0),
@@ -1967,10 +1972,12 @@ impl Machine {
                 };
                 self.stage_register(staged, index, &slice, ah, false)?;
             }
+            Effect::X86String { i386: true, .. } => return unmodeled("32-bit string instruction"),
             Effect::X86String {
                 op,
                 element_bits,
                 repeat,
+                ..
             } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat)?,
             Effect::Aarch64PointerAuth {
                 pointer,

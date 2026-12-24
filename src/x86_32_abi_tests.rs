@@ -697,6 +697,11 @@ fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
         effects_of(&now.ir.blocks, 0x401002).as_slice(),
         [Effect::AbiCall {
             convention: CallConvention::I386(I386Call {
+                keeps: 0,
+                narrow: 0,
+                x87: None,
+                x87_base: 0,
+                floats: 0,
                 basis: I386Basis::CallerCleanup,
                 kind: I386Kind::Cdecl,
                 callee_pops: 0,
@@ -783,6 +788,11 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
     assert_eq!(
         *call,
         I386Call {
+            keeps: 0,
+            narrow: 0,
+            x87: None,
+            x87_base: 0,
+            floats: 0,
             kind: I386Kind::Stdcall,
             callee_pops: 8,
             stack_words: Some(2),
@@ -836,6 +846,11 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
             [Effect::AbiCall {
                 target: ControlTarget::Indirect { .. },
                 convention: CallConvention::I386(I386Call {
+                    keeps: 0,
+                    narrow: 0,
+                    x87: None,
+                    x87_base: 0,
+                    floats: 0,
                     kind: I386Kind::Cdecl,
                     callee_pops: 0,
                     stack_words: Some(1),
@@ -860,6 +875,11 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
 fn the_header_names_each_convention_with_its_basis() {
     let call = |kind, basis| {
         Some(CallConvention::I386(I386Call {
+            keeps: 0,
+            narrow: 0,
+            x87: None,
+            x87_base: 0,
+            floats: 0,
             kind,
             callee_pops: 0,
             stack_words: None,
@@ -1312,4 +1332,620 @@ fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
     record.pe_import.as_mut().unwrap().use_site.load_address = 0x401008;
     let record = moved.blocks[0].instructions[1].clone();
     assert_eq!(witnessed_import_slot(&moved.blocks, &record), None);
+}
+
+/// A Delphi `try`/`finally` at 0x401000 (file offset 0x400), with the
+/// finally body before the `ret` at `R` and the continuation `L` after it:
+///
+/// | address  | bytes                                                  |
+/// |----------|--------------------------------------------------------|
+/// | 0x401000 | `push eax` x3; `xor eax,eax; pop edx; pop ecx; pop ecx`|
+/// | 0x40100b | `mov fs:[eax],edx`; `push L`                            |
+/// | 0x401010 | the finally body: empty (`R` is `B`), or `nop`          |
+/// | R        | `ret`, `jmp @HandleFinally`, `jmp B` (short or near)   |
+/// | L        | `mov eax,1; ret 8`                                     |
+fn try_finally_bytes(empty_body: bool) -> (Vec<u8>, u64) {
+    use crate::sweep::pe32_fixture::Pe32;
+    let continuation: u64 = if empty_body { 0x401018 } else { 0x40101c };
+    let mut code = vec![
+        0x50, 0x50, 0x50, 0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10,
+    ];
+    code.push(0x68);
+    code.extend((continuation as u32).to_le_bytes());
+    if empty_body {
+        // R = B = 0x401010; the second jump is short and lands on L.
+        code.extend([0xc3, 0xe9, 0x2a, 0, 0, 0, 0xeb, 0xf8]);
+    } else {
+        // B = 0x401010 holds a nop; R = 0x401011; the second jump is near.
+        code.extend([
+            0x90, 0xc3, 0xe9, 0x29, 0, 0, 0, 0xe9, 0xf4, 0xff, 0xff, 0xff,
+        ]);
+    }
+    code.extend([0xb8, 1, 0, 0, 0, 0xc2, 8, 0]);
+    let mut bytes = Pe32::new().finish(false);
+    bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
+    (bytes, continuation)
+}
+
+/// The same image with the linker version and the section names that mark
+/// a Borland Delphi PE32 (`CODE`, `DATA`, `BSS`).
+fn delphi_marked(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes[0x9a] = 2;
+    bytes[0x9b] = 25;
+    for (index, name) in [&b"CODE\0\0\0\0"[..], b"BSS\0\0\0\0\0", b"DATA\0\0\0\0"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 0x178 + 40 * index;
+        bytes[at..at + 8].copy_from_slice(name);
+    }
+    bytes
+}
+
+fn open_try_finally(bytes: Vec<u8>) -> Image {
+    Image::open_snapshot_bytes(std::path::Path::new("try.exe"), bytes.into()).unwrap()
+}
+
+#[test]
+fn a_delphi_try_finally_ret_continues_at_its_landing_pad() {
+    for empty_body in [false, true] {
+        let (bytes, continuation) = try_finally_bytes(empty_body);
+        let ret = if empty_body { 0x401010 } else { 0x401011 };
+        let image = open_try_finally(delphi_marked(bytes.clone()));
+        let graph = crate::analysis::analyze_function(&image, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == ret)
+            .expect("the try/finally ret is decoded");
+        assert_eq!(record.flow, "branch");
+        assert_eq!(record.successors.as_slice(), [continuation]);
+        // The code after L is in the graph and its `ret 8` is a return.
+        let landing = graph
+            .blocks
+            .iter()
+            .find(|block| block.start == continuation)
+            .expect("the continuation is a block");
+        assert_eq!(landing.instructions.last().unwrap().flow, "return");
+        // The callee's `ret 8` is what the stack walk finds.
+        let summary = summarize(
+            &image,
+            0x401000,
+            NESTED_DEPTH,
+            AnalysisProfile::I386CallerCleanup,
+        );
+        assert_eq!(summary.pops, Ok(8), "empty_body={empty_body}");
+        // The same bytes without the Delphi marks: an ordinary return.
+        let plain = open_try_finally(bytes);
+        let graph = crate::analysis::analyze_function(&plain, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == ret)
+            .expect("the ret is decoded");
+        assert_eq!(record.flow, "return");
+        assert!(graph.blocks.iter().all(|block| block.start != continuation));
+    }
+}
+
+/// The pushed address may lie past the second jump, when a jump there would
+/// only go to it; one before that jump is not this shape.
+#[test]
+fn a_delphi_try_finally_continues_where_its_push_says() {
+    for (pushed, follows) in [(0x40101du32, true), (0x401004, false)] {
+        let (mut bytes, _) = try_finally_bytes(true);
+        bytes[0x40c..0x410].copy_from_slice(&pushed.to_le_bytes());
+        let image = open_try_finally(delphi_marked(bytes));
+        let graph = crate::analysis::analyze_function(&image, 0x401000, SUMMARY_LIMITS).unwrap();
+        let record = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == 0x401010)
+            .expect("the ret is decoded");
+        assert_eq!(record.flow, if follows { "branch" } else { "return" });
+        if follows {
+            assert_eq!(record.successors.as_slice(), [u64::from(pushed)]);
+        }
+    }
+}
+
+/// The words of a Delphi summary with its register inputs and counted cleanup parse back to it.
+#[test]
+fn delphi_summary_words_round_trip_with_registers_and_counted_cleanup() {
+    let summary = CalleeStack {
+        pops: Ok(4),
+        ecx: true,
+        edx: true,
+        delphi: true,
+        eax: true,
+        counted: true,
+        ..CalleeStack::default()
+    };
+    let words = summary.words();
+    let expected = ["delphi", "eax", "edx", "ecx", "counted"].map(str::to_owned);
+    assert!(expected.iter().all(|word| words.contains(word)));
+    assert_eq!(CalleeStack::parse(&words), Some(summary));
+}
+
+/// The two-push clearing loop after `mov ecx, N` gives N turns of 8 bytes.
+#[test]
+fn clearing_loops_finds_the_two_push_form_with_its_count() {
+    // mov ecx, 20h; push 0; push 0; dec ecx; jnz loop; ret
+    let clearing = graph(vec![
+        block(0x401000, &[0xb9, 0x20, 0x00, 0x00, 0x00], &[0x401005]),
+        block(
+            0x401005,
+            &[0x6a, 0x00, 0x6a, 0x00, 0x49, 0x75, 0xf9],
+            &[0x401005, 0x40100c],
+        ),
+        block(0x40100c, &[0xc3], &[]),
+    ]);
+    let loops = clearing_loops(&clearing);
+    assert_eq!(loops.len(), 1);
+    let found = &loops[&0x401005];
+    assert_eq!((found.bytes, found.count), (8, 0x20));
+}
+
+/// The one-push clearing loop after `mov ecx, N` gives N turns of 4 bytes.
+#[test]
+fn clearing_loops_finds_the_one_push_form_with_its_count() {
+    // mov ecx, 10h; push 0; dec ecx; jnz loop; ret
+    let clearing = graph(vec![
+        block(0x401000, &[0xb9, 0x10, 0x00, 0x00, 0x00], &[0x401005]),
+        block(
+            0x401005,
+            &[0x6a, 0x00, 0x49, 0x75, 0xfb],
+            &[0x401005, 0x40100a],
+        ),
+        block(0x40100a, &[0xc3], &[]),
+    ]);
+    let loops = clearing_loops(&clearing);
+    assert_eq!(loops.len(), 1);
+    let found = &loops[&0x401005];
+    assert_eq!((found.bytes, found.count), (4, 0x10));
+}
+
+/// A routine that saves EDX, indexes its arguments with it and ends with a counted `lea esp` and jump pops EDX words.
+#[test]
+fn a_routine_that_pops_edx_words_is_counted_and_a_lea_with_another_scale_is_not() {
+    // push edx; mov eax, [esp+edx*4+8]; pop eax; lea esp, [esp+edx*4]; jmp eax
+    let counted = graph(vec![block(
+        0x401000,
+        &[
+            0x52, 0x8b, 0x44, 0x94, 0x08, 0x58, 0x8d, 0x24, 0x94, 0xff, 0xe0,
+        ],
+        &[],
+    )]);
+    assert!(pops_counted_words(&counted));
+    // The same with `lea esp, [esp+edx*2]`.
+    let scaled = graph(vec![block(
+        0x401000,
+        &[
+            0x52, 0x8b, 0x44, 0x94, 0x08, 0x58, 0x8d, 0x24, 0x54, 0xff, 0xe0,
+        ],
+        &[],
+    )]);
+    assert!(!pops_counted_words(&scaled));
+}
+
+/// A call followed by `pop ecx; pop ecx; pop ebp; ret` releases its frame, and a call followed by a move does not.
+#[test]
+fn releases_frame_follows_pops_past_ecx_and_edx_to_a_pop_or_ret() {
+    // call $+5; pop ecx; pop ecx; pop ebp; ret
+    let released = graph(vec![block(
+        0x401000,
+        &[0xe8, 0x00, 0x00, 0x00, 0x00, 0x59, 0x59, 0x5d, 0xc3],
+        &[],
+    )]);
+    assert!(releases_frame(&released, &released.blocks[0], 0));
+    // call $+5; pop ecx; mov eax, ebx
+    let kept = graph(vec![block(
+        0x401000,
+        &[0xe8, 0x00, 0x00, 0x00, 0x00, 0x59, 0x8b, 0xc3],
+        &[],
+    )]);
+    assert!(!releases_frame(&kept, &kept.blocks[0], 0));
+}
+
+/// Pending pushes count back to the previous call, leave out saved registers in the prologue and stop at a store to fs:[0].
+#[test]
+fn pending_pushes_count_back_to_the_call_and_stop_at_saves_and_fs_stores() {
+    // call; push 1; push 2; call
+    let calls = block(
+        0x401000,
+        &[
+            0xe8, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x01, 0x6a, 0x02, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&calls, 3, false), 8);
+    // push ebp; mov ebp, esp; push ebx; push esi; push 1; call
+    let prologue = block(
+        0x401000,
+        &[
+            0x55, 0x8b, 0xec, 0x53, 0x56, 0x6a, 0x01, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&prologue, 5, true), 4);
+    assert_eq!(pending_pushes(&prologue, 5, false), 16);
+    // push 9; mov fs:[0], esp; push 1; push 2; call
+    let guarded = block(
+        0x401000,
+        &[
+            0x6a, 0x09, 0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x01, 0x6a, 0x02, 0xe8,
+            0x00, 0x00, 0x00, 0x00,
+        ],
+        &[],
+    );
+    assert_eq!(pending_pushes(&guarded, 4, false), 8);
+}
+
+/// What is set up for the indirect call that ends `code`.
+fn prepared(code: &[u8]) -> u8 {
+    let block = block(0x1000, code, &[]);
+    prepared_registers(&block, block.instructions.len() - 1).0
+}
+
+#[test]
+fn a_method_call_takes_the_registers_set_up_for_it() {
+    // mov edx, [ebp-8]; mov eax, [ebp-4]; mov ecx, [eax]; call [ecx+0x18]
+    let method = [
+        0x8b, 0x55, 0xf8, 0x8b, 0x45, 0xfc, 0x8b, 0x08, 0xff, 0x51, 0x18,
+    ];
+    assert_eq!(prepared(&method), 2);
+    // xor ecx, ecx; mov edx, [ebp-8]; mov eax, [ebp-4]; mov ebx, [eax]; call [ebx+4]
+    let three = [
+        0x33, 0xc9, 0x8b, 0x55, 0xf8, 0x8b, 0x45, 0xfc, 0x8b, 0x18, 0xff, 0x53, 0x04,
+    ];
+    assert_eq!(prepared(&three), 3);
+    // mov edx, [eax]; call [edx+4]: the object was loaded before the block.
+    assert_eq!(prepared(&[0x8b, 0x10, 0xff, 0x52, 0x04]), 1);
+}
+
+#[test]
+fn a_register_used_for_something_else_is_not_set_up() {
+    // mov eax, [ebp-4]; mov [0x4ec000], eax; call [0x4f1c2c]
+    let stored = [
+        0x8b, 0x45, 0xfc, 0xa3, 0x00, 0xc0, 0x4e, 0x00, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    assert_eq!(prepared(&stored), 0);
+    // mov eax, [ebp-4]; push eax; call [0x4f1c2c]
+    assert_eq!(
+        prepared(&[0x8b, 0x45, 0xfc, 0x50, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00]),
+        0
+    );
+    // mov eax, 1; call 0x2000; call [0x4f1c2c]: the first call took it.
+    assert_eq!(
+        prepared(&[
+            0xb8, 1, 0, 0, 0, 0xe8, 0xf6, 0x0f, 0, 0, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00
+        ]),
+        0
+    );
+    // mov ecx, 1; mov eax, 1; call [0x4f1c2c]: without EDX, ECX is a leftover.
+    assert_eq!(
+        prepared(&[
+            0xb9, 1, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00
+        ]),
+        1
+    );
+}
+
+#[test]
+fn a_byte_argument_is_only_its_low_bits() {
+    let summary = |code: &[u8], nested: &CalleeStack| {
+        let graph = graph(vec![block(0x1000, code, &[])]);
+        summarize_with_kept(&graph, true, &|_| false, &|_| None, &mut |_| nested.clone())
+    };
+    // mov [0x4ec000], dl; movzx eax, ax; ret
+    let callee = summary(
+        &[0x88, 0x15, 0x00, 0xc0, 0x4e, 0x00, 0x0f, 0xb7, 0xc0, 0xc3],
+        &CalleeStack::default(),
+    );
+    assert!(callee.eax && callee.edx && !callee.ecx);
+    assert_eq!(callee.narrow(), 0b0001_0100);
+    let callee = CalleeStack {
+        delphi: true,
+        ..callee
+    };
+    let read = CalleeStack::parse(&callee.words()).expect("the words parse");
+    assert_eq!(read.narrow(), callee.narrow());
+    // mov dl, 1; mov ax, 2; call 0x2000; ret: neither register is an
+    // argument of the caller.
+    let caller = summary(
+        &[0xb2, 1, 0x66, 0xb8, 2, 0, 0xe8, 0xf5, 0x0f, 0, 0, 0xc3],
+        &read,
+    );
+    assert!(!caller.eax && !caller.edx);
+    // mov dl, 1; call 0x2000; ret, to a callee that reads all of EDX.
+    let whole = CalleeStack {
+        delphi: true,
+        edx: true,
+        ..CalleeStack::default()
+    };
+    assert!(summary(&[0xb2, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0xc3], &whole).edx);
+}
+
+#[test]
+fn a_prologue_push_of_ecx_makes_room_for_a_local() {
+    // push ebp; mov ebp, esp; push ecx; push ebx; call [0x4f1c2c]
+    let room = [
+        0x55, 0x8b, 0xec, 0x51, 0x53, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    let code = block(0x1000, &room, &[]);
+    assert_eq!(pending_pushes(&code, 4, true), 0);
+    // push ebp; mov ebp, esp; xor ecx, ecx; push ecx; call [0x4f1c2c]
+    let argument = [
+        0x55, 0x8b, 0xec, 0x33, 0xc9, 0x51, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00,
+    ];
+    let code = block(0x1000, &argument, &[]);
+    assert_eq!(pending_pushes(&code, 4, true), 4);
+}
+
+#[test]
+fn a_word_pushed_for_a_later_call_is_not_the_earlier_ones() {
+    // push 0; call [0x4f1c2c]; push eax; call 0x2000 (which removes 8); ret
+    let code = [
+        0x6a, 0x00, 0xff, 0x15, 0x2c, 0x1c, 0x4f, 0x00, 0x50, 0xe8, 0xf2, 0x0f, 0x00, 0x00, 0xc3,
+    ];
+    let graph = graph(vec![block(0x1000, &code, &[])]);
+    let known = I386Call {
+        kind: I386Kind::Register1,
+        callee_pops: 8,
+        stack_words: Some(2),
+        basis: I386Basis::CalleeCode,
+        keeps: 0,
+        narrow: 0,
+        x87: None,
+        x87_base: 0,
+        floats: 0,
+    };
+    let decisions = HashMap::from([
+        (0x1002, Err("an indirect call".to_owned())),
+        (0x1009, Ok(Decision::Call(known))),
+    ]);
+    let mut cleaned = HashMap::from([(0x1002, 4)]);
+    leave_later_arguments(&graph, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1002], 0);
+    // One word is enough for the second call: the first took its own.
+    let decisions = HashMap::from([
+        (0x1002, Err("an indirect call".to_owned())),
+        (
+            0x1009,
+            Ok(Decision::Call(I386Call {
+                callee_pops: 4,
+                ..known
+            })),
+        ),
+    ]);
+    let mut cleaned = HashMap::from([(0x1002, 4)]);
+    leave_later_arguments(&graph, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1002], 4);
+}
+
+#[test]
+fn a_word_pushed_before_a_helper_call_belongs_to_the_next_one() {
+    // push 0; call 0x2000 (which removes nothing); push eax; call [eax+0xc]
+    let code = [
+        0x6a, 0x00, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x50, 0xff, 0x50, 0x0c,
+    ];
+    let known = I386Call {
+        kind: I386Kind::Register1,
+        callee_pops: 0,
+        stack_words: Some(0),
+        basis: I386Basis::CalleeCode,
+        keeps: 0,
+        narrow: 0,
+        x87: None,
+        x87_base: 0,
+        floats: 0,
+    };
+    let decisions = HashMap::from([
+        (0x1002, Ok(Decision::Call(known))),
+        (0x1008, Err("an indirect call".to_owned())),
+    ]);
+    let code = graph(vec![block(0x1000, &code, &[])]);
+    let mut cleaned = HashMap::from([(0x1008, 4)]);
+    carry_earlier_arguments(&code, &decisions, &mut cleaned);
+    assert_eq!(cleaned[&0x1008], 8);
+}
+
+/// The summary of a Delphi routine: a frame set-up, the hand-made `body`,
+/// then `pop ebp` and `ret 8`. Its arguments are at [ebp+8] and [ebp+12].
+fn float_summary(body: &[u8]) -> CalleeStack {
+    use crate::sweep::pe32_fixture::Pe32;
+    let mut code = vec![0x55, 0x8b, 0xec]; // push ebp; mov ebp, esp
+    code.extend(body);
+    code.extend([0x5d, 0xc2, 0x08, 0x00]); // pop ebp; ret 8
+    let mut bytes = Pe32::new().finish(false);
+    bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
+    let image = open_try_finally(delphi_marked(bytes));
+    summarize(
+        &image,
+        0x401000,
+        NESTED_DEPTH,
+        AnalysisProfile::I386CallerCleanup,
+    )
+}
+
+/// A stack dword read only by `fld dword [ebp+8]` is a float argument.
+#[test]
+fn a_dword_read_only_as_an_x87_float_is_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0xdd, 0xd8]); // fld; fstp st(0)
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0b1);
+}
+
+/// The same dword also read by a `mov` is no float argument.
+#[test]
+fn a_dword_also_read_by_a_mov_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8b, 0x45, 0x08]); // fld; mov eax, [ebp+8]
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0);
+}
+
+/// A dword the body also writes is no float argument.
+#[test]
+fn a_dword_that_is_also_written_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x89, 0x45, 0x08]); // fld; mov [ebp+8], eax
+    assert_eq!(summary.floats, 0);
+}
+
+/// A dword whose address is taken by `lea` is no float argument.
+#[test]
+fn a_dword_whose_address_is_taken_is_not_a_float_argument() {
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8d, 0x45, 0x08]); // fld; lea eax, [ebp+8]
+    assert!(summary.escapes);
+    assert_eq!(summary.floats, 0);
+}
+
+/// Of two arguments only the one read as a float keeps its bit.
+#[test]
+fn of_two_arguments_only_the_float_one_has_its_bit() {
+    // fld dword [ebp+12]; mov eax, [ebp+8]
+    let summary = float_summary(&[0xd9, 0x45, 0x0c, 0x8b, 0x45, 0x08]);
+    assert_eq!(summary.pops, Ok(8));
+    assert_eq!(summary.floats, 0b10);
+}
+
+/// A nested routine reads its parent's arguments through a pushed frame
+/// pointer, so the dword read as a float is no float argument.
+#[test]
+fn a_pushed_frame_pointer_makes_the_floats_unknown() {
+    // fld dword [ebp+8]; push ebp; pop eax; fstp st(0)
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x55, 0x58, 0xdd, 0xd8]);
+    assert_eq!(summary.floats, 0);
+    // Control: the same float read with a push of EAX keeps its bit.
+    // fld dword [ebp+8]; push eax; pop eax; fstp st(0)
+    let control = float_summary(&[0xd9, 0x45, 0x08, 0x50, 0x58, 0xdd, 0xd8]);
+    assert_eq!(control.floats, 0b1);
+}
+
+/// A copy of the frame pointer to another register also makes the floats
+/// unknown, while the same read with another copy keeps its bit.
+#[test]
+fn a_copied_frame_pointer_makes_the_floats_unknown() {
+    // fld dword [ebp+8]; mov eax, ebp; fstp st(0)
+    let summary = float_summary(&[0xd9, 0x45, 0x08, 0x8b, 0xc5, 0xdd, 0xd8]);
+    assert_eq!(summary.floats, 0);
+    // Control: fld dword [ebp+8]; xor eax, eax; fstp st(0)
+    let control = float_summary(&[0xd9, 0x45, 0x08, 0x31, 0xc0, 0xdd, 0xd8]);
+    assert_eq!(control.floats, 0b1);
+}
+
+/// A block no path reaches, such as an exception handler, may read an
+/// argument as an integer, so no argument is a float.
+#[test]
+fn an_unreached_block_makes_the_floats_unknown() {
+    // Entry: fld dword [ebp+8]; fstp st(0); pop ebp; ret 8.
+    let entry = [
+        0x55, 0x8b, 0xec, 0xd9, 0x45, 0x08, 0xdd, 0xd8, 0x5d, 0xc2, 0x08, 0x00,
+    ];
+    let floats = |blocks: Vec<Block>| {
+        let graph = graph(blocks);
+        summarize_with_kept(&graph, true, &|_| false, &|_| None, &mut |_| {
+            CalleeStack::default()
+        })
+        .floats
+    };
+    // Control: the entry alone keeps the float bit.
+    assert_eq!(floats(vec![block(0x1000, &entry, &[])]), 0b1);
+    // mov eax, [ebp+8] in a block that no path enters.
+    let unreached = block(0x1020, &[0x8b, 0x45, 0x08, 0xc3], &[]);
+    assert_eq!(floats(vec![block(0x1000, &entry, &[]), unreached]), 0);
+}
+
+/// The float mask is a summary word and parses back, and is omitted at 0.
+#[test]
+fn the_float_mask_is_a_summary_word_that_round_trips() {
+    let summary = CalleeStack {
+        pops: Ok(8),
+        delphi: true,
+        floats: 0b101,
+        ..CalleeStack::default()
+    };
+    let words = summary.words();
+    assert!(words.contains(&"float=5".to_owned()));
+    assert_eq!(CalleeStack::parse(&words), Some(summary));
+    let none = CalleeStack {
+        pops: Ok(8),
+        delphi: true,
+        ..CalleeStack::default()
+    };
+    assert!(!none.words().iter().any(|word| word.starts_with("float=")));
+}
+
+#[test]
+fn dword_bits_has_no_bit_past_the_sixty_fourth_dword() {
+    // Argument dword 63 is at entry + 256 and has bit 63. Dword 64 at
+    // entry + 260 has no bit, and an access far past it has none either.
+    assert_eq!(dword_bits(256, 4), 1 << 63);
+    assert_eq!(dword_bits(260, 4), 0);
+    assert_eq!(dword_bits(4000, 4), 0);
+    // A span that runs from dword 62 into dword 64 keeps bits 62 and 63.
+    assert_eq!(dword_bits(252, 12), 0b11 << 62);
+}
+
+#[test]
+fn eax_and_float_arguments_only_count_on_delphi_helpers() {
+    // A callee that takes an argument in EAX, or a float, is a summary
+    // only when the image is Delphi.
+    let parse = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        CalleeStack::parse(&words)
+    };
+    assert!(parse(&["ret=4", "eax"]).is_none());
+    assert!(parse(&["ret=4", "float=1"]).is_none());
+    let helper = parse(&["ret=4", "delphi", "eax"]).expect("a Delphi helper parses");
+    assert!(helper.eax);
+    let float = parse(&["ret=4", "delphi", "float=1"]).expect("a Delphi float parses");
+    assert_eq!(float.floats, 1);
+}
+
+#[test]
+fn methods_of_one_declaration_are_read_together() {
+    let method = |pops: Option<u16>, inferred: Option<u16>| CalleeStack {
+        pops: pops.ok_or_else(|| "depth-unknown".to_owned()),
+        inferred_pops: inferred,
+        delphi: true,
+        eax: true,
+        ..CalleeStack::default()
+    };
+    let known = method(Some(4), None);
+    // What one of them reads is an argument of all, and a register one of
+    // them spoils may be gone.
+    let second = CalleeStack {
+        edx: true,
+        kept: 1 << 3,
+        ..method(None, Some(4))
+    };
+    let together = methods_together(&[known.clone(), second.clone()]).unwrap();
+    assert_eq!(together.pops, Ok(4));
+    assert!(together.eax && together.edx && !together.ecx);
+    assert_eq!(together.kept, 1 << 3);
+    // The return of one alone is enough, also where its depth is not proven.
+    assert_eq!(methods_together(&[second]).unwrap().pops, Ok(4));
+    // One that reads EBX at its entry is not understood, and has no say.
+    let odd = CalleeStack {
+        other: Some("ebx"),
+        ecx: true,
+        ..method(Some(8), None)
+    };
+    let together = methods_together(&[known.clone(), odd.clone()]).unwrap();
+    assert!(together.pops == Ok(4) && !together.ecx);
+    assert_eq!(methods_together(&[odd]), None);
+    assert_eq!(methods_together(&[known, method(Some(8), None)]), None);
+}
+
+#[test]
+fn raise_body_from_the_start_is_a_raise() {
+    assert!(raises_from_start(RAISE_BODY));
+    // The bytes as real Delphi programs have them.
+    let check = "09c0750ab8d8000000e8";
+    assert!(raises_from_start(&format!("{check}11223344{RAISE_BODY}")));
+    assert!(raises_from_start(&format!("{check}00000000{RAISE_BODY}")));
+    assert!(!raises_from_start(&format!("c3{RAISE_BODY}")));
 }

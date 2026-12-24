@@ -298,3 +298,93 @@ fn arm32_stack_arguments_follow_the_same_rules() {
     );
     assert_eq!(old, text);
 }
+
+/// The text of `code` as a function of a Delphi image.
+fn delphi(code: &[u8]) -> String {
+    super::x87_values::tests::text(code, true)
+}
+
+/// lea eax, [esp+8]; mov [0x402000], eax; mov eax, [esp+8];
+/// add eax, [esp+4]; ret 8: Delphi code gives the address of an argument
+/// away and goes on reading it, and both print by its name.
+#[test]
+fn a_delphi_argument_whose_address_is_given_away_keeps_its_name() {
+    let code = [
+        0x8d, 0x44, 0x24, 0x08, 0xa3, 0x00, 0x20, 0x40, 0x00, 0x8b, 0x44, 0x24, 0x08, 0x03, 0x44,
+        0x24, 0x04, 0xc2, 0x08, 0x00,
+    ];
+    let shown = delphi(&code);
+    assert!(shown.contains("(uint32_t)&stack_8"), "{shown}");
+    assert!(shown.contains("return stack_8 + stack_4;"), "{shown}");
+    assert!(!shown.contains("(esp + "), "{shown}");
+    assert!(
+        shown.contains("a callee given a frame address touches only the object there"),
+        "{shown}"
+    );
+    let other = super::x87_values::tests::text(&code, false);
+    assert!(other.contains("*(uint32_t*)(esp + 8)"), "{other}");
+    assert!(!other.contains("&stack_"), "{other}");
+}
+
+/// What a name would misstate stays memory in Delphi code too.
+#[test]
+fn a_delphi_argument_read_in_other_ways_stays_memory() {
+    // mov ecx, [esp+4]; mov eax, [esp+ecx*4+8]; add eax, ecx; ret 4: an
+    // index into the arguments reaches any of them.
+    let shown = delphi(&[
+        0x8b, 0x4c, 0x24, 0x04, 0x8b, 0x44, 0x8c, 0x08, 0x01, 0xc8, 0xc2, 0x04, 0x00,
+    ]);
+    assert!(shown.contains("*(uint32_t*)(esp + 4)"), "{shown}");
+    // sub esp, 8; mov ecx, [esp+0xc]; mov eax, [esp+ecx*4+0x10];
+    // add eax, ecx; add esp, 8; ret 4: so does one that starts from the
+    // address of a local.
+    let shown = delphi(&[
+        0x83, 0xec, 0x08, 0x8b, 0x4c, 0x24, 0x0c, 0x8b, 0x44, 0x8c, 0x10, 0x01, 0xc8, 0x83, 0xc4,
+        0x08, 0xc2, 0x04, 0x00,
+    ]);
+    assert!(shown.contains("*(uint32_t*)(esp + 4)"), "{shown}");
+    // lea eax, [esp+4]; L: add eax, 4; cmp dword ptr [eax], 0; jne L;
+    // mov eax, [esp+4]; ret 8: a pointer that walks the arguments.
+    let shown = delphi(&[
+        0x8d, 0x44, 0x24, 0x04, 0x83, 0xc0, 0x04, 0x83, 0x38, 0x00, 0x75, 0xf8, 0x8b, 0x44, 0x24,
+        0x04, 0xc2, 0x08, 0x00,
+    ]);
+    assert!(shown.contains("*(uint32_t*)(esp + 4)"), "{shown}");
+    // lea eax, [esp+4]; mov [0x402000], eax; mov byte ptr [esp+4], 1;
+    // mov eax, [0x402000]; mov byte ptr [eax], 2; mov al, [esp+4]; ret 4:
+    // the address given away is of a word only its low byte is known of.
+    let shown = delphi(&[
+        0x8d, 0x44, 0x24, 0x04, 0xa3, 0x00, 0x20, 0x40, 0x00, 0xc6, 0x44, 0x24, 0x04, 0x01, 0xa1,
+        0x00, 0x20, 0x40, 0x00, 0xc6, 0x00, 0x02, 0x8a, 0x44, 0x24, 0x04, 0xc2, 0x04, 0x00,
+    ]);
+    assert!(!shown.contains("&stack_4"), "{shown}");
+    assert!(shown.contains("*(uint8_t*)(esp + 4)"), "{shown}");
+}
+
+/// sub esp, 8; mov eax, esp; L: mov byte ptr [eax], 0; add eax, 1;
+/// cmp eax, edx; jne L; mov eax, [esp+0xc]; add esp, 8; ret 4: a pointer
+/// that walks a local leaves the arguments alone, and the header says so.
+#[test]
+fn a_pointer_that_walks_a_local_leaves_a_delphi_argument_its_name() {
+    let code = [
+        0x83, 0xec, 0x08, 0x89, 0xe0, 0xc6, 0x00, 0x00, 0x83, 0xc0, 0x01, 0x39, 0xd0, 0x75, 0xf6,
+        0x8b, 0x44, 0x24, 0x0c, 0x83, 0xc4, 0x08, 0xc2, 0x04, 0x00,
+    ];
+    let shown = delphi(&code);
+    assert!(shown.contains("return stack_4;"), "{shown}");
+    assert!(
+        shown.contains("an indexed frame address stays in the object there"),
+        "{shown}"
+    );
+    let other = super::x87_values::tests::text(&code, false);
+    assert!(other.contains("*(uint32_t*)(esp + 4)"), "{other}");
+}
+
+/// mov eax, [esp+0x38]; ret 0x38: fourteen words of arguments.
+#[test]
+fn a_delphi_function_lists_all_its_stack_words() {
+    let code = [0x8b, 0x44, 0x24, 0x38, 0xc2, 0x38, 0x00];
+    let shown = delphi(&code);
+    assert!(shown.contains("return stack_38;"), "{shown}");
+    assert!(parameters(&shown).contains("stack_4"), "{shown}");
+}

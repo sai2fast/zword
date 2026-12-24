@@ -48,7 +48,7 @@ use super::id_hash::{IdMap, IdSet};
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
-use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
+use super::hir::{Class, Function, IntrinsicDef, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use argument_slots::{ArgumentInputs, ArgumentSlot};
 pub use frame::{FrameInputs, Named, Place};
@@ -169,6 +169,10 @@ pub struct Inferred {
     /// Whether naming the frame rests on the assumption that a callee
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
+    /// Whether a frame object's name rests on an index staying inside it.
+    pub indexed_assumed: bool,
+    /// Whether a Delphi function gives a callee its frame pointer.
+    pub frame_passed: bool,
     /// The structures the struct-types layer declares (`struct_types`).
     pub structs: Vec<StructDef>,
     /// The address values of their field accesses: the pointer the field
@@ -200,6 +204,11 @@ pub struct Inferred {
     /// The address values of their field accesses: the slot and the
     /// field's offset in the object.
     pub object_at: HashMap<ValueId, (usize, u64)>,
+    /// The frame addresses of a Delphi function that print as an integer,
+    /// `(uint32_t)&local_24 + 4`: the slot of the object and the offset in it.
+    /// The function computes with them, or accesses there bytes that are no
+    /// field.
+    pub object_base: HashMap<ValueId, frame::ObjectBase>,
     /// The use-types layer: stores of 0 that write several fields or
     /// objects of the frame (`frame::split_zero_stores`), by store, with
     /// what each piece is printed as: a taken slot, or a field of an
@@ -217,6 +226,13 @@ pub struct Inferred {
     pub argument_slots: Vec<ArgumentSlot>,
     /// The address values of the accesses of the named ones, with the slot.
     pub argument_at: IdMap<ValueId, usize>,
+    /// Delphi: the addresses of stack arguments the body gives away, with
+    /// the slot and whether every use is a call's argument (`&stack_c`, or
+    /// `(uint32_t)&stack_c`).
+    pub argument_addresses: IdMap<ValueId, (usize, bool)>,
+    /// Whether the name of a stack argument rests on what
+    /// `escapes_assumed` or `indexed_assumed` says.
+    pub arguments_assumed: bool,
     /// The argument-slots layer: whether addresses have 32 bits, so that a
     /// typed pointer read as an integer is `(uint32_t)p`.
     pub word32: bool,
@@ -940,6 +956,15 @@ impl Pass<'_> {
 
     /// Whether `reader` passes `value` to a call, other than as the target.
     fn passes(&self, reader: ValueId, value: ValueId) -> bool {
+        // A Delphi block copy or fill is given the address of its object as
+        // a routine that copies would be.
+        if self.function.delphi
+            && let Op::Intrinsic { name, .. } = self.function.value(reader).op
+            && let Some(IntrinsicDef::Effect { effect, .. }) =
+                self.function.intrinsics.get(name as usize)
+        {
+            return matches!(**effect, crate::ir::Effect::X86String { .. });
+        }
         matches!(&self.function.value(reader).op, Op::Call(site)
             if !matches!(site.target, Target::Indirect { value: target } if target == value))
     }

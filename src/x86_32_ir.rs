@@ -9,13 +9,171 @@ use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_SEGMENT_IR_SCHEMA_VERSION,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86BitUpdate, binary, binary_constant, decode_hex_into, location_bits, opaque,
+    operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
 #[path = "x86_32_arithmetic.rs"]
 mod arithmetic;
+#[path = "x87_ir.rs"]
+mod x87_ir;
+
+/// An x87 instruction with `depth` stack registers in use before it.
+pub(super) fn x87(
+    instruction: &Instruction,
+    depth: u8,
+    truncate: bool,
+    numbers: &[(u64, Vec<u8>)],
+) -> Option<Vec<Effect>> {
+    let effect = crate::x87_stack::stack_effect(instruction)??;
+    x87_ir::lift(instruction, depth, truncate, effect, numbers)
+}
+
+/// `sahf`, which the 32-bit lifter leaves unmodeled for other images.
+pub(super) fn store_flags(instruction: &Instruction) -> Option<Vec<Effect>> {
+    (instruction.mnemonic() == Mnemonic::Sahf).then(|| {
+        vec![Effect::Flags {
+            op: BinaryOp::Or,
+            rule: FlagRule::X86StoreAh,
+            left: read(Location::Register {
+                slice: RegisterSlice {
+                    root: "eax".into(),
+                    low_bit: 8,
+                    bits: 8,
+                },
+            }),
+            right: Value::Constant { value: 0, bits: 8 },
+            bits: 8,
+        }]
+    })
+}
+
+/// A `bt`, `bts`, `btr` or `btc` of 32-bit code, with CF the tested bit.
+///
+/// Memory with a register index `n` names bit `n & 31` of the dword at
+/// `m + 4 * (n sar 5)`. That is bit `n & 7` of the byte at `m + (n sar 3)`,
+/// and the byte is what this models: `n sar 3` is bits 3 to 31 of the
+/// register, sign-extended, so it is a plain index of the address. Only an
+/// operand without an index and a segment of its own has room for it.
+pub(super) fn bit_test(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let update = match instruction.mnemonic() {
+        Mnemonic::Bt => None,
+        Mnemonic::Bts => Some(X86BitUpdate::Set),
+        Mnemonic::Btr => Some(X86BitUpdate::Reset),
+        Mnemonic::Btc => Some(X86BitUpdate::Complement),
+        _ => return None,
+    };
+    if instruction.has_lock_prefix() || instruction.op_count() != 2 {
+        return None;
+    }
+    let operands = Operands {
+        instruction,
+        model_segments: true,
+    };
+    let mut target = operands.location(0)?;
+    let mut bits = location_bits(&target);
+    if !matches!(bits, 16 | 32) {
+        return None;
+    }
+    let index = match instruction.op1_kind() {
+        OpKind::Immediate8 => Value::Constant {
+            value: u64::from(instruction.immediate8()),
+            bits: 8,
+        },
+        OpKind::Register => {
+            let slice = register_slice(instruction.op1_register())?;
+            if u16::from(slice.bits) != bits {
+                return None;
+            }
+            if let Location::Memory { address, .. } = &target {
+                let mut parts = address.clone().into_parts();
+                if bits != 32
+                    || parts.segment.is_some()
+                    || parts.index.is_some()
+                    || parts.address_bits != 32
+                {
+                    return None;
+                }
+                if let Some(absolute) = parts.absolute.take() {
+                    parts.displacement = i64::try_from(absolute).ok()?;
+                }
+                parts.index = Some(RegisterSlice {
+                    root: slice.root.clone(),
+                    low_bit: 3,
+                    bits: 29,
+                });
+                parts.index_signed = true;
+                parts.scale = 1;
+                bits = 8;
+                target = Location::Memory {
+                    address: EffectiveAddress::from(parts),
+                    bits,
+                };
+            }
+            read(Location::Register { slice })
+        }
+        _ => return None,
+    };
+    if matches!(target, Location::Register { .. }) {
+        return Some(vec![Effect::X86BitTest {
+            target,
+            index,
+            update,
+            bits,
+        }]);
+    }
+    let constant = |value| Value::Constant { value, bits };
+    let mask = match index {
+        Value::Constant { value, .. } => constant(1 << (value % u64::from(bits))),
+        index => binary(
+            BinaryOp::ShiftLeft,
+            constant(1),
+            binary(BinaryOp::And, index, constant(u64::from(bits) - 1), bits),
+            bits,
+        ),
+    };
+    let before = read(target.clone());
+    let mut effects = vec![Effect::Flags {
+        op: BinaryOp::And,
+        rule: FlagRule::X86TestedBit,
+        left: before.clone(),
+        right: mask.clone(),
+        bits,
+    }];
+    if let Some(update) = update {
+        let all = u64::MAX >> (64 - bits);
+        let value = match update {
+            X86BitUpdate::Set => binary(BinaryOp::Or, before, mask, bits),
+            X86BitUpdate::Reset => {
+                let kept = binary(BinaryOp::Xor, mask, constant(all), bits);
+                binary(BinaryOp::And, before, kept, bits)
+            }
+            X86BitUpdate::Complement => binary(BinaryOp::Xor, before, mask, bits),
+        };
+        effects.push(Effect::Write {
+            destination: target,
+            value,
+            zero_extend_upper: false,
+        });
+    }
+    Some(effects)
+}
+
+/// `lock inc` or `lock dec` on memory: the effects of the instruction
+/// without its prefix.
+pub(super) fn locked_counter(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if !instruction.has_lock_prefix()
+        || instruction.op0_kind() != OpKind::Memory
+        || !matches!(instruction.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+    {
+        return None;
+    }
+    let mut unlocked = *instruction;
+    unlocked.set_has_lock_prefix(false);
+    let (status, effects) = lift(&unlocked, I386_ABI_IR_SCHEMA_VERSION);
+    (status == LiftStatus::Exact).then_some(effects)
+}
 
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
     lift_record_with_leavew(record, schema_version, false)
@@ -47,7 +205,20 @@ pub(super) fn lift_record_with_leavew(
             "source bytes do not decode to the recorded 32-bit instruction",
         );
     }
-    let (status, effects) = if leavew && super::is_x86_leavew(record, &instruction) {
+    let (status, effects) = if let Some(target) = fake_return_target(record, &instruction) {
+        // A Delphi `try`/`finally` `ret` (flow "branch"): it pops the return
+        // address and jumps to the code after the block.
+        (
+            LiftStatus::Exact,
+            vec![
+                adjust_stack_pointer(BinaryOp::Add, 4),
+                Effect::Branch {
+                    target: ControlTarget::Direct { address: target },
+                    condition: None,
+                },
+            ],
+        )
+    } else if leavew && super::is_x86_leavew(record, &instruction) {
         (
             LiftStatus::Exact,
             x86_core::leave_with_operand(
@@ -66,6 +237,18 @@ pub(super) fn lift_record_with_leavew(
         status,
         effects,
         pe_import: None,
+    }
+}
+
+/// The continuation of a `ret` record that the analysis marked as a
+/// Delphi `try`/`finally` jump (flow "branch", one successor).
+fn fake_return_target(record: &InstructionRecord, instruction: &Instruction) -> Option<u64> {
+    if record.flow != "branch" || instruction.code() != Code::Retnd || record.size != 1 {
+        return None;
+    }
+    match record.successors.as_slice() {
+        [target] => Some(*target),
+        _ => None,
     }
 }
 
@@ -250,6 +433,211 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
         right,
         Some(FlagRule::X86SignedMultiply),
     ))
+}
+
+/// How the high half of a dividend (EDX) follows from its low half (EAX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DividendHigh {
+    /// Zero, before `div`.
+    Zero,
+    /// The sign of EAX (`cdq`), before `idiv`.
+    Sign,
+}
+
+/// One-operand `mul`, `imul`, `div` and `idiv` of 32 bits. A divide needs a
+/// dividend that is EAX alone (`high`); then its quotient and remainder are
+/// the plain 32-bit ones, or it faults and nothing after it runs. The flags
+/// are left unknown: a divide leaves them undefined, and compilers do not
+/// use the ones a wide multiply sets.
+pub(super) fn wide_arithmetic(
+    instruction: &Instruction,
+    high: Option<DividendHigh>,
+) -> Option<Vec<Effect>> {
+    let operand = Operands {
+        instruction,
+        model_segments: true,
+    }
+    .value(0, 32)?;
+    let register = |root: &str| Location::Register {
+        slice: full_register(root),
+    };
+    let eax = || read(register("eax"));
+    let (low, upper) = match (instruction.code(), high) {
+        (Code::Mul_rm32 | Code::Imul_rm32, _) => {
+            let signed = instruction.code() == Code::Imul_rm32;
+            let wide = |value: Value| Value::Extend {
+                value: Box::new(value),
+                bits: 64,
+                signed,
+            };
+            let product = binary(BinaryOp::Multiply, wide(eax()), wide(operand.clone()), 64);
+            (
+                binary(BinaryOp::Multiply, eax(), operand, 32),
+                // The outer operation keeps the low 32 bits of the shift.
+                binary_constant(
+                    BinaryOp::Or,
+                    binary_constant(BinaryOp::ShiftRight, product, 32, 64),
+                    0,
+                    32,
+                ),
+            )
+        }
+        (Code::Div_rm32, Some(DividendHigh::Zero))
+        | (Code::Idiv_rm32, Some(DividendHigh::Sign)) => {
+            let half = |remainder| Value::MipsDivide {
+                left: Box::new(eax()),
+                right: Box::new(operand.clone()),
+                signed: instruction.code() == Code::Idiv_rm32,
+                remainder,
+            };
+            (half(false), half(true))
+        }
+        _ => return None,
+    };
+    Some(vec![
+        write(register("eax"), low),
+        write(register("edx"), upper),
+        Effect::BoundedOpaque {
+            reason: super::I386_WIDE_FLAGS.to_owned(),
+            registers: Vec::new(),
+            segment_bases: Vec::new(),
+            flags: true,
+            direction_flag: false,
+            memory: false,
+        },
+    ])
+}
+
+/// `xchg` of a register and memory. The implicit lock is not modeled: a
+/// Delphi prologue uses it to save a register argument and end up with the
+/// register it borrowed as a counter.
+pub(super) fn exchange_memory(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.mnemonic() != Mnemonic::Xchg || instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let operands = Operands {
+        instruction,
+        model_segments: true,
+    };
+    let memory @ Location::Memory { .. } = operands.location(0)? else {
+        return None;
+    };
+    let register = operands.location(1)?;
+    Some(vec![
+        write(memory.clone(), read(register.clone())),
+        write(register, read(memory)),
+    ])
+}
+
+/// A move, store, load, compare or scan of a string, by EDI and ESI. One
+/// plain move or store is a load and a store; its direction is up, which
+/// every Delphi routine finds and leaves.
+pub(super) fn string(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use super::{X86Repeat, X86StringOp};
+    let (op, bits) = x86_core::string_form(instruction.code())?;
+    if instruction.has_lock_prefix()
+        || matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+        || (0..instruction.op_count()).any(|operand| {
+            !matches!(
+                instruction.op_kind(operand),
+                OpKind::Register | OpKind::MemorySegESI | OpKind::MemoryESEDI
+            )
+        })
+    {
+        return None;
+    }
+    let repeat = match (instruction.has_rep_prefix(), instruction.has_repne_prefix()) {
+        (false, false) => X86Repeat::None,
+        (true, false) if op.compares() => X86Repeat::WhileEqual,
+        (true, false) => X86Repeat::Count,
+        (false, true) if op.compares() => X86Repeat::WhileNotEqual,
+        _ => return None,
+    };
+    if repeat == X86Repeat::None && op.writes_memory() {
+        let advance = |root: &str| {
+            let register = Location::Register {
+                slice: full_register(root),
+            };
+            let next = binary_constant(
+                BinaryOp::Add,
+                read(register.clone()),
+                u64::from(bits / 8),
+                32,
+            );
+            write(register, next)
+        };
+        let mut effects = Vec::new();
+        let value = if op == X86StringOp::Move {
+            effects.push(advance("esi"));
+            read(stack_memory("esi", bits, 0))
+        } else {
+            read(Location::Register {
+                slice: RegisterSlice {
+                    bits: bits as u8,
+                    ..full_register("eax")
+                },
+            })
+        };
+        effects.push(advance("edi"));
+        effects.push(write(stack_memory("edi", bits, 0), value));
+        return Some(effects);
+    }
+    Some(vec![Effect::X86String {
+        op,
+        element_bits: bits,
+        repeat,
+        i386: true,
+    }])
+}
+
+/// The register that stands for the x87 state. Its value is never known.
+const FPU: &str = "fpu";
+
+/// An x87 instruction or a store of the control or status word. The state
+/// itself is not modeled; a store of up to 64 bits writes its one operand
+/// with a value taken from that state. `bounded` is the effect without this.
+pub(super) fn fpu_effects(instruction: &Instruction, bounded: Effect) -> Vec<Effect> {
+    let Effect::BoundedOpaque {
+        reason,
+        mut registers,
+        segment_bases,
+        flags,
+        direction_flag,
+        memory,
+    } = bounded
+    else {
+        return vec![bounded];
+    };
+    let bits = instruction.memory_size().size() * 8;
+    let slice = |bits: usize| RegisterSlice {
+        bits: bits as u8,
+        ..full_register(FPU)
+    };
+    let store = (memory
+        && instruction.op0_kind() == OpKind::Memory
+        && !matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+        && matches!(bits, 16 | 32 | 64))
+    .then(|| effective_address(instruction, None))
+    .flatten()
+    .map(|address| {
+        let destination = Location::Memory {
+            address,
+            bits: bits as u16,
+        };
+        let value = read(Location::Register { slice: slice(bits) });
+        write(destination, value)
+    });
+    registers.push(FPU.to_owned());
+    let mut effects = vec![Effect::BoundedOpaque {
+        reason,
+        registers,
+        segment_bases,
+        flags,
+        direction_flag,
+        memory: memory && store.is_none(),
+    }];
+    effects.extend(store);
+    effects
 }
 
 fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -455,6 +843,30 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
         stack_pointer.clone(),
         binary_constant(op, read(stack_pointer), bytes, 32),
     )
+}
+
+/// An instruction (or a loop) that writes these registers and moves the stack
+/// pointer by a known amount. One instruction can only store one value, so
+/// what a push stores is not said. It is no write of modeled memory: the
+/// words below the stack pointer hold nothing a later load could have found,
+/// and such a load stays unknown.
+pub(super) fn stack_move(reason: &str, registers: &[&str], bytes: i64) -> Vec<Effect> {
+    let op = if bytes < 0 {
+        BinaryOp::Subtract
+    } else {
+        BinaryOp::Add
+    };
+    vec![
+        Effect::BoundedOpaque {
+            reason: reason.to_owned(),
+            registers: registers.iter().map(|&root| root.to_owned()).collect(),
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: false,
+        },
+        adjust_stack_pointer(op, bytes.unsigned_abs()),
+    ]
 }
 
 fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {

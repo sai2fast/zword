@@ -155,6 +155,8 @@ impl StructDef {
 fn field_type(field: &StructField, all: &[StructDef]) -> String {
     match field.pointee.and_then(|index| all.get(usize::from(index))) {
         Some(pointee) => format!("struct {} *", pointee.name),
+        // Only x87 code has numbers of this size.
+        None if field.bits == 80 => "long double ".to_owned(),
         None => format!("uint{}_t ", field.bits),
     }
 }

@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::CallConvention;
+use crate::ir::{CallConvention, I386Kind};
 use crate::ssa::Variable;
 
 use super::calls::{
@@ -26,6 +26,19 @@ use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId}
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
 /// Most stack parameters one summary lists.
 pub const MAX_STACK_PARAMETERS: usize = 12;
+
+/// The same for `function`: a Delphi one is given records and `double`s by
+/// value, word by word, and its `ret` says how many words there are.
+fn most_stack_parameters(function: &Function) -> usize {
+    if function.delphi {
+        MAX_STACK_WORDS
+    } else {
+        MAX_STACK_PARAMETERS
+    }
+}
+
+/// Words a mask of 32 bits holds, less one so that the full mask fits.
+const MAX_STACK_WORDS: usize = 31;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -124,7 +137,7 @@ impl FunctionSummary {
     }
 }
 
-fn register(function: &Function, root: &str) -> Option<VarId> {
+pub(super) fn register(function: &Function, root: &str) -> Option<VarId> {
     function
         .vars
         .iter()
@@ -343,6 +356,32 @@ pub(crate) fn argument_slots(
     calls: &CallTable,
     call_boundaries: bool,
 ) {
+    list_argument_slots(summary, function, calls, call_boundaries);
+    // A Delphi routine's arguments are pushed left to right: the first one
+    // on the stack is the farthest from the return address.
+    if let Some(CallConvention::I386(call)) = summary.convention
+        && matches!(
+            call.kind,
+            I386Kind::Register1 | I386Kind::Register2 | I386Kind::Register3
+        )
+        && let Some(first) = summary
+            .params
+            .iter()
+            .position(|param| matches!(param.place, ParamPlace::Stack { .. }))
+    {
+        summary.params[first..].sort_by_key(|param| match param.place {
+            ParamPlace::Stack { offset } => std::cmp::Reverse(offset),
+            _ => std::cmp::Reverse(u32::MAX),
+        });
+    }
+}
+
+fn list_argument_slots(
+    summary: &mut FunctionSummary,
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+) {
     let Some(convention) = summary.convention else {
         return;
     };
@@ -362,20 +401,16 @@ pub(crate) fn argument_slots(
         .iter()
         .filter(|param| matches!(param.place, ParamPlace::Stack { .. }))
         .count();
+    let most = most_stack_parameters(function);
     // A count past the slots listed here would be cut short: such a
     // function keeps the slots its body reads.
-    let mut count = listed.max(if popped <= MAX_STACK_PARAMETERS {
-        popped
-    } else {
-        0
-    });
+    let mut count = listed.max(if popped <= most { popped } else { 0 });
     let sp = stack_pointer(convention).and_then(|root| register(function, root));
     if let Some(sp) = sp {
         let slots = |address: ValueId, bits: u16| {
             let start = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
             let end = start.checked_add(i64::from(bits.div_ceil(8)))?;
-            (start >= 0 && end > start && end <= word * MAX_STACK_PARAMETERS as i64)
-                .then_some((start, end))
+            (start >= 0 && end > start && end <= word * most as i64).then_some((start, end))
         };
         // Which accesses reach an argument slot, in block order: the bytes,
         // and whether the access stores.
@@ -406,7 +441,7 @@ pub(crate) fn argument_slots(
             }
         }
         if any {
-            let whole = (1u32 << MAX_STACK_PARAMETERS) - 1;
+            let whole = (1u32 << most) - 1;
             // The slots some path reaches each block with that nothing has
             // stored to: the caller's values.
             let mut entering = vec![0u32; function.blocks.len()];
@@ -653,14 +688,13 @@ pub fn summarize(
             incoming_stack_base(convention),
             stack_pointer(convention).and_then(|root| register(function, root)),
         ) {
-            let mut loaded = vec![false; MAX_STACK_PARAMETERS];
-            let mut stored = vec![false; MAX_STACK_PARAMETERS];
+            let most = most_stack_parameters(function);
+            let mut loaded = vec![false; most];
+            let mut stored = vec![false; most];
             let word = super::calls::stack_argument_slot_bytes(convention);
             let slot = |address: ValueId| {
                 let relative = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
-                (relative >= 0
-                    && relative % word == 0
-                    && (relative / word) < MAX_STACK_PARAMETERS as i64)
+                (relative >= 0 && relative % word == 0 && (relative / word) < most as i64)
                     .then_some((relative / word) as usize)
             };
             for (id, value) in function.values.iter().enumerate() {
@@ -684,7 +718,7 @@ pub fn summarize(
                     _ => {}
                 }
             }
-            let stack = (0..MAX_STACK_PARAMETERS)
+            let stack = (0..most)
                 .rposition(|index| loaded[index] && !stored[index])
                 .map_or(0, |last| last + 1);
             if stack > 0 {
@@ -783,6 +817,14 @@ pub fn summarize(
         (Returns::NoReturn, 1..) => Returns::Sometimes,
         (returns, _) => returns,
     };
+    // The numbers a Delphi routine takes on the x87 stack, after the others.
+    for root in convention.map_or(&[][..], CallConvention::x87_arguments) {
+        params.push(Param {
+            place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+            name: (*root).to_owned(),
+            confidence: Confidence::Medium,
+        });
+    }
     FunctionSummary {
         schema: SUMMARY_SCHEMA_VERSION,
         entry: function.entry,
@@ -810,6 +852,11 @@ pub fn summarize(
 /// function that leaves the register alone on one path does not return a
 /// value a caller could use.
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
+    // An x87 slot is observed only where the stack balance proves that a
+    // number is left there: one the function received is a result too.
+    if function.var_is(var, "fp0") {
+        return true;
+    }
     // Only an unknown, an entry value and a join need the walk below; any
     // other value is one the function produced.
     if !matches!(
@@ -836,7 +883,8 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
                     Variable::Register { root } if root == "dit"
                 ) => {}
             Op::Unknown { .. } => return false,
-            Op::LiveIn(same) if *same == var => return false,
+            // A Delphi caller that reads the result reads this one.
+            Op::LiveIn(same) if *same == var && !function.result_read => return false,
             Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }

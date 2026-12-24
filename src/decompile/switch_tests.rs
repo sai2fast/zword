@@ -6,7 +6,7 @@ use crate::decompile::emit_text::case_labels;
 use crate::decompile::eval::{self, Exit, Machine, V};
 use crate::decompile::pipeline::{GraphSideInfo, Output};
 use crate::decompile::ssa_build::tests::{
-    add, based, block, branch, compare, constant, function, read, slice, store, write,
+    add, based, block, branch, compare, constant, function, location, read, slice, store, write,
 };
 use crate::ir::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FunctionIr, IrBlock,
@@ -247,6 +247,151 @@ fn remapped_switch_reads_both_spans_and_keeps_repeated_case_labels() {
     proof.entries[2].bytes = "2000000000000000".into();
     let conflicted = run(&ir, Some(pe_side(4, proof)));
     assert!(text(&conflicted).contains("__jump_indirect"));
+}
+
+/// Delphi's two-level `case` table. A byte map at `map` gives a row for
+/// each selector, and the row goes into the low byte of `rcx`:
+///
+/// ```text
+/// 0x00: rcx &= 3; if (rcx > 3) goto 0x100
+/// 0x03: cl = [map + rcx]; jmp [0x5000 + rcx * 8]
+/// ```
+///
+/// The map is 0, 1, 0, 2, so the rows are the cases 0, 1, 0 and 2.
+#[test]
+fn delphi_two_level_case_table_is_a_switch() {
+    let map = TABLE - 4;
+    let row = Value::Read {
+        location: Box::new(Location::Memory {
+            address: based("rcx", map as i64),
+            bits: 8,
+        }),
+    };
+    let build = |delphi: Option<u8>| {
+        let mut ir = table_dispatch();
+        ir.delphi = delphi;
+        ir.blocks[1] = block(
+            3,
+            &[0x10, 0x20, 0x30],
+            vec![
+                Effect::Write {
+                    destination: location("rcx", 0, 8),
+                    value: row.clone(),
+                    zero_extend_upper: false,
+                },
+                dispatch("rcx"),
+            ],
+        );
+        ir
+    };
+    let mut proof = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    proof.index_remap = Some(IndexRemapEvidence {
+        address: map,
+        file_offset: map,
+        bytes: "00010002".into(),
+    });
+    for (entry, slot) in proof.entries.iter_mut().zip([0, 1, 0, 2]) {
+        entry.entry_address = TABLE + slot * 8;
+        entry.file_offset = entry.entry_address;
+    }
+    let ir = build(Some(0));
+    let output = run(&ir, Some(pe_side(4, proof.clone())));
+    let source = text(&output);
+    assert!(
+        source.contains("switch (") && source.contains("case 0: case 2:"),
+        "{source}"
+    );
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    let tree = &output.emitted.as_ref().unwrap().tree;
+    for (address, byte) in (map..TABLE).zip([0, 1, 0, 2]) {
+        assert!(tree.image.contains(&(address, byte)));
+    }
+    traces(&ir, &output);
+
+    // Not Delphi: the same code keeps the indirect jump.
+    let plain = build(None);
+    let output = run(&plain, Some(pe_side(4, proof)));
+    assert!(text(&output).contains("__jump_indirect"));
+}
+
+/// ```text
+/// 0x00: rcx = (rcx & 7) + 17; rax = rcx - 17; if (rax > 3) goto 0x100
+/// 0x04: al = [map - 17 + rcx]; jmp [0x5000 + rax * 8]
+/// 0x10: goto 0x100
+/// 0x20: rax = 9; goto 0x100
+/// 0x30: rax = 8; goto 0x100
+/// 0x100: [0x6000] = rax; return
+/// ```
+/// The row takes the selector's register, and both reach 0x100: the
+/// `switch` reads the selector, so the two are not one variable.
+#[test]
+fn the_row_of_a_byte_map_does_not_overwrite_its_selector() {
+    let map = TABLE - 4;
+    let binary = |op, left, right| Value::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        bits: 64,
+    };
+    let row = Value::Read {
+        location: Box::new(Location::Memory {
+            address: based("rcx", map as i64 - 17),
+            bits: 8,
+        }),
+    };
+    let mut ir = table_dispatch();
+    ir.delphi = Some(0);
+    let masked = binary(BinaryOp::And, read("rcx"), constant(7));
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 4],
+        vec![
+            write("rcx", binary(BinaryOp::Add, masked, constant(17))),
+            write("rax", binary(BinaryOp::Subtract, read("rcx"), constant(17))),
+            compare(read("rax"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(
+        4,
+        &[0x10, 0x20, 0x30],
+        vec![
+            Effect::Write {
+                destination: location("rax", 0, 8),
+                value: row,
+                zero_extend_upper: false,
+            },
+            dispatch("rax"),
+        ],
+    );
+    ir.blocks[2] = block(0x10, &[0x100], vec![branch(0x100, None)]);
+    for (index, value) in [(3, 9), (4, 8)] {
+        let start = ir.blocks[index].start;
+        ir.blocks[index] = block(
+            start,
+            &[0x100],
+            vec![write("rax", constant(value)), branch(0x100, None)],
+        );
+    }
+    let address = EffectiveAddress::from(EffectiveAddressParts {
+        absolute: Some(0x6000),
+        ..based("rcx", 0).into_parts()
+    });
+    ir.blocks[5] = block(0x100, &[], vec![store(address, read("rax")), ret()]);
+    let mut proof = evidence(&[0x20, 0x10, 0x20, 0x30]);
+    proof.index_remap = Some(IndexRemapEvidence {
+        address: map,
+        file_offset: map,
+        bytes: "01000102".into(),
+    });
+    for (entry, slot) in proof.entries.iter_mut().zip([1, 0, 1, 2]) {
+        entry.entry_address = TABLE + slot * 8;
+        entry.file_offset = entry.entry_address;
+    }
+    let output = run(&ir, Some(pe_side(5, proof)));
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    traces(&ir, &output);
 }
 
 #[test]
@@ -1173,5 +1318,72 @@ fn a_clamped_arm64e_table_behind_a_guard_is_a_switch() {
         let printed = output.decompilation.text();
         assert!(printed.contains("__jump_indirect"), "{printed}");
         assert!(!printed.contains("switch ("), "{printed}");
+    }
+}
+
+/// ```text
+/// 0x00: rax = rcx - 17; if (rax > 3) goto 0x100
+/// 0x03: jmp [0x5000 - 17 * 8 + rcx * 8]
+/// ```
+/// Delphi's `case` from 17 on, after the 17 went into the table's address:
+/// the target reads `rcx` and the guard `rcx - 17`.
+#[test]
+fn a_selector_that_starts_past_zero_is_a_switch_in_delphi_code() {
+    let shifted = |delphi: bool, added: u64| {
+        let mut ir = table_dispatch();
+        ir.delphi = delphi.then_some(0);
+        let first = Value::Binary {
+            op: BinaryOp::Subtract,
+            left: Box::new(read("rcx")),
+            right: Box::new(constant(17)),
+            bits: 64,
+        };
+        ir.blocks[0] = block(
+            0,
+            &[0x100, 3],
+            vec![
+                write("rax", first),
+                compare(read("rax"), constant(3)),
+                branch(0x100, Some("a")),
+            ],
+        );
+        let mut jump = dispatch("rcx");
+        let Effect::Branch { target, .. } = &mut jump else {
+            unreachable!()
+        };
+        let ControlTarget::Indirect { value } = target else {
+            unreachable!()
+        };
+        *value = Value::Read {
+            location: Box::new(Location::Memory {
+                address: EffectiveAddress::from(EffectiveAddressParts {
+                    segment: None,
+                    linear_bits: None,
+                    base: None,
+                    index: Some(slice("rcx", 0, 64)),
+                    index_signed: false,
+                    scale: 8,
+                    displacement: (TABLE - 8 * added) as i64,
+                    address_bits: 64,
+                    absolute: None,
+                }),
+                bits: 64,
+            }),
+        };
+        ir.blocks[1] = block(3, &[0x10, 0x20, 0x30], vec![jump]);
+        let output = run(&ir, Some(table_side()));
+        if delphi && added == 17 {
+            traces(&ir, &output);
+        }
+        text(&output)
+    };
+    let switched = shifted(true, 17);
+    assert!(switched.contains("switch ("), "{switched}");
+    assert!(switched.contains("case 0: case 2:"), "{switched}");
+    assert!(!switched.contains("__jump_indirect"), "{switched}");
+    // Another shift reads other rows, and other code is as before.
+    for (delphi, added) in [(true, 16), (false, 17)] {
+        let text = shifted(delphi, added);
+        assert!(text.contains("__jump_indirect"), "{text}");
     }
 }

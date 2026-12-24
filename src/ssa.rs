@@ -1336,7 +1336,8 @@ fn effect_access(
         | Effect::Aarch64ReverseBits { .. }
         | Effect::Aarch64System { .. }
         | Effect::Arm32System { .. }
-        | Effect::Arm32Float { .. } => return Err(SsaIssue::SourceSchema),
+        | Effect::Arm32Float { .. }
+        | Effect::X87 { .. } => return Err(SsaIssue::SourceSchema),
     }
     Ok(access)
 }
@@ -1436,10 +1437,12 @@ fn x86_core_access(
                 access.reads.insert(Variable::Flags);
             }
         }
+        Effect::X86String { i386: true, .. } => return Err(SsaIssue::SourceSchema),
         Effect::X86String {
             op,
             element_bits,
             repeat,
+            ..
         } => {
             if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
                 return Err(SsaIssue::SourceSchema);
@@ -1843,6 +1846,11 @@ mod tests {
 
     fn function(blocks: Vec<IrBlock>) -> FunctionIr {
         FunctionIr {
+            delphi: None,
+            x87: None,
+            x87_numbers: Vec::new(),
+            float_args: 0,
+            result_read: false,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0,
@@ -2680,16 +2688,19 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::Count,
+                i386: false,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
+                i386: false,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
+                i386: false,
             },
             Effect::X86System {
                 op: X86SystemOp::Cpuid,
@@ -2732,6 +2743,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                i386: false,
             },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
@@ -2794,6 +2806,7 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
+                i386: false,
             }],
         )]));
         assert!(invalid.issues.contains(&SsaIssue::SourceSchema));

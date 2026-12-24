@@ -31,6 +31,8 @@ mod objects;
 
 #[path = "scalar_float.rs"]
 pub(crate) mod scalar_float;
+#[path = "x87_text.rs"]
+mod x87_text;
 
 #[path = "arm32_output.rs"]
 pub(super) mod arm32_output;
@@ -349,6 +351,8 @@ impl PartialEq<&str> for ShortText {
 
 fn type_name(bits: u16) -> ShortText {
     match bits {
+        // The only 80-bit values are those of the x87 registers.
+        80 => ShortText::formatted(format_args!("long double")),
         1 => ShortText::formatted(format_args!("bool")),
         bits => ShortText::formatted(format_args!("uint{bits}_t")),
     }
@@ -435,6 +439,20 @@ fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, bool)> {
         } => Some((multiplier, *bits, *bits == 16)),
         Effect::X86Divide { divisor, bits, .. } => Some((divisor, *bits, *bits != 8)),
         _ => None,
+    }
+}
+
+/// The name of an effect's statement: `rep_movs32` for a 32-bit string
+/// instruction, whose operands are named beside it, else [`label`].
+fn effect_label(effect: &Effect) -> String {
+    match effect {
+        Effect::X86String {
+            op,
+            element_bits,
+            repeat,
+            i386: true,
+        } => format!("{}{}{element_bits}", repeat.prefix(), op.name()),
+        effect => label(effect),
     }
 }
 
@@ -718,6 +736,10 @@ struct Printer<'a> {
     /// An assignment printed where the test after it reads the variable
     /// (`AssignFold`).
     assign_fold: Option<AssignFold>,
+    /// The type the memory access being printed is given (`x87_text`).
+    float_type: Option<&'static str>,
+    /// The names declared `float` or `double`.
+    float_names: x87_text::FloatNames,
     /// Under the source-returns layer, for each block the `goto`s naming
     /// it, those that merged into a condition, and whether anything else
     /// enters its label.
@@ -1458,10 +1480,15 @@ impl Printer<'_> {
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             }
             Op::LiveIn(var) => {
-                let name = self
-                    .types
-                    .and_then(|types| types.param_name(*var))
-                    .map_or_else(|| function.var_name_ref(*var), std::borrow::Cow::Borrowed);
+                // Delphi: the x87 state the function starts with has no
+                // name of its own in the text.
+                let name = if function.delphi && function.var_name_ref(*var) == "fpu" {
+                    std::borrow::Cow::Borrowed("__x87_state()")
+                } else {
+                    self.types
+                        .and_then(|types| types.param_name(*var))
+                        .map_or_else(|| function.var_name_ref(*var), std::borrow::Cow::Borrowed)
+                };
                 let parameter = self
                     .summary
                     .params
@@ -2668,6 +2695,47 @@ impl Printer<'_> {
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
+        // An address in a frame object as an integer.
+        if self.inferred()
+            && let Some(&base) = self.decls.object_base.get(&id)
+            && let Some(named) = self.decls.named.get(base.slot)
+        {
+            let name = format!("&{}", named.name());
+            let parens = (base.within != 0 || base.index.is_some()) && min > ADD;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, &type_name(bits));
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            match base.within {
+                0 => {}
+                within if within > 0 => line.text.push_str(&format!(" + {within:#x}")),
+                within => line
+                    .text
+                    .push_str(&format!(" - {:#x}", within.unsigned_abs())),
+            }
+            if let Some(index) = base.index {
+                line.text.push_str(" + ");
+                self.operand(line, index, MULTIPLY);
+            }
+            if parens {
+                line.text.push(')');
+            }
+            self.named_used[base.slot] = true;
+            return;
+        }
+        // The address of a stack argument of a Delphi function.
+        if self.inferred()
+            && let Some(&(slot, passed)) = self.decls.argument_addresses.get(&id)
+            && let Some(slot) = self.decls.argument_slots.get(slot)
+        {
+            let name = format!("&{}", slot.name);
+            if !passed {
+                self.cast(line, id, &type_name(bits));
+            }
+            self.token(line, &name, TokenKind::Param, value.origin, value.basis);
+            return;
+        }
         // The address of a named frame slot passed to a call.
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
@@ -2877,6 +2945,7 @@ impl Printer<'_> {
                 };
                 self.call_like(line, id, &name, &[*flags]);
             }
+            Op::FloatCmp { .. } if self.x87_compare(line, id, false, min) => {}
             Op::FloatCmp { pred, compare } => {
                 let name = format!("__float_{}", snake(&format!("{pred:?}")));
                 if !(self.float_compare_operands
@@ -2939,7 +3008,7 @@ impl Printer<'_> {
                 {
                     let name = format!("__load_le{bits}");
                     self.call_like(line, id, &name, &[*addr]);
-                } else if is_standard(bits) || bits == 128 {
+                } else if is_standard(bits) || matches!(bits, 80 | 128) {
                     self.dereference(line, id, bits, *addr);
                 } else {
                     let name = format!("__load{bits}");
@@ -2972,6 +3041,7 @@ impl Printer<'_> {
                         }
                         None => self.dereference(line, inner, bits, addr),
                     }
+                } else if self.x87_value(line, id, min) {
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
                 } else if self.repeated_constant(line, id) {
@@ -3072,7 +3142,15 @@ impl Printer<'_> {
             value.basis,
         );
         line.text.push(' ');
-        self.cast(line, id, operand_type);
+        // Delphi's signed divide by a positive constant reads as the plain
+        // constant: the dividend's cast already makes the operator signed.
+        let positive_divisor = matches!(
+            self.function.value(divide.right).op,
+            Op::Const(constant) if (1..=0x7fff_ffff).contains(&constant.get())
+        );
+        if !(self.function.delphi && divide.signed && positive_divisor) {
+            self.cast(line, id, operand_type);
+        }
         self.operand(line, divide.right, UNARY);
         line.text.push(')');
         if divide.guarded() {
@@ -3350,18 +3428,21 @@ impl Printer<'_> {
             return;
         }
         if self.inferred()
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.typed_dereference(line, id, bits, address)
         {
             return;
         }
         if self.slot_types
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.octet_access(line, id, bits, address)
         {
             return;
         }
         if self.exact_casts
+            && self.float_type.is_none()
             && !self.decls.pointer_loads.contains_key(&id)
             && self.library_dereference(line, id, bits, address)
         {
@@ -3371,7 +3452,13 @@ impl Printer<'_> {
         let stored = self
             .stored_pointer
             .take_if(|_| matches!(self.function.value(id).op, Op::Store { .. }));
+        // The type of this object only: what its address reads is printed next.
+        let float_type = self.float_type.take();
         let text = match self.decls.pointer_loads.get(&id) {
+            _ if float_type.is_some() => {
+                let ty = float_type.unwrap_or_default();
+                ShortText::formatted(format_args!("*({ty}*)"))
+            }
             _ if stored.is_some() => {
                 let spelling = stored.unwrap_or_default();
                 ShortText::formatted(format_args!("*({spelling}*)"))
@@ -3481,6 +3568,9 @@ impl Printer<'_> {
             && let Op::Cmp { pred, a, b } = value.op
         {
             self.compare(line, cond.value, inverted(pred), a, b, min);
+            return;
+        }
+        if self.is_inline(cond.value) && self.x87_compare(line, cond.value, true, min) {
             return;
         }
         self.token(line, "!", TokenKind::Operator, value.origin, value.basis);
@@ -4170,6 +4260,14 @@ impl Printer<'_> {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
             }
+            // A stack dword a Delphi callee reads as a `float`.
+            if let ArgPlace::Stack { offset } = arg.place
+                && let Some(crate::ir::CallConvention::I386(convention)) = call.convention
+                && x87_text::stack_float_arg(convention.floats, offset)
+            {
+                self.stack_float(line, arg.value);
+                continue;
+            }
             // A floating-point argument: its lane, under the type the
             // width of the instruction that wrote it gives.
             if let Some(lane) = arg.float {
@@ -4457,6 +4555,7 @@ impl Printer<'_> {
             return;
         }
         let suffix = self.valid_c_suffix(&names);
+        let delphi_string = self.delphi_string_call(effect, reads, args, &names);
         let mut first = true;
         if let Effect::Aarch64LoadTag {
             base,
@@ -4549,7 +4648,7 @@ impl Printer<'_> {
             if self.scalar_arithmetic(line, id, source, reads, args) {
                 return;
             }
-            let text = format!("__{}{suffix}", label(effect.as_ref()));
+            let text = format!("__{}{suffix}", effect_label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The XMM register whose low lane is the left operand and keeps
@@ -4583,7 +4682,7 @@ impl Printer<'_> {
             // multiplicand's destination), then its explicit operand as the
             // value it reads, `src=`. Naming every register read printed
             // `mul rdx` and `mul qword ptr [rdx]` alike (issue #15).
-            let text = format!("__{}{suffix}", label(effect.as_ref()));
+            let text = format!("__{}{suffix}", effect_label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             for (&var, &arg) in reads.iter().zip(args.iter()) {
@@ -4687,11 +4786,23 @@ impl Printer<'_> {
                 }
                 other => format!("__{}{suffix}", label(other)),
             };
+            let (text, delphi_operands) = match delphi_string {
+                Some((name, operands)) => (name, Some(operands)),
+                None => (text, None),
+            };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The operand-roles layer: the operands of an ARM effect in the
             // instruction's order, where the registers read do not show it.
-            if self.operand_roles
+            if let Some(operands) = &delphi_operands {
+                for (index, &arg) in operands.iter().enumerate() {
+                    if index > 0 {
+                        line.text.push_str(", ");
+                    }
+                    self.operand(line, arg, TERNARY + 1);
+                }
+                first = false;
+            } else if self.operand_roles
                 && self.effect_operands_by_role(line, id, effect, reads, args, &status_only)
             {
                 first = false;
@@ -5141,7 +5252,8 @@ impl Printer<'_> {
                     self.pointer_ok = Some(*v);
                     self.operand(&mut line, *v, UNARY);
                     self.pointer_ok = None;
-                } else if is_standard(bits) || bits == 128 {
+                } else if self.x87_store(&mut line, id, *addr, *v) {
+                } else if is_standard(bits) || matches!(bits, 80 | 128) {
                     self.stored_pointer = self.library_spelling(*v);
                     let stores_pointer = self.stored_pointer.is_some();
                     self.dereference(&mut line, id, bits, *addr);
@@ -6480,7 +6592,13 @@ impl Printer<'_> {
         then_: &[Node],
         else_: &[Node],
     ) {
-        let (mut then_, mut else_) = (then_, else_);
+        let (mut then_, mut else_, mut logic) = (then_, else_, logic);
+        // Merged tests can leave the first arm empty: `if (a && b) {} else
+        // X` is `if (!a || !b) X`.
+        if self.function.delphi && self.none_shown(then_) && !self.none_shown(else_) {
+            logic = logic.negated(&mut conds);
+            (then_, else_) = (else_, then_);
+        }
         // `if (c) X else Y` where only Y never falls through prints as
         // `if (!c) Y` followed by X.
         if let [(block, cond)] = conds[..]
@@ -7302,6 +7420,13 @@ impl Printer<'_> {
         )
     }
 
+    /// Whether tests of several `if`s join into one condition (`decide`): in
+    /// unoptimized code, and in Delphi's, which lays out an `or` of `and`s
+    /// as one body all of them jump to.
+    fn joins_links(&self) -> bool {
+        self.source_shape || self.function.delphi
+    }
+
     /// Whether a label prints: a jump names it, and not only jumps that
     /// merged into a condition (`Decision::jumps`).
     fn label_shown(&self, block: BlockId) -> bool {
@@ -7325,7 +7450,7 @@ impl Printer<'_> {
         deep: bool,
         and: bool,
     ) -> Option<Decision<'n>> {
-        if !self.source_shape || depth > MAX_DECISION_DEPTH || self.decisions == 0 {
+        if !self.joins_links() || depth > MAX_DECISION_DEPTH || self.decisions == 0 {
             return None;
         }
         self.decisions -= 1;
@@ -7511,7 +7636,9 @@ impl Printer<'_> {
     ) -> Option<(Decision<'n>, Option<BlockId>)> {
         for deep in [true, false] {
             let other = self.decide(nodes, 0, deep, false)?;
-            if self.same_arm(then_, other.then_) && self.same_origin(then_, other.then_) {
+            // Unoptimized code joins only copies of one block.
+            let origin = !self.source_shape || self.same_origin(then_, other.then_);
+            if self.same_arm(then_, other.then_) && origin {
                 return Some((other, None));
             }
             if let Some(jump) = self.same_or_jump(then_, other.then_, None) {
@@ -7608,7 +7735,21 @@ impl Printer<'_> {
         for orphan in &decision.orphans {
             self.orphan(orphan);
         }
-        for &label in &decision.jumps {
+        // An arm that prints once for several tests can hold jumps itself:
+        // in Delphi code those of its other copies print nowhere either.
+        // The merged jumps are among them.
+        let mut dropped = Vec::new();
+        if self.function.delphi {
+            for orphan in &decision.orphans {
+                super::structure_merge::list_gotos(orphan, &mut dropped);
+            }
+        }
+        let jumps = if self.function.delphi {
+            &dropped
+        } else {
+            &decision.jumps
+        };
+        for &label in jumps {
             if let Some(merged) = self.merged_jumps.get_mut(label as usize) {
                 *merged += 1;
             }
@@ -7794,10 +7935,11 @@ impl Printer<'_> {
                     cond,
                     then_,
                     else_,
-                } if self.source_shape => {
+                } if self.joins_links() => {
                     // `if (a) X; if (b) X;` where X never falls through is
                     // `if (a || b) X;`, each test with the `if`s of its arms
-                    // merged into it (`decide`).
+                    // merged into it (`decide`). A Delphi `or` of `and`s is
+                    // laid out so in optimized code too.
                     self.decisions = MAX_DECISIONS;
                     self.follow_label = self.label_at(&nodes[index..]);
                     let mut decision = self
@@ -7820,7 +7962,9 @@ impl Printer<'_> {
                         let mut between = Vec::new();
                         let mut shown_between: Vec<Stmt> = Vec::new();
                         loop {
-                            while let Some(Node::Stmt(statement)) = nodes.get(next) {
+                            while let Some(Node::Stmt(statement)) = nodes.get(next)
+                                && (self.silent(statement) || self.source_shape)
+                            {
                                 next += 1;
                                 if self.silent(statement) {
                                     between.push(statement.clone());
@@ -7873,7 +8017,14 @@ impl Printer<'_> {
                         }
                     }
                     self.follow_label = self.label_at(&nodes[index..]);
-                    self.if_decided(indent, decision);
+                    if !self.source_shape {
+                        self.extend(&mut decision, 0);
+                    }
+                    if self.source_shape || decision.conds.len() > 1 {
+                        self.if_decided(indent, decision);
+                    } else {
+                        self.if_(indent, *block, *cond, then_, else_);
+                    }
                 }
                 Node::If {
                     block,
@@ -8374,17 +8525,56 @@ impl Printer<'_> {
         // The inferred-types layer names frame slots although frame
         // addresses are passed to calls: what that rests on.
         if self.inferred()
-            && self.decls.escapes_assumed
-            && (self
-                .decls
-                .named
-                .iter()
-                .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
-                // A spill read as the value it holds, beside an object of a
-                // library type that a callee is given.
-                || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty())
+            && (self.decls.arguments_assumed
+                || self.decls.escapes_assumed
+                    && (self
+                        .decls
+                        .named
+                        .iter()
+                        .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
+                        // A spill read as the value it holds, beside an
+                        // object of a library type that a callee is given.
+                        || !self.objects.is_empty() && !self.decls.forwarded_stores.is_empty()))
         {
-            parts.push("a callee given a frame address touches only the object there".to_owned());
+            parts.push(
+                if self.decls.arguments_assumed {
+                    "a callee given a frame address touches only the object there (one argument \
+                     may be shown as several words)"
+                } else {
+                    "a callee given a frame address touches only the object there"
+                }
+                .to_owned(),
+            );
+            if self.decls.indexed_assumed {
+                parts.push("an indexed frame address stays in the object there".to_owned());
+            }
+            if self.decls.frame_passed {
+                parts.push(
+                    "a callee given this function's frame pointer is nested in it and may use every local"
+                        .to_owned(),
+                );
+            }
+        }
+        if function.intrinsics.iter().any(|def| {
+            matches!(
+                def,
+                IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X87 { .. }
+                        | super::hir::ValueOp::X87From { .. }
+                        | super::hir::ValueOp::X87To { .. }
+                }
+            )
+        }) {
+            parts.push(
+                "long double is the 80-bit x87 format, under the run-time library's control word"
+                    .to_owned(),
+            );
+        }
+        if function.code_numbers {
+            parts.push("constants in the code section are what the file holds".to_owned());
+        }
+        if let Some(bits) = function.result_bits {
+            parts.push(format!("the result is the {bits} bits every return sets"));
         }
         // Callees named from their code by a library rule rather than by a
         // table: each name once, with the address it stands for.
@@ -8642,6 +8832,14 @@ impl Printer<'_> {
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return => "void",
+            Returns::Value | Returns::Sometimes
+                if matches!(self.summary.convention,
+                    Some(crate::ir::CallConvention::I386(call)) if call.x87_result().is_some()) =>
+            {
+                "long double"
+            }
+            Returns::Value | Returns::Sometimes if function.result_bits == Some(8) => "uint8_t",
+            Returns::Value | Returns::Sometimes if function.result_bits == Some(16) => "uint16_t",
             Returns::Value | Returns::Sometimes => typed_return
                 .as_deref()
                 .or(struct_spelling.as_deref())
@@ -8714,6 +8912,8 @@ impl Printer<'_> {
                     match returns {
                         "uint64_t" => Dest::Unsigned(64),
                         "uint32_t" => Dest::Unsigned(32),
+                        "uint16_t" => Dest::Unsigned(16),
+                        "uint8_t" => Dest::Unsigned(8),
                         _ => Dest::Other,
                     }
                 };
@@ -8808,6 +9008,13 @@ impl Printer<'_> {
                     EMPTY_ORIGIN,
                     Basis::Assumed,
                 );
+            } else if let Some(ty) = self
+                .float_names
+                .get(&param.name)
+                .copied()
+                .or_else(|| crate::ir::x87_slot(&param.name).map(|_| "long double"))
+            {
+                self.token(&mut line, ty, TokenKind::Type, EMPTY_ORIGIN, Basis::Assumed);
             } else if let Some(ty) = self
                 .scalar
                 .and_then(|plan| plan.param(param.place))
@@ -8949,7 +9156,7 @@ impl Printer<'_> {
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
             // 128 bits: a spilled vector register (the use-types layer).
-            for bits in [8u16, 16, 32, 64, 128] {
+            for bits in [8u16, 16, 32, 64, 80, 128] {
                 // The slot-types layer: its slots and the integers as wide
                 // keep the order they had as integers.
                 let mut pointers: Vec<(usize, Line)> = Vec::new();
@@ -8981,6 +9188,7 @@ impl Printer<'_> {
                     if !self.named_used[index]
                         || named.bits != bits
                         || decls.named_types.contains_key(&index)
+                        || self.float_names.contains_key(&decls.named_name(named))
                         || matches!(named.place, super::inferred_types::Place::Global(_)) != global
                     {
                         continue;
@@ -9070,7 +9278,9 @@ impl Printer<'_> {
         for global in [false, true] {
             let mut groups: Vec<(&str, Vec<(String, Option<EntityRef>)>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
-                let Some(ty) = self.decls.named_types.get(&index) else {
+                let float = self.float_names.get(&self.decls.named_name(named));
+                let ty = self.decls.named_types.get(&index).map(String::as_str);
+                let Some(ty) = ty.or(float.copied()) else {
                     continue;
                 };
                 if !self.named_used[index]
@@ -9081,13 +9291,13 @@ impl Printer<'_> {
                 }
                 match groups
                     .iter_mut()
-                    .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
+                    .find(|(known, _)| *known == ty && !ty.ends_with('*'))
                 {
                     Some((_, names)) => {
                         names.push((self.decls.named_name(named), place_entity(named.place)))
                     }
                     None => groups.push((
-                        ty.as_str(),
+                        ty,
                         vec![(self.decls.named_name(named), place_entity(named.place))],
                     )),
                 }
@@ -9860,6 +10070,7 @@ pub(super) fn emit_pending(
         budget,
         false,
         types,
+        true,
     )
     .map(|(emitted, _, scalar_inputs)| (emitted, scalar_inputs))
 }
@@ -9887,6 +10098,7 @@ pub fn emit_recorded(
         budget,
         true,
         types,
+        true,
     )?;
     scalar_inputs.reprint(&mut emitted.decompilation, summary, types);
     Ok((
@@ -9988,6 +10200,17 @@ fn frame_names_available(
         })
 }
 
+/// Whether two of the lines are the same label.
+pub(super) fn label_printed_twice<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    lines
+        .map(str::trim)
+        .filter(|text| text.starts_with("L_") && text.ends_with(':'))
+        .any(|label| !seen.insert(label))
+}
+
+/// `twins` is `emit::build_shaped`'s: when the printer does not join the
+/// two copies, the function is laid out and printed again without them.
 #[allow(clippy::too_many_arguments)]
 fn emit_with(
     ir: &FunctionIr,
@@ -9999,6 +10222,7 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
+    twins: bool,
 ) -> Result<(Emitted, Option<Recorded>, ScalarInputs), EmitError> {
     // A caller can reprint an approved summary with an earlier profile.
     // Hide the words from both the header and the type report in that
@@ -10057,7 +10281,7 @@ fn emit_with(
         calls,
         summary.convention,
         &switches,
-        budget,
+        budget.clone(),
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
@@ -10068,6 +10292,7 @@ fn emit_with(
         profile.has_lane_loads(),
         saves.as_ref(),
         profile.has_frame_index_aliases(),
+        twins,
     )?;
     // The source-conditions layer: a rotated loop of an optimized frame
     // whose test holds where it is entered is the `while` it runs as. An
@@ -10523,147 +10748,150 @@ fn emit_with(
     } else {
         Vec::new()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
-        let mut printer = Printer {
-            ir,
-            function,
-            calls,
-            summary,
-            tree: &tree,
-            scalar: scalar.as_ref(),
-            arm32_s0,
-            scalar_inputs: ScalarInputs::default(),
-            lines: Vec::new(),
-            spare_lines: Vec::new(),
-            bytes: 0,
-            limited: false,
-            call_site_evidence: profile.has_call_site_evidence(),
-            explicit_call_arguments: profile.has_explicit_call_arguments(),
-            precise_noreturn: profile.has_precise_noreturn(),
-            qualified_abi_header: profile.has_qualified_abi_header(),
-            names: vec![0; tree.vars.len()],
-            next_name: 0,
-            counters: &counters,
-            declared: vec![false; tree.vars.len()],
-            hoisted,
-            // Block zero is the function body, which never ends.
-            block_open: vec![true],
-            open_blocks: vec![0],
-            declared_in: vec![0; tree.vars.len()],
-            escaped: vec![false; tree.vars.len()],
-            cited: vec![false; function.insns.len()],
-            unknown_seen: vec![false; function.values.len()],
-            substitute: None,
-            stats: EmitStats {
-                tree: tree.stats,
-                ..EmitStats::default()
-            },
-            record,
-            hidden: Vec::new(),
-            runs: Vec::new(),
-            orphans: 0,
-            orphan_joins: 0,
-            condensed,
-            folded: Vec::new(),
-            fold_failed: false,
-            top_declared: vec![false; tree.vars.len()],
-            header_end: 0,
-            types: rendered.as_ref(),
-            readable_text: profile.has_readable_text(),
-            inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
-            scales_pointer_steps: profile.scales_typed_pointer_steps(),
-            decls: &decls,
-            arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
-            readable_structure: profile.has_readable_structure(),
-            exact_casts: profile.has_readable_text()
-                && profile.has_inferred_types()
-                && profile.has_exact_casts(),
-            void_return: void_return.is_some(),
-            dropped_return,
-            void_tail_calls,
-            thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
-            return_dest: Dest::Other,
-            pointer_ok: None,
-            objects: &objects,
-            bare_member: None,
-            propagated_types: profile.has_readable_text()
-                && profile.has_inferred_types()
-                && profile.has_exact_casts()
-                && profile.has_propagated_types(),
-            named_used: vec![false; decls.named.len()],
-            arrays_used: vec![false; decls.global_arrays.len()],
-            array_types: profile.has_array_types(),
-            cast_types: profile.has_exact_casts() && profile.has_cast_types(),
-            use_types: profile.has_exact_casts()
-                && profile.has_cast_types()
-                && profile.has_use_types(),
-            frame_pointer_loads: profile.has_frame_pointer_loads(),
-            slot_types: profile.has_slot_types()
-                && profile.has_readable_text()
-                && profile.has_exact_casts()
-                && profile.has_use_types()
-                && rendered
+    let print =
+        |hoisted: Vec<bool>, condensed: condense::Plan, float_names: x87_text::FloatNames| {
+            let mut printer = Printer {
+                ir,
+                function,
+                calls,
+                summary,
+                tree: &tree,
+                scalar: scalar.as_ref(),
+                arm32_s0,
+                scalar_inputs: ScalarInputs::default(),
+                lines: Vec::new(),
+                spare_lines: Vec::new(),
+                bytes: 0,
+                limited: false,
+                call_site_evidence: profile.has_call_site_evidence(),
+                explicit_call_arguments: profile.has_explicit_call_arguments(),
+                precise_noreturn: profile.has_precise_noreturn(),
+                qualified_abi_header: profile.has_qualified_abi_header(),
+                names: vec![0; tree.vars.len()],
+                next_name: 0,
+                counters: &counters,
+                declared: vec![false; tree.vars.len()],
+                hoisted,
+                // Block zero is the function body, which never ends.
+                block_open: vec![true],
+                open_blocks: vec![0],
+                declared_in: vec![0; tree.vars.len()],
+                escaped: vec![false; tree.vars.len()],
+                cited: vec![false; function.insns.len()],
+                unknown_seen: vec![false; function.values.len()],
+                substitute: None,
+                stats: EmitStats {
+                    tree: tree.stats,
+                    ..EmitStats::default()
+                },
+                record,
+                hidden: Vec::new(),
+                runs: Vec::new(),
+                orphans: 0,
+                orphan_joins: 0,
+                condensed,
+                folded: Vec::new(),
+                fold_failed: false,
+                top_declared: vec![false; tree.vars.len()],
+                header_end: 0,
+                types: rendered.as_ref(),
+                readable_text: profile.has_readable_text(),
+                inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
+                scales_pointer_steps: profile.scales_typed_pointer_steps(),
+                decls: &decls,
+                arm_output: arm_output.map(|(var, _, decl)| (var, decl)),
+                readable_structure: profile.has_readable_structure(),
+                exact_casts: profile.has_readable_text()
+                    && profile.has_inferred_types()
+                    && profile.has_exact_casts(),
+                void_return: void_return.is_some(),
+                dropped_return,
+                void_tail_calls,
+                thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
+                return_dest: Dest::Other,
+                pointer_ok: None,
+                objects: &objects,
+                bare_member: None,
+                propagated_types: profile.has_readable_text()
+                    && profile.has_inferred_types()
+                    && profile.has_exact_casts()
+                    && profile.has_propagated_types(),
+                named_used: vec![false; decls.named.len()],
+                arrays_used: vec![false; decls.global_arrays.len()],
+                array_types: profile.has_array_types(),
+                cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+                use_types: profile.has_exact_casts()
+                    && profile.has_cast_types()
+                    && profile.has_use_types(),
+                frame_pointer_loads: profile.has_frame_pointer_loads(),
+                slot_types: profile.has_slot_types()
+                    && profile.has_readable_text()
+                    && profile.has_exact_casts()
+                    && profile.has_use_types()
+                    && rendered
+                        .as_ref()
+                        .is_some_and(|rendered| rendered.cast_pointer_bits().is_some()),
+                stored_pointer: None,
+                pointer_values: profile.has_slot_types()
+                    && profile.has_exact_casts()
+                    && profile.has_use_types(),
+                slot_pointer_bits: rendered
                     .as_ref()
-                    .is_some_and(|rendered| rendered.cast_pointer_bits().is_some()),
-            stored_pointer: None,
-            pointer_values: profile.has_slot_types()
-                && profile.has_exact_casts()
-                && profile.has_use_types(),
-            slot_pointer_bits: rendered
-                .as_ref()
-                .and_then(|rendered| rendered.cast_pointer_bits())
-                .unwrap_or_default(),
-            valid_c: profile.has_valid_c(),
-            // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
-            // same effect, under the operand-roles layer.
-            exact_division: profile.has_exact_division()
-                && profile.has_valid_c()
-                && (calls.aarch64 || (calls.arm32 && profile.has_operand_roles())),
-            division_blocks: None,
-            float_compare_operands: profile.has_float_compare_operands(),
-            // Bit 117 only on a selected AArch64 graph. The dispatcher
-            // still requests both ARM layers before graph selection.
-            aarch64_conversion_names: calls.aarch64
-                && profile.has_valid_c()
-                && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
-                    == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
-            operand_roles: profile.has_operand_roles(),
-            explicit_operands: profile.has_explicit_operands(),
-            source_expressions: profile.has_source_expressions(),
-            source_conditions: profile.has_source_conditions(),
-            stack_sp: stack_params.0,
-            stack_params: &stack_params.1,
-            source_shape: tree.source_returns,
-            decisions: 0,
-            follow_label: None,
-            assign_fold: None,
-            goto_counts: Vec::new(),
-            merged_jumps: Vec::new(),
-            entered: Vec::new(),
+                    .and_then(|rendered| rendered.cast_pointer_bits())
+                    .unwrap_or_default(),
+                valid_c: profile.has_valid_c(),
+                // AArch64 by the graph's architecture; ARM32 SDIV and UDIV, the
+                // same effect, under the operand-roles layer.
+                exact_division: profile.has_exact_division()
+                    && profile.has_valid_c()
+                    && (calls.aarch64 || (calls.arm32 && profile.has_operand_roles())),
+                division_blocks: None,
+                float_compare_operands: profile.has_float_compare_operands(),
+                // Bit 117 only on a selected AArch64 graph. The dispatcher
+                // still requests both ARM layers before graph selection.
+                aarch64_conversion_names: calls.aarch64
+                    && profile.has_valid_c()
+                    && profile.id & super::profile::ARM_CALL_ARGUMENT_OFFSETS
+                        == super::profile::AARCH64_CALL_ARGUMENTS_PROFILE_OFFSET,
+                operand_roles: profile.has_operand_roles(),
+                explicit_operands: profile.has_explicit_operands(),
+                source_expressions: profile.has_source_expressions(),
+                source_conditions: profile.has_source_conditions(),
+                stack_sp: stack_params.0,
+                stack_params: &stack_params.1,
+                source_shape: tree.source_returns,
+                decisions: 0,
+                follow_label: None,
+                assign_fold: None,
+                float_type: None,
+                float_names,
+                goto_counts: Vec::new(),
+                merged_jumps: Vec::new(),
+                entered: Vec::new(),
+            };
+            if printer.joins_links() {
+                printer.count_gotos();
+            }
+            printer.number_all(&tree.nodes);
+            printer.header();
+            match printer.trailing_return(&tree.nodes) {
+                // A `void` function's last statement `return;` is its closing
+                // brace: the brace cites the return and stands for it.
+                Some((at, block)) => {
+                    printer.nodes(&tree.nodes[..at], 1);
+                    printer.closing_return(block);
+                }
+                None => {
+                    printer.nodes(&tree.nodes, 1);
+                    printer.plain(0, "}");
+                }
+            }
+            printer.declarations(
+                profile.has_individual_frame_declarations()
+                    && !printer.calls.compact_frame_declarations,
+            );
+            printer
         };
-        if printer.source_shape {
-            printer.count_gotos();
-        }
-        printer.number_all(&tree.nodes);
-        printer.header();
-        match printer.trailing_return(&tree.nodes) {
-            // A `void` function's last statement `return;` is its closing
-            // brace: the brace cites the return and stands for it.
-            Some((at, block)) => {
-                printer.nodes(&tree.nodes[..at], 1);
-                printer.closing_return(block);
-            }
-            None => {
-                printer.nodes(&tree.nodes, 1);
-                printer.plain(0, "}");
-            }
-        }
-        printer.declarations(
-            profile.has_individual_frame_declarations()
-                && !printer.calls.compact_frame_declarations,
-        );
-        printer
-    };
     // A variable is declared where it is first assigned. When a statement
     // outside that block names it too, the text is printed again with the
     // variable declared at the top: the second printing only moves
@@ -10681,13 +10909,14 @@ fn emit_with(
             *quiet = true;
         }
     }
-    let mut printer = print(vec![false; tree.vars.len()], condensed);
+    let integers = x87_text::FloatNames::new;
+    let mut printer = print(vec![false; tree.vars.len()], condensed, integers());
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
         let mut plain = std::mem::take(&mut printer.condensed);
         drop(printer);
         plain.fold.fill(false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        printer = print(vec![false; tree.vars.len()], plain, integers());
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
@@ -10695,7 +10924,48 @@ fn emit_with(
             let first = printer;
             (first.escaped, first.condensed)
         };
-        printer = print(hoisted, plan);
+        printer = print(hoisted, plan, integers());
+    }
+    // The slots, globals and parameters that hold floating-point numbers
+    // and nothing else are declared so, which only a printing can tell.
+    let float_names = if function.delphi {
+        let named = decls.named.iter().map(|named| decls.named_name(named));
+        let names: Vec<String> = named
+            // A stack parameter the callee does not read as a float is
+            // never declared `float`.
+            .chain(
+                summary
+                    .params
+                    .iter()
+                    .filter(|param| x87_text::may_print_float(function.float_args, &param.name))
+                    .map(|param| param.name.clone()),
+            )
+            .collect();
+        x87_text::float_names(&printer.lines, names.iter().map(String::as_str))
+    } else {
+        x87_text::FloatNames::new()
+    };
+    if !float_names.is_empty() {
+        let (hoisted, plan) = {
+            let first = printer;
+            (first.hoisted, first.condensed)
+        };
+        printer = print(hoisted, plan, float_names);
+    }
+    if tree.twins && label_printed_twice(printer.lines.iter().map(|line| line.text.as_str())) {
+        drop(printer);
+        return emit_with(
+            ir,
+            function,
+            calls,
+            summary,
+            profile,
+            jump_tables,
+            budget,
+            record,
+            types,
+            false,
+        );
     }
     let Printer {
         mut lines,

@@ -66,6 +66,8 @@ pub mod dce;
 mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
+#[cfg(test)]
+mod delphi_functions_tests;
 mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
@@ -100,6 +102,7 @@ mod globals_protos_tests;
 pub mod go_recovery;
 pub(crate) mod graph_facts;
 pub mod hir;
+mod i386_bounded;
 pub mod id_hash;
 pub mod inferred_types;
 pub(crate) mod itanium_names;
@@ -192,6 +195,8 @@ mod use_types_tests;
 #[cfg(test)]
 mod wide_operand_text_tests;
 mod x87;
+mod x87_split_stores;
+mod x87_values;
 mod xmm_results;
 #[cfg(test)]
 mod xmm_values_tests;
@@ -979,6 +984,7 @@ fn render_instructions(
                         FlagRule::X86Bextr => "x86_bextr_flags",
                         FlagRule::X86Bzhi => "x86_bzhi_flags",
                         FlagRule::X86StoreAh => "x86_sahf_flags",
+                        FlagRule::X86TestedBit => "x86_tested_bit_flags",
                     };
                     let lhs = expression.value(left);
                     let rhs = expression.value(right);
@@ -1433,6 +1439,7 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
+                    ..
                 } => expression.x86_string(*op, *element_bits, *repeat),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
@@ -1478,7 +1485,8 @@ fn render_instructions(
                 | Effect::Aarch64ReverseBits { .. }
                 | Effect::Aarch64System { .. }
                 | Effect::Arm32System { .. }
-                | Effect::Arm32Float { .. } => {
+                | Effect::Arm32Float { .. }
+                | Effect::X87 { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "IR schema 33 effect outside the legacy renderer",
@@ -2763,6 +2771,11 @@ mod tests {
             bits: 64,
         };
         let ir = FunctionIr {
+            delphi: None,
+            x87: None,
+            x87_numbers: Vec::new(),
+            float_args: 0,
+            result_read: false,
             schema_version: crate::ir::IR_SCHEMA_VERSION,
             source_schema_version: 1,
             entry: 0x1000,
