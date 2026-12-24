@@ -3644,6 +3644,11 @@ fn model_calls_without(
                 .get(&record.address)
                 .and_then(|call| call.method)
                 .filter(|_| delphi && methods)
+                .filter(|key| {
+                    // A class unknown: the event's setup must be the one it takes.
+                    let unknown = key >> 48 == 4 && key >> 8 & 1 == 0;
+                    !unknown || event_setup_agrees(block, index, (key & 0xff) as u8)
+                })
                 .and_then(|key| Some((key, callees.get(&key)?)));
             if let Some((key, reached)) = methods
                 && let Ok(call) = decide(
@@ -4593,6 +4598,19 @@ fn prepared_registers(block: &crate::analysis::Block, index: usize) -> (u8, u8) 
         .take_while(|bit| ready & **bit != 0)
         .count() as u8;
     (count, narrow & (ready | ready << 4))
+}
+
+/// Whether the code before the call at `index` sets up what an event handler
+/// of `words` words takes: the registers, and as many pushes as are left.
+fn event_setup_agrees(block: &crate::analysis::Block, index: usize, words: u8) -> bool {
+    let pushes = block.instructions[..index]
+        .iter()
+        .rev()
+        .map_while(|record| decode(record).filter(|code| code.flow_control() == FlowControl::Next))
+        .filter(|code| code.mnemonic() == iced_x86::Mnemonic::Push)
+        .count();
+    prepared_registers(block, index).0 == words.min(3)
+        && pushes == usize::from(words.saturating_sub(3))
 }
 
 /// Give the stack moves of a Delphi function that are not one plain push or
