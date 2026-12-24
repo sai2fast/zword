@@ -146,14 +146,17 @@ pub(crate) struct ObjectType {
 
 /// Most methods of one object type.
 const MAX_OBJECT_METHODS: usize = 256;
+/// Most distinct methods at one slot that are summarized (the same limit as
+/// the callers of [`Classes::object_methods`] use).
+const MAX_SLOT_METHODS: usize = 256;
 /// Largest object of an object type.
 const MAX_OBJECT_SIZE: u32 = 1 << 20;
 
 #[derive(Debug, Default)]
 pub(crate) struct Classes {
     by_address: BTreeMap<u32, Class>,
-    /// The object types of the code, in address order.
-    objects: Vec<ObjectType>,
+    /// The methods of the object types of the code, by table pointer.
+    objects: HashMap<u32, Vec<Vec<u32>>>,
     derived: HashMap<u32, Vec<u32>>,
     /// Routines in virtual slots at different offsets.
     shared: HashSet<u32>,
@@ -178,22 +181,32 @@ fn read_object(memory: &Memory, cell: u32, budget: &mut usize) -> Option<ObjectT
     {
         return None;
     }
+    // The methods end at the first word that is no code address, or that
+    // is the cell of the next type (`+ 12`) or a type cell of its own (`+ 4`).
     let mut methods = Vec::new();
     let mut method_at = at(12);
-    loop {
-        let word = memory.word(method_at)?;
-        if word == method_at.wrapping_add(12) || word == 0 || word == u32::MAX {
+    let mut too_many = false;
+    while let Some(word) = memory.word(method_at) {
+        if word == method_at.wrapping_add(4)
+            || word == method_at.wrapping_add(12)
+            || word == 0
+            || word == u32::MAX
+            || memory.at(word).is_none()
+        {
             break;
         }
-        memory.at(word)?;
         methods.push(word);
         if methods.len() > MAX_OBJECT_METHODS {
-            return None;
+            too_many = true;
+            break;
         }
         method_at = method_at.wrapping_add(4);
     }
     *budget = budget.saturating_sub(methods.len() + 1);
-    (!methods.is_empty()).then_some(ObjectType { pointer, methods })
+    if too_many || methods.is_empty() {
+        return None;
+    }
+    Some(ObjectType { pointer, methods })
 }
 
 /// The mapped bytes of the image that classes and code are read from.
@@ -249,7 +262,7 @@ impl Classes {
         let mut pending = Vec::new();
         let mut budget = MAX_ENTRIES;
         let mut kinds = Kinds::default();
-        let mut objects = Vec::new();
+        let mut objects: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
         for (start, bytes) in &memory.code {
             for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let address = (*start as u32).wrapping_add(at as u32 * 4);
@@ -265,7 +278,10 @@ impl Classes {
                     pending.push((class, properties));
                 }
                 if let Some(object) = read_object(memory, address, &mut budget) {
-                    objects.push(object);
+                    objects
+                        .entry(object.pointer)
+                        .or_default()
+                        .push(object.methods);
                 }
             }
         }
@@ -306,16 +322,17 @@ impl Classes {
         }
         let index = (slot / 4) as usize;
         let mut found = BTreeSet::new();
-        for object in self
-            .objects
-            .iter()
-            .filter(|object| object.pointer == pointer)
-        {
-            match object.methods.get(index) {
+        for methods in self.objects.get(&pointer).into_iter().flatten() {
+            match methods.get(index) {
                 Some(&method) => {
                     found.insert(method);
                 }
                 None => return BTreeSet::new(),
+            }
+            // Too many to summarize: the caller gives up on any such set,
+            // so a truncated one must not be returned.
+            if found.len() > MAX_SLOT_METHODS {
+                return BTreeSet::new();
             }
         }
         found
@@ -323,9 +340,7 @@ impl Classes {
 
     /// The methods of every object type, which the pass reads.
     fn object_method_addresses(&self) -> impl Iterator<Item = u32> + '_ {
-        self.objects
-            .iter()
-            .flat_map(|object| object.methods.iter().copied())
+        self.objects.values().flatten().flatten().copied()
     }
 
     /// The words of the event field at `offset` of an object of `class`.
@@ -1315,18 +1330,17 @@ impl Program<'_> {
             && instruction.memory_index() == Register::None
             && instruction.memory_displacement32() % 4 == 0
             && let Some(index) = index
-            && let Some(pointer) = loads_object_table(function, index, instruction.memory_base())
-            && self
-                .classes
-                .objects
-                .iter()
-                .any(|object| object.pointer == pointer)
+            && !self.classes.objects.is_empty()
         {
             self.spend(MAX_RUN);
-            self.by_table.insert(
-                instruction.ip(),
-                (pointer, instruction.memory_displacement32()),
-            );
+            if let Some(pointer) = loads_object_table(function, index, instruction.memory_base())
+                && self.classes.objects.contains_key(&pointer)
+            {
+                self.by_table.insert(
+                    instruction.ip(),
+                    (pointer, instruction.memory_displacement32()),
+                );
+            }
         }
         match interface.or(fixed) {
             Some(fixed) => {

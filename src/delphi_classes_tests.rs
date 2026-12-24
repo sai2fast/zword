@@ -966,13 +966,29 @@ fn an_object_type_is_read() {
     let mut code = Code::new();
     code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
     let model = code.model(&[]);
-    assert_eq!(
-        model.classes.objects,
-        vec![ObjectType {
-            pointer: 4,
-            methods: vec![DRAW, CLICK],
-        }]
-    );
+    assert_eq!(model.classes.object_methods(4, 0), BTreeSet::from([DRAW]),);
+    assert_eq!(model.classes.object_methods(4, 4), BTreeSet::from([CLICK]),);
+}
+
+#[test]
+fn an_object_type_followed_by_a_type_cell_and_text_keeps_its_methods() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    code.word(OBJECT + 20, OBJECT + 24);
+    code.put(OBJECT + 24, b"\x04text");
+    let model = code.model(&[]);
+    assert_eq!(model.classes.object_methods(4, 0), BTreeSet::from([DRAW]));
+    assert_eq!(model.classes.object_methods(4, 4), BTreeSet::from([CLICK]));
+}
+
+#[test]
+fn a_slot_some_object_type_lacks_has_no_method() {
+    let mut code = Code::new();
+    code.object(OBJECT, 8, 4, &[DRAW, CLICK]);
+    code.object(OBJECT + 0x40, 8, 4, &[DRAW]);
+    let model = code.model(&[]);
+    assert_eq!(model.classes.object_methods(4, 0), BTreeSet::from([DRAW]));
+    assert!(model.classes.object_methods(4, 4).is_empty());
 }
 
 #[test]
