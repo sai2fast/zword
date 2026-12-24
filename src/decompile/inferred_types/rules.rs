@@ -716,6 +716,8 @@ impl Pass<'_> {
         // Steps printed in place: the step, its pointer, the node, how far.
         let mut inline: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
         let mut loads: Vec<(ValueId, usize)> = Vec::new();
+        // Nodes compared with each other: the reading one first.
+        let mut compared: Vec<(usize, usize)> = Vec::new();
         for (index, (owner, values)) in nodes.iter().enumerate() {
             let mut ev = Evidence::default();
             for &member in values {
@@ -769,6 +771,10 @@ impl Pass<'_> {
                     };
                     if let Some(width) = self.access_width(reader, member) {
                         ev.accesses.push((width, Stepped::Bytes(0)));
+                        continue;
+                    }
+                    if let Some(other) = self.compared_with(reader, member, &node_of) {
+                        compared.push((index, other));
                         continue;
                     }
                     match &function.value(reader).op {
@@ -826,6 +832,10 @@ impl Pass<'_> {
                                     User::Value(access) => {
                                         if let Some(width) = self.access_width(access, reader) {
                                             widths.push(width);
+                                        } else if let Some(other) =
+                                            self.compared_with(access, reader, &node_of)
+                                        {
+                                            compared.push((index, other));
                                         } else if !self.passes(access, reader) {
                                             ev.casts += 1;
                                         }
@@ -846,6 +856,25 @@ impl Pass<'_> {
             let (x, y) = (find(&mut parent, a), find(&mut parent, b));
             if x != y {
                 parent[x.max(y)] = x.min(y);
+            }
+        }
+        // What is only compared is what it is compared with. Between two
+        // types each side takes a cast.
+        let mut bare = vec![true; nodes.len()];
+        for (index, ev) in evidence.iter().enumerate() {
+            bare[find(&mut parent, index)] &=
+                ev.accesses.is_empty() && ev.steps.is_empty() && ev.casts == 0 && !ev.refused;
+        }
+        for &(a, b) in &compared {
+            let (x, y) = (find(&mut parent, a), find(&mut parent, b));
+            if x != y && (bare[x] || bare[y]) {
+                parent[x.max(y)] = x.min(y);
+                bare[x.min(y)] = bare[x] && bare[y];
+            }
+        }
+        for &(a, b) in &compared {
+            if find(&mut parent, a) != find(&mut parent, b) {
+                evidence[a].casts += 1;
             }
         }
         let mut groups: IdMap<usize, Evidence> = IdMap::default();
@@ -886,15 +915,16 @@ impl Pass<'_> {
                 &[8, 16, 32, 64]
             };
             for &width in widths {
-                if group_links
-                    .get(&root)
-                    .is_some_and(|steps| steps.iter().any(|&step| !whole(step, width)))
-                {
+                let uneven = group_links.get(&root).map_or(0, |steps| {
+                    steps.iter().filter(|&&step| !whole(step, width)).count()
+                });
+                if uneven > 0 && !self.forms {
                     continue;
                 }
                 // At the pointer itself an access of another width keeps
                 // its cast (`*(uint64_t*)p`).
-                let mut saved: i64 = 0;
+                // Another step is two casts (`(uint32_t *)((uint64_t)p + n)`).
+                let mut saved = -2 * uneven as i64;
                 for &(access, _) in &group.accesses {
                     if access == width {
                         saved += 1;

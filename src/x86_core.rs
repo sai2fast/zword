@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use iced_x86::{
-    Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
-    RflagsBits,
+    Code, CodeSize, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register, RflagsBits,
 };
 
 use super::{
@@ -442,8 +442,8 @@ fn lift_compare_exchange(instruction: &Instruction) -> Option<Vec<Effect>> {
         // A failed 32-bit register comparison has no documented effect on
         // the destination's upper half, and a destination that shares RAX
         // with the accumulator is modeled only when it is the accumulator.
-        let accumulator = slice.root == "rax" && slice.low_bit == 0;
-        if slice.bits == 32 || (slice.root == "rax" && !accumulator) {
+        let rax = matches!(slice.root.as_str(), "rax" | "eax");
+        if slice.bits == 32 || (rax && slice.low_bit != 0) {
             return None;
         }
     }
@@ -816,8 +816,17 @@ fn lift_string(instruction: &Instruction, op: X86StringOp, element_bits: u16) ->
     for operand in 0..instruction.op_count() {
         if !matches!(
             instruction.op_kind(operand),
-            OpKind::Register | OpKind::MemorySegRSI | OpKind::MemoryESRDI
-        ) {
+            OpKind::Register
+                | OpKind::MemorySegRSI
+                | OpKind::MemoryESRDI
+                | OpKind::MemorySegESI
+                | OpKind::MemoryESEDI
+        ) || (instruction.code_size() == CodeSize::Code64
+            && matches!(
+                instruction.op_kind(operand),
+                OpKind::MemorySegESI | OpKind::MemoryESEDI
+            ))
+        {
             return None;
         }
     }

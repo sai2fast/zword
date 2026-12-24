@@ -177,7 +177,7 @@ fn texts(code: &[(&[u8], &str)], answer: u16) -> (String, String) {
         native(ir, side, selected, &build_options(selected), &answers)
     };
     let old = run(profile::before_arm32_caller_widths());
-    let new = run(profile::current());
+    let new = run(profile::before_forwarded_pointers());
     assert_eq!(
         old.profile.id ^ new.profile.id,
         profile::ARM32_CALLER_WIDTHS_PROFILE_OFFSET

@@ -171,9 +171,9 @@ fn a_lane_load_is_read_before_a_later_store_to_its_memory() {
 fn a_store_a_lane_load_reads_is_not_hidden_as_overwritten() {
     let (text, status) = shown(&a64(&STORE_LOAD_STORE), profile::current());
     assert_eq!(status, DecompilationStatus::Complete, "{text}");
-    let first = at(&text, "*(uint64_t*)x0 = x1;");
-    let load = at(&text, "__load_lanes_lane_bits64_128(x0)");
-    let second = at(&text, "*(uint64_t*)x0 = x2;");
+    let first = at(&text, "*x0 = x1;");
+    let load = at(&text, "__load_lanes_lane_bits64_128((uint64_t)x0)");
+    let second = at(&text, "*x0 = x2;");
     assert!(first < load && load < second, "{text}");
     assert!(!text.contains("overwritten"), "{text}");
 
@@ -484,7 +484,7 @@ fn an_aarch64_return_through_another_value_is_an_indirect_jump() {
         // stp x29, x1, [sp, #-16]!; ldp x29, x30, [sp], #16; ret
         (&[0xa9bf_07fd, 0xa8c1_7bfd, RET], "__jump_indirect(x1);"),
         // ldr x30, [x0]; ret
-        (&[0xf940_001e, RET], "__jump_indirect(*(uint64_t*)x0);"),
+        (&[0xf940_001e, RET], "__jump_indirect(*x0);"),
         // add x30, x1, x2; ret
         (&[0x8b02_003e, RET], "__jump_indirect(x1 + x2);"),
         // add x30, x30, #4; ret

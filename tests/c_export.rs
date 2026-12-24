@@ -76,7 +76,7 @@ fn c_wraps_the_original_text_and_leaves_targeted_and_sweep_pins_alone() {
 
     let answer = || cli.json(&["decompile", id, "0x1000"]);
     let before = answer();
-    let body = "uint64_t sub_1000(uint64_t rdi) {\n    *(uint64_t*)rdi = rsp;\n    return 0;\n}\n";
+    let body = "uint64_t sub_1000(uint64_t *rdi) {\n    *rdi = rsp;\n    return 0;\n}\n";
     assert_eq!(before["detail"], "brief");
     assert_eq!(before["analysis_status"], "complete");
     assert_eq!(before["pseudocode"], body);
@@ -218,13 +218,13 @@ fn saved_comments_follow_the_selected_view_and_its_byte_budget() {
 
 #[test]
 fn an_unresolved_pointer_step_requires_export_without_the_saved_type() {
-    // mov eax, [rsi + rdi*4]; ret. Under the saved signature C would
-    // scale that four-byte step again by the size of a uint32_t.
+    // mov eax, [rsi + rdi*2]; ret. Under the saved signature C would
+    // scale that two-byte step again by the size of a uint32_t.
     let mut code = [0x90; 16];
-    code[..4].copy_from_slice(&[0x8b, 0x04, 0xbe, 0xc3]);
+    code[..4].copy_from_slice(&[0x8b, 0x04, 0x7e, 0xc3]);
     let cli = Cli::new(&fixtures::elf64_code(&code));
     let plain = cli.stdout(&["decompile", "image", "0x1000", "--text"]);
-    assert!(plain.contains("rsi + rdi * 4"), "{plain}");
+    assert!(plain.contains("rsi + rdi * 2"), "{plain}");
     let applied = cli.json(&[
         "types-apply",
         "image",

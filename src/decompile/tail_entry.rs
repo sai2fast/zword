@@ -222,9 +222,11 @@ impl<'a> EntryState<'a> {
                     .all(|&(_, input)| self.entry(input, var, form, link, joins, steps))
             }
             Op::Load { .. } => match form {
+                // What was saved may itself be a reload, in a function with
+                // a second prologue.
                 Form::Whole => self
                     .save(value, steps)
-                    .is_some_and(|saved| self.is_entry(saved, var)),
+                    .is_some_and(|saved| self.entry(saved, var, form, link, joins, steps)),
                 Form::Low64 => false,
             },
             // `ldp d8, d9`: the low half reloaded, the rest cleared.
@@ -359,6 +361,29 @@ impl<'a> EntryState<'a> {
                         return Err(());
                     }
                     memory = site.mem;
+                }
+                // An atomic: no address of the slot is in use as a value,
+                // so the pointer it was given is not to the slot.
+                Op::Result { of, .. } => {
+                    let Op::Intrinsic { name, args } = &function.value(*of).op else {
+                        return Err(());
+                    };
+                    let Some(IntrinsicDef::Effect { reads, .. }) =
+                        function.intrinsics.get(*name as usize)
+                    else {
+                        return Err(());
+                    };
+                    memory = reads
+                        .iter()
+                        .zip(args.iter())
+                        .find(|(read, _)| {
+                            function
+                                .vars
+                                .get(usize::from(**read))
+                                .is_some_and(|var| var.variable == Variable::Memory)
+                        })
+                        .map(|(_, &arg)| arg)
+                        .ok_or(())?;
                 }
                 Op::Phi { inputs, .. } => {
                     if joins.contains(&memory) {

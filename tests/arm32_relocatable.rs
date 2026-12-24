@@ -1081,7 +1081,7 @@ fn stored_modules_sweep_and_decompile_with_kernel_symbol_names() {
         // int zw_sum(const int *p, int n)
         let sum = whole("zw_sum");
         assert!(
-            sum.contains("zw_sum(uint32_t arm_r0, uint32_t arm_r1)"),
+            sum.contains("zw_sum(uint32_t *arm_r0, uint32_t arm_r1)"),
             "{object}: {sum}"
         );
         // dev_open: zw_opens++; printk("zwkmod: open %d\n", zw_opens);

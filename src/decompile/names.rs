@@ -261,7 +261,7 @@ pub(crate) fn resolve(
 ) -> super::literals::Constants {
     let callee_types = profile
         .has_callee_types()
-        .then(|| super::profile::callee_reader(profile));
+        .then(|| super::profile::signature_reader(profile));
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(super::id_hash::IdMap::default());

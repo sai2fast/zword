@@ -24,7 +24,7 @@ use super::confidence::{Confidence, ConfidenceSummary};
 use super::emit::{EmitError, Tree};
 use super::emit_text::{self, EmitStats};
 use super::go_recovery::{self, GoRecoveryDocument};
-use super::hir::{self, Fate, IssueKind, Op, Status, Target, Terminator};
+use super::hir::{self, AssumptionKind, Fate, IssueKind, Op, Status, Target, Terminator};
 use super::limits::{Budget, Stage};
 use super::macho_cleanup::{self, MachoCleanupDocument};
 use super::origin::Basis;
@@ -57,6 +57,10 @@ pub struct GraphSideInfo {
     /// start of another function the image declares, by jump address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tail_jumps: Vec<u64>,
+    /// The convention of each jump of a PE i386 function to another
+    /// function or an import, by jump address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub i386_tails: Vec<(u64, crate::ir::I386Call)>,
     /// Named function starts the graph reached only by jumps, which the
     /// decompiler left out of the function: each such jump is a tail call
     /// (see `tailcall::trim`). The graph itself is not changed.
@@ -217,6 +221,7 @@ impl GraphSideInfo {
                     u64::from_str_radix(&rest[..end], 16).ok()
                 })
                 .collect(),
+            i386_tails: crate::x86_32_abi::tail_conventions(graph),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),
@@ -1041,10 +1046,7 @@ pub(crate) fn run_owned_selected_with_signature(
                     .select_with_callees(fork.profile, &graph, fork.callees)
                     .id
                     == fork.profile.id
-                && thunks.is_none()
                 && (exports.is_none() || fork.profile.has_current_signature_reads())
-                && super::pe32_thunks::Pe32ImportThunks::for_profile(fork.profile, fork.callees)
-                    .is_none()
                 && continuations.is_empty()
                 && !expected
                 && !profile.annotates_pe_resource_calls()
@@ -1055,6 +1057,9 @@ pub(crate) fn run_owned_selected_with_signature(
             fork.architecture = graph.architecture.clone();
             fork.entry = graph.entry;
             fork
+        });
+        let fork_thunks = fork.as_ref().and_then(|fork| {
+            super::pe32_thunks::Pe32ImportThunks::for_profile(fork.profile, fork.callees)
         });
         let fork_exports = fork
             .as_ref()
@@ -1067,11 +1072,13 @@ pub(crate) fn run_owned_selected_with_signature(
                 )
             });
         drop(graph);
-        // The fork's text takes its names as the run's does: the graph's
-        // PLT export names, and under bit 98 the decoded Itanium names.
-        let fork_named: Option<&dyn CalleeSource> = match (&fork, fork_exports.as_ref()) {
-            (Some(_), Some(named)) => Some(named),
-            _ => None,
+        // The fork's text takes its names as the run's does: the PE32 import
+        // thunks, the graph's PLT export names, and under bit 98 the decoded
+        // Itanium names.
+        let fork_named: Option<&dyn CalleeSource> = match (&fork_thunks, &fork_exports) {
+            (Some(named), _) => Some(named),
+            (None, Some(named)) => Some(named),
+            (None, None) => None,
         };
         let fork_spelled = fork.as_ref().and_then(|fork| {
             super::itanium_names::ItaniumNames::for_profile(
@@ -1497,7 +1504,12 @@ fn run_lifted_forked(
         };
     }
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
-    let options = build_options(profile);
+    let options = BuildOptions {
+        x86_32: side
+            .as_ref()
+            .is_some_and(|side| side.architecture == "i386"),
+        ..build_options(profile)
+    };
     let mut output = match fork {
         Some(fork) => native_forked(ir, side, profile, &options, callees, Some(fork)),
         None => native(ir, side, profile, &options, callees),
@@ -1809,6 +1821,10 @@ fn native_forked(
     // call of the image enters, in the function's own instruction set, may
     // be a tail call (`tailcall`).
     let arm_starts = arm_starts(profile, side.as_ref());
+    if let Some(side) = side.as_ref() {
+        calls::resolve_register_branches(&mut ir, &side.jump_tables);
+    }
+    let guard_checks = calls_pass && super::pe_guard_check::leave_out(&mut ir, callees);
     if calls_pass {
         // Before construction, so that the stored IR is the one the HIR
         // was built from.
@@ -1896,13 +1912,30 @@ fn native_forked(
             }
             _ => super::xmm_results::Sites::default(),
         };
+    // The registers that hold no result at each return.
+    let mut cleared = std::collections::BTreeMap::new();
+    if profile.has_source_forms() {
+        let convention = calls::function_convention(&ir, side.as_ref());
+        cleared = super::cleared_returns::find(&ir, convention);
+        cleared.extend(super::unset_returns::find(&ir, convention));
+    }
     // One analysis serves the sites, the report and the discharge of this
     // function; only the discharge's shown-place merge needs a second one.
-    let mut float_hidden = float_convention
-        .map(|convention| {
-            super::xmm_results::hidden(&ir, &super::xmm_results::Sites::NONE, convention, observed)
-        })
-        .unwrap_or_default();
+    let hidden_floats = |ir: &FunctionIr| {
+        let Some(convention) = float_convention else {
+            return Vec::new();
+        };
+        let mut hidden =
+            super::xmm_results::hidden(ir, &super::xmm_results::Sites::NONE, convention, observed);
+        hidden.retain(|entry| {
+            entry.kind != IssueKind::FloatReturnNotRendered
+                || cleared
+                    .get(&entry.site)
+                    .is_none_or(|cleared| !cleared.float)
+        });
+        hidden
+    };
+    let mut float_hidden = hidden_floats(&ir);
     // The pair-results layer: the returns at which the builder observes
     // the second integer return register, and what the evidence says of
     // it (`pair_results`).
@@ -2036,16 +2069,7 @@ fn native_forked(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_hidden = float_convention
-                    .map(|convention| {
-                        super::xmm_results::hidden(
-                            &again,
-                            &super::xmm_results::Sites::NONE,
-                            convention,
-                            observed,
-                        )
-                    })
-                    .unwrap_or_default();
+                let retry_hidden = hidden_floats(&again);
                 let retry_plan = pair_plan_of(&again, Some(&trimmed_side));
                 let mut retry_sites = float_sites_from(&again, &retry_hidden);
                 retry_sites
@@ -2099,6 +2123,12 @@ fn native_forked(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            if profile.has_arm32_argument_reads() {
+                super::arm32_padding::remove(&mut function);
+            }
+            if guard_checks {
+                calls::assume(&mut function, AssumptionKind::GuardChecksSucceed);
+            }
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                     function
@@ -2142,6 +2172,9 @@ fn native_forked(
                     arm_predicated_selects: profile.has_arm_predicated_selects(),
                     arm_subtract_zero_selects: profile.has_arm_subtract_zero_selects(),
                 };
+                if profile.has_source_forms() && super::narrow_joins::run(&mut function) > 0 {
+                    function.recount();
+                }
                 let mut stats = simplify::run(&mut function, &options);
                 // The use-types layer also folds the loads of constant data
                 // and Darwin's stack canary, which the image's own tables
@@ -2205,6 +2238,10 @@ fn native_forked(
                 {
                     super::float_calls::restore_popped_returns(&ir, &mut function, convention);
                 }
+                if profile.has_source_forms() {
+                    super::cleared_returns::forget_results(&mut function, &cleared);
+                    super::narrow_joins::run_characters(&mut function);
+                }
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -2225,6 +2262,7 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                    profile.has_arm32_argument_reads(),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
@@ -2443,7 +2481,7 @@ enum Purpose {
 /// report an unknown that is not a floating-point value's (a partial text
 /// answers nothing), or when the signature is empty whatever the status:
 /// no parameter is typed, and the result is neither typed without `void`
-/// nor `void` without a type. The parameters, the result type and `void`
+/// nor `void` without a type nor handed on by a tail call. The parameters, the result type and `void`
 /// are what the emitter reports them to be: `Typing::body_types` reads
 /// only the typing and the function's values, and the report declares
 /// `void` exactly when the summary returns nothing, the readable
@@ -2494,6 +2532,7 @@ fn signature_needs_text(
         return true;
     }
     typed.is_some() != declares_void(function, summary, types, profile, unread)
+        || typed.is_none() && !types.void_exits().others.is_empty()
 }
 
 /// Whether the text of the function declares `void`.
@@ -2603,6 +2642,9 @@ fn typed_text(
     let mut emitted = None;
     let provenance;
     let mixed_parameters;
+    if profile.has_source_forms() {
+        super::loop_steps::run(function);
+    }
     if profile.renders_constant_literals() {
         table.constants = if profile.has_names() {
             super::names::resolve(
@@ -2627,12 +2669,13 @@ fn typed_text(
     // under the profile without it (`PassSet::CALLEE_TYPES`).
     let callee_types = profile
         .has_callee_types()
-        .then(|| profile::callee_reader(profile));
+        .then(|| profile::signature_reader(profile));
     // The readable-declarations layer: a `void` callee's
     // leftover register that only reaches returns is no result.
+    let mut ends_void = None;
     let forgotten = match side {
         Some(side) if profile.has_readable_declarations() => {
-            let results = super::library_types::void_call_results(
+            let calls = super::library_types::void_call_results(
                 function,
                 &table,
                 callees,
@@ -2640,13 +2683,24 @@ fn typed_text(
                 &side.architecture,
                 callee_types,
             );
-            super::readable_declarations::forget_void_results(function, &results)
+            let mut forgotten = Vec::new();
+            if !calls.open {
+                forgotten =
+                    super::readable_declarations::forget_void_results(function, &calls.results);
+            }
+            if profile.has_source_forms() {
+                ends_void = super::readable_declarations::ends_void(function, &calls);
+                forgotten.extend(ends_void.clone());
+            }
+            forgotten
         }
         _ => Vec::new(),
     };
     // The return-types layer: a result every caller in the
-    // image ignores is no result.
-    let unread = (profile.has_return_types() && profile.has_library_types())
+    // image ignores is no result, unless the function sets it for them.
+    let sets_result = profile.has_source_forms()
+        && super::unset_returns::sets_result(ir, calls::function_convention(ir, side));
+    let unread = (profile.has_return_types() && profile.has_library_types() && !sets_result)
         .then(|| {
             super::return_uses::forget_unread_result(
                 ir,
@@ -2700,7 +2754,7 @@ fn typed_text(
             }),
         callees,
     );
-    if unread.is_some() {
+    if unread.is_some() || ends_void.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }
@@ -2801,6 +2855,9 @@ fn typed_text(
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());
         typing.share_struct_pointees(profile.has_wrapper_struct_pointers());
+        if !profile.has_source_forms() {
+            typing.forget_handed_on();
+        }
         typing
     });
     if purpose == Purpose::Signature

@@ -45,11 +45,13 @@ impl ArgumentInputs {
     /// code is taken only when it stores to one of its stack arguments:
     /// earlier layers already declare the others as words, and read them
     /// as memory.
-    pub fn of(function: &Function, summary: &FunctionSummary) -> Option<Self> {
+    /// With `forms`, all of it is, and its argument registers can be
+    /// pointers.
+    pub fn of(function: &Function, summary: &FunctionSummary, forms: bool) -> Option<Self> {
         let convention = summary.convention?;
         let registers = match convention {
             CallConvention::I386(_) => true,
-            CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => false,
+            CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => forms,
             _ => return None,
         };
         let root = calls::stack_pointer(convention)?;
@@ -110,6 +112,8 @@ impl ArgumentSlot {
 /// Steps followed from a frame address through additions to the memory it
 /// is used at.
 const MAX_INDEX_STEPS: usize = 8;
+/// Below any address, and above the offset of any field.
+const MAX_FIELD: u64 = 0x1000;
 
 /// The accesses of one slot.
 #[derive(Default)]
@@ -351,6 +355,7 @@ impl Pass<'_> {
         &self,
         registers: Vec<(Owner, Vec<ValueId>)>,
         variables: Vec<(Owner, Vec<ValueId>)>,
+        strict: bool,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, u16)> {
         let function = self.function;
@@ -565,13 +570,16 @@ impl Pass<'_> {
                         Far::Bytes(bytes) => {
                             uses[node].widths |= bits;
                             uses[node].field = true;
-                            uses[node].refused |= bytes % i64::from(bits / 8) != 0;
+                            uses[node].refused |= bytes % i64::from(bits / 8) != 0
+                                || strict && bytes.unsigned_abs() >= MAX_FIELD;
                         }
                         Far::Value(index) => match self.scaled_word(index) {
                             Some((_, scale)) if scale == u64::from(bits / 8) => {
                                 uses[node].widths |= bits;
                                 uses[node].stride = true;
                             }
+                            // The other value may be the pointer.
+                            _ if bits == 8 && strict && !self.counts(index) => {}
                             _ if bits == 8 => uses[node].widths |= bits,
                             // Bytes from a table of records, or a base
                             // whose pointer is the other operand.

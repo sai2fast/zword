@@ -1168,6 +1168,12 @@ impl RegisterSlice {
 }
 
 pub(crate) fn register_root_bits(root: &str) -> u8 {
+    // The common roots first.
+    match root.as_bytes() {
+        [b'a', b'r', b'm', b'_', b'r', ..] => return 32,
+        [b'r', b'a'..=b'z', ..] | [b'x', b'0'..=b'9', ..] => return 64,
+        _ => {}
+    }
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
@@ -2327,7 +2333,7 @@ impl CallConvention {
             // are callee-saved ("Argument passing and naming conventions",
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr"),
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
@@ -4478,6 +4484,16 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
     arm32_ir::vfp_modeled(mode, word)
 }
 
+/// The effects of a Thumb record that the current schema lifts exactly.
+pub(crate) fn lift_thumb_record(record: &InstructionRecord) -> Option<Vec<Effect>> {
+    let mode = crate::arm32::ArmMode::Thumb;
+    let schema = ARM32_INDIRECT_IR_SCHEMA_VERSION;
+    let lifted = arm32_ir::lift_record_with(record, mode, schema, true, false);
+    (lifted.status == LiftStatus::Exact).then_some(lifted.effects)
+}
+
+pub(crate) use arm32_ir::thumb_table_branch;
+
 /// A record of one instruction alone, for the tests of other readers of the
 /// same words.
 #[cfg(test)]
@@ -5750,6 +5766,23 @@ fn lift_record_with_mnemonic(
     )
 }
 
+/// Lift one 32-bit instruction by the x86-64 rules, over 32-bit roots.
+fn lift_x86_32(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            X86_32_ROOTS.with(|flag| flag.set(false));
+        }
+    }
+    X86_32_ROOTS.with(|flag| flag.set(true));
+    let _reset = Reset;
+    // MULX is lifted as a write of a 64-bit root.
+    if instruction.mnemonic() == Mnemonic::Mulx {
+        return x86_core::bounded_opaque(instruction, "MULX is not modeled for 32-bit x86");
+    }
+    lift_decoded(instruction, schema_version)
+}
+
 fn lift_decoded(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
     if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION {
         // Earlier schemas leave an instruction whose memory operand is a
@@ -6542,6 +6575,9 @@ thread_local! {
     /// displacement alone outside the move forms (IR schema 33). Set only
     /// for the duration of one `lift_decoded` call.
     static DISPLACEMENT_OPERANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the instruction being lifted is 32-bit code, whose registers
+    /// have 32-bit roots. Set only for the duration of one `lift_x86_32`.
+    static X86_32_ROOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn effective_address(instruction: &Instruction, include_segment: bool) -> Option<EffectiveAddress> {
@@ -6573,6 +6609,9 @@ fn decode_address(
     } else {
         None
     };
+    if X86_32_ROOTS.with(std::cell::Cell::get) {
+        return x86_32_ir::effective_address(instruction, segment.as_deref());
+    }
     if instruction.is_ip_rel_memory_operand() {
         return Some(EffectiveAddress::from(EffectiveAddressParts {
             segment,
@@ -6629,6 +6668,9 @@ fn decode_address(
 }
 
 fn register_slice(register: Register) -> Option<RegisterSlice> {
+    if X86_32_ROOTS.with(std::cell::Cell::get) {
+        return x86_32_ir::register_slice(register);
+    }
     let root = match register.full_register() {
         Register::RAX => "rax",
         Register::RCX => "rcx",

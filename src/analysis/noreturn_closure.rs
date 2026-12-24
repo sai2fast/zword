@@ -64,7 +64,8 @@ const PIECE: usize = 1024;
 /// A64 or x86-64 function outside an ARM64X scope. The caller decides
 /// which images use it at all (`AnalysisProfile::Current` on ELF).
 pub(super) fn applies(isa: InstructionSet) -> bool {
-    matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) && !hybrid_scope::active()
+    (matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) && !hybrid_scope::active())
+        || super::i386_ends::active()
 }
 
 /// Calls in `graph` that evidence says do not return, as
@@ -153,7 +154,7 @@ impl<T> Pieces<T> {
 
     fn push(&mut self, value: T) {
         if self.pieces.last().is_none_or(|piece| piece.len() == PIECE) {
-            self.pieces.push(Vec::with_capacity(PIECE));
+            self.pieces.push(Vec::new());
         }
         if let Some(piece) = self.pieces.last_mut() {
             piece.push(value);
@@ -252,8 +253,10 @@ impl Search<'_> {
     /// images ask, so the answers for ELF images stay as they were.
     fn ends_through_slot(&self, block: &super::Block, index: usize) -> bool {
         self.image.info.format == "pe"
-            && crate::pe_import_calls::find_slot(self.isa, block, index)
+            && (crate::pe_import_calls::find_slot(self.isa, block, index)
                 .is_some_and(|slot| self.image.noreturn_slot_name(slot.slot_address).is_some())
+                || super::i386_ends::noreturn_import(self.image, &block.instructions[index])
+                    .is_some())
     }
 
     /// Start on `target`: a frame when its answer depends on its callees,
@@ -471,6 +474,9 @@ impl Search<'_> {
 /// of its own can turn a path that ends in a call that does not return
 /// into one that returns.
 fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
+    if super::i386_ends::active() {
+        return super::i386_ends::handler_free(graph);
+    }
     let Some(cover) = image
         .unwind_cover()
         .or_else(|| image.pe_x64_handler_cover().map(|pe| &pe.cover))
@@ -694,6 +700,28 @@ mod tests {
             let alone = answers(&format!("closure-alone-{target:x}"), &[target]);
             assert_eq!(alone[&target], first[&target], "0x{target:x}");
         }
+    }
+
+    /// A weak call past the end of every path does not weaken the proof:
+    /// what it says changes with the order the functions are settled in.
+    #[test]
+    fn a_call_that_is_not_reached_does_not_count() {
+        with_image("closure-unreached", |image| {
+            let isa = InstructionSet::X86;
+            let graph = proof_graph(image, CHAIN[1], isa, &BTreeMap::new()).unwrap();
+            let grounded = |calls: &[(u64, bool)]| {
+                let calls = calls
+                    .iter()
+                    .map(|&(address, strong)| (address, "noreturn: ".to_owned(), strong))
+                    .collect();
+                examine_no_return(image, CHAIN[1], isa, &graph, calls, false, |_| true)
+                    .unwrap()
+                    .grounded
+            };
+            assert!(grounded(&[(CHAIN[1], true)]));
+            assert!(grounded(&[(CHAIN[1], true), (CHAIN[2], false)]));
+            assert!(!grounded(&[(CHAIN[1], false)]));
+        });
     }
 
     /// `Current` cuts the call at the end of the chain, five calls from the

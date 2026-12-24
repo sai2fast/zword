@@ -388,7 +388,8 @@ mod tests {
     #[test]
     fn a_selected_macho_run_keeps_literals_alongside_its_stack_check() -> anyhow::Result<()> {
         let graph = crate::ir::arm64e_x1_tests::graph(0xd503_201f, 0x1000, "next");
-        let selected = profile::for_graph_with_callees(profile::current(), &graph, &Image);
+        let selected =
+            profile::for_graph_with_callees(profile::before_source_forms(), &graph, &Image);
         let ask = |source: &dyn CalleeSource| {
             assert!(source.darwin_stack_check_slot(0x2000));
             assert_eq!(source.function_start(0x2400), Image.function_start(0x2400));
@@ -462,7 +463,8 @@ mod tests {
         );
         graph.format = "macho".to_owned();
         let old = profile::for_graph_with_callees(profile::before_ssa_provenance(), &graph, &Image);
-        let selected = profile::for_graph_with_callees(profile::current(), &graph, &Image);
+        let selected =
+            profile::for_graph_with_callees(profile::before_source_forms(), &graph, &Image);
         assert_eq!(base_profile_id(selected.id), SYSTEM_FLOAT_VALUES_PROFILE);
         assert!(selected.has_scalar_floats() && selected.renders_constant_literals());
         assert_eq!(selected.id ^ old.id, SSA_PROVENANCE_PROFILE_OFFSET);
@@ -527,7 +529,8 @@ mod tests {
     #[test]
     fn an_unrecordable_answer_reaches_the_renderer_but_prevents_encoding() {
         let graph = crate::ir::arm64e_x1_tests::graph(0xd503_201f, 0x1000, "next");
-        let profile = profile::for_graph_with_callees(profile::current(), &graph, &Image);
+        let profile =
+            profile::for_graph_with_callees(profile::before_source_forms(), &graph, &Image);
         let recording = Recording::for_graph(&Image, profile, &graph);
         let source = recording.constant_literals().unwrap();
         assert_eq!(

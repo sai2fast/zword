@@ -21,8 +21,10 @@ use crate::thumb_it::{ThumbItState, ThumbItStep};
 pub(crate) mod elf_plt;
 mod hybrid_code;
 mod macho_inline_data;
+mod pe32_pointers;
 pub(crate) mod prelinked;
 mod thumb_calls;
+mod thumb_layout;
 pub(crate) use elf_plt::is_orbis_elf_file;
 pub(crate) use macho_inline_data::MAX_MACHO_INLINE_DATA_ENTRIES;
 pub use macho_inline_data::{MachoInlineDataEntry, MachoInlineDataKind};
@@ -629,6 +631,10 @@ pub(crate) struct DiscoveryPolicy {
     /// metadata read, which a large `.rdata` exceeds, so the table was
     /// skipped. Off in [`DiscoveryPolicy::CURRENT`].
     pub pe_bounded_guard_config: bool,
+    /// Seed the functions a PE32 x86 image stores the address of
+    /// (`discovery::pe32_pointers`), those in its control-flow guard table
+    /// and those after padding.
+    pub pe32_pointers: bool,
     /// Read the Thumb-only core a linked ARM ELF declares in its own
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
@@ -711,6 +717,7 @@ impl DiscoveryPolicy {
         pe_any_size_runtime_table: true,
         pe_tolerant_runtime_table: false,
         pe_bounded_guard_config: false,
+        pe32_pointers: true,
         arm32_elf_core: true,
         arm32_thumb_calls: false,
         arm32_literal_pools: false,
@@ -741,12 +748,15 @@ pub(crate) fn discover_for_function_index(
     user_starts: Vec<UserStart>,
 ) -> Result<(Discovery, Option<Vec<ExecutableRange>>)> {
     let split = prelinked::split_index_image(image)?;
+    let thumb_firmware = image.is_stripped_thumb_firmware();
     let mut ranges = split.then(Vec::new);
     let (discovery, _) = discover_with_decoded_policy(
         image,
         limits,
         DiscoveryPolicy {
             user_starts,
+            arm32_literal_pools: thumb_firmware,
+            arm32_raw_tables: thumb_firmware,
             macho_prelinked_sections: split,
             ..DiscoveryPolicy::CURRENT
         },
@@ -1031,6 +1041,7 @@ fn discover_core(
     } else {
         None
     };
+    let thumb_firmware = policy.arm32_raw_tables && image.is_stripped_thumb_firmware();
     let mut state = Traversal {
         image,
         isa,
@@ -1072,6 +1083,7 @@ fn discover_core(
         jump_references: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        pe32_pointers: policy.pe32_pointers,
         unwind_row_interiors: policy.elf_unwind_row_interiors
             && isa == InstructionSet::X86
             && image.info.format == "elf",
@@ -1081,8 +1093,9 @@ fn discover_core(
         macho_unwind_rows: policy.macho_unwind_rows(),
         arm32_elf_core: policy.arm32_elf_core,
         arm32_literal_pools: policy.arm32_literal_pools
-            && image.info.format == "raw_firmware"
+            && matches!(image.info.format.as_str(), "raw_firmware" | "elf")
             && isa.arm_mode().is_some(),
+        thumb_layout: thumb_firmware.then(thumb_layout::ThumbLayout::new),
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
     };
@@ -1402,7 +1415,7 @@ fn discover_core(
                 .warnings
                 .push(format!("PE export discovery skipped: {error:#}")),
         }
-        let guard_functions = if policy.pe_bounded_guard_config {
+        let guard_functions = if policy.pe_bounded_guard_config || policy.pe32_pointers {
             image.pe_guard_cf_functions_bounded(limits.max_candidates)
         } else {
             image.pe_guard_cf_functions(limits.max_candidates)
@@ -1523,9 +1536,10 @@ fn discover_core(
     // SoftDevice and the application, each reached only through its own. Seed
     // every table found in a readable segment (sweep v192).
     let raw_thumb_tables = policy.arm32_raw_tables
-        && image.info.format == "raw_firmware"
-        && image.info.architecture == "arm"
-        && image.arm32_entry_mode() == Some(ArmMode::Thumb);
+        && (thumb_firmware
+            || image.info.format == "raw_firmware"
+                && image.info.architecture == "arm"
+                && image.arm32_entry_mode() == Some(ArmMode::Thumb));
     if raw_thumb_tables {
         state.seed_cortex_m_vector_tables();
         state.seed_arm32_pointer_tables();
@@ -1613,6 +1627,10 @@ fn discover_core(
             state.traverse();
         }
     }
+    if policy.pe32_pointers && isa == InstructionSet::X86_32 && !overlaps {
+        state.seed_pe32_pointers();
+        state.traverse();
+    }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
             state
@@ -1666,6 +1684,14 @@ fn discover_core(
         }
     }
     state.traverse();
+    if thumb_firmware && limits.max_scan_bytes > 0 && !overlaps {
+        state.seed_thumb_layout(&ranges);
+    }
+    // After the scan, since a prologue is the better evidence.
+    if policy.pe32_pointers && isa == InstructionSet::X86_32 && !overlaps {
+        state.seed_pe32_padding(&unexplored(&ranges, &state.decoded));
+        state.traverse();
+    }
     // A raw Cortex-M image reaches some functions only through a computed call,
     // in neither a table nor a pool. Scan the gaps left after the walk for a
     // Thumb prologue that decodes cleanly to a return, and re-walk: each new
@@ -2074,6 +2100,8 @@ struct Traversal<'a> {
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// [`DiscoveryPolicy::pe32_pointers`].
+    pe32_pointers: bool,
     /// [`DiscoveryPolicy::elf_unwind_row_interiors`], for an x86-64 ELF
     /// image.
     unwind_row_interiors: bool,
@@ -2091,6 +2119,8 @@ struct Traversal<'a> {
     /// [`DiscoveryPolicy::arm32_elf_core`].
     arm32_elf_core: bool,
     arm32_literal_pools: bool,
+    /// Kept for a stripped Thumb-only ELF only.
+    thumb_layout: Option<thumb_layout::ThumbLayout>,
     /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
     /// as (branch, target, mode of the code), in traversal order, for
     /// [`Traversal::seed_arm32_crossing_branches`]. Bounded by the
@@ -2152,6 +2182,14 @@ impl Traversal<'_> {
         let index = ranges.partition_point(|range| range.start <= address);
         let range = ranges.get(index.checked_sub(1)?)?;
         (address < range.end).then_some(range.end)
+    }
+
+    fn code_end(&self, address: u64) -> Option<u64> {
+        self.code_range_end(address).or_else(|| {
+            let ranges = self.executable?;
+            let range = ranges.get(ranges.partition_point(|range| range.end <= address))?;
+            (range.start <= address).then_some(range.end)
+        })
     }
 
     fn is_code_address(&self, address: u64) -> bool {
@@ -2356,6 +2394,13 @@ impl Traversal<'_> {
                     self.warnings.insert("instruction decode limit reached");
                     self.pending.clear();
                     return None;
+                }
+                if self
+                    .thumb_layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.is_data(cursor))
+                {
+                    break;
                 }
                 self.attempts += 1;
                 if may_overlap && self.decoded.is_interior(cursor) {
@@ -2708,6 +2753,15 @@ impl Traversal<'_> {
                     && !in_slot
                     && matches!(&instruction, DecodedInstruction::Arm32(decoded)
                         if decoded.restores_link_register());
+                if self.thumb_layout.is_some()
+                    && flow == FlowControl::Call
+                    && self
+                        .image
+                        .read_code(next, 2)
+                        .is_ok_and(|bytes| bytes == crate::arm32::THUMB_FILLER)
+                {
+                    break;
+                }
                 if arm32_tail_calls {
                     if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
                         after_call = true;
@@ -2943,6 +2997,9 @@ impl Traversal<'_> {
             return None;
         }
         let bytes = self.image.read_code(start, want).ok()?;
+        if let Some(layout) = &self.thumb_layout {
+            return self.thumb_elf_run_end(layout, &bytes, start);
+        }
         let mut offset = 0;
         while offset + 2 <= bytes.len() {
             let address = start + offset as u64;
@@ -3120,6 +3177,11 @@ impl Traversal<'_> {
         };
         let pointer = u32::from_le_bytes(bytes);
         let target = u64::from(pointer & !1);
+        if let Some(layout) = &mut self.thumb_layout
+            && pointer & 1 == 0
+        {
+            layout.name_data(target);
+        }
         if pointer == 0
             || !self.is_code_address(target)
             || (slot..slot + WORD_BYTES as u64).contains(&target)
@@ -3129,6 +3191,9 @@ impl Traversal<'_> {
         }
         let mode = if pointer & 1 != 0 {
             if !self.is_code_address(target + 1) || self.thumb_it_slots.contains(&target) {
+                return;
+            }
+            if self.thumb_layout.is_some() && !self.is_thumb_elf_code(target) {
                 return;
             }
             ArmMode::Thumb
@@ -3449,6 +3514,9 @@ impl Traversal<'_> {
             self.warnings.insert(warning);
             return None;
         };
+        if let Some(layout) = &mut self.thumb_layout {
+            layout.observe(&bytes[offset..offset + instruction.len()], address);
+        }
         // Use the accepted instruction's bytes in the decode window.
         let literal_pool = if self.arm32_literal_pools {
             isa.arm_mode().and_then(|mode| {
@@ -4129,6 +4197,16 @@ impl Traversal<'_> {
                     };
                     if endbr {
                         last_endbr = address.checked_add(4);
+                    }
+                    // `mov edi, edi`, which a hot patch replaces, starts the
+                    // function.
+                    if self.pe32_pointers && suffix.starts_with(&[0x8b, 0xff, 0x55, 0x8b]) {
+                        last_endbr = address.checked_add(2);
+                        self.candidate(
+                            address,
+                            CandidateConfidence::Speculative,
+                            CandidateEvidence::ProloguePattern,
+                        );
                     }
                     if endbr || (frame && last_endbr != Some(address)) {
                         if self.unwind_row_interiors

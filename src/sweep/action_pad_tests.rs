@@ -503,14 +503,18 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_ssa_provenance(macho_arm64_float_dispatch(&before_dispatch).unwrap())
+                &with_source_forms(with_ssa_provenance(
+                    macho_arm64_float_dispatch(&before_dispatch).unwrap()
+                ))
             )?
         );
         let mut v183 = before_dispatch;
         v183.name = MACHO_BRANCH_PROOFS_SWEEP_PROFILE.to_owned();
         assert_eq!(
             v183,
-            SnapshotCpu::Other.rendering_key(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)
+            without_source_forms(
+                SnapshotCpu::Other.rendering_key(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)
+            )
         );
         assert_ne!(default.sweep_id, profile_id_for(limits, &v183)?);
         assert_ne!(

@@ -79,7 +79,7 @@ fn run_reading(
 #[test]
 fn a_parameter_compared_with_a_byte_pointer_takes_its_type() {
     let old = run(ESCLEN, profile::before_pointer_evidence(), "");
-    let new = run(ESCLEN, profile::current(), "");
+    let new = run(ESCLEN, profile::before_source_forms(), "");
     assert_eq!(
         old.profile.id ^ new.profile.id,
         profile::POINTER_EVIDENCE_PROFILE_OFFSET
@@ -110,7 +110,7 @@ fn the_string_conversion_of_a_wrapped_format_types_its_argument() {
         profile::before_pointer_evidence(),
         "Illegal number: %s",
     );
-    let new = run(BADNUM, profile::current(), "Illegal number: %s");
+    let new = run(BADNUM, profile::before_source_forms(), "Illegal number: %s");
     let (before, text) = (old.decompilation.text(), new.decompilation.text());
     assert!(before.contains("(uint64_t rdi)"), "{before}");
     assert!(text.contains("(char *rdi)"), "{text}");
@@ -130,7 +130,7 @@ fn a_callee_reading_only_its_fixed_parameters_wraps_no_format() {
     // RDI and RSI and no register a variadic tail would use.
     for reads in [0b11, 0b1, 0b11_1011] {
         let old = run_reading(BADNUM, profile::before_pointer_evidence(), "%s", reads);
-        let new = run_reading(BADNUM, profile::current(), "%s", reads);
+        let new = run_reading(BADNUM, profile::before_source_forms(), "%s", reads);
         let text = new.decompilation.text();
         assert!(text.contains("(uint64_t rdi)"), "{reads:#b}: {text}");
         assert_eq!(old.decompilation.text(), text);
@@ -141,7 +141,7 @@ fn a_callee_reading_only_its_fixed_parameters_wraps_no_format() {
 fn other_conversions_and_plain_strings_type_nothing() {
     for format in ["Illegal number: %d", "Illegal number", "%ls", "100%"] {
         let old = run(BADNUM, profile::before_pointer_evidence(), format);
-        let new = run(BADNUM, profile::current(), format);
+        let new = run(BADNUM, profile::before_source_forms(), format);
         let text = new.decompilation.text();
         assert!(text.contains("(uint64_t rdi)"), "{format}: {text}");
         assert_eq!(
@@ -183,7 +183,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    let text = run_strlen(&bytes, profile::current());
+    let text = run_strlen(&bytes, profile::before_source_forms());
     assert!(!before.contains("char **rdi"), "{before}");
     assert!(text.contains("char **rdi"), "{text}");
     // `strlen(s->name)` at a constant offset says nothing of an array:
@@ -194,7 +194,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    assert_eq!(run_strlen(&bytes, profile::current()), before);
+    assert_eq!(run_strlen(&bytes, profile::before_source_forms()), before);
     assert!(!before.contains("char **"), "{before}");
     // `struct { long id; char *name; }`: the other word is an integer.
     let bytes = [
@@ -205,7 +205,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xe8, 0xed, 0x0f, 0x00, 0x00, // call 0x2000
         0xc3, // ret
     ];
-    let text = run_strlen(&bytes, profile::current());
+    let text = run_strlen(&bytes, profile::before_source_forms());
     assert!(!text.contains("char **"), "{text}");
     // A word read only at the pointer itself may be a structure's first
     // field: `strlen(*p)` says nothing of an array.
@@ -215,7 +215,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    assert_eq!(run_strlen(&bytes, profile::current()), before);
+    assert_eq!(run_strlen(&bytes, profile::before_source_forms()), before);
     assert!(!before.contains("char **"), "{before}");
     // Another word read through it is itself a pointer the code reaches
     // memory through: a structure, as a list node is.
@@ -226,7 +226,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xe8, 0xec, 0x0f, 0x00, 0x00, // call 0x2000
         0xc3, // ret
     ];
-    let text = run_strlen(&bytes, profile::current());
+    let text = run_strlen(&bytes, profile::before_source_forms());
     assert!(!text.contains("char **"), "{text}");
     // A narrower access through the same pointer may be a field.
     let bytes = [
@@ -236,7 +236,7 @@ fn an_array_read_only_as_strings_is_an_array_of_strings() {
         0xc3, // ret
     ];
     let before = run_strlen(&bytes, profile::before_pointer_evidence());
-    let text = run_strlen(&bytes, profile::current());
+    let text = run_strlen(&bytes, profile::before_source_forms());
     assert_eq!(before, text);
     assert!(!text.contains("char **"), "{text}");
 }

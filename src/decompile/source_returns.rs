@@ -58,7 +58,7 @@ use crate::ssa::Variable;
 
 use super::{Graph, Kind, Plan, common_dominator, ends_function};
 use crate::decompile::dom::NONE;
-use crate::decompile::hir::{BlockId, Fate, Function, Terminator};
+use crate::decompile::hir::{BlockId, Fate, Function, Op, Terminator};
 use crate::decompile::limits::{Budget, LimitHit};
 
 /// `endbr64` and `endbr32`, which may come before the prologue.
@@ -77,13 +77,28 @@ const SET_EBP: [&str; 2] = ["89e5", "8bec"];
 const CARRIED_X64: [&str; 7] = ["rsp", "rbp", "rip", "rax", "rdx", "xmm0", "xmm1"];
 const CARRIED_X86: [&str; 5] = ["esp", "ebp", "eip", "eax", "edx"];
 /// The stack, frame and instruction pointers, which address the frame.
-const FRAME: [&str; 6] = ["rsp", "rbp", "rip", "esp", "ebp", "eip"];
+const FRAME: [&str; 7] = ["rsp", "rbp", "rip", "esp", "ebp", "eip", "arm_r13"];
 /// Registers a call preserves; a call defines the others.
 const PRESERVED_SYSV: [&str; 7] = ["rbx", "rbp", "rsp", "r12", "r13", "r14", "r15"];
 const PRESERVED_MICROSOFT: [&str; 9] = [
     "rbx", "rbp", "rsp", "rsi", "rdi", "r12", "r13", "r14", "r15",
 ];
 const PRESERVED_X86: [&str; 5] = ["ebx", "ebp", "esp", "esi", "edi"];
+const PRESERVED_ARM: [&str; 10] = [
+    "arm_r4", "arm_r5", "arm_r6", "arm_r7", "arm_r8", "arm_r9", "arm_r10", "arm_r11", "arm_r13",
+    "arm_r14",
+];
+/// A conditional expression's value is computed in any of R0 to R3.
+const CARRIED_ARM: [&str; 11] = [
+    "arm_r13", "arm_r14", "arm_r15", "arm_r7", "arm_r11", "arm_r0", "arm_r1", "arm_r2", "arm_r3",
+    "arm_d0", "arm_d7",
+];
+const FRAME_BASES: [&str; 5] = ["rsp", "rbp", "arm_r13", "arm_r7", "arm_r11"];
+/// Registers that hold modes, not values.
+const STATE: [&str; 2] = ["mxcsr", "arm_fpscr"];
+/// `cmp rsp, r11`, the test of the loop that touches each page of a large
+/// frame.
+const PROBES_STACK: &str = "4c39dc";
 /// Blocks followed back from the return through blocks that only jump on.
 const MAX_EPILOGUE_BLOCKS: usize = 8;
 
@@ -133,16 +148,40 @@ pub(crate) fn unoptimized_frame(
     ir: &FunctionIr,
     convention: Option<CallConvention>,
     params: &[&str],
+    read_back: bool,
 ) -> bool {
     let Some(entry) = ir.blocks.iter().find(|block| block.start == ir.entry) else {
         return false;
     };
+    let read_back = read_back && reads_back(ir);
+    let arm = matches!(
+        convention,
+        Some(CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp)
+    );
     let wide = match frame_pointer(entry) {
         Some(bytes) if SET_RBP.contains(&bytes) => true,
         Some(bytes) if SET_EBP.contains(&bytes) => false,
+        _ if read_back
+            && (arm
+                || matches!(
+                    convention,
+                    Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                )) =>
+        {
+            true
+        }
         _ => return false,
     };
-    if !spills_parameters(entry, params, ir.schema_version) {
+    let preserved: &[&str] = match (wide, convention) {
+        (false, _) => &PRESERVED_X86,
+        (true, Some(CallConvention::MicrosoftX64)) => &PRESERVED_MICROSOFT,
+        (true, _) if arm => &PRESERVED_ARM,
+        (true, _) => &PRESERVED_SYSV,
+    };
+    // Where a slot read back is what tells the code is not optimized, no
+    // parameter may stay in a register.
+    let kept: &[&str] = if read_back { preserved } else { &[] };
+    if !spills_parameters(entry, params, kept, ir.schema_version) {
         return false;
     }
     // One body from the entry on: no block before it (a cold part), and no
@@ -165,7 +204,11 @@ pub(crate) fn unoptimized_frame(
     if leaves {
         return false;
     }
-    let returned: &str = if wide { "rax" } else { "eax" };
+    let returned: &str = match wide {
+        _ if arm => "arm_r0",
+        true => "rax",
+        false => "eax",
+    };
     // What each conditional branch tested, by the blocks it leads to, and
     // the blocks a branch leads to after testing a call's result as it came.
     let mut tested: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
@@ -223,11 +266,10 @@ pub(crate) fn unoptimized_frame(
             }
         }
     }
-    let carried: &[&str] = if wide { &CARRIED_X64 } else { &CARRIED_X86 };
-    let preserved: &[&str] = match (wide, convention) {
-        (false, _) => &PRESERVED_X86,
-        (true, Some(CallConvention::MicrosoftX64)) => &PRESERVED_MICROSOFT,
-        (true, _) => &PRESERVED_SYSV,
+    let carried: &[&str] = match wide {
+        _ if arm => &CARRIED_ARM,
+        true => &CARRIED_X64,
+        false => &CARRIED_X86,
     };
     ir.blocks
         .iter()
@@ -273,7 +315,7 @@ pub(crate) fn unoptimized_frame(
                 // seen from the next one on. A zeroing idiom reads nothing.
                 let mut written: Vec<Variable> = Vec::new();
                 let mut calls = false;
-                let zeroes = zeroing_idiom(insn.bytes.as_str());
+                let zeroes = !arm && zeroing_idiom(insn.bytes.as_str());
                 for effect in &insn.effects {
                     let Some((reads, writes)) = effect_registers(effect, ir.schema_version) else {
                         return false;
@@ -282,6 +324,16 @@ pub(crate) fn unoptimized_frame(
                         let Variable::Register { root } = variable else {
                             continue;
                         };
+                        // A `register` variable, half of an expression with a
+                        // conditional in it, or what holds no variable.
+                        if read_back
+                            && (preserved.contains(&root.as_str())
+                                || STATE.contains(&root.as_str())
+                                || insn.bytes.as_str() == PROBES_STACK
+                                || stores_whole(effect, root))
+                        {
+                            continue;
+                        }
                         let set_here = defined.contains(root)
                             || (called && !preserved.contains(&root.as_str()));
                         if !set_here
@@ -314,6 +366,59 @@ pub(crate) fn unoptimized_frame(
         })
 }
 
+/// Whether an instruction stores to a frame slot that the next one reads:
+/// one statement ends with a variable the next begins with. An optimizing
+/// compiler uses the register it has just stored.
+fn reads_back(ir: &FunctionIr) -> bool {
+    let load = |value: &Value| {
+        let value = match value {
+            Value::Extend { value, .. } => value,
+            other => other,
+        };
+        match value {
+            Value::Read { location } => match location.as_ref() {
+                Location::Memory { address, .. } => Some(address.clone()),
+                Location::Register { .. } => None,
+            },
+            _ => None,
+        }
+    };
+    ir.blocks.iter().any(|block| {
+        block.instructions.windows(2).any(|pair| {
+            pair[0].effects.iter().any(|effect| {
+                let Effect::Write {
+                    destination: Location::Memory { address, .. },
+                    ..
+                } = effect
+                else {
+                    return false;
+                };
+                address.index.is_none()
+                    && address
+                        .base
+                        .as_ref()
+                        .is_some_and(|base| FRAME_BASES.contains(&base.root.as_str()))
+                    && pair[1].effects.iter().any(|next| match next {
+                        Effect::Write { value, .. } => load(value).as_ref() == Some(address),
+                        Effect::Flags { left, .. } => load(left).as_ref() == Some(address),
+                        _ => false,
+                    })
+            })
+        })
+    })
+}
+
+/// Whether `effect` stores register `root` as it came: the registers a
+/// variadic function saves on entry.
+fn stores_whole(effect: &Effect, root: &str) -> bool {
+    matches!(effect, Effect::Write {
+        destination: Location::Memory { .. },
+        value: Value::Read { location },
+        ..
+    } if root.starts_with("xmm")
+        && matches!(location.as_ref(), Location::Register { slice } if slice.root == root))
+}
+
 /// Whether nothing in the entry block before its first call reads a
 /// register parameter but a store of it to memory, directly (`mov [rbp-8],
 /// rdi`) or through a register it is first copied to (`mov eax, edi; mov
@@ -321,7 +426,9 @@ pub(crate) fn unoptimized_frame(
 /// frame first and reads it from there. An optimizing one tests, moves or
 /// computes with it where it came. A parameter written before it is read
 /// was none (the calls' inferred arguments only supposed it).
-fn spills_parameters(entry: &IrBlock, params: &[&str], schema: u32) -> bool {
+///
+/// Copying one to a register of `kept` keeps it there.
+fn spills_parameters(entry: &IrBlock, params: &[&str], kept: &[&str], schema: u32) -> bool {
     // Each parameter not stored yet, and the registers holding a copy.
     let mut pending: BTreeSet<&str> = params.iter().copied().collect();
     let mut copies: Vec<(String, &str)> = Vec::new();
@@ -368,6 +475,10 @@ fn spills_parameters(entry: &IrBlock, params: &[&str], schema: u32) -> bool {
                         read(value).and_then(|root| parameter_held(&root, &pending, &copies))
                     {
                         let copy = slice.root.to_string();
+                        if kept.contains(&copy.as_str()) {
+                            return false;
+                        }
+                        pending.remove(copy.as_str());
                         copies.retain(|(other, _)| *other != copy);
                         copies.push((copy, param));
                     }
@@ -514,6 +625,21 @@ fn silent(function: &Function, plan: &Plan, block: BlockId) -> bool {
             plan.kind[id as usize],
             Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
         )
+    })
+}
+
+/// Whether the block that returns sets the constant it returns: a `return 1;`
+/// that the paths before it meet at, not the epilogue each `return` goes to.
+pub(super) fn sets_its_result(function: &Function, block: usize) -> bool {
+    let block = &function.blocks[block];
+    let Terminator::Return { values, .. } = &block.term else {
+        return false;
+    };
+    super::returned(function, values).is_some_and(|value| {
+        let value = function.value(value);
+        let own = block.first_insn..block.first_insn + block.insn_count;
+        let mut set = function.origins.members(value.origin).iter();
+        matches!(value.op, Op::Const(_)) && set.any(|insn| own.contains(insn))
     })
 }
 

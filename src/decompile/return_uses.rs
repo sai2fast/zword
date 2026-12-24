@@ -1133,6 +1133,52 @@ impl CallOrder {
         })
     }
 
+    /// The call order of an x86 sweep whose image has no caller index: any
+    /// byte that could start a `call rel32` or `jmp rel32` to a candidate.
+    #[cold]
+    pub(crate) fn for_x86_image(image: &Image, entries: &[u64]) -> Option<Self> {
+        let mask = match image.info.architecture.as_str() {
+            "i386" => u64::from(u32::MAX),
+            "x86_64" => u64::MAX,
+            _ => return None,
+        };
+        let whole = CallerIndex::whole_code(image);
+        let size = |range: &Range<u64>| range.end - range.start;
+        if whole.iter().map(size).sum::<u64>() > MAX_CODE_BYTES {
+            return None;
+        }
+        Self::try_from_sites(entries, |add| {
+            let mut buffer = vec![0u8; 64 * 1024];
+            for range in &whole {
+                let mut at = range.start;
+                while range.end - at >= 5 {
+                    let want = (range.end - at).min(buffer.len() as u64) as usize;
+                    let bytes = image.read_code_into(at, &mut buffer[..want]).ok()?;
+                    for (index, site) in bytes.windows(5).enumerate() {
+                        if let [0xe8 | 0xe9, a, b, c, d] = *site {
+                            let site = at + index as u64;
+                            let offset = i32::from_le_bytes([a, b, c, d]);
+                            add(site.wrapping_add_signed(5 + i64::from(offset)) & mask, site);
+                        }
+                    }
+                    at += bytes.len().checked_sub(4).filter(|&read| read > 0)? as u64;
+                }
+            }
+            Some(())
+        })
+    }
+
+    /// The call order of an ARM32 ELF sweep, from its direct calls.
+    #[cold]
+    pub(crate) fn for_arm32_image(image: &Image, entries: &[u64]) -> Option<Self> {
+        Self::try_from_sites(entries, |add| {
+            super::arm32_calls::visit_image(image, &mut |target, _, site| {
+                add(target, site);
+                Some(())
+            })
+        })
+    }
+
     /// Scan word-aligned `bl` and `b` instructions. A failed or incomplete
     /// read leaves the sweep without an order.
     fn from_aarch64_code(
@@ -3930,12 +3976,18 @@ fn loads_block(address: u64, bytes: &[u8]) -> bool {
 /// an x87 register: where a floating-point result is returned. An
 /// instruction whose bytes do not decode counts.
 pub(crate) fn writes_float_result(ir: &FunctionIr) -> bool {
+    let mut factory = InstructionInfoFactory::new();
     ir.blocks
         .iter()
         .flat_map(|block| &block.instructions)
-        .any(|insn| match crate::ir::decode_hex(insn.bytes.as_str()) {
-            Some(bytes) => bytes_write_float(insn.address, &bytes),
-            None => true,
+        .any(|insn| {
+            let mut bytes = [0; 15];
+            match crate::ir::decode_hex_into(insn.bytes.as_str(), &mut bytes) {
+                Some(len) if len <= bytes.len() => {
+                    writes_float(&mut factory, insn.address, &bytes[..len])
+                }
+                _ => true,
+            }
         })
 }
 
@@ -3943,6 +3995,10 @@ pub(crate) fn writes_float_result(ir: &FunctionIr) -> bool {
 /// YMM0, ZMM0) or an x87 register, or push or pop the x87 stack; bytes
 /// that do not decode count.
 pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
+    writes_float(&mut InstructionInfoFactory::new(), address, bytes)
+}
+
+fn writes_float(factory: &mut InstructionInfoFactory, address: u64, bytes: &[u8]) -> bool {
     let instruction = crate::analysis::decode_x86(64, bytes, address);
     if instruction.code() == iced_x86::Code::INVALID {
         return true;
@@ -3951,7 +4007,6 @@ pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
     if instruction.fpu_stack_increment_info().increment() != 0 {
         return true;
     }
-    let mut factory = InstructionInfoFactory::new();
     factory
         .info(&instruction)
         .used_registers()

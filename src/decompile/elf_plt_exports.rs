@@ -699,7 +699,7 @@ mod tests {
             let run =
                 |p| pipeline::run_with(&graph, &pipeline::Context::for_profile(p), names.as_ref());
             let old = run(profile::before_plt_arguments());
-            let now = run(profile::current());
+            let now = run(profile::before_source_forms());
             let prior = pipeline::run_with(
                 &graph,
                 &pipeline::Context::for_profile(profile::before_ssa_provenance()),
@@ -748,7 +748,7 @@ mod tests {
                 assert_eq!(replay.decompilation.text(), text);
                 let owned = pipeline::run_owned_with(
                     graph.clone(),
-                    &pipeline::Context::current(),
+                    &pipeline::Context::for_profile(profile::before_source_forms()),
                     names.as_ref(),
                 );
                 assert_eq!(text, owned.decompilation.text());
@@ -790,9 +790,11 @@ mod tests {
                 None,
             )
             .unwrap();
-            let context = pipeline::Context::current();
-            let recorded =
-                crate::decomp_store::Recording::for_profile(names.as_ref(), profile::current());
+            let context = pipeline::Context::for_profile(profile::before_source_forms());
+            let recorded = crate::decomp_store::Recording::for_profile(
+                names.as_ref(),
+                profile::before_source_forms(),
+            );
             let now = pipeline::run_with(&graph, &context, &recorded);
             let old = pipeline::run_with(
                 &graph,
@@ -897,7 +899,7 @@ mod tests {
                 for (profile, expected) in [
                     (old.profile, Some(&wide_text)),
                     (profile::before_plt_arguments(), Some(&plain)),
-                    (profile::current(), Some(&plain)),
+                    (profile::before_source_forms(), Some(&plain)),
                     (partial, None),
                 ] {
                     let earlier = reprint(profile);
@@ -978,7 +980,7 @@ mod tests {
         let mut valid = crate::analysis::test_x64_graph(&bytes, 0x1000, 0x1000);
         valid.warnings.push(evidence.to_owned());
         let good = Exports("getc", "fgetc");
-        let current = profile::for_graph(profile::current(), &valid);
+        let current = profile::for_graph(profile::before_source_forms(), &valid);
         assert!(current.has_plt_arguments());
         assert_eq!(proof(&valid, &good, current).unwrap().parameters, 1);
         assert_eq!(proof(&valid, &NoCallees, current), None);
@@ -1042,7 +1044,9 @@ mod tests {
             }
             assert!(tail_export(&changed).is_none(), "{change}");
             assert_eq!(proof(&changed, &good, current), None, "{change}");
-            assert!(!profile::for_graph(profile::current(), &changed).has_plt_arguments());
+            assert!(
+                !profile::for_graph(profile::before_source_forms(), &changed).has_plt_arguments()
+            );
         }
     }
 
@@ -1210,7 +1214,7 @@ mod tests {
                 .any(|warning| crate::analysis::parse_plt_export(warning).is_some())
         );
         for (requested, answers) in [
-            (profile::current(), true),
+            (profile::before_source_forms(), true),
             (profile::before_current_signature_reads(), false),
         ] {
             let selected = profile::for_graph_with_callees(requested, &graph, names.as_ref());

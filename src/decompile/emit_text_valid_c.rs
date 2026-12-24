@@ -338,7 +338,11 @@ impl Printer<'_> {
         if !self.valid_c {
             return false;
         }
-        let Some(low) = self.input_of(reads, args, "rax") else {
+        let implicit = |wide, narrow| {
+            self.input_of(reads, args, wide)
+                .or_else(|| self.input_of(reads, args, narrow))
+        };
+        let Some(low) = implicit("rax", "eax") else {
             return false;
         };
         let start = line.text.len();
@@ -349,12 +353,12 @@ impl Printer<'_> {
                 bits: bits @ (32 | 64),
                 signed,
             } => {
-                let Some(high) = self.input_of(reads, args, "rdx") else {
+                let Some(high) = implicit("rdx", "edx") else {
                     return false;
                 };
                 let operator = match result {
-                    "rax" => " / ",
-                    "rdx" => " % ",
+                    "rax" | "eax" => " / ",
+                    "rdx" | "edx" => " % ",
                     _ => return false,
                 };
                 if !self.extends_dividend(low, high, bits, signed) {
@@ -373,7 +377,7 @@ impl Printer<'_> {
                 signed,
             } => match (result, bits) {
                 // The low half: the product modulo 2^bits.
-                ("rax", 32 | 64) => {
+                ("rax" | "eax", 32 | 64) => {
                     let _ = write!(line.text, "(uint{bits}_t)(");
                     self.typed_low(line, low, bits, false);
                     line.text.push_str(" * ");
@@ -383,7 +387,7 @@ impl Printer<'_> {
                 }
                 // The high half: the product in the next wider type,
                 // shifted down by the width.
-                ("rdx", 32 | 64) => {
+                ("rdx" | "edx", 32 | 64) => {
                     let (wide, narrow) = match (bits, signed) {
                         (64, false) => ("unsigned __int128", "uint64_t"),
                         (64, true) => ("__int128", "int64_t"),

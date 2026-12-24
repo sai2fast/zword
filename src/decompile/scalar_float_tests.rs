@@ -12,7 +12,10 @@ fn render(format: &str, body: &[&[u8]]) -> (pipeline::Output, pipeline::Output) 
         &graph,
         &pipeline::Context::for_profile(profile::before_scalar_floats()),
     );
-    let now = pipeline::run(&graph, &pipeline::Context::current());
+    let now = pipeline::run(
+        &graph,
+        &pipeline::Context::for_profile(profile::before_source_forms()),
+    );
     assert_eq!(old.decompilation.status, now.decompilation.status);
     assert_eq!(old.ir.schema_version, now.ir.schema_version);
     assert_eq!(

@@ -242,6 +242,13 @@ const ARM32_ELF_APCS_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-arm32-elf-apcs-v1"
 );
+/// The same with Thumb jump tables followed (`arm32_jump_table`): one-function
+/// commands and sweeps from v207. Earlier plans with bit 97 arrive as
+/// `AnalysisProfile::PreThumbTables` and keep `ARM32_ELF_APCS_ANALYZER`.
+const ARM32_ELF_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-arm32-elf-tables-v1"
+);
 
 // ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
 // the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
@@ -541,7 +548,12 @@ fn analyzer_version(
         AnalysisProfile::PreArm32ApcsFrames if format == "elf" && architecture == "arm" => {
             return ARM32_ELF_CORE_ANALYZER;
         }
-        AnalysisProfile::PreArm32ApcsFrames => AnalysisProfile::Current,
+        AnalysisProfile::PreThumbTables if format == "elf" && architecture == "arm" => {
+            return ARM32_ELF_APCS_ANALYZER;
+        }
+        AnalysisProfile::PreArm32ApcsFrames | AnalysisProfile::PreThumbTables => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     let profile = match profile {
@@ -666,7 +678,7 @@ fn analyzer_version(
     // `PrePeAnySizeDirectory`, `PeAnySizeDirectory`, `PreElfPltExports`)
     // included, so this reads the profile as it is asked.
     if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "arm" {
-        return ARM32_ELF_APCS_ANALYZER;
+        return ARM32_ELF_TABLES_ANALYZER;
     }
     let profile = match (
         profile,
@@ -4088,6 +4100,7 @@ fn current_manifest(
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
                     | ARM32_ELF_APCS_ANALYZER
+                    | ARM32_ELF_TABLES_ANALYZER
                     | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
@@ -4295,6 +4308,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreUnguardedTables
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreArm32ApcsFrames
+            | AnalysisProfile::PreThumbTables
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
             | AnalysisProfile::PreClampedTables
@@ -6089,15 +6103,18 @@ mod derived {
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
-                // `Current` names an ARM32 ELF graph with the APCS analyzer;
-                // a graph of a v134 plan without semantic bit 97 keeps the
-                // core analyzer's name (`PreArm32ApcsFrames`), and a v70
-                // graph the function-bounds name.
+                // `Current` names an ARM32 ELF graph with the jump table
+                // analyzer; a graph of a plan without semantic bit 89 keeps
+                // the APCS analyzer's name (`PreThumbTables`), one without
+                // bit 97 the core analyzer's (`PreArm32ApcsFrames`), and a
+                // v70 graph the function-bounds name.
                 | ARM32_ELF_CORE_ANALYZER
                 | ARM32_ELF_APCS_ANALYZER
+                | ARM32_ELF_TABLES_ANALYZER
                 // PE i386 defaults to v188. Reproduce v187 with `I386Returns`,
                 // v120 and v128 with `I386Abi`, and v70 with the bounds name.
                 | PE_I386_CALLER_CLEANUP_ANALYZER => &[
+                    AnalysisProfile::PreThumbTables,
                     AnalysisProfile::PreArm32ApcsFrames,
                     AnalysisProfile::PreLinuxSyscalls,
                     AnalysisProfile::PreBranchProofs,
@@ -7407,10 +7424,14 @@ mod tests {
         use crate::strings::{fixtures, import_fixture};
         const ENTRY: u64 = 0x0800_0038;
         for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
-            // The APCS analyzer is the current one; the analysis before
-            // it keeps the name its graphs were stored under.
+            // The jump table analyzer is the current one; each analysis
+            // before it keeps the name its graphs were stored under.
             assert_eq!(
                 analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
+                ARM32_ELF_TABLES_ANALYZER
+            );
+            assert_eq!(
+                analyzer_version(AnalysisProfile::PreThumbTables, "elf", "arm", mode),
                 ARM32_ELF_APCS_ANALYZER
             );
             assert_eq!(
@@ -7444,17 +7465,18 @@ mod tests {
             let current = analyzer_version(AnalysisProfile::Current, format, architecture, None);
             assert_ne!(current, ARM32_ELF_CORE_ANALYZER);
             assert_ne!(current, ARM32_ELF_APCS_ANALYZER);
-            // Only an ARM32 ELF image has an analysis before the APCS
-            // analyzer that differs from the current one.
-            assert_eq!(
-                analyzer_version(
-                    AnalysisProfile::PreArm32ApcsFrames,
-                    format,
-                    architecture,
-                    None
-                ),
-                current
-            );
+            assert_ne!(current, ARM32_ELF_TABLES_ANALYZER);
+            // Only an ARM32 ELF image has earlier analyses that differ
+            // from the current one.
+            for earlier in [
+                AnalysisProfile::PreArm32ApcsFrames,
+                AnalysisProfile::PreThumbTables,
+            ] {
+                assert_eq!(
+                    analyzer_version(earlier, format, architecture, None),
+                    current
+                );
+            }
         }
 
         let root = fixtures::Scratch::new("compact-arm32-elf-core-profiles");
@@ -7480,7 +7502,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, ARM32_ELF_APCS_ANALYZER),
+            (AnalysisProfile::Current, ARM32_ELF_TABLES_ANALYZER),
+            (AnalysisProfile::PreThumbTables, ARM32_ELF_APCS_ANALYZER),
             (AnalysisProfile::PreArm32ApcsFrames, ARM32_ELF_CORE_ANALYZER),
             (
                 AnalysisProfile::PreXbeKernelImports,

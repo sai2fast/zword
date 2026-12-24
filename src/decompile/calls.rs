@@ -593,8 +593,9 @@ pub trait CalleeSource {
     /// (as [`argument_reads`](Self::argument_reads)), when its body and every
     /// body it hands a register on to are closed: each was traversed whole
     /// and every instruction of it is modeled (`callee_reads::analyze_closed`).
-    /// Asked only by the valid-C layer, for a direct call under a C
-    /// convention that no prototype counts.
+    /// Asked by the valid-C layer, for a direct call under a C
+    /// convention that no prototype counts. For AAPCS32 the answer is the
+    /// one of `arm32_reads::resolve`.
     fn closed_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
         None
     }
@@ -990,7 +991,7 @@ pub fn function_convention(
                 && side.format == "pe"
                 && side.architecture == "i386" =>
         {
-            Some(crate::x86_32_abi::own_convention(ir))
+            Some(crate::x86_32_abi::own_convention(ir, &side.i386_tails))
         }
         false => image_convention(ir.schema_version, side),
     }
@@ -2328,7 +2329,11 @@ fn register(function: &Function, root: &str) -> Option<VarId> {
 }
 
 fn assumption(function: &mut Function, convention: CallConvention) -> AssumptionId {
-    let kind = AssumptionKind::CallAbi { convention };
+    assume(function, AssumptionKind::CallAbi { convention })
+}
+
+/// Record `kind` once and return its id.
+pub(super) fn assume(function: &mut Function, kind: AssumptionKind) -> AssumptionId {
     if let Some(known) = function.assumptions.iter().find(|known| known.kind == kind) {
         return known.id;
     }
@@ -2403,7 +2408,14 @@ pub fn prepare_with(
     mixed: bool,
     frames: bool,
 ) -> u32 {
-    let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
+    let i386_tails = side.map_or(&[][..], |side| &side.i386_tails);
+    let i386 = i386_tails
+        .first()
+        .map(|&(_, call)| CallConvention::I386(call));
+    let Some(image_convention) = side
+        .and_then(|side| image_convention(schema, side))
+        .or(i386)
+    else {
         return 0;
     };
     // The variables the builder named. One past them is named by this
@@ -2445,18 +2457,34 @@ pub fn prepare_with(
         let Some(insn) = function.insns.get(last as usize) else {
             continue;
         };
+        let own = i386_tails
+            .iter()
+            .find(|(address, _)| *address == insn.address)
+            .map(|&(_, call)| CallConvention::I386(call));
+        if i386.is_some() && own.is_none() {
+            continue;
+        }
         let (target, values, convention, fresh) = match &block.term {
             // A jump through an observed import slot.
             Terminator::IndirectJump {
                 target,
                 targets,
                 values,
-            } if targets.is_empty() && insn.import.is_some() => (
-                Target::Indirect { value: *target },
-                values,
-                image_convention,
-                false,
-            ),
+            } if targets.is_empty()
+                && (insn.import.is_some()
+                    || own.is_some()
+                        && (code_pointer(function, *target)
+                            || matches!(function.value(*target).op, Op::CallResult { .. })))
+                && (own.is_none()
+                    || in_tail_position(function, values, image_convention, built, frames)) =>
+            {
+                (
+                    Target::Indirect { value: *target },
+                    values,
+                    own.unwrap_or(image_convention),
+                    own.is_some(),
+                )
+            }
             // An x86-64 jump in tail position to a code pointer that is not
             // computed from an index: one read from a fixed slot (an ELF
             // GOT entry, a PE pointer the loader fills) or through an
@@ -2493,7 +2521,9 @@ pub fn prepare_with(
                 targets,
                 values,
             } if targets.is_empty()
-                && (tail_jumps.contains(&insn.address) || tail_targets.contains(destination))
+                && (own.is_some()
+                    || tail_jumps.contains(&insn.address)
+                    || tail_targets.contains(destination))
                 && in_tail_position(function, values, image_convention, built, frames) =>
             {
                 (
@@ -2503,7 +2533,7 @@ pub fn prepare_with(
                     values,
                     match go_convention {
                         Some(go) if go_tail_targets.contains(destination) => go,
-                        _ => direct_convention,
+                        _ => own.unwrap_or(direct_convention),
                     },
                     true,
                 )
@@ -2595,7 +2625,7 @@ pub fn prepare_with(
                         Variable::Register {
                             root: (*root).into(),
                         },
-                        64,
+                        if own.is_some() { 32 } else { 64 },
                         Class::Int,
                     );
                     if !values.iter().any(|(loc, _)| loc.var() == var) {
@@ -2621,7 +2651,7 @@ pub fn prepare_with(
             }
             None => continue,
         };
-        let args: Vec<Arg> = inputs
+        let mut args: Vec<Arg> = inputs
             .iter()
             .filter_map(|&var| {
                 let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
@@ -2651,6 +2681,9 @@ pub fn prepare_with(
                 }
             })
             .collect();
+        if let CallConvention::I386(call) = convention {
+            i386::pass_stack_words(function, index, call, &mut args, mem);
+        }
         left_by_jump |= matches!(target, Target::Direct { .. });
         let assumption = assumption(function, convention);
         function.blocks[index].term = Terminator::TailCall {
@@ -3130,6 +3163,47 @@ pub(crate) struct Frame {
     loaded: Vec<(i64, i64)>,
     /// Entry-relative offsets whose address is used as a value.
     escaped: BTreeSet<i64>,
+    /// See [`Frame::taken`].
+    taken: std::cell::OnceCell<BTreeSet<(ValueId, i64)>>,
+    /// The constant addresses the switch dispatches of the function compute
+    /// with.
+    dispatch: BTreeSet<u128>,
+}
+
+/// Addresses that indirect jumps with recovered targets are computed from.
+/// One still in an argument register is left over from the dispatch.
+fn dispatch_addresses(function: &Function) -> BTreeSet<u128> {
+    const MAX_VALUES: usize = 32;
+    const FIRST_ADDRESS: u128 = 0x1000;
+    let mut found = BTreeSet::new();
+    for block in &function.blocks {
+        let Terminator::IndirectJump {
+            target, targets, ..
+        } = &block.term
+        else {
+            continue;
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        let mut seen = vec![*target];
+        let mut next = 0;
+        while let Some(&id) = seen.get(next) {
+            next += 1;
+            match &function.value(id).op {
+                Op::Const(value) if u128::from(*value) >= FIRST_ADDRESS => {
+                    found.insert(u128::from(*value));
+                }
+                Op::Phi { .. } | Op::Call(_) => {}
+                op => op.for_each_operand(|operand| {
+                    if seen.len() < MAX_VALUES && !seen.contains(&operand) {
+                        seen.push(operand);
+                    }
+                }),
+            }
+        }
+    }
+    found
 }
 
 impl Frame {
@@ -3151,6 +3225,8 @@ impl Frame {
             sp,
             loaded: Vec::new(),
             escaped: BTreeSet::new(),
+            taken: std::cell::OnceCell::new(),
+            dispatch: dispatch_addresses(function),
         };
         let escape = |frame: &mut Self, id: ValueId| {
             if let Some(offset) = entry_stack_offset(function, id, sp)
@@ -3798,6 +3874,7 @@ fn passed_through<'a>(
         calls_at,
         false,
         false,
+        false,
         &mut StackEvidence::default(),
     );
     handed
@@ -3823,13 +3900,14 @@ fn arguments(
     calls_at: &BTreeSet<InsnIx>,
     valid_c: bool,
     call_boundaries: bool,
+    arm32_reads: bool,
     stack: &mut StackEvidence<'_>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
     };
     if let CallConvention::I386(call) = convention {
-        return i386::arguments(function, site, frame, call, calls_at);
+        return i386::arguments(function, site, frame, call, tail, calls_at);
     }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
@@ -3863,9 +3941,21 @@ fn arguments(
             // The last register the function set itself bounds the count:
             // a register still holding its entry value past that point is
             // not evidence of an argument.
+            // Nor is the register that holds the target of an ARM32 call.
+            let target = match site.target {
+                Target::Indirect { value } if arm32_reads => Some(value),
+                _ => None,
+            };
             let set = state
                 .iter()
-                .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
+                .rposition(|arg| {
+                    arg.is_some_and(|(arg, held)| {
+                        held == Held::Set
+                            && target != Some(arg.value)
+                            && !matches!(function.value(arg.value).op, Op::Const(value)
+                                if frame.is_some_and(|frame| frame.dispatch.contains(&value.into())))
+                    })
+                })
                 .map_or(0, |last| last + 1);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
@@ -3877,15 +3967,34 @@ fn arguments(
             (set.max(float).max(declared), Source::Heuristic)
         }
     };
+    // What the callee certainly reads and what it may read bound the count.
+    let bounds = match site.target {
+        Target::Direct { address }
+            if arm32_reads && source == Source::Heuristic && prototype.is_none() =>
+        {
+            callees
+                .closed_argument_reads(address, convention)
+                .map(super::arm32_reads::positions)
+        }
+        _ => None,
+    };
     // AAPCS32 (IR schema 61): a direct callee whose own code provably reads
     // none of r0-r3 (`callee_reads`: an exact empty answer) takes no
     // argument, whatever the caller left in them.
     if source == Source::Heuristic
         && convention == CallConvention::Aapcs32
+        && bounds.is_none_or(|(read, possible)| read == 0 && possible != 0)
         && let Target::Direct { address } = site.target
         && callees.argument_reads(address, convention) == Some(0)
     {
         return (Vec::new(), Source::Summary);
+    }
+    let mut count = count;
+    if let Some((read, possible)) = bounds {
+        if possible == 0 {
+            return (Vec::new(), Source::Summary);
+        }
+        count = count.min(possible).max(read);
     }
     // The valid-C layer: where the caller set no argument and no prototype
     // counts the call, the callee's own closed body gives the count, none
@@ -4744,6 +4853,7 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    arm32_reads: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5060,6 +5170,7 @@ fn describe(
             calls_at,
             valid_c,
             call_boundaries,
+            arm32_reads,
             &mut stack,
         );
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
@@ -5087,6 +5198,9 @@ fn describe(
                 &mut arity,
                 &mut unplaced_sysv_slots,
             );
+        }
+        if arm32_reads {
+            super::arm32_reads::float_arguments(function, site, callees, &mut args);
         }
         (args, arity)
     };
@@ -5177,7 +5291,7 @@ fn describe(
     let incomplete_arguments = explicit_call_arguments
         && (stack.incomplete
             || (!tail && unplaced_sysv_slots != 0)
-            || i386::incomplete(site.convention, args.len())
+            || i386::incomplete(function, site.convention, &args)
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
@@ -5747,6 +5861,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -5769,6 +5884,7 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    arm32_reads: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -5844,6 +5960,7 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            arm32_reads && site.convention.is_some_and(super::arm32_reads::is_aapcs32),
         );
         let index = table.calls.len() as u32;
         match value {
@@ -6459,6 +6576,33 @@ mod objc_arc_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("__error()"), "{text}");
+    }
+}
+
+/// Make each A64 `BR` the graph followed to the one address its register
+/// holds a direct jump there. A `BR` with a jump table is left alone.
+pub(crate) fn resolve_register_branches(
+    ir: &mut FunctionIr,
+    tables: &[(u64, crate::jump_table::JumpTableEvidence)],
+) {
+    for block in &mut ir.blocks {
+        let ([target], Some(instruction)) =
+            (block.successors.as_slice(), block.instructions.last_mut())
+        else {
+            continue;
+        };
+        if instruction.size == 4
+            && instruction.bytes.ends_with("1fd6")
+            && !tables.iter().any(|(jump, _)| *jump == instruction.address)
+            && let [
+                Effect::Branch {
+                    target: jump,
+                    condition: None,
+                },
+            ] = instruction.effects.as_mut_slice()
+        {
+            *jump = ControlTarget::Direct { address: *target };
+        }
     }
 }
 

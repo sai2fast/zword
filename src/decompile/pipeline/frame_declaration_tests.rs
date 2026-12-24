@@ -64,7 +64,11 @@ fn a_shared_frame_keeps_both_groups_and_replays_without_the_pad_graph() -> anyho
     let prior = Context::for_profile(profile::before_individual_frame_declarations());
     let previous = Recording::for_graph(&tables, profile::for_graph(prior.profile, &graph), &graph);
     let old = run_with(&graph, &prior, &previous);
-    let current = run_with(&graph, &Context::current(), &tables);
+    let current = run_with(
+        &graph,
+        &Context::for_profile(profile::before_source_forms()),
+        &tables,
+    );
     assert_eq!(
         old.profile.id ^ current.profile.id,
         (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
@@ -166,7 +170,7 @@ fn a_header_alone_also_shares_the_output_limit() -> anyhow::Result<()> {
     let scratch = Scratch::new("frame-declaration-header");
     let image = Image::open(&write(&scratch.0, &elf_with_parts()))?;
     let graph = analyze_function(&image, LOAD, PAD_LIMITS)?;
-    let output = run_owned(graph, &Context::current());
+    let output = run_owned(graph, &Context::for_profile(profile::before_source_forms()));
     assert!(output.profile.has_individual_frame_declarations());
     assert_eq!(
         Header::read(output.decompilation.text().lines()).x87_result,

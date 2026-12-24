@@ -743,6 +743,9 @@ pub struct Machine {
     /// where nothing has stored, even after a call. Jump tables a switch
     /// was recovered from are served from here.
     image: Vec<(u64, u8)>,
+    /// 32-bit x86 code: the registers an effect names implicitly have
+    /// 32-bit roots (`ssa_build::BuildOptions::x86_32`).
+    x86_32: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -826,6 +829,20 @@ impl Machine {
             memory_version: 0,
             writes: VecDeque::new(),
             image: Vec::new(),
+            x86_32: false,
+        }
+    }
+
+    /// The root of a register an x86 effect names implicitly.
+    fn implicit(&self, root: &'static str) -> &'static str {
+        match root {
+            _ if !self.x86_32 => root,
+            "rax" => "eax",
+            "rbx" => "ebx",
+            "rcx" => "ecx",
+            "rdx" => "edx",
+            "rsi" => "esi",
+            _ => "edi",
         }
     }
 
@@ -1327,7 +1344,18 @@ impl Machine {
         if bits == 0 || bits % 8 != 0 || bits > 128 {
             return unmodeled("store width");
         }
-        staged.mark(Key::Memory, effect);
+        // Stores of one instruction to places that do not meet are exact.
+        let apart = staged.stop.is_none()
+            && address.is_some_and(|address| {
+                let place =
+                    address as u64..=(address as u64).saturating_add(u64::from(bits / 8 - 1));
+                !staged.bytes.iter().any(|(at, _)| place.contains(at))
+            });
+        if apart {
+            staged.written.push((Key::Memory, effect));
+        } else {
+            staged.mark(Key::Memory, effect);
+        }
         let Some(address) = address else {
             staged.stop.get_or_insert(StopReason::PoisonAddress);
             return Ok(());
@@ -1576,12 +1604,12 @@ impl Machine {
                     return unmodeled("wide multiply width");
                 }
                 let bits = *bits;
-                let rax = self.register("rax");
+                let rax = self.register(self.implicit("rax"));
                 let multiplier = self.value(multiplier)?;
-                let old_rdx = self.register("rdx");
-                staged.mark(Key::Register("rax".to_owned()), index);
+                let old_rdx = self.register(self.implicit("rdx"));
+                staged.mark(Key::Register(self.implicit("rax").to_owned()), index);
                 if bits != 8 {
-                    staged.mark(Key::Register("rdx".to_owned()), index);
+                    staged.mark(Key::Register(self.implicit("rdx").to_owned()), index);
                 }
                 staged.mark(Key::Flags, index);
                 let product = match (rax, multiplier) {
@@ -1618,23 +1646,31 @@ impl Machine {
                         };
                         staged
                             .registers
-                            .push(("rax".to_owned(), merge(rax, ax, 16)));
+                            .push((self.implicit("rax").to_owned(), merge(rax, ax, 16)));
                     }
                     16 => {
                         staged
                             .registers
-                            .push(("rax".to_owned(), merge(rax, low, 16)));
+                            .push((self.implicit("rax").to_owned(), merge(rax, low, 16)));
                         staged
                             .registers
-                            .push(("rdx".to_owned(), merge(old_rdx, high, 16)));
+                            .push((self.implicit("rdx").to_owned(), merge(old_rdx, high, 16)));
                     }
                     32 => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
+                        staged
+                            .registers
+                            .push((self.implicit("rax").to_owned(), low));
+                        staged
+                            .registers
+                            .push((self.implicit("rdx").to_owned(), high));
                     }
                     _ => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
+                        staged
+                            .registers
+                            .push((self.implicit("rax").to_owned(), low));
+                        staged
+                            .registers
+                            .push((self.implicit("rdx").to_owned(), high));
                     }
                 }
             }
@@ -1895,14 +1931,15 @@ impl Machine {
                 // Processor identification data and the time-stamp counter
                 // are not determined by the IR.
                 X86SystemOp::Cpuid | X86SystemOp::Rdtsc => {
-                    let roots: &[&str] = if *op == X86SystemOp::Cpuid {
+                    let roots: &[&'static str] = if *op == X86SystemOp::Cpuid {
                         &["rax", "rbx", "rcx", "rdx"]
                     } else {
                         &["rax", "rdx"]
                     };
-                    for root in roots {
-                        staged.mark(Key::Register((*root).to_owned()), index);
-                        staged.registers.push(((*root).to_owned(), None));
+                    for &root in roots {
+                        let root = self.implicit(root);
+                        staged.mark(Key::Register(root.to_owned()), index);
+                        staged.registers.push((root.to_owned(), None));
                     }
                 }
             },
@@ -1961,7 +1998,7 @@ impl Machine {
                     )
                 })();
                 let slice = RegisterSlice {
-                    root: "rax".into(),
+                    root: self.implicit("rax").into(),
                     low_bit: 8,
                     bits: 8,
                 };
@@ -2716,8 +2753,8 @@ impl Machine {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("divide width");
         }
-        let rax = self.register("rax");
-        let rdx = self.register("rdx");
+        let rax = self.register(self.implicit("rax"));
+        let rdx = self.register(self.implicit("rdx"));
         let divisor = self.value(divisor)?.map(|value| value & mask(bits));
         let dividend = match bits {
             8 => rax.map(|rax| rax & 0xffff),
@@ -2769,21 +2806,27 @@ impl Machine {
                     (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
                     _ => None,
                 };
-                self.stage_register(staged, effect, &slice("rax", 0, 16), ax, false)?;
+                self.stage_register(
+                    staged,
+                    effect,
+                    &slice(self.implicit("rax"), 0, 16),
+                    ax,
+                    false,
+                )?;
             }
             _ => {
                 let narrow = bits as u8;
                 self.stage_register(
                     staged,
                     effect,
-                    &slice("rax", 0, narrow),
+                    &slice(self.implicit("rax"), 0, narrow),
                     quotient,
                     bits == 32,
                 )?;
                 self.stage_register(
                     staged,
                     effect,
-                    &slice("rdx", 0, narrow),
+                    &slice(self.implicit("rdx"), 0, narrow),
                     remainder,
                     bits == 32,
                 )?;
@@ -2910,7 +2953,9 @@ impl Machine {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("compare exchange width");
         }
-        let accumulator = self.register("rax").map(|rax| rax & mask(bits));
+        let accumulator = self
+            .register(self.implicit("rax"))
+            .map(|rax| rax & mask(bits));
         let (at, old) = self.location_value(destination)?;
         let source = self.value(source)?.map(|value| value & mask(bits));
         let flags = flags(
@@ -2923,12 +2968,11 @@ impl Machine {
         )?;
         self.stage_flags(staged, effect, flags);
         let rax = RegisterSlice {
-            root: "rax".into(),
+            root: self.implicit("rax").into(),
             low_bit: 0,
             bits: bits as u8,
         };
-        let same_register =
-            matches!(destination, Location::Register { slice } if slice.root == "rax");
+        let same_register = matches!(destination, Location::Register { slice } if slice.root == self.implicit("rax"));
         match (accumulator, old) {
             (Some(accumulator), Some(old)) if accumulator == old => {
                 self.stage_location(staged, effect, destination, at, source)?;
@@ -3086,10 +3130,10 @@ impl Machine {
             return unmodeled("string element width");
         }
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let mut rax = self.register("rax");
+        let mut rsi = self.register(self.implicit("rsi"));
+        let mut rdi = self.register(self.implicit("rdi"));
+        let mut rcx = self.register(self.implicit("rcx"));
+        let mut rax = self.register(self.implicit("rax"));
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
@@ -3227,22 +3271,22 @@ impl Machine {
         let register = |root: &str| RegisterSlice {
             root: root.into(),
             low_bit: 0,
-            bits: 64,
+            bits: if self.x86_32 { 32 } else { 64 },
         };
         for (at, bits, value) in order {
             self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
         }
         if op.reads_source_index() {
-            self.stage_register(staged, effect, &register("rsi"), rsi, false)?;
+            self.stage_register(staged, effect, &register(self.implicit("rsi")), rsi, false)?;
         }
         if op.reads_destination_index() {
-            self.stage_register(staged, effect, &register("rdi"), rdi, false)?;
+            self.stage_register(staged, effect, &register(self.implicit("rdi")), rdi, false)?;
         }
         if repeat != X86Repeat::None {
-            self.stage_register(staged, effect, &register("rcx"), rcx, false)?;
+            self.stage_register(staged, effect, &register(self.implicit("rcx")), rcx, false)?;
         }
         if op == X86StringOp::Load {
-            self.stage_register(staged, effect, &register("rax"), rax, false)?;
+            self.stage_register(staged, effect, &register(self.implicit("rax")), rax, false)?;
         }
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);
@@ -3288,7 +3332,7 @@ pub struct IrTrace {
 /// Run the IR from its entry. `max_terminators` bounds executed control
 /// decisions: instructions with a control effect, and block ends.
 pub fn run_ir(ir: &FunctionIr, seed: u64, max_terminators: usize) -> Result<IrTrace, Unmodeled> {
-    run_ir_with_image(ir, seed, max_terminators, &[])
+    run_ir_with_image(ir, seed, max_terminators, &[], false)
 }
 
 /// As `run_ir`, with `image` as read-only memory: the jump tables an
@@ -3298,6 +3342,7 @@ pub fn run_ir_with_image(
     seed: u64,
     max_terminators: usize,
     image: &[(u64, u8)],
+    x86_32: bool,
 ) -> Result<IrTrace, Unmodeled> {
     let blocks: HashMap<u64, &IrBlock> =
         ir.blocks.iter().map(|block| (block.start, block)).collect();
@@ -3305,6 +3350,7 @@ pub fn run_ir_with_image(
         return unmodeled("duplicate block");
     }
     let mut machine = Machine::new(seed).with_image(image);
+    machine.x86_32 = x86_32;
     let mut events = Vec::new();
     let mut terminators = 0;
     let Some(mut block) = blocks.get(&ir.entry).copied() else {
@@ -3470,6 +3516,9 @@ struct HirRun<'a> {
     clobbered_at: IdMap<InsnIx, u32>,
     events: Vec<Event>,
     stop: Option<StopReason>,
+    /// The test of a `while` runs: before the first pass it reads the
+    /// memory there, whose name the end of a pass gives.
+    pre_test: bool,
 }
 
 impl HirRun<'_> {
@@ -3539,6 +3588,9 @@ impl HirRun<'_> {
     }
 
     fn memory(&self, id: ValueId) -> Result<(), HirError> {
+        if self.pre_test {
+            return Ok(());
+        }
         match self.get(id)? {
             V::Mem(version) if version == self.machine.memory_version => Ok(()),
             V::Mem(version) => invalid(format!(
@@ -3656,13 +3708,14 @@ impl HirRun<'_> {
                 // of its bytes reads what it read where it stands.
                 // A load whose address is unknown reads poison wherever it
                 // stands, so it only needs every store since to be plain.
-                let unchanged = match self.get(*mem)? {
-                    V::Mem(version) => self.machine.unchanged_since(
-                        version,
-                        address.map(|address| (address as u64, u64::from(bits.div_ceil(8)))),
-                    ),
-                    _ => false,
-                };
+                let unchanged = self.pre_test
+                    || match self.get(*mem)? {
+                        V::Mem(version) => self.machine.unchanged_since(
+                            version,
+                            address.map(|address| (address as u64, u64::from(bits.div_ceil(8)))),
+                        ),
+                        _ => false,
+                    };
                 if !unchanged {
                     self.memory(*mem)?;
                 }
@@ -3778,6 +3831,12 @@ impl HirRun<'_> {
                     machine.flags = FlagsValue::default();
                     machine.nzcv = FlagsValue::default();
                     machine.direction = None;
+                    machine.x86_32 = reads.iter().any(|&var| {
+                        matches!(
+                            function.var_name(var).as_str(),
+                            "eax" | "ecx" | "edi" | "esi"
+                        )
+                    });
                     let mut result = Ok(());
                     for (&var, &arg) in reads.iter().zip(args.iter()) {
                         let variable = &function.vars[usize::from(var)].variable;
@@ -3863,6 +3922,7 @@ pub fn run_hir_from(
         clobbered_at: Default::default(),
         events: Vec::new(),
         stop: None,
+        pre_test: false,
     };
     if function.blocks.is_empty() {
         return invalid("function has no blocks");
@@ -4089,6 +4149,7 @@ impl<'a> BlockRun<'a> {
                 clobbered_at: Default::default(),
                 events: Vec::new(),
                 stop: None,
+                pre_test: false,
             },
             order,
             seed,
@@ -4151,6 +4212,34 @@ pub fn value_refines(before: &V, after: &V) -> bool {
 
 fn scalar_refines(before: Scalar, after: Scalar) -> bool {
     before.is_none() || before == after
+}
+
+/// The name of register `root` where the text shows only its low `bits`: a
+/// `float` in half of an ARM32 double register.
+fn lane(root: &str, bits: u16) -> String {
+    if root.starts_with("arm_d") && bits < 64 {
+        format!("{root}:{bits}")
+    } else {
+        root.to_owned()
+    }
+}
+
+/// `variable` as an exit shows it.
+fn shown(variable: &Variable, bits: u16) -> Variable {
+    match variable {
+        Variable::Register { root } => Variable::Register {
+            root: lane(root, bits),
+        },
+        _ => variable.clone(),
+    }
+}
+
+/// The register and bits a [`lane`] names.
+fn lane_parts(name: &str) -> (&str, u128) {
+    match name.split_once(':') {
+        Some((root, bits)) => (root, mask(bits.parse().unwrap_or(128))),
+        None => (name, u128::MAX),
+    }
 }
 
 fn event_refines(before: &Event, after: &Event) -> bool {
@@ -4624,7 +4713,9 @@ impl TreeRun<'_> {
         for arg in &call.args {
             self.operand(arg.value, 0)?;
             if let ArgPlace::Register(var) = arg.place {
-                args.push((self.run.function.var_name(var), self.run.int(arg.value)?));
+                let bits = self.run.function.value(arg.value).bits;
+                let name = lane(&self.run.function.var_name(var), bits);
+                args.push((name, self.run.int(arg.value)?));
             }
         }
         Ok(args)
@@ -4740,6 +4831,7 @@ pub fn run_tree(
             clobbered_at: Default::default(),
             events: Vec::new(),
             stop: None,
+            pre_test: false,
         },
         tree,
         calls,
@@ -4856,9 +4948,9 @@ impl TreeRun<'_> {
                 } => {
                     if let Some((loc, value)) = returned_at(function, values) {
                         state.operand(value, 0)?;
-                        let var = loc.var();
+                        let variable = &function.vars[usize::from(loc.var())].variable;
                         observed.push((
-                            function.vars[usize::from(var)].variable.clone(),
+                            shown(variable, function.value(value).bits),
                             state.run.get(value)?,
                         ));
                     }
@@ -4875,8 +4967,9 @@ impl TreeRun<'_> {
                     for arg in &call.args {
                         state.operand(arg.value, 0)?;
                         if let ArgPlace::Register(var) = arg.place {
+                            let variable = &function.vars[usize::from(var)].variable;
                             observed.push((
-                                function.vars[usize::from(var)].variable.clone(),
+                                shown(variable, function.value(arg.value).bits),
                                 state.run.get(arg.value)?,
                             ));
                         }
@@ -4955,6 +5048,7 @@ impl<'a> TreeDriver<'a> {
                     clobbered_at: Default::default(),
                     events: Vec::new(),
                     stop: None,
+                    pre_test: false,
                 },
                 tree,
                 calls,
@@ -4972,6 +5066,11 @@ impl<'a> TreeDriver<'a> {
     pub fn statement(&mut self, statement: &Stmt) -> Result<Option<StopReason>, HirError> {
         self.state.statement(statement)?;
         Ok(self.state.run.stop)
+    }
+
+    /// Whether what runs next is the test of a `while`.
+    pub fn pre_test(&mut self, on: bool) {
+        self.state.run.pre_test = on;
     }
 
     /// The value of a condition, `None` where it is poison.
@@ -5070,8 +5169,9 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
                 instruction == tree_instruction
                     && (tree.named_calls.contains(&index) || scalar_refines(*target, *tree_target))
                     && tree_args.iter().all(|(name, value)| {
+                        let (root, lane) = lane_parts(name);
                         args.iter().any(|(known, expected)| {
-                            known == name && scalar_refines(*expected, *value)
+                            known == root && scalar_refines(expected.map(|v| v & lane), *value)
                         })
                     })
             }
@@ -5112,7 +5212,13 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
         ));
     }
     for (variable, value) in &tree.observed {
-        let expected = ir.machine.variable(variable);
+        let expected = match variable {
+            Variable::Register { root } => {
+                let (root, lane) = lane_parts(root);
+                V::Int(ir.machine.register(root).map(|value| value & lane))
+            }
+            _ => ir.machine.variable(variable),
+        };
         if !value_refines(&expected, value) {
             return Err(format!(
                 "{variable:?} at exit: IR {expected:?} and tree {value:?}"

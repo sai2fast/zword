@@ -101,7 +101,7 @@ fn a_forwarded_parameter_takes_the_type_its_callees_agree_on() {
         answer("strlen", 0),
     );
     assert_eq!(asked, 0, "earlier profiles never ask");
-    let (new, asked) = run("elf", profile::current(), answer("strlen", 0));
+    let (new, asked) = run("elf", profile::before_source_forms(), answer("strlen", 0));
     assert!(asked > 0);
     assert_eq!(
         old.profile.id ^ new.profile.id,
@@ -123,15 +123,15 @@ fn a_forwarded_parameter_takes_the_type_its_callees_agree_on() {
     assert_eq!(row.ty, "char *");
     assert_eq!(row.source, "call_evidence");
     // A pointer to a pointer as well.
-    let (new, _) = run("elf", profile::current(), answer("strtoul", 1));
+    let (new, _) = run("elf", profile::before_source_forms(), answer("strtoul", 1));
     let text = new.decompilation.text();
     assert!(text.contains("(char **rdi)"), "{text}");
     // The answer of `strcpy`'s destination prints as that of `strlen`.
-    let (other, _) = run("elf", profile::current(), answer("strcpy", 0));
-    let (strlen, _) = run("elf", profile::current(), answer("strlen", 0));
+    let (other, _) = run("elf", profile::before_source_forms(), answer("strcpy", 0));
+    let (strlen, _) = run("elf", profile::before_source_forms(), answer("strlen", 0));
     assert_eq!(other.decompilation.text(), strlen.decompilation.text());
     // A typedef keeps its name.
-    let (time, _) = run("elf", profile::current(), answer("time", 0));
+    let (time, _) = run("elf", profile::before_source_forms(), answer("time", 0));
     let text = time.decompilation.text();
     assert!(text.contains("(time_t *rdi)"), "{text}");
 }
@@ -143,11 +143,15 @@ fn no_answer_keeps_the_text_of_the_prior_profile() {
         profile::before_forwarded_pointers(),
         CallerStructs::default(),
     );
-    let (new, _) = run("elf", profile::current(), CallerStructs::default());
+    let (new, _) = run(
+        "elf",
+        profile::before_source_forms(),
+        CallerStructs::default(),
+    );
     assert_eq!(old.decompilation.text(), new.decompilation.text());
     // Only ELF x86-64 takes the layer: elsewhere nothing is asked.
     for format in ["pe", "macho"] {
-        let (other, asked) = run(format, profile::current(), answer("strlen", 0));
+        let (other, asked) = run(format, profile::before_source_forms(), answer("strlen", 0));
         assert_eq!(asked, 0, "{format}");
         assert!(!other.decompilation.text().contains("char *rdi"));
     }
@@ -162,7 +166,7 @@ fn a_structure_or_a_documented_type_comes_first() {
         asked: Cell::new(0),
         library: None,
     };
-    let (output, _) = run_with(FORWARD, "elf", profile::current(), evidence);
+    let (output, _) = run_with(FORWARD, "elf", profile::before_source_forms(), evidence);
     let text = output.decompilation.text();
     assert!(text.contains("(struct stat *rdi)"), "{text}");
     // The text hands RDI to `strlen`, a documented `const char *`: the
@@ -174,7 +178,7 @@ fn a_structure_or_a_documented_type_comes_first() {
         asked: Cell::new(0),
         library: Some("strlen"),
     };
-    let (output, _) = run_with(&bytes, "elf", profile::current(), evidence);
+    let (output, _) = run_with(&bytes, "elf", profile::before_source_forms(), evidence);
     let text = output.decompilation.text();
     assert!(text.contains("const char *rdi"), "{text}");
     assert!(!text.contains("void *rdi"), "{text}");

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Stripped ARM firmware.** Functions are also found through vector tables, pointer tables and code layout, not only direct calls.
+- **ARM32.** Jump tables print as `switch`, and more parameters and call arguments are right.
+- **Windows and macOS.** More `switch` statements are recovered. 32-bit Windows files get more functions, parameters and call arguments.
+- **Closer to the source.** Loops, `if`/`else` order, `void` functions and pointers read more like the original code.
+- **Faster sweeps.** Called functions are analyzed first on more files, and results are saved in larger groups.
+- **Same answer on every run.** With several workers, a few functions could print `__no_fallthrough()` on some runs and not on others.
+- **Upgrading.** Saved sweeps keep their old text. New sweeps are v207, and ARM32 ELF function indexes are rebuilt on first use.
+
 ## 0.2.4 · 2026-12-22
 
 Zword lays out ARM32 relocatable objects and kernel modules, reads more Apple kernel caches (split and merged prelinked kernels, Intel kernel collections, iOS 12 kernel wrappers, mixed arm64e.x1 filesets) and arm64e.x1 dyld caches, and exports a decompiled function as C (`decompile --emit-c`). ELF x86-64 pseudocode prints C++ names decoded in full, and sweeps of Mach-O arm64, raw ARM32 firmware, Windows ARM64, COFF objects and Mach-O x86-64 now give the same status and text as `decompile`. This release recovers more parameter and variable types on x86-64 and ARM, shows the value an ARM return hands back where the text left it out, serves browser-based agents over HTTP and lets reference index builds raise their bounds. See the [release notes](docs/release-0.2.4.md) for upgrading and measurements, and [pseudocode semantics](docs/pseudocode-semantics.md) for the analysis rules and their limits.

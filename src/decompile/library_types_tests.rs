@@ -1650,6 +1650,29 @@ fn a_callee_whose_text_is_void_leaves_no_result() {
     assert_eq!(returns.via, ["sub_7000"]);
 }
 
+#[test]
+fn a_callee_that_ends_in_a_call_of_a_void_one_leaves_no_result() {
+    let mut source = Library::new("elf", "x86_64");
+    let body = |returns, handed_on| BodySignature {
+        name: "sub_7000".to_owned(),
+        params: Vec::new(),
+        returns,
+        handed_on,
+    };
+    // `return sub_7000();`, where `sub_7000` ends in a call of `sub_8000`.
+    let mut program = Program::new();
+    program.direct_call(0x7000, CallConvention::SysvAmd64).ret();
+    for (last, void) in [(BodyReturn::Void, true), (BodyReturn::Unknown, false)] {
+        source.bodies = vec![
+            (0x7000, body(BodyReturn::Unknown, vec![0x8000])),
+            (0x8000, body(last, Vec::new())),
+        ];
+        let text = decompile(&program.ir(), &source, profile::current());
+        let text = text.decompilation.text();
+        assert_eq!(text.contains("void sub_0("), void, "{text}");
+    }
+}
+
 // The wrapper-pointer layer (`PassSet::WRAPPER_STRUCT_POINTERS`), over
 // callee types.
 

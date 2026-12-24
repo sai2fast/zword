@@ -152,6 +152,12 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let forwarded = semantic.has_forwarded_pointers();
     // Bit 98 asks `CalleeSource::itanium_name`.
     let itanium = semantic.has_itanium_names();
+    // Bit 89 asks `closed_argument_reads` and `float_argument_reads` of
+    // ARM32 callees.
+    let arm_reads = semantic.has_arm32_argument_reads();
+    // Bit 60 asks a callee's signature under the whole request
+    // (`profile::signature_reader`).
+    let forms = semantic.has_source_forms();
     if !coverage
         && !evidence
         && !code_addresses
@@ -169,10 +175,12 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !extended
         && !forwarded
         && !itanium
+        && !arm_reads
+        && !forms
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 19]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -201,6 +209,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 extended,
                 forwarded,
                 itanium,
+                arm_reads,
+                forms,
             ],
         ))
         .or_insert_with(|| {
@@ -246,6 +256,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 // name of its own. The bit is not released: v1 to v5
                 // were never in a published build.
                 (itanium, "\0itanium-names/v6"),
+                (arm_reads, "\0arm32-argument-reads/v1"),
+                (forms, "\0source-forms/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -3184,6 +3196,11 @@ impl CalleeNames {
         match image.info.format.as_str() {
             "pe" => {
                 builder.pe(image);
+                for pointer in image.pe_hybrid().iter().flat_map(|hybrid| &hybrid.pointers) {
+                    builder
+                        .slots
+                        .push((pointer.address, pointer.field.to_owned(), None));
+                }
                 if let Some(CalleeTables::Stored(root, snapshot)) = tables {
                     builder.pe_guard(root, snapshot);
                 }
@@ -5459,7 +5476,8 @@ impl Builder {
     /// import stub is, once the routine it jumps to is decoded as that
     /// module's tail merge.
     fn pe_delay_thunks(&mut self, image: &Image) {
-        if image.info.architecture != "x86_64" || self.delay_slots.is_empty() {
+        let arm64 = image.info.architecture == "aarch64";
+        if !(arm64 || image.info.architecture == "x86_64") || self.delay_slots.is_empty() {
             return;
         }
         let named: HashMap<u64, (String, Option<String>)> = self
@@ -5480,6 +5498,17 @@ impl Builder {
         let mut thunks: Vec<(u64, u64, u64)> = Vec::new();
         for &(start, length) in &ranges {
             let complete = scan_windows(image, start, length, &mut scanned, |address, bytes| {
+                if arm64 {
+                    for (at, code) in bytes.windows(12).enumerate().step_by(4) {
+                        let here = address + at as u64;
+                        if let Some((row, merge)) = crate::aarch64_pe_thunks::delay_load(here, code)
+                            && named.contains_key(&row)
+                        {
+                            thunks.push((here, row, merge));
+                        }
+                    }
+                    return;
+                }
                 for at in 0..bytes.len().saturating_sub(11) {
                     if bytes[at..at + 3] != [0x48, 0x8d, 0x05] || bytes[at + 7] != 0xe9 {
                         continue;
@@ -5514,9 +5543,11 @@ impl Builder {
         }
         let mut merges: HashMap<u64, Option<u64>> = HashMap::new();
         for (thunk, row, merge) in thunks {
-            let descriptor = merges
-                .entry(merge)
-                .or_insert_with(|| tail_merge_descriptor(image, merge));
+            let descriptor = merges.entry(merge).or_insert_with(|| match arm64 {
+                true => crate::aarch64_pe_thunks::tail_merge(image, merge)
+                    .and_then(|found| image.pe_file_offset(found.descriptor)),
+                false => tail_merge_descriptor(image, merge),
+            });
             if *descriptor != self.delay_slots.get(&row).copied() {
                 continue;
             }
@@ -5671,14 +5702,16 @@ impl Builder {
 
     /// PE import thunks: `jmp [rip+disp32]` (FF 25), optionally with REX.W
     /// (48), through a named slot; then `jmp rel32` (E9) straight to such a
-    /// thunk, as the function override thunks of `.fothk` are.
+    /// thunk, as the function override thunks of `.fothk` are. ARM64 images
+    /// use `adrp; ldr; br` through one register, and `b`.
     fn pe_thunks(&mut self, image: &Image) {
         let named: HashMap<u64, (String, Option<String>)> = self
             .slots
             .iter()
             .map(|(slot, name, library)| (*slot, (name.clone(), library.clone())))
             .collect();
-        if image.info.architecture != "x86_64" || named.is_empty() {
+        let arm64 = image.info.architecture == "aarch64";
+        if !(arm64 || image.info.architecture == "x86_64") || named.is_empty() {
             return;
         }
         let ranges: Vec<(u64, u64)> = image
@@ -5692,6 +5725,17 @@ impl Builder {
         let mut stubs: HashMap<u64, u64> = HashMap::new();
         for &(start, length) in &ranges {
             let complete = scan_windows(image, start, length, &mut scanned, |address, bytes| {
+                if arm64 {
+                    for (at, code) in bytes.windows(12).enumerate().step_by(4) {
+                        let here = address + at as u64;
+                        if let Some(slot) = crate::aarch64_pe_thunks::import_stub(here, code)
+                            && named.contains_key(&slot)
+                        {
+                            stubs.insert(here, slot);
+                        }
+                    }
+                    return;
+                }
                 for at in 0..bytes.len().saturating_sub(5) {
                     if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
                         continue;
@@ -5742,6 +5786,16 @@ impl Builder {
         let mut scanned = 0_usize;
         for &(start, length) in &ranges {
             if !scan_windows(image, start, length, &mut scanned, |address, bytes| {
+                if arm64 {
+                    for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                        let word = u32::from_le_bytes(*word);
+                        let here = address + 4 * at as u64;
+                        if let Some(target) = crate::aarch64_pe_thunks::branch(word, here) {
+                            edges.push((target, here));
+                        }
+                    }
+                    return;
+                }
                 for at in 0..bytes.len().saturating_sub(4) {
                     if bytes[at] != 0xe9 {
                         continue;
@@ -6819,8 +6873,13 @@ impl SweepCalleeNames {
                 if image.info.architecture == "aarch64" {
                     return super::return_uses::CallOrder::for_aarch64_image(image, entries);
                 }
-                let index = reads.caller_index()?;
-                Some(index.call_order(entries))
+                if image.info.architecture == "arm" {
+                    return super::return_uses::CallOrder::for_arm32_image(image, entries);
+                }
+                match reads.caller_index() {
+                    Some(index) => Some(index.call_order(entries)),
+                    None => super::return_uses::CallOrder::for_x86_image(image, entries),
+                }
             })
             .as_ref()
     }

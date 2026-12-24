@@ -130,7 +130,7 @@ fn recorded(
 }
 
 fn reopen(graph: FunctionGraph, table: Table, shown: &str) -> Result<()> {
-    let (mut output, log, old) = recorded(&graph, &table, profile::current())?;
+    let (mut output, log, old) = recorded(&graph, &table, profile::before_source_forms())?;
     let printed = output.decompilation.text();
     assert!(printed.contains(shown), "{printed}");
     let bytes = log.encode(ENTRY)?;
@@ -219,7 +219,7 @@ fn a_decodable_symbol_edit_invalidates_both_documents_and_export() -> Result<()>
         symbols: true,
         ..Table::default()
     };
-    let (output, log, _) = recorded(&graph, &table, profile::current())?;
+    let (output, log, _) = recorded(&graph, &table, profile::before_source_forms())?;
     let files = TestStore::new()?;
     let root = &files.0;
     let graph_id = crate::store::save_function(root, BINARY_ID, &graph)?.artifact_id;
@@ -333,7 +333,7 @@ fn a_darwin_guard_replays_the_same_pruned_branch_and_origins() -> Result<()> {
         0xd280_0000, // mov x0, #0
         RET,
     ]);
-    let (plain, _, _) = recorded(&graph, &Table::default(), profile::current())?;
+    let (plain, _, _) = recorded(&graph, &Table::default(), profile::before_source_forms())?;
     assert!(!plain.decompilation.text().contains("stack canary"));
     reopen(
         graph,
@@ -360,12 +360,12 @@ fn unchanged_profiles_and_empty_literal_answers_keep_their_pins() -> Result<()> 
         ..Table::default()
     };
     for (graph, table, requested) in [
-        (&graph, &Table::default(), profile::current()),
+        (&graph, &Table::default(), profile::before_source_forms()),
         (&graph, &symbols, profile::before_aarch64_call_arguments()),
         (&elf, &symbols, profile::before_ssa_provenance()),
-        (&elf, &Table::default(), profile::current()),
-        (&elf_x64, &Table::default(), profile::current()),
-        (&intel, &symbols, profile::current()),
+        (&elf, &Table::default(), profile::before_source_forms()),
+        (&elf_x64, &Table::default(), profile::before_source_forms()),
+        (&intel, &symbols, profile::before_source_forms()),
     ] {
         let (output, log, old) = recorded(graph, table, requested)?;
         let legacy = old.encode(ENTRY)?;
@@ -395,7 +395,8 @@ fn named_load(
     let entry = graph.entry;
     let prior = profile::before_ssa_provenance();
     let (old, old_log, plain) = recorded(&graph, source, prior)?;
-    let (new, new_log, without_literals) = recorded(&graph, source, profile::current())?;
+    let (new, new_log, without_literals) =
+        recorded(&graph, source, profile::before_source_forms())?;
     assert_eq!(old_log, plain);
     assert_eq!(old_log, without_literals);
     let (status, status_log, status_plain) = recorded(
@@ -460,7 +461,7 @@ fn named_load(
         crate::analysis::test_x64_graph(&[0xc3], ENTRY, ENTRY)
     };
     other.format = "elf".to_owned();
-    let selected = profile::for_graph(profile::current(), &other);
+    let selected = profile::for_graph(profile::before_source_forms(), &other);
     assert!(selected.has_ssa_provenance());
     assert!(decode(selected.id, &other.architecture, &other.format).is_err());
 
@@ -605,7 +606,7 @@ fn pe_x64_named_load_replays_without_a_call_or_an_image() -> Result<()> {
         symbols: true,
         ..Table::default()
     };
-    let profile = profile::for_graph(profile::current(), &graph);
+    let profile = profile::for_graph(profile::before_source_forms(), &graph);
     assert_eq!(
         profile::base_profile_id(profile.id),
         profile::MIPS_O32_PROFILE

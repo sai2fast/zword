@@ -1723,7 +1723,7 @@ fn plan(
         aliasing.is_some(),
         budget,
     )?;
-    let (hidden_saves, hidden_pushes) = hide_saves(
+    let (saved, hidden_pushes) = hide_saves(
         function,
         calls,
         convention,
@@ -1733,6 +1733,7 @@ fn plan(
         lane_loads,
         saves,
     );
+    let hidden_saves = [function.padding_pushes.as_slice(), &saved].concat();
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -2342,6 +2343,8 @@ struct Builder<'a> {
     joins: Vec<u32>,
     /// The source-structure layer (`build_shaped`).
     source: bool,
+    /// The source-forms layer over it.
+    forms: bool,
     /// The source-returns layer found an unoptimized frame
     /// (`source_returns`): returns stand where the binary has them.
     source_returns: bool,
@@ -2725,6 +2728,25 @@ impl Builder<'_> {
         GotoCause::Other
     }
 
+    /// The arms of `block`'s test in the order the source writes them: the
+    /// one it falls through to first. An arm that several tests jump to stays
+    /// first, to be merged. Returns whether they changed places.
+    fn source_order(
+        &self,
+        block: BlockId,
+        then_: BlockId,
+        else_: BlockId,
+    ) -> (BlockId, BlockId, bool) {
+        let swapped = self.forms
+            && self.fall.get(block as usize) == Some(&else_)
+            && self.function.blocks[then_ as usize].preds.len() == 1;
+        if swapped {
+            (else_, then_, true)
+        } else {
+            (then_, else_, false)
+        }
+    }
+
     /// Lay out a copy of the tail that starts at `block`, whose edge
     /// copies are already out. A tail has no cycle and ends only in
     /// returns, tail calls and traps, so the copy is complete: it carries
@@ -2779,7 +2801,8 @@ impl Builder<'_> {
                             join != NONE && !self.bare_exit[join as usize]
                         }) =>
                 {
-                    let (cond, then_, else_) = (*cond, *then_, *else_);
+                    let cond = *cond;
+                    let (then_, else_, swapped) = self.source_order(block, *then_, *else_);
                     let join = self.joins[block as usize];
                     let mut reads = Reads::default();
                     self.consume(cond, &mut reads, out)?;
@@ -2795,9 +2818,9 @@ impl Builder<'_> {
                     self.stats.ifs += 1;
                     let (negate, then_arm, else_arm) =
                         if !printable(&then_arm) && printable(&else_arm) {
-                            (true, else_arm, then_arm)
+                            (!swapped, else_arm, then_arm)
                         } else {
-                            (false, then_arm, else_arm)
+                            (swapped, then_arm, else_arm)
                         };
                     out.push(Node::If {
                         block,
@@ -2811,7 +2834,8 @@ impl Builder<'_> {
                     block = join;
                 }
                 Terminator::Branch { cond, then_, else_ } => {
-                    let (cond, then_, else_) = (*cond, *then_, *else_);
+                    let cond = *cond;
+                    let (then_, else_, swapped) = self.source_order(block, *then_, *else_);
                     let mut reads = Reads::default();
                     self.consume(cond, &mut reads, out)?;
                     let mut arm = self.edge_copies(block, then_)?;
@@ -2823,7 +2847,7 @@ impl Builder<'_> {
                         block,
                         cond: Cond {
                             value: cond,
-                            negate: false,
+                            negate: swapped,
                         },
                         then_: arm,
                         else_: Vec::new(),
@@ -3387,7 +3411,8 @@ impl Builder<'_> {
                     block = target;
                 }
                 Terminator::Branch { cond, then_, else_ } => {
-                    let (cond, then_, else_) = (*cond, *then_, *else_);
+                    let cond = *cond;
+                    let (then_, else_, swapped) = self.source_order(block, *then_, *else_);
                     let mut reads = Reads::default();
                     self.consume(cond, &mut reads, out)?;
                     let mut then_arm = self.edge_copies(block, then_)?;
@@ -3409,9 +3434,9 @@ impl Builder<'_> {
                     if let Some(join) = join {
                         let (negate, then_arm, else_arm) =
                             if !printable(&then_arm) && printable(&else_arm) {
-                                (true, else_arm, then_arm)
+                                (!swapped, else_arm, then_arm)
                             } else {
-                                (false, then_arm, else_arm)
+                                (swapped, then_arm, else_arm)
                             };
                         out.push(Node::If {
                             block,
@@ -3427,9 +3452,9 @@ impl Builder<'_> {
                     }
                     let (negate, then_arm, else_arm) =
                         if !printable(&then_arm) && printable(&else_arm) {
-                            (true, else_arm, then_arm)
+                            (!swapped, else_arm, then_arm)
                         } else {
-                            (false, then_arm, else_arm)
+                            (swapped, then_arm, else_arm)
                         };
                     out.push(Node::If {
                         block,
@@ -3728,6 +3753,12 @@ impl Builder<'_> {
         }
         if join != NONE {
             // Both arms run until the block where they meet again.
+            let (then_, else_, swapped) = self.source_order(block, then_, else_);
+            let (cond, inverted, then_copies, else_copies) = if swapped {
+                (inverted, cond, else_copies, then_copies)
+            } else {
+                (cond, inverted, then_copies, else_copies)
+            };
             self.reserve(join);
             let mut arms = [then_copies, else_copies];
             for (arm, target) in arms.iter_mut().zip([then_, else_]) {
@@ -4579,6 +4610,49 @@ impl Builder<'_> {
             .then_some(meet)
     }
 
+    /// Whether the copies of a back edge change nothing that the loop's
+    /// test (`reads`) or the code after the loop reads.
+    fn set_for_next_pass(&mut self, copies: &[Node], reads: &Reads, info: &LoopInfo) -> bool {
+        let mut set: Vec<VarIx> = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let Node::Stmt(Stmt::Copy { var, .. }) = copy else {
+                return false;
+            };
+            set.push(*var);
+        }
+        if set.is_empty() || set.iter().any(|var| reads.vars.contains(var)) {
+            return false;
+        }
+        let function = self.function;
+        let count = function.values.len() as u64;
+        if self.budget.spend(count).is_err() {
+            return false;
+        }
+        let mut read = false;
+        let mut look = |value: ValueId| read |= set.contains(&self.plan.var_of[value as usize]);
+        for (number, block) in function.blocks.iter().enumerate() {
+            let inside = info.contains(number as u32);
+            let shown = |id: ValueId| self.plan.kind[id as usize] != Kind::Skip;
+            for &id in block.phis.iter().filter(|&&id| shown(id)) {
+                if let Op::Phi { inputs, .. } = &function.value(id).op {
+                    inputs
+                        .iter()
+                        .filter(|&&(from, _)| !info.contains(from))
+                        .for_each(|&(_, input)| look(input));
+                }
+            }
+            if !inside {
+                for &id in block.body.iter().filter(|&&id| shown(id)) {
+                    function.value(id).op.for_each_operand(&mut look);
+                }
+                let mut operands = Vec::new();
+                terminator_operands(function, self.calls, number as u32, &mut operands);
+                operands.into_iter().for_each(&mut look);
+            }
+        }
+        !read
+    }
+
     /// Leave the loop from `from` for `to`, whose edge copies are in
     /// `out`: `break` when `to` is where the loop's exits meet, otherwise
     /// the region at `to` and then `break`, or a jump.
@@ -4809,9 +4883,17 @@ impl Builder<'_> {
             }
             let mut reads = Reads::default();
             self.consume(*cond, &mut reads, &mut body)?;
-            let back_copies = self.edge_copies(latch, header)?;
+            let mut back_copies = self.edge_copies(latch, header)?;
             let exit_copies = self.edge_copies(latch, latch_exit)?;
             self.flush_all(&mut body);
+            // What only the next pass reads may be set before the test.
+            if self.forms
+                && exit_copies.is_empty()
+                && latch_exit == exit
+                && self.set_for_next_pass(&back_copies, &reads, info)
+            {
+                body.append(&mut back_copies);
+            }
             if back_copies.is_empty() && exit_copies.is_empty() && latch_exit == exit {
                 out.push(Node::DoWhile {
                     latch,
@@ -5310,7 +5392,7 @@ pub fn build_declared(
 ) -> Result<Tree, EmitError> {
     build_shaped(
         function, calls, convention, switches, budget, readable, structured, declared, use_types,
-        false, false, false, false, None, false,
+        false, false, false, false, None, false, false,
     )
 }
 
@@ -5342,6 +5424,9 @@ pub fn build_declared(
 /// (`PassSet::FRAME_INDEX_ALIASES`): a load or store through a frame
 /// address plus an index may touch any byte of the frame
 /// (`condense_alias`).
+///
+/// `forms` is the source-forms layer (`PassSet::SOURCE_FORMS`), which only
+/// a layout of the source-structure layer takes.
 #[allow(clippy::too_many_arguments)]
 pub fn build_shaped(
     function: &Function,
@@ -5359,6 +5444,7 @@ pub fn build_shaped(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    forms: bool,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
@@ -5379,6 +5465,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            forms,
         );
     }
     if source_returns {
@@ -5399,6 +5486,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            forms,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5424,6 +5512,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            forms,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5449,6 +5538,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            forms,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5475,6 +5565,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        forms,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5496,6 +5587,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        forms,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5517,6 +5609,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        forms,
     )
 }
 
@@ -5538,8 +5631,10 @@ fn build_inner(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    forms: bool,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
+    let forms = forms && source;
     let mut budget = budget;
     budget.enter(Stage::Emit);
     if function.blocks.is_empty() {
@@ -5568,12 +5663,17 @@ fn build_inner(
     // its own, and at most a small expression without a load folded into
     // the returned value. Such an expression means the same wherever the
     // statement is printed after the block's own copies.
+    let own_result = |block| {
+        forms && source_returns && readable && source_returns::sets_its_result(function, block)
+    };
     let bare_exit: Vec<bool> = function
         .blocks
         .iter()
-        .map(|block| {
+        .enumerate()
+        .map(|(index, block)| {
             let mut folded = 0;
             matches!(block.term, Terminator::Return { .. } | Terminator::NoReturn)
+                && !own_result(index)
                 && block.body.iter().all(|&id| match plan.kind[id as usize] {
                     Kind::Skip | Kind::Mem | Kind::Trivial => true,
                     Kind::Fold => {
@@ -5731,6 +5831,7 @@ fn build_inner(
                 Vec::new()
             },
             source,
+            forms,
             source_returns,
             lane_loads,
             fall: fall.clone(),
@@ -5781,6 +5882,9 @@ fn build_inner(
     // guard clauses included.
     if structured && use_types && !source_returns {
         super::structure_merge::hoist_tails(&mut nodes, &label_used);
+    }
+    if forms {
+        super::loop_exits::run(function, &mut nodes, &label_used);
     }
     // Rotated loops as the `while` a source wrote.
     if source {

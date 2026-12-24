@@ -1319,7 +1319,7 @@ fn each_address(value: &serde_json::Value, found: &mut dyn FnMut(Option<&str>, b
 /// `xorpd` of a register with itself, or `vpxor`, `vxorps` or `vxorpd`
 /// (VEX.128) of one register with itself into any. The result is zero
 /// whatever the register held, so the instruction reads nothing of it.
-fn zero_idiom(instruction: &InstructionIr) -> Option<u8> {
+pub(super) fn zero_idiom(instruction: &InstructionIr) -> Option<u8> {
     // Every form below is three or four bytes long: most instructions are
     // ruled out by the length of their text.
     if !matches!(instruction.bytes.len(), 6 | 8) {

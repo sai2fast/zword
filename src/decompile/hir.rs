@@ -195,6 +195,9 @@ pub enum AssumptionKind {
     /// A store-exclusive retried until it succeeds (LDXR/STXR loop) is the
     /// store of its successful iteration, with status 0; see `atomic`.
     ExclusiveStoreSucceeds,
+    /// The Control Flow Guard checks of the indirect calls succeed; see
+    /// `pe_guard_check`.
+    GuardChecksSucceed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -699,6 +702,16 @@ impl Op {
         Self::Const(Const128::new(value))
     }
 
+    /// The memory state this operation starts from.
+    pub fn memory(&self) -> Option<ValueId> {
+        match self {
+            Self::Load { mem, .. } => Some(*mem),
+            Self::Store { mem_in, .. } => Some(*mem_in),
+            Self::Call(site) => Some(site.mem),
+            _ => None,
+        }
+    }
+
     /// Visit every value this operation reads.
     pub fn for_each_operand(&self, mut visit: impl FnMut(ValueId)) {
         match self {
@@ -1076,6 +1089,10 @@ pub struct Function {
     /// as `return;`. Kept while the text is printed, never stored.
     #[serde(skip)]
     pub void_leftovers: Vec<InsnIx>,
+    /// Argument registers pushed only to move the stack pointer
+    /// (`arm32_padding`): the text lists them with the hidden saves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub padding_pushes: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {

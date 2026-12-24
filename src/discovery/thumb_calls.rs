@@ -60,36 +60,12 @@ impl Text<'_> {
         let Some(bytes) = self.instruction(address) else {
             return;
         };
-        let (slot, len) = if let Some(slot) =
-            crate::quick_refs::arm32_literal_pool(ArmMode::Thumb, bytes, address)
-        {
-            (slot, 4)
-        } else {
-            let &[a, b, c, d] = bytes else { return };
-            let first = u16::from_le_bytes([a, b]);
-            let second = u16::from_le_bytes([c, d]);
-            let scaled = u64::from(c) * 4;
-            let (offset, len) = match first & 0xff7f {
-                // LDRB / LDRSB, LDRH / LDRSH, LDRD, VLDR S / D.
-                0xf81f | 0xf91f => (u64::from(second & 0xfff), 1),
-                0xf83f | 0xf93f => (u64::from(second & 0xfff), 2),
-                0xe95f => (scaled, 8),
-                0xed1f | 0xed5f if second & 0xe00 == 0xa00 => {
-                    (scaled, if second & 0x100 == 0 { 4 } else { 8 })
-                }
-                _ => return,
-            };
-            let pc = (address + 4) & !3;
-            let slot = if first & 0x80 != 0 {
-                pc + offset
-            } else {
-                pc.wrapping_sub(offset)
-            };
-            (slot & 0xffff_ffff, len)
+        let Some(read) = thumb_layout::literal(bytes, address) else {
+            return;
         };
         let end = self.base + self.bytes.len() as u64;
         self.literals
-            .insert_range(slot.max(self.base)..(slot + len).min(end));
+            .insert_range(read.start.max(self.base)..read.end.min(end));
     }
 
     fn available(&self, state: &Traversal<'_>, address: u64, len: usize) -> bool {

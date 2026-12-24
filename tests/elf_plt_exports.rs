@@ -61,7 +61,10 @@ fn a_plt_call_of_the_librarys_own_export_is_named() {
         // The tail jump of obj_rename goes through the same stub.
         let obj_rename = answer(&scratch, "decompile", file, "obj_rename");
         let text = obj_rename["pseudocode"].as_str().expect("pseudocode");
-        assert!(text.contains("return obj_release("), "{file}:\n{text}");
+        assert!(
+            text.contains("obj_release(") && text.contains("/* tail call */"),
+            "{file}:\n{text}"
+        );
         assert!(!text.contains("sub_"), "{file}:\n{text}");
 
         let definition = answer(&scratch, "decompile", file, "obj_release")["address"]

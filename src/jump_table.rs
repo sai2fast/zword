@@ -184,7 +184,9 @@ pub(crate) fn infer_all(
     pe_unwind: crate::image::PeUnwindRule,
     forms: DispatchForms,
 ) -> Vec<Dispatch> {
-    if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
+    if !matches!(image.info.format.as_str(), "elf" | "macho" | "pe")
+        || image.info.architecture != "x86_64"
+    {
         return Vec::new();
     }
     if !may_have_dispatch(graph) {
@@ -278,7 +280,7 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
-    if forms.unguarded && image.info.format == "elf" && !prospero {
+    if forms.unguarded && !prospero {
         // Last, so that a jump any other form resolves keeps the rows it
         // proves.
         for block in &graph.blocks {
@@ -294,6 +296,15 @@ pub(crate) fn infer_all(
         }
     }
     found
+}
+
+/// The dispatch tables of a PE i386 function.
+pub(crate) fn infer_i386(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
+    if may_have_dispatch(graph) {
+        i386::infer_all(image, graph)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Every form in `infer_all` requires a block ending in JMP r/m64 (FF /4).
@@ -352,6 +363,16 @@ pub(crate) struct DispatchForms {
     /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
     /// (one-function commands, sweep v191).
     pub unguarded: bool,
+    /// Thumb jump tables (`arm32_jump_table`): ARM32 ELF under
+    /// `AnalysisProfile::Current` itself (one-function commands, sweeps
+    /// from v207).
+    pub thumb: bool,
+    /// The guarded AArch64 tables of `aarch64_jump_table::infer_traced`:
+    /// Mach-O and PE under `AnalysisProfile::Current` itself.
+    pub traced: bool,
+    /// Every table of a Mach-O x86-64 image, under
+    /// `AnalysisProfile::Current` itself.
+    pub macho: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -360,6 +381,8 @@ mod bounds;
 mod constant;
 #[path = "jump_table_general.rs"]
 mod general;
+#[path = "jump_table_i386.rs"]
+mod i386;
 #[path = "jump_table_reentry.rs"]
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]
@@ -540,9 +563,13 @@ fn infer_guarded(
     if image.info.format == "pe" && table_address % ENTRY_BYTES as u64 != 0 {
         return None;
     }
-    let (table_file_offset, bytes) = image
-        .read_static_jump_table(table_address, count as usize * ENTRY_BYTES)
-        .ok()?;
+    let size = count as usize * ENTRY_BYTES;
+    let (table_file_offset, bytes) = if image.info.format == "macho" {
+        image.read_static_dispatch_table(table_address, size)
+    } else {
+        image.read_static_jump_table(table_address, size)
+    }
+    .ok()?;
     let mut entries = Vec::with_capacity(count as usize);
     for index in 0..count {
         let offset = index as usize * ENTRY_BYTES;

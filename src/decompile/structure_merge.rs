@@ -1386,7 +1386,7 @@ fn strip_unused_labels(list: &mut Vec<Node>, label_used: &[bool], copied: &[bool
     });
 }
 
-fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) {
+pub(super) fn for_each_list(node: &mut Node, mut visit: impl FnMut(usize, &mut Vec<Node>)) {
     match node {
         Node::If { then_, else_, .. } => {
             visit(0, then_);

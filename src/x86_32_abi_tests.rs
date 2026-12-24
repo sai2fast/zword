@@ -393,7 +393,9 @@ fn a_cycle_through_the_summary_cache_stops_at_the_unexamined_call() {
     assert_eq!(old.inferred_pops, Some(0));
     let current = read(AnalysisProfile::I386CallerCleanup);
     assert_eq!(current.pops, Err("depth-unknown".into()));
-    assert_eq!(current.inferred_pops, None);
+    // Only its own return says what A removes.
+    assert_eq!(current.inferred_pops, Some(0));
+    assert!(!current.settled);
     assert_eq!(read(AnalysisProfile::I386CallerCleanup), current);
     assert_eq!(read(AnalysisProfile::I386Returns), old);
 }
@@ -804,13 +806,10 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
         "{effects:?}"
     );
 
-    // No evidence about the callee: the call keeps its opaque effect.
+    // No evidence about the callee: the return after it tells what it removed.
     let bare = graph(vec![block(0x401000, &code, &[])]);
     let ir = crate::ir::lift_function_for_schema(&bare, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    assert!(matches!(
-        effects_of(&ir.blocks, 0x401004).as_slice(),
-        [Effect::Call { .. }, Effect::Opaque { reason }] if reason.contains("no evidence")
-    ));
+    assert_eq!(balanced(&ir.blocks, 0x401004), Some((8, Some(2))));
     // Earlier schemas are unchanged.
     let ir = crate::ir::lift_function_for_schema(
         &caller,
@@ -846,14 +845,80 @@ fn an_indirect_call_the_caller_cleans_up_after_is_cdecl() {
         ),
         "{effects:?}"
     );
-    // Without the cleanup nothing says who removes the argument.
+    // Without the cleanup the return says that the callee removes it.
     let code = [0x6a, 0x01, 0xff, 0xd0, 0xc3];
     let caller = graph(vec![block(0x401000, &code, &[])]);
     let ir = crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    assert!(matches!(
-        effects_of(&ir.blocks, 0x401002).as_slice(),
-        [Effect::Call { .. }, Effect::Opaque { reason }] if reason.contains("indirect call")
-    ));
+    assert_eq!(balanced(&ir.blocks, 0x401002), Some((4, Some(1))));
+}
+
+/// The bytes and words of a call only the stack balance explains.
+fn balanced(blocks: &[IrBlock], address: u64) -> Option<(u16, Option<u8>)> {
+    effects_of(blocks, address)
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::AbiCall {
+                convention: CallConvention::I386(call),
+                ..
+            } if call.basis == I386Basis::StackBalance => {
+                Some((call.callee_pops, call.stack_words))
+            }
+            _ => None,
+        })
+}
+
+#[test]
+fn the_stack_balance_solves_calls_only_where_every_path_agrees() {
+    let solve = |blocks: Vec<crate::analysis::Block>, calls: &[u64]| {
+        let ir = crate::ir::lift_function_for_schema(
+            &graph(blocks),
+            crate::ir::I386_ABI_IR_SCHEMA_VERSION,
+        );
+        calls
+            .iter()
+            .map(|&address| balanced(&ir.blocks, address))
+            .collect::<Vec<_>>()
+    };
+    // push 2; push 1; call eax; push 3; call edx; ret: what is pushed
+    // for the first call goes with it.
+    let code = [0x6a, 2, 0x6a, 1, 0xff, 0xd0, 0x6a, 3, 0xff, 0xd2, 0xc3];
+    assert_eq!(
+        solve(vec![block(0x401000, &code, &[])], &[0x401004, 0x401008]),
+        [Some((8, Some(2))), Some((4, Some(1)))]
+    );
+    // jz L; push 1; call eax; L: ret: the other path fixes the depth at L.
+    let joined = |last: &[u8]| {
+        vec![
+            block(0x401000, &[0x74, 4], &[0x401002, 0x401006]),
+            block(0x401002, &[0x6a, 1, 0xff, 0xd0], &[0x401006]),
+            block(0x401006, last, &[]),
+        ]
+    };
+    assert_eq!(solve(joined(&[0xc3]), &[0x401004]), [Some((4, Some(1)))]);
+    // pop ecx; ret: no answer balances both paths.
+    assert_eq!(solve(joined(&[0x59, 0xc3]), &[0x401004]), [None]);
+}
+
+#[test]
+fn an_own_return_answers_only_what_the_stack_walk_leaves_open() {
+    use crate::sweep::pe32_fixture::Pe32;
+    let summary = |code: &[u8]| {
+        let mut bytes = Pe32::new().finish(false);
+        bytes[0x400..0x400 + code.len()].copy_from_slice(code);
+        let image =
+            Image::open_snapshot_bytes(std::path::Path::new("own.dll"), bytes.into()).unwrap();
+        let read = |profile| summarize(&image, 0x401000, NESTED_DEPTH, profile);
+        (
+            read(AnalysisProfile::I386CallerCleanup).inferred_pops,
+            read(AnalysisProfile::I386Returns).inferred_pops,
+        )
+    };
+    // push eax; call edx; ret 4
+    assert_eq!(summary(&[0x50, 0xff, 0xd2, 0xc2, 4, 0]), (Some(4), None));
+    // push eax; call edx; ret 2
+    assert_eq!(summary(&[0x50, 0xff, 0xd2, 0xc2, 2, 0]), (None, None));
+    // push eax; ret 4: the depth is known, and wrong.
+    assert_eq!(summary(&[0x50, 0xc2, 4, 0]), (None, None));
 }
 
 #[test]
@@ -946,7 +1011,7 @@ fn a_modeled_caller_decompiles_with_its_arguments_and_a_known_stack() {
 fn own(code: &[u8]) -> I386Call {
     let graph = graph(vec![block(0x401000, code, &[])]);
     let ir = crate::ir::lift_function_for_schema(&graph, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    match own_convention(&ir) {
+    match own_convention(&ir, &[]) {
         CallConvention::I386(call) => call,
         other => panic!("unexpected convention: {other:?}"),
     }
@@ -1028,7 +1093,7 @@ fn a_register_read_in_a_later_block_is_still_an_argument() {
         block(0x40100a, &[0x8b, 0xc2, 0xc3], &[]),
     ]);
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(&ir, &[]) else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1058,7 +1123,7 @@ fn a_byte_written_on_every_path_is_no_entry_value_where_paths_join() {
     ]);
     assert_eq!(body.blocks[1].instructions[0].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(&ir, &[]) else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1080,7 +1145,7 @@ fn a_frame_pointer_the_body_does_not_set_does_not_veto_the_arguments() {
     let body = graph(vec![block(0x401000, &code, &[])]);
     assert_eq!(body.blocks[0].instructions[1].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(&ir, &[]) else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(
@@ -1107,7 +1172,7 @@ fn an_entry_register_written_first_or_saved_for_a_local_is_no_argument() {
     let caller = graph(vec![block(0x401000, &code, &[])]);
     assert_eq!(caller.blocks[0].instructions[0].text, "call 00402000h");
     let ir = crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
-    let CallConvention::I386(call) = own_convention(&ir) else {
+    let CallConvention::I386(call) = own_convention(&ir, &[]) else {
         panic!("a PE i386 function is summarised under the i386 convention");
     };
     assert_eq!(

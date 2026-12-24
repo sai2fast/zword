@@ -130,13 +130,13 @@ fn apcs_framed_functions_decompile_whole_with_their_arguments() {
         // call is a tail call after `ldm sp, {fp, sp, lr}`.
         let early = text("early_out");
         assert!(
-            early.contains("early_out(uint32_t arm_r0, uint32_t arm_r1)"),
+            early.contains("early_out(uint32_t *arm_r0, uint32_t arm_r1)"),
             "{name}: {early}"
         );
         assert!(
             early.contains("0xffffffea")
                 && early.contains("ext_sink(")
-                && early.contains("*(uint32_t*)"),
+                && early.contains("*arm_r0"),
             "{name}: {early}"
         );
         if optimized {
@@ -225,7 +225,7 @@ fn arm32_relocatable_objects_are_laid_out_and_decompile_whole() {
         assert!(
             early.contains("0xffffffea")
                 && early.contains("ext_sink(")
-                && early.contains("*(uint32_t*)"),
+                && early.contains("*arm_r0"),
             "{name}: {early}"
         );
         if optimized {

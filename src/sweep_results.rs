@@ -1770,6 +1770,30 @@ impl StagedBatch {
         Ok(())
     }
 
+    /// Sync a group of batches. On macOS `sync_all` empties the drive's
+    /// write cache, which also covers files handed to the drive before it,
+    /// so only the last file asks for that.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_group(batches: &[Self]) -> Result<()> {
+        let Some((last, rest)) = batches.split_last() else {
+            return Ok(());
+        };
+        for batch in rest {
+            let file = batch
+                .file
+                .as_ref()
+                .expect("staged batch still owns its file");
+            if !crate::capsule::omit_draft_sync(&batch.temporary) {
+                io_stats::timed(Op::FileSync, || nix::unistd::fsync(file))?;
+            }
+        }
+        last.sync()?;
+        for batch in rest {
+            batch.synced.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Publish a synced batch after its artifact packs are durable.
     pub(crate) fn publish(self) -> Result<()> {
         let directory = self
@@ -1908,6 +1932,22 @@ impl EncodedBatch {
     }
 }
 
+/// `data` as a deflate stream of stored blocks, made without a compressor.
+fn stored_deflate(data: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = u16::MAX as usize;
+    let blocks = data.len().div_ceil(BLOCK).max(1);
+    let mut out = Vec::with_capacity(data.len() + 5 * blocks);
+    for index in 0..blocks {
+        let block = &data[index * BLOCK..data.len().min((index + 1) * BLOCK)];
+        let len = block.len() as u16;
+        out.push(u8::from(index + 1 == blocks));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out
+}
+
 pub(crate) fn encode_batch(
     results: &Path,
     rows: &[(usize, impl BatchRecord)],
@@ -1959,10 +1999,7 @@ pub(crate) fn encode_batch(
         // Compact rows are mostly raw SHA-256 pins, which deflate does not
         // shrink: level 9 left them at 100.2% of their size. Stored deflate
         // blocks keep the format and every reader, and cost a copy.
-        let mut deflater =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
-        deflater.write_all(&compact_rows)?;
-        body = deflater.finish()?;
+        body = stored_deflate(&compact_rows);
         let digest = body_digest(&body);
         (
             results.join(format!("batch-{encoded}-{digest}{COMPACT_SUFFIX}")),

@@ -186,7 +186,7 @@ fn table() -> crate::decompile::callees::CalleeNames {
 #[test]
 fn the_table_s_own_name_is_decoded_not_the_printed_one() {
     let table = table();
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     assert_eq!(long_name().len(), 306);
     // The printed names: cut at 160 bytes, `$` and `.` written `_`.
     assert_eq!(table.name(LONG).unwrap().len(), 160);
@@ -255,7 +255,7 @@ fn the_table_s_own_name_is_decoded_not_the_printed_one() {
 #[test]
 fn a_data_name_is_respelled_only_as_one_identifier() {
     let table = table();
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     assert_eq!(names.data_name(VTABLE).as_deref(), Some("vtable_for_Foo"));
     // A scoped name is not one C identifier: `literals` would print none.
     assert_eq!(names.data_name(COUT).as_deref(), Some("_ZSt4cout"));
@@ -281,7 +281,7 @@ fn a_source_that_keeps_no_table_name_has_its_names_left_alone() {
             Some("_ZTV3Foo".to_owned())
         }
     }
-    let names = ItaniumNames::for_profile(profile::current(), &Printed).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &Printed).unwrap();
     assert_eq!(names.name(TEMPLATE).as_deref(), Some("_ZN3fooIiE3barEv"));
     assert_eq!(names.data_name(VTABLE).as_deref(), Some("_ZTV3Foo"));
 }
@@ -637,7 +637,7 @@ fn only_bit_98_wraps_the_callee_source() {
     // The dispatcher over the layer: the one before bit 99, which stands
     // over it and wraps the source as well.
     let now = profile::before_explicit_returns();
-    assert!(ItaniumNames::for_profile(profile::current(), &Names).is_some());
+    assert!(ItaniumNames::for_profile(profile::before_source_forms(), &Names).is_some());
     assert!(now.has_itanium_names() && !prior.has_itanium_names());
     assert_eq!(now.id, prior.id | bit);
     assert_eq!(
@@ -666,20 +666,20 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
     for format in ["macho", "pe"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
-        let now = profile::for_graph(profile::current(), &graph);
+        let now = profile::for_graph(profile::before_source_forms(), &graph);
         assert_eq!(now, prior, "{format}");
         let text = |dispatcher| {
             let output = pipeline::run_with(&graph, &Context::for_profile(dispatcher), &Names);
             output.decompilation.text()
         };
-        let after = text(profile::current());
+        let after = text(profile::before_source_forms());
         assert_eq!(text(profile::before_itanium_names()), after, "{format}");
         assert!(after.contains("_ZN3fooIiE3barEv("), "{format}:\n{after}");
     }
     for format in ["elf"] {
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
-        let now = profile::for_graph(profile::current(), &graph);
+        let now = profile::for_graph(profile::before_source_forms(), &graph);
         assert!(
             now.has_itanium_names() && !prior.has_itanium_names(),
             "{format}"
@@ -694,7 +694,7 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
             output.decompilation.text()
         };
         let before = text(profile::before_itanium_names());
-        let after = text(profile::current());
+        let after = text(profile::before_source_forms());
         assert!(before.contains("_ZN3fooIiE3barEv("), "{format}:\n{before}");
         assert!(!before.contains("foo_int::bar"), "{format}:\n{before}");
         assert!(after.contains("foo_int::bar("), "{format}:\n{after}");
@@ -711,7 +711,7 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
         };
         assert_eq!(
             plain(profile::before_itanium_names()),
-            plain(profile::current())
+            plain(profile::before_source_forms())
         );
     }
 }
@@ -729,7 +729,7 @@ fn printed(rows: &[&str]) -> Vec<(String, String, String)> {
         .map(|(index, raw)| (0x1_0000 + 16 * index as u64, *raw))
         .collect();
     let table = crate::decompile::callees::CalleeNames::of_table_names(&functions, &[], &[]);
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     let printed: Vec<(String, String, String)> = functions
         .iter()
         .map(|&(address, raw)| {
@@ -765,7 +765,7 @@ fn assert_stub_names_are_their_own(
         .collect();
     let table = crate::decompile::callees::CalleeNames::of_table_names(functions, &[], &[])
         .with_plt(&stubs, &exports);
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     let mut taken: HashMap<String, u64> = HashMap::new();
     for row in printed {
         for name in [&row.1, &row.2, &row.0] {
@@ -1045,7 +1045,7 @@ fn the_names_of_an_image_are_decoded_within_a_bound_on_work() {
             .map(|(address, raw)| (*address, raw.as_str()))
             .collect();
         let table = crate::decompile::callees::CalleeNames::of_table_names(&functions, &[], &[]);
-        let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+        let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
         let before = units_done();
         let started = std::time::Instant::now();
         let first = names.name(rows[0].0).unwrap();
@@ -1121,7 +1121,7 @@ fn a_spelling_many_names_share_is_compared_in_a_bound_number_of_steps() {
         .collect();
     rows.resize(2 * NAMES, "f_int".to_owned());
     let table = table_of(&rows);
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     let started = std::time::Instant::now();
     let first = names.name(0x10_0000).unwrap();
     let elapsed = started.elapsed();
@@ -1159,7 +1159,7 @@ fn tables_above_the_bound_on_comparing_keep_every_name_mangled() {
     let address = |index: u64| 0x10_0000 + 16 * index;
     // Within the bound the names decode.
     let table = table_of(&rows);
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     assert_eq!(names.name(address(0)).as_deref(), Some("foo_int::bar"));
     assert!(!table.itanium_names_limited());
     let (cost, steps) = table.itanium_census_table_work();
@@ -1171,7 +1171,7 @@ fn tables_above_the_bound_on_comparing_keep_every_name_mangled() {
         // Nothing is said of an image before its names are asked for.
         assert_eq!(table.itanium_names_note(), None);
         table.decide_itanium_names_within(bound);
-        let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+        let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
         let before = crate::classes::demangle::units_done();
         for (index, raw) in rows.iter().enumerate() {
             let at = address(index as u64);
@@ -1373,7 +1373,7 @@ fn a_name_a_bound_left_mangled_changes_no_status_and_adds_no_unknown() {
     let json = |output: &pipeline::Output| serde_json::to_string(&output.decompilation).unwrap();
     // Within the bounds: the decoded name, and nothing to say.
     let within = table();
-    let decoded = run(&within, profile::current());
+    let decoded = run(&within, profile::before_source_forms());
     let text = decoded.decompilation.text();
     assert!(text.contains("foo_int::bar("), "{text}");
     assert_eq!(within.itanium_names_note(), None);
@@ -1401,7 +1401,7 @@ fn a_name_a_bound_left_mangled_changes_no_status_and_adds_no_unknown() {
         (&over_table, ITANIUM_NAMES_NOT_DECODED),
         (&over_work, ITANIUM_NAMES_PARTLY_DECODED),
     ] {
-        let bounded = run(bounded_table, profile::current());
+        let bounded = run(bounded_table, profile::before_source_forms());
         // The released profiles' answer, to the byte: the lines, the
         // status, the unknowns and what a signature is read from.
         assert_eq!(json(&bounded), json(&released), "{note}");
@@ -1469,7 +1469,7 @@ fn a_plt_stub_of_an_export_prints_what_its_definition_prints() {
         evidence(0x1080, "_ZN3fooIiE3quxEv", 0x2020),
     ];
     let exports = ElfPltExports::for_graph(&graph, &table).unwrap();
-    let names = ItaniumNames::for_profile(profile::current(), &exports).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &exports).unwrap();
     assert_eq!(names.name(0x2000).as_deref(), Some("foo_int::bar"));
     assert_eq!(names.name(0x1060).as_deref(), Some("foo_int::bar"));
     // The overloads share a spelling: the definition and its stub print
@@ -1563,7 +1563,7 @@ fn a_symbol_named_from_elsewhere_takes_the_released_name_of_its_one_entry() {
         .map(|&(stub, symbol, definition)| evidence(stub, symbol, definition))
         .collect();
     let exports = ElfPltExports::for_graph(&graph, &table).unwrap();
-    let names = ItaniumNames::for_profile(profile::current(), &exports).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &exports).unwrap();
     let name = |address: u64| names.name(address).unwrap();
     // The definitions print as every released profile prints them where
     // that name is one table spelling's alone.
@@ -1716,7 +1716,7 @@ fn a_plt_stub_prints_the_name_of_what_it_jumps_to_and_plt() {
             (0x50a0, 0x20a0, "drop"),
         ],
     );
-    let names = ItaniumNames::for_profile(profile::current(), &table).unwrap();
+    let names = ItaniumNames::for_profile(profile::before_source_forms(), &table).unwrap();
     let scale = tagged("shop::scale", "_ZN4shop5scaleEi");
     let expected = [
         // The stub of an export: a C name, a tagged name, a decoded one.
@@ -1830,7 +1830,7 @@ fn a_text_that_is_no_spelling_is_not_searched_for() {
     }
     for format in ["elf", "macho", "pe"] {
         let graph = graph(format);
-        let selected = profile::for_graph(profile::current(), &graph);
+        let selected = profile::for_graph(profile::before_source_forms(), &graph);
         assert_eq!(
             selected.has_itanium_names(),
             printed_for(&graph.format, &graph.architecture),

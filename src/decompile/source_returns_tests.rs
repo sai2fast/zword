@@ -143,7 +143,8 @@ fn a_void_return_prints_where_its_nop_block_stands() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert!(printed.contains("if (rdi == 0) return;"), "{printed}");
@@ -193,7 +194,8 @@ fn each_return_value_prints_where_it_is_set() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert_eq!(printed.matches("return").count(), 2, "{printed}");
@@ -251,7 +253,8 @@ fn a_tail_with_statements_is_printed_once() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert_eq!(printed.matches("g_3000 = 2;").count(), 1, "{printed}");
@@ -293,7 +296,8 @@ fn an_if_at_the_end_of_a_void_function_stays_an_if() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert!(printed.contains("if (rdi == 0) return;"), "{printed}");
@@ -317,7 +321,8 @@ fn an_argument_read_in_another_block_is_no_unoptimized_frame() {
     assert!(!unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let output = run_profile(&ir, Some(side("elf", "x86_64")), profile::current());
     assert_eq!(text(&output), before(&ir));
@@ -330,7 +335,8 @@ fn a_function_without_a_frame_pointer_is_no_unoptimized_frame() {
     assert!(!unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
 }
 
@@ -359,13 +365,15 @@ fn zeroing_idioms_read_nothing() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     epilogue_mut(&mut ir).instructions[0].bytes = "4889c8".into();
     assert!(!unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
 }
 
@@ -433,7 +441,8 @@ fn a_test_that_assigns_first_prints_in_one_condition() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     // The assignment prints where the test reads it, as C writes it.
@@ -508,7 +517,8 @@ fn a_loop_test_of_two_tests_prints_in_the_while() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert!(printed.contains(" && "), "{printed}");
@@ -565,7 +575,8 @@ fn a_condition_of_both_operators_prints_whole() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert!(
@@ -630,7 +641,8 @@ fn a_condition_whose_arm_is_a_loop_prints_whole() {
     assert!(unoptimized_frame(
         &ir,
         Some(crate::ir::CallConvention::SysvAmd64),
-        &["rdi"]
+        &["rdi"],
+        false
     ));
     let printed = layered(&ir);
     assert!(!printed.contains("goto"), "{printed}");
@@ -708,7 +720,7 @@ fn frame_pointer_optimized(kind: u8) -> FunctionIr {
 #[test]
 fn frame_pointer_code_that_keeps_values_in_registers_is_no_unoptimized_frame() {
     let sysv = Some(crate::ir::CallConvention::SysvAmd64);
-    let frame = |kind| unoptimized_frame(&frame_pointer_optimized(kind), sysv, &["rdi"]);
+    let frame = |kind| unoptimized_frame(&frame_pointer_optimized(kind), sysv, &["rdi"], false);
     // Without the tells, the frame alone passes.
     assert!(frame(0));
     // The parameter is tested where it came, not stored first.

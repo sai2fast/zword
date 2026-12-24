@@ -101,6 +101,8 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             profile::current().id,
             PREVIOUS
                 | STATUS_BIT
+                | (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
@@ -130,19 +132,28 @@ fn compare_elf(graph: &FunctionGraph, old: &Run, fresh: &Run, demoted: bool) -> 
     );
     compare(old, &status, demoted)?;
     let (before, after) = (&status.output, &fresh.output);
-    // Bits 93, 94, 96, 98 and 106 to 108 all select these graphs.
+    // Bits 60, 93, 94, 96, 98 and 106 to 108 all select these graphs.
     assert_eq!(
         before.profile.id ^ after.profile.id,
-        (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+        (1 << 60)
+            | (1 << 93)
+            | (1 << 94)
+            | (1 << 96)
+            | (1 << 98)
+            | (1 << 106)
+            | (1 << 107)
+            | (1 << 108)
     );
     assert_eq!(status.log.encode(ENTRY)?, fresh.log.encode(ENTRY)?);
     assert_eq!(
         serde_json::to_vec(&before.ir)?,
         serde_json::to_vec(&after.ir)?
     );
+    // Bit 60 also changes the text.
+    let prior = run(graph, &NoCallees, profile::before_source_forms());
     assert_eq!(
         serde_json::to_vec(&before.decompilation)?,
-        serde_json::to_vec(&after.decompilation)?
+        serde_json::to_vec(&prior.output.decompilation)?
     );
     assert_eq!(before.ssa.status(), after.ssa.status());
     assert_eq!(before.provenance, after.provenance);

@@ -798,8 +798,12 @@ pub(crate) fn signature_of_text(
             .and_then(|types| types.returns.as_ref())
             .is_some_and(|returns| returns.ty == "void");
     let typed = typed.filter(|_| !float_result);
-    let void = void && !float_result;
-    signature_of_types(&emitted.summary, params, typed, void, entry)
+    // From the source-forms layer on, a text declared `void` answers so: a
+    // floating-point value left out is no integer result.
+    let void = void
+        && (!float_result || profile.has_source_forms() && !unknowns.iter().any(second_reason));
+    let others = &typing.void_exits().others;
+    signature_of_types(&emitted.summary, params, typed, void, others, entry)
 }
 
 /// The signature of a body whose whole text prints: its typed parameters,
@@ -809,12 +813,17 @@ fn signature_of_types(
     params: Vec<Option<super::library_types::SharedType>>,
     typed: Option<super::library_types::SharedType>,
     void: bool,
+    others: &[u64],
     entry: u64,
 ) -> Option<BodySignature> {
     let returns = match typed {
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,
         _ => BodyReturn::Unknown,
+    };
+    let handed_on = match returns {
+        BodyReturn::Unknown => others.to_vec(),
+        _ => Vec::new(),
     };
     let name = summary
         .name
@@ -824,6 +833,7 @@ fn signature_of_types(
         name,
         params,
         returns,
+        handed_on,
     };
     (!signature.is_empty()).then_some(signature)
 }
@@ -895,6 +905,7 @@ pub(super) fn signature_without_text(
         params,
         typed,
         void,
+        &typing.void_exits().others,
         function.entry,
     ))
 }
@@ -1378,6 +1389,8 @@ pub struct StoredReads {
     a64_taken: Mutex<Option<Option<Arc<A64Taken>>>>,
     /// Second-result answers (the pair-results layer), by entry.
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
+    /// ARM32 bodies as the ARM32 arguments layer reads them, by entry.
+    arm32: Mutex<HashMap<u64, Option<super::arm32_reads::Reads>>>,
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention and the PE x64 zeroing rule used by the querying plan.
     closed: Mutex<HashMap<(u64, Discriminant<CallConvention>, bool), Option<CachedBody>>>,
@@ -1535,6 +1548,7 @@ impl StoredReads {
             snapshot: None,
             image: OnceLock::new(),
             bodies: Mutex::new(HashMap::new()),
+            arm32: Mutex::new(HashMap::new()),
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
             unread: Mutex::new(HashMap::new()),
@@ -1846,7 +1860,7 @@ impl StoredReads {
     }
 
     fn read_arm32_tail_entries(&self) -> Option<Vec<(u64, crate::arm32::ArmMode)>> {
-        use crate::discovery::{CandidateEvidence, DiscoveryPolicy, discover_with_policy};
+        use crate::discovery::{CandidateEvidence, discover_for_function_index};
         use crate::function_index::{self, DISCOVERY_LIMITS, Stored, evidence};
 
         let image = self.image()?;
@@ -1869,9 +1883,9 @@ impl StoredReads {
                 })
                 .collect()
         } else {
-            // Recompute the same v134 ARM evidence. User-defined entries
-            // and new discovery options do not enter this policy.
-            let result = discover_with_policy(image, DISCOVERY_LIMITS, DiscoveryPolicy::CURRENT);
+            // Recompute the index's own evidence, without user entries.
+            let (result, _) =
+                discover_for_function_index(image, DISCOVERY_LIMITS, Vec::new()).ok()?;
             let mut entries: Vec<_> = result
                 .candidates
                 .into_iter()
@@ -1964,6 +1978,9 @@ impl StoredReads {
     /// A PLT stub of one of the image's own exports is read as the image's
     /// definition of the symbol.
     pub fn float_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u8> {
+        if convention == CallConvention::Aapcs32Vfp {
+            return Some(self.arm32_body(entry)?.floats);
+        }
         if convention != CallConvention::SysvAmd64 {
             return None;
         }
@@ -2372,6 +2389,39 @@ impl StoredReads {
         found
     }
 
+    fn arm32_body(&self, entry: u64) -> Option<super::arm32_reads::Reads> {
+        self.arm32_body_with(entry, |image| super::arm32_reads::analyze(image, entry))
+    }
+
+    /// Answer for the function of `graph`, which a caller may ask for: the
+    /// graph is the one `arm32_reads::analyze` would make.
+    pub(crate) fn note_arm32_graph(&self, graph: &crate::analysis::FunctionGraph) {
+        self.arm32_body_with(graph.entry, |image| {
+            super::arm32_reads::read_graph(image, graph)
+        });
+    }
+
+    fn arm32_body_with(
+        &self,
+        entry: u64,
+        read: impl FnOnce(&Image) -> Option<super::arm32_reads::Reads>,
+    ) -> Option<super::arm32_reads::Reads> {
+        let locked = || self.arm32.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(known) = locked().get(&entry) {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let found = read(image);
+        // As for `body`: an answer a failed read cut short is not kept.
+        if image.capture_failure().is_none() {
+            let mut bodies = locked();
+            if bodies.len() < MAX_CACHED {
+                bodies.insert(entry, found.clone());
+            }
+        }
+        found
+    }
+
     /// The argument registers of `convention` that the function at `entry`
     /// reads, when its body and every body it forwards a register to are
     /// closed ([`analyze_closed`], [`resolve_closed`]); the valid-C layer.
@@ -2383,6 +2433,11 @@ impl StoredReads {
         convention: CallConvention,
         import_reads: impl FnMut(u64) -> Option<u32>,
     ) -> Option<u32> {
+        if super::arm32_reads::is_aapcs32(convention) {
+            return Some(super::arm32_reads::resolve(entry, |address| {
+                self.arm32_body(address)
+            }));
+        }
         let mut eligible = convention == CallConvention::MicrosoftX64
             && PE_ZEROED_ARGUMENTS.with(std::cell::Cell::get);
         resolve_closed(
