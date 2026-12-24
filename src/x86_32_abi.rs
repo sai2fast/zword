@@ -177,6 +177,8 @@ pub enum I386Basis {
     /// The type of every event at the offset, when no class of the object is
     /// known: they must agree.
     EventTypes,
+    /// The declaration of the DirectX interface the object has.
+    Interface,
     /// The code of every method with the number, of any class
     /// (`call` by number with no known object, `@CallDynaInst`).
     NumberedMethods,
@@ -197,6 +199,7 @@ impl I386Basis {
             Self::ClassMethods => "methods of the object's class",
             Self::EventType => "type of the event of the object's class",
             Self::EventTypes => "type of every event at the offset",
+            Self::Interface => "the interface's declaration",
             Self::NumberedMethods => "every method with the number",
         }
     }
@@ -930,7 +933,7 @@ fn method_calls(
                         .collect();
                     methods_together(&methods)
                 }
-                MethodTarget::Fixed(fixed) => Some(fixed_summary(fixed.words)),
+                MethodTarget::Fixed(fixed) => Some(fixed_summary(fixed)),
                 MethodTarget::Numbered(number) => {
                     let methods: Vec<CalleeStack> = model
                         .classes
@@ -990,7 +993,10 @@ fn method_target(
         return Some((site.key(), MethodTarget::Site(site)));
     }
     if let Some(&fixed) = model.fixed.get(&address) {
-        let key = 4u64 << 48 | u64::from(fixed.known_class) << 8 | u64::from(fixed.words);
+        let key = 4u64 << 48
+            | u64::from(fixed.stdcall) << 9
+            | u64::from(fixed.known_class) << 8
+            | u64::from(fixed.words);
         return Some((key, MethodTarget::Fixed(fixed)));
     }
     let &number = model.by_number_only.get(&address)?;
@@ -1000,10 +1006,21 @@ fn method_target(
     ))
 }
 
-/// What a call of an event handler with `words` words (Self and one per
-/// parameter) returns and removes: the words in EAX, EDX and ECX, and those
-/// beyond the third on the stack.
-fn fixed_summary(words: u8) -> CalleeStack {
+/// What a call of a fixed method returns and removes. An event handler with
+/// `words` words (Self and one per parameter) returns the words in EAX, EDX
+/// and ECX, and removes those beyond the third from the stack. A stdcall
+/// method (a DirectX interface's, `Fixed::stdcall`) takes all its words on
+/// the stack and pops them; it is not Delphi and has no register results.
+fn fixed_summary(fixed: crate::delphi_classes::Fixed) -> CalleeStack {
+    let words = fixed.words;
+    if fixed.stdcall {
+        let bytes = 4 * u16::from(words);
+        return CalleeStack {
+            pops: Ok(bytes),
+            stack_read: bytes,
+            ..CalleeStack::default()
+        };
+    }
     let stack = if words > 3 {
         4 * u16::from(words - 3)
     } else {
@@ -3675,6 +3692,7 @@ fn model_calls_without(
             {
                 let basis = match (key >> 48, key >> 8 & 1) {
                     (3, _) => I386Basis::NumberedMethods,
+                    (4, _) if key >> 9 & 1 == 1 => I386Basis::Interface,
                     (4, 1) => I386Basis::EventType,
                     (4, _) => I386Basis::EventTypes,
                     _ => I386Basis::ClassMethods,
@@ -3979,6 +3997,7 @@ fn model_calls_without(
                 I386Basis::ClassMethods
                     | I386Basis::EventType
                     | I386Basis::EventTypes
+                    | I386Basis::Interface
                     | I386Basis::NumberedMethods
             ))
         })

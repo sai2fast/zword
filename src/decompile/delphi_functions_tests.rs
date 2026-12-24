@@ -695,20 +695,11 @@ fn a_numbered_call_whose_methods_take_different_words_keeps_its_mark() {
     assert!(shown.contains("/*?*/"), "{shown}");
 }
 
-/// A function at 0x401020 that calls `setup` (code ending in the call and
-/// `ret`) on an object in EBX of no known class. The class at 0x401100 has
-/// no parent, a size of 0x10, one method at 0x401060 and one event at offset
-/// 8, whose handler at 0x401150 takes Self and one integer.
-fn unknown_event(setup: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0x90; 0x200];
-    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
-    put(0, &call(0, 0x20));
-    put(5, &[0xc3]);
-    put(0x20, setup);
-    put(0x60, &[0xc3]);
-    // The class: its type info at 0x401110, its name at 0x401104.
+/// The class table of the class at 0x401100, shared by the fixtures: its
+/// self pointer, size, parent, the methods table at 0x100 (one method at
+/// 0x401060), its name at 0x104, and `info` as the type info word at 0xc4.
+fn class_table(bytes: &mut [u8], info: u32) {
     let class = 0x40_1100u32;
-    let info = 0x40_1110u32;
     // The slots from -72 to -48 hold no table: zeros, not the fill.
     let words = [
         (0xb4, class),
@@ -725,9 +716,24 @@ fn unknown_event(setup: &[u8]) -> Vec<u8> {
         (0x100, 0x40_1060),
     ];
     for (at, word) in words {
-        put(at, &word.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
-    put(0x104, b"\x03TIt");
+    bytes[0x104..0x108].copy_from_slice(b"\x03TIt");
+}
+
+/// A function at 0x401020 that calls `setup` (code ending in the call and
+/// `ret`) on an object in EBX of no known class. The class at 0x401100 has
+/// no parent, a size of 0x10, one method at 0x401060 and one event at offset
+/// 8, whose handler at 0x401150 takes Self and one integer.
+fn unknown_event(setup: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x90; 0x200];
+    // The class: its type info at 0x401110, its name at 0x401104.
+    class_table(&mut bytes, 0x40_1110);
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    put(0, &call(0, 0x20));
+    put(5, &[0xc3]);
+    put(0x20, setup);
+    put(0x60, &[0xc3]);
     // The type info: the class's name, its unit, one property: its type (a
     // cell at 0x401144 holding the handler at 0x401150), its getter a field
     // at 8, its name.
@@ -846,4 +852,53 @@ fn a_rep_movsd_outside_delphi_stays_opaque_without_a_helper() {
         !shown.contains("__copy32") && !shown.contains("__fill"),
         "{shown}"
     );
+}
+
+/// The routine at 0x401020 calls a method of an IDirectDraw7 that the entry
+/// at 0x401000 made with the factory at 0x401050 (a `ret`): the entry passes
+/// the global at 0x403000 and the IID at 0x401160 to it, then calls the
+/// routine. The routine calls CreateClipper (slot 0x10, 4 words) through the
+/// global. The class table at 0x401100 has no type info.
+fn directx_object(iid: [u8; 16]) -> Vec<u8> {
+    let mut bytes = vec![0x90; 0x200];
+    class_table(&mut bytes, 0);
+    bytes[0x160..0x170].copy_from_slice(&iid);
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    // `push &G; push &IID; call factory; call routine; ret`
+    let mut entry = vec![0x68];
+    entry.extend_from_slice(&0x40_3000u32.to_le_bytes());
+    entry.push(0x68);
+    entry.extend_from_slice(&0x40_1160u32.to_le_bytes());
+    entry.extend_from_slice(&call(0x0a, 0x50));
+    entry.extend_from_slice(&call(0x0f, 0x20));
+    entry.push(0xc3);
+    put(0, &entry);
+    // `push 0; push 0; push 0; mov eax,[G]; push eax; mov eax,[eax];
+    //  call [eax+0x10]; ret`
+    let mut user = vec![0x6a, 0, 0x6a, 0, 0x6a, 0, 0xa1];
+    user.extend_from_slice(&0x40_3000u32.to_le_bytes());
+    user.extend_from_slice(&[0x50, 0x8b, 0x00, 0xff, 0x50, 0x10, 0xc3]);
+    put(0x20, &user);
+    put(0x50, &[0xc3]);
+    put(0x60, &[0xc3]);
+    bytes
+}
+
+#[test]
+fn a_call_through_a_directx_interface_takes_its_declared_words() {
+    let iid = crate::directx7::INTERFACES
+        .iter()
+        .find(|found| found.name == "IDirectDraw7")
+        .expect("interface")
+        .iid;
+    let shown = text_at(&directx_object(iid), true, 0x40_1020);
+    assert!(shown.contains("the interface's declaration"), "{shown}");
+    assert!(!shown.contains("/*?*/"), "{shown}");
+    assert!(shown.contains("(g_403000, 0, 0, 0)"), "{shown}");
+}
+
+#[test]
+fn a_call_through_a_directx_interface_without_its_iid_says_no_declaration() {
+    let shown = text_at(&directx_object([0; 16]), true, 0x40_1020);
+    assert!(!shown.contains("the interface's declaration"), "{shown}");
 }

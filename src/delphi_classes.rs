@@ -126,11 +126,6 @@ pub(crate) fn numbered_key(number: u16) -> u64 {
     3 << 48 | u64::from(number) << 32
 }
 
-/// Whether a key is that of [`numbered_key`].
-pub(crate) fn is_numbered_key(key: u64) -> bool {
-    key >> 48 == 3
-}
-
 /// Which method of the class is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Slot {

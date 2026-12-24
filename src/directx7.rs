@@ -14,6 +14,8 @@
 pub(crate) struct Method {
     /// Vtable offset in bytes; a multiple of 4.
     pub slot: u32,
+    // The name labels the row; the tests read it.
+    #[allow(dead_code)]
     pub name: &'static str,
     /// Stack words of the stdcall call, Self included.
     pub words: u8,
@@ -23,6 +25,8 @@ pub(crate) struct Method {
 
 /// One DirectX 7 interface.
 pub(crate) struct Interface {
+    // The name labels the row; the tests read it.
+    #[allow(dead_code)]
     pub name: &'static str,
     /// The IID in memory order.
     pub iid: [u8; 16],
