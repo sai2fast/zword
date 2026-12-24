@@ -171,6 +171,15 @@ pub enum I386Basis {
     /// may reach, from the class its object is found to have
     /// (`crate::delphi_classes`). The class is inferred.
     ClassMethods,
+    /// The type of the event (an event field's handler, `crate::delphi_classes`),
+    /// from the class its object is found to have.
+    EventType,
+    /// The type of every event at the offset, when no class of the object is
+    /// known: they must agree.
+    EventTypes,
+    /// The code of every method with the number, of any class
+    /// (`call` by number with no known object, `@CallDynaInst`).
+    NumberedMethods,
 }
 
 impl I386Basis {
@@ -186,6 +195,9 @@ impl I386Basis {
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
             Self::ClassMethods => "methods of the object's class",
+            Self::EventType => "type of the event of the object's class",
+            Self::EventTypes => "type of every event at the offset",
+            Self::NumberedMethods => "every method with the number",
         }
     }
 }
@@ -896,27 +908,56 @@ fn method_calls(
     let Some(model) = image.delphi_classes() else {
         return lines;
     };
+    // The keys whose summary was tried, found or not.
+    let mut tried = HashSet::new();
     for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
-        let Some(&site) = model.sites.get(&record.address) else {
-            continue;
-        };
         if !matches!(record.flow.as_str(), "call" | "indirect_call") {
             continue;
         }
         // Outside the 32-bit addresses, so that it is no callee's.
-        let key = site.key();
-        if let std::collections::btree_map::Entry::Vacant(line) = lines.entry(key) {
-            let methods: Vec<CalleeStack> = model
-                .classes
-                .implementations(site)
-                .into_iter()
-                .take(MAX_METHODS)
-                .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
-                .collect();
-            let Some(together) = methods_together(&methods) else {
-                continue;
+        let Some((key, target)) = method_target(model, record.address) else {
+            continue;
+        };
+        if tried.insert(key) {
+            let summary = match target {
+                MethodTarget::Site(site) => {
+                    let methods: Vec<CalleeStack> = model
+                        .classes
+                        .implementations(site)
+                        .into_iter()
+                        .take(MAX_METHODS)
+                        .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
+                        .collect();
+                    methods_together(&methods)
+                }
+                MethodTarget::Fixed(fixed) => Some(fixed_summary(fixed.words)),
+                MethodTarget::Numbered(number) => {
+                    let methods: Vec<CalleeStack> = model
+                        .classes
+                        .numbered(number)
+                        .into_iter()
+                        .take(MAX_METHODS + 1)
+                        .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
+                        .collect();
+                    let unknown = methods.is_empty()
+                        || methods.len() > MAX_METHODS
+                        || methods.iter().any(|method| {
+                            method.other.is_some()
+                                || (method.pops.is_err() && method.inferred_pops.is_none())
+                        });
+                    if unknown {
+                        None
+                    } else {
+                        methods_together(&methods)
+                    }
+                }
             };
-            line.insert(together.words());
+            if let Some(together) = summary {
+                lines.insert(key, together.words());
+            }
+        }
+        if !lines.contains_key(&key) {
+            continue;
         }
         lines.insert(
             record.address,
@@ -928,6 +969,55 @@ fn method_calls(
         );
     }
     lines
+}
+
+/// The object a call of a Delphi image goes to, as [`method_calls`] reads it.
+enum MethodTarget {
+    /// A method of the class the object is found to have.
+    Site(crate::delphi_classes::Site),
+    /// An event handler called with the words of [`crate::delphi_classes::Fixed`].
+    Fixed(crate::delphi_classes::Fixed),
+    /// A method by its number, of any class.
+    Numbered(u16),
+}
+
+/// The key of a call's methods and what they are, for a call at `address`.
+fn method_target(
+    model: &crate::delphi_classes::Model,
+    address: u64,
+) -> Option<(u64, MethodTarget)> {
+    if let Some(&site) = model.sites.get(&address) {
+        return Some((site.key(), MethodTarget::Site(site)));
+    }
+    if let Some(&fixed) = model.fixed.get(&address) {
+        let key = 4u64 << 48 | u64::from(fixed.known_class) << 8 | u64::from(fixed.words);
+        return Some((key, MethodTarget::Fixed(fixed)));
+    }
+    let &number = model.by_number_only.get(&address)?;
+    Some((
+        crate::delphi_classes::numbered_key(number),
+        MethodTarget::Numbered(number),
+    ))
+}
+
+/// What a call of an event handler with `words` words (Self and one per
+/// parameter) returns and removes: the words in EAX, EDX and ECX, and those
+/// beyond the third on the stack.
+fn fixed_summary(words: u8) -> CalleeStack {
+    let stack = if words > 3 {
+        4 * u16::from(words - 3)
+    } else {
+        0
+    };
+    CalleeStack {
+        pops: Ok(stack),
+        stack_read: stack,
+        delphi: true,
+        eax: words >= 1,
+        edx: words >= 2,
+        ecx: words >= 3,
+        ..CalleeStack::default()
+    }
 }
 
 /// What a caller may count on for a call that reaches one of these methods.
@@ -3555,15 +3645,21 @@ fn model_calls_without(
                 .and_then(|call| call.method)
                 .filter(|_| delphi && methods)
                 .and_then(|key| Some((key, callees.get(&key)?)));
-            if let Some((address, reached)) = methods
+            if let Some((key, reached)) = methods
                 && let Ok(call) = decide(
-                    &ControlTarget::Direct { address },
+                    &ControlTarget::Direct { address: key },
                     record,
                     &callees,
                     None,
                     true,
                 )
             {
+                let basis = match (key >> 48, key >> 8 & 1) {
+                    (3, _) => I386Basis::NumberedMethods,
+                    (4, 1) => I386Basis::EventType,
+                    (4, _) => I386Basis::EventTypes,
+                    _ => I386Basis::ClassMethods,
+                };
                 decisions.insert(
                     record.address,
                     Ok(Decision::Call(I386Call {
@@ -3571,7 +3667,7 @@ fn model_calls_without(
                         narrow: reached.narrow(),
                         x87: reached.x87,
                         floats: reached.floats,
-                        basis: I386Basis::ClassMethods,
+                        basis,
                         ..call
                     })),
                 );
@@ -3859,7 +3955,13 @@ fn model_calls_without(
     // The stack says that some object has another class.
     if failure.is_some()
         && decisions.values().any(|decision| {
-            matches!(decision, Ok(Decision::Call(call)) if call.basis == I386Basis::ClassMethods)
+            matches!(decision, Ok(Decision::Call(call)) if matches!(
+                call.basis,
+                I386Basis::ClassMethods
+                    | I386Basis::EventType
+                    | I386Basis::EventTypes
+                    | I386Basis::NumberedMethods
+            ))
         })
     {
         return model_calls_without(graph, blocks, schema_version, opaque, false);
