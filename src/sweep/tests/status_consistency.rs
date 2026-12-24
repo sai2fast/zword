@@ -21,13 +21,17 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
         (X64, MACHO_SLICE_SWEEP_PROFILE),
     ] {
         let old = before_ssa_provenance(cpu.newest_key(name));
-        let fresh = cpu.rendering_key(name);
+        let fresh = without_source_forms(cpu.rendering_key(name));
         let mut expected = old.clone();
         expected.semantic_profile |= STATUS;
         let status = before_individual_frame_declarations(cpu.newest_key(name));
         assert_eq!(status, expected);
         assert!(semantic_profile_of(Some(&fresh)).has_ssa_provenance());
-        let listed = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
+        assert_eq!(
+            detached_semantic_keys(profile(name)).next(),
+            Some(cpu.rendering_key(name))
+        );
+        let listed = below_source_forms(detached_semantic_keys(profile(name)));
         assert_eq!(listed[0], fresh);
         // Bit 99 heads the lists of the ARM32 ELF and ELF AArch64 keys and
         // no other.
@@ -45,10 +49,11 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
                 .iter()
                 .filter(|key| key.semantic_profile & (1 << 99) != 0)
                 .count(),
-            usize::from(returned)
+            // Bit 89 stands over it on the ARM32 key.
+            usize::from(returned) + usize::from(name == ARM32_ELF_CORE_SWEEP_PROFILE)
         );
         let all = keys_before_itanium_names(profile(name)).collect::<Vec<_>>();
-        assert_eq!(current_rendering(all[0].clone()), fresh);
+        assert_eq!(before_source_forms(all[0].clone()), fresh);
         // The list of the key that takes bit 98 comes back below that
         // key, which was checked; any other list comes back whole, and its
         // bit 99 key, where it has one, is checked here.
@@ -57,7 +62,9 @@ fn only_eligible_dispatchers_gain_a_successor_before_the_prior_key() -> Result<(
             &all[..]
         } else {
             assert_eq!(all, listed);
-            if returned {
+            if name == ARM32_ELF_CORE_SWEEP_PROFILE {
+                check_explicit_return_prefix(check_arm32_argument_prefix(&all))
+            } else if returned {
                 check_explicit_return_prefix(&all)
             } else {
                 &all[..]
@@ -179,7 +186,7 @@ fn detached_pe_x64_plans_keep_leaf_pins_without_the_call_layer() -> Result<()> {
     let after = read(&fresh)?;
     assert_eq!(after.0, before.0);
     assert_ne!(after.1, before.1);
-    assert_eq!(after.2, before.2 | STATUS);
+    assert_eq!(after.2, before.2 | STATUS | (1 << 60));
     assert_eq!(read(&old)?, before);
     Ok(())
 }
@@ -211,7 +218,7 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
         marked.clone(),
         Some(&path),
         || {
-            let image = thumb_calls_snapshot(&path, id)?.context("verified Thumb image")?;
+            let image = stripped_thumb_snapshot(&path, id)?.context("verified Thumb image")?;
             Ok(SweepPlanImage::Verified(image))
         },
     )?;
@@ -227,7 +234,7 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
     assert_eq!(run_sweep_slice(root, id, &old.sweep_id, 1)?.pending, 2);
     marked.semantic_profile |= STATUS;
     assert_eq!(marked, status_thumb_calls_key());
-    // New plans take the caller widths of bit 95 over the status key.
+    // Later plans take the caller widths of bit 95 over the status key.
     let marked = with_arm32_caller_widths(marked);
     assert_eq!(marked, widths_thumb_calls_key());
     // And the APCS frames of bit 97 over those.
@@ -236,7 +243,7 @@ fn detached_thumb_plans_resume_with_their_own_rendering() -> Result<()> {
     // And the explicit returns of bit 99 over those.
     let marked = with_explicit_returns(marked);
     assert_eq!(marked, thumb_calls_key());
-    let fresh = fixture.prepare();
+    let fresh = prepare_thumb_calls(&fixture)?;
     assert_eq!(fresh.candidate_count, 3);
     assert_eq!(original, inventory(&fresh)?);
     assert_eq!(
@@ -303,7 +310,14 @@ fn mixed_sweep_pins_replay_their_original_ssa_in_both_cache_orders() -> Result<(
         assert_eq!(stored(&before.1)? ^ stored(&status.1)?, STATUS);
         assert_eq!(
             stored(&status.1)? ^ stored(&after.1)?,
-            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 96)
+                | (1 << 98)
+                | (1 << 106)
+                | (1 << 107)
+                | (1 << 108)
         );
         assert_eq!(cached(&after.0)?.unwrap().artifact_id, after.1);
         let read = |pin: &str, doc| -> Result<_> {

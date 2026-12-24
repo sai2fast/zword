@@ -231,7 +231,10 @@ fn a_loop_left_through_empty_blocks_to_one_place_breaks() {
     assert_eq!(before.matches("return").count(), 2, "{before}");
     assert!(!before.contains("break;"), "{before}");
     assert_eq!(now.matches("return").count(), 1, "{now}");
-    assert!(now.contains("break;"), "{now}");
+    assert!(
+        now.contains("while (v1 != 0 && v1 != (rdx & 7)) {"),
+        "{now}"
+    );
     assert!(!now.contains("goto"), "{now}");
 }
 

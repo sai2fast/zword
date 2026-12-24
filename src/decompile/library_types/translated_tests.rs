@@ -120,7 +120,7 @@ const DOMAIN: &[u8] = &[
 fn render(code: &[u8], source: &dyn CalleeSource, now: bool) -> Output {
     let graph = crate::analysis::test_x64_graph(code, ENTRY, ENTRY);
     let version = if now {
-        profile::current()
+        profile::before_source_forms()
     } else {
         profile::before_string_slots()
     };
@@ -202,7 +202,7 @@ fn narrow_message_only_types_the_printed_argument() {
 fn recorded_and_prior_profiles_reproduce_their_own_text() {
     let code = caller(GET, SHOW);
     let old = profile::before_string_slots();
-    let now = profile::current();
+    let now = profile::before_source_forms();
     let previous = Recording::for_profile(&DEFAULT, old);
     let current = Recording::for_profile(&DEFAULT, now);
     let before = render(&code, &previous, false);
@@ -245,7 +245,7 @@ fn non_lp64_or_unknown_libc_is_vetoed_even_in_replay() {
         ..DEFAULT
     };
     check(&code, &source, false);
-    let recording = Recording::for_profile(&source, profile::current());
+    let recording = Recording::for_profile(&source, profile::before_source_forms());
     let direct = render(&code, &recording, true);
     let bytes = recording.into_log().encode(ENTRY).unwrap();
     let replay = CalleeLog::decode(&bytes, ENTRY).unwrap();
@@ -338,7 +338,7 @@ fn other_abis_and_partial_graphs_are_unchanged() {
         }
         let run = |version| pipeline::run_with(&graph, &Context::for_profile(version), &DEFAULT);
         let old = run(profile::before_string_slots());
-        let now = run(profile::current());
+        let now = run(profile::before_source_forms());
         assert_eq!(old.decompilation.text(), now.decompilation.text());
         assert_eq!(
             old.decompilation.library_types,

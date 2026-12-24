@@ -77,6 +77,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
 use crate::io_stats::{self, Op};
 
@@ -296,7 +297,7 @@ impl Section {
         debug_assert!(bytes.len() < RAW_FLAG as usize);
         Self {
             code: bytes.len() as u32 | RAW_FLAG,
-            check: Check::Sha256(Sha256::digest(bytes).into()),
+            check: Check::Sha256(FastSha256::digest(bytes).into()),
         }
     }
 
@@ -308,7 +309,7 @@ impl Section {
     fn verify(self, stored: &[u8]) -> Result<()> {
         match self.check {
             Check::Sha256(expected) => ensure!(
-                <[u8; 32]>::from(Sha256::digest(stored)) == expected,
+                <[u8; 32]>::from(FastSha256::digest(stored)) == expected,
                 "batch container section failed SHA-256 verification"
             ),
             Check::Crc32(expected) => ensure!(
@@ -367,7 +368,7 @@ fn store_bytes_at(
     }
     Ok(Section {
         code: (out.len() - start) as u32,
-        check: Check::Sha256(Sha256::digest(&out[start..]).into()),
+        check: Check::Sha256(FastSha256::digest(&out[start..]).into()),
     })
 }
 

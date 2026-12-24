@@ -41,13 +41,13 @@ enum Relation {
     Unknown,
 }
 
-struct Tests<'a> {
-    function: &'a Function,
-    var_of: &'a [u32],
+pub(super) struct Tests<'a> {
+    pub(super) function: &'a Function,
+    pub(super) var_of: &'a [u32],
 }
 
 impl Tests<'_> {
-    fn var(&self, value: ValueId) -> u32 {
+    pub(super) fn var(&self, value: ValueId) -> u32 {
         self.var_of.get(value as usize).copied().unwrap_or(NONE)
     }
 
@@ -154,7 +154,7 @@ impl Tests<'_> {
 
     /// Whether two node lists are the same code: the same nodes, and edge
     /// copies of values that print the same into the same variables.
-    fn same_code(&self, a: &[&Node], b: &[&Node]) -> bool {
+    pub(super) fn same_code(&self, a: &[&Node], b: &[&Node]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(x, y)| match (x, y) {
                 (
@@ -183,7 +183,7 @@ fn swapped(pred: Pred) -> Pred {
 }
 
 /// The comparison that holds exactly when `pred` does not.
-fn inverse(pred: Pred) -> Pred {
+pub(super) fn inverse(pred: Pred) -> Pred {
     match pred {
         Pred::Eq => Pred::Ne,
         Pred::Ne => Pred::Eq,
@@ -200,7 +200,7 @@ fn inverse(pred: Pred) -> Pred {
 
 /// A node that prints nothing and does nothing the tests could read: a label
 /// no jump names, or a memory join.
-fn silent(node: &Node, label_used: &[bool]) -> bool {
+pub(super) fn silent(node: &Node, label_used: &[bool]) -> bool {
     match node {
         Node::Label(block) => !label_used.get(*block as usize).copied().unwrap_or(true),
         Node::Stmt(Stmt::MemJoin { .. }) => true,
@@ -221,7 +221,7 @@ fn none_shown(nodes: &[Node], label_used: &[bool]) -> bool {
 }
 
 /// Whether control never runs past the end of the list.
-fn ends_explicitly(nodes: &[&Node]) -> bool {
+pub(super) fn ends_explicitly(nodes: &[&Node]) -> bool {
     ends_with(nodes.last().copied())
 }
 
@@ -761,7 +761,7 @@ pub(crate) fn entry_tests(
 }
 
 /// Whether `nodes` hold a `do`/`while` loop at any depth.
-fn has_do_while(nodes: &[Node], depth: usize) -> bool {
+pub(super) fn has_do_while(nodes: &[Node], depth: usize) -> bool {
     depth <= MAX_NESTING
         && nodes.iter().any(|node| match node {
             Node::DoWhile { .. } => true,

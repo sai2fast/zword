@@ -355,7 +355,7 @@ fn a_cortex_a_vector_table_image_reaches_its_functions_in_a32() {
     };
     // do_undefined, called by the handler the undefined-instruction
     // vector loads: sink = regs[0] + 1.
-    complete("0x23c", &["*(uint32_t*)arm_r0 + 1"]);
+    complete("0x23c", &["*arm_r0 + 1"]);
     // low_byte: (unsigned char)(x + 3), add and uxtb.
     complete("0x254", &["(arm_r0 + 3) & 0xff"]);
     // via_table, only in .data's table: x + 77.

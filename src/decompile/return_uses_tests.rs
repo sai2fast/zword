@@ -1423,7 +1423,13 @@ fn a_block_copied_through_xmm0_is_no_float_result() {
         h,
         profile::before_float_result_calls(),
     );
-    let after = decompile_callee("elf", copy, &then_a_call(&[]), h, profile::current());
+    let after = decompile_callee(
+        "elf",
+        copy,
+        &then_a_call(&[]),
+        h,
+        profile::before_source_forms(),
+    );
     let text = after.decompilation.text();
     assert!(text.contains("void sub_1100("), "{text}");
     assert_eq!(text, before.decompilation.text());
@@ -1504,7 +1510,7 @@ fn registers_cleared_before_a_return_are_no_float_result() {
         let old = before.decompilation.text();
         assert!(old.contains("void sub_1100("), "{old}");
         assert!(old.contains("overwrites the result registers"), "{old}");
-        let after = decompile_callee("elf", &body, &caller, stub, profile::current());
+        let after = decompile_callee("elf", &body, &caller, stub, profile::before_source_forms());
         assert_eq!(after.decompilation.text(), old);
         assert_eq!(after.decompilation.status, before.decompilation.status);
     }
@@ -1698,7 +1704,7 @@ fn a_float_made_before_a_clearing_run_does_not_reach_the_return() {
     let old = before.decompilation.text();
     assert!(old.contains("void sub_1100("), "{old}");
     assert!(old.contains("overwrites the result registers"), "{old}");
-    let after = decompile_callee("elf", body, &caller, stub, profile::current());
+    let after = decompile_callee("elf", body, &caller, stub, profile::before_source_forms());
     assert_eq!(after.decompilation.text(), old);
     assert_eq!(after.decompilation.status, before.decompilation.status);
     // test edi, edi; jz +7; mulsd xmm0, xmm0; xor eax, eax; ret; then the

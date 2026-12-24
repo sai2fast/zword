@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
 
 use crate::dyld_sparse::SparseSource;
 
@@ -472,7 +472,9 @@ impl PagedSnapshot {
                 break;
             }
         }
-        if total != len || digests.len() != count || format!("{:x}", whole.finalize()) != sha256_hex
+        if total != len
+            || digests.len() != count
+            || crate::analysis::hex(&whole.finalize()) != sha256_hex
         {
             return Err(changed());
         }
@@ -737,7 +739,7 @@ mod tests {
             source_role: SourceRole::Main,
             source_uuid: None,
             source_size: 12,
-            source_sha256: format!("{:x}", Sha256::digest(b"HEADERxxxxxx")),
+            source_sha256: crate::analysis::hex(&Sha256::digest(b"HEADERxxxxxx")),
             ranges: vec![RangeRecord {
                 source_offset: 0,
                 length: 6,
@@ -790,7 +792,7 @@ mod tests {
         }
 
         fn capture(&self, bytes: &[u8], budget: usize) -> io::Result<Arc<PagedSnapshot>> {
-            let digest = format!("{:x}", Sha256::digest(bytes));
+            let digest = crate::analysis::hex(&Sha256::digest(bytes));
             PagedSnapshot::capture(File::open(&self.0)?, bytes.len() as u64, &digest, budget)
         }
     }
@@ -968,14 +970,14 @@ mod tests {
     fn capture_rejects_other_content_and_other_lengths() -> io::Result<()> {
         let bytes = pattern(3 * PAGE_BYTES);
         let scratch = Scratch::new("reject", &bytes);
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = crate::analysis::hex(&Sha256::digest(&bytes));
         let capture = |len: u64, digest: &str| {
             PagedSnapshot::capture(File::open(&scratch.0).unwrap(), len, digest, 4)
                 .map(drop)
                 .map_err(|error| error.kind())
         };
         assert_eq!(capture(bytes.len() as u64, &digest), Ok(()));
-        let other = format!("{:x}", Sha256::digest(b"other"));
+        let other = crate::analysis::hex(&Sha256::digest(b"other"));
         assert_eq!(
             capture(bytes.len() as u64, &other),
             Err(ErrorKind::InvalidData)

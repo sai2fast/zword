@@ -84,11 +84,11 @@ fn text(root: &Path, id: &str, row: &SweepResult) -> Result<String> {
 // Check the new status key before the System V dispatcher, scalar
 // spelling and the last key before scalar spelling.
 fn scalar_keys(name: &str) -> [ProfileKey; 4] {
-    let mut keys = expression_keys(&profile(name));
+    let mut keys = below_source_forms(expression_keys(&profile(name))).into_iter();
     let plans: [_; 4] = std::array::from_fn(|_| keys.next().expect("missing x64 plan"));
     let prior = check_status_prefix(&plans);
     let base = SnapshotCpu::X64.newest_key(name);
-    assert_eq!(plans[0], current_rendering(base.clone()));
+    assert_eq!(plans[0], before_source_forms(base.clone()));
     // No Mach-O key takes bit 98 or bit 99.
     assert_eq!(plans[0], before_itanium_names(base.clone()));
     assert_eq!(plans[0], before_explicit_returns(base.clone()));
@@ -108,14 +108,13 @@ fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &
     assert!(semantic_profile_of(Some(&old_key)).has_scalar_floats());
     let old = plan(root, id, old_key)?;
     let before = read_rows(root, id, &old.sweep_id)?;
-    let fresh = prepare_sweep(root, id, DiscoveryLimits::default())?;
+    let key = SnapshotCpu::X64.newest_key(name);
+    let newest = prepare_sweep(root, id, DiscoveryLimits::default())?;
     assert_eq!(
-        fresh.sweep_id,
-        profile_id_for(
-            DiscoveryLimits::default(),
-            &current_rendering(SnapshotCpu::X64.newest_key(name))
-        )?
+        newest.sweep_id,
+        profile_id_for(DiscoveryLimits::default(), &current_rendering(key.clone()))?
     );
+    let fresh = plan(root, id, before_source_forms(key))?;
     let after = read_rows(root, id, &fresh.sweep_id)?;
     assert_eq!(before.len(), after.len());
     assert!(before.iter().any(|row| row.address == address));
@@ -255,7 +254,7 @@ fn whole_register_store_stays_wide_and_reports_uncertain_parameter_order() -> Re
     let body = text(root, id, &after)?;
     assert!(body.contains("uint128_t xmm0, uint128_t xmm1"), "{body}");
     assert!(
-        body.contains("*(uint128_t*)rdi = __x86_float_bits64_multiply"),
+        body.contains("*rdi = __x86_float_bits64_multiply"),
         "{body}"
     );
     assert!(!body.contains("zw_mulsd"), "{body}");
@@ -298,7 +297,7 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         // are checked here, and the v206 plan beside them at the end.
         let name = if view { name } else { SWEEP_PROFILE };
         let [current, system, first, old] = &scalar_keys(name);
-        assert_eq!(*current, current_rendering(cpu.newest_key(name)));
+        assert_eq!(*current, before_source_forms(cpu.newest_key(name)));
         assert_eq!(*first, with_scalar_floats(old.clone()));
         assert_eq!(first.semantic_profile ^ old.semantic_profile, 1 << 118);
         assert_eq!(old.ir_schema_version, 38);
@@ -345,11 +344,7 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         let dispatched = plan(root, id, system.clone())?;
         assert_eq!(dispatched.sweep_id, profile_id_for(limits, system)?);
         assert_eq!(detached()?.sweep_id, dispatched.sweep_id);
-        let fresh = if view {
-            prepare_sweep(root, id, limits)?
-        } else {
-            plan(root, id, current.clone())?
-        };
+        let fresh = plan(root, id, current.clone())?;
         assert_eq!(fresh.sweep_id, profile_id_for(limits, current)?);
         assert_eq!(detached()?.sweep_id, fresh.sweep_id);
         assert_ne!(fresh.sweep_id, prior.sweep_id);
@@ -433,7 +428,10 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         assert_eq!(read(&fresh.sweep_id)?, new);
         let newest = prepare_sweep(root, id, limits)?;
         if view {
-            assert_eq!(newest.sweep_id, fresh.sweep_id);
+            assert_eq!(
+                newest.sweep_id,
+                profile_id_for(limits, &with_source_forms(current.clone()))?
+            );
         } else {
             // A new plan is v206, which a detached store then resumes;
             // the v70 plans beside it keep their rows.

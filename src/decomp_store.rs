@@ -3008,7 +3008,7 @@ impl DerivedDocuments {
         Self {
             writer: BufWriter::with_capacity(
                 DIGEST_BUFFER_BYTES,
-                LimitedWriter::new(DigestingDocument(Sha256::new()), MAX_BLOB_BYTES),
+                LimitedWriter::new(DigestingDocument(FastSha256::new()), MAX_BLOB_BYTES),
             ),
         }
     }
@@ -3036,11 +3036,11 @@ impl DerivedDocuments {
         let (limited, buffer) = self.writer.into_parts();
         debug_assert!(buffer.is_ok_and(|bytes| bytes.is_empty()));
         let DigestingDocument(hash) = limited.inner;
-        format!("{:x}", hash.finalize())
+        crate::analysis::hex(&hash.finalize())
     }
 }
 
-struct DigestingDocument(Sha256);
+struct DigestingDocument(FastSha256);
 
 impl Write for DigestingDocument {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -3114,7 +3114,7 @@ fn save_compact_chunk(
     offset: usize,
 ) -> Result<()> {
     let parts = line_codec::encode(lines)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut bytes = 0_u64;
     for (part, column) in parts.into_iter().zip(line_codec::COLUMNS) {
         hasher.update(&part);
@@ -3129,7 +3129,7 @@ fn save_compact_chunk(
         offset,
         line_count: lines.len(),
         blob: SemanticBlob {
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: crate::analysis::hex(&hasher.finalize()),
             bytes,
             page_hashes: Vec::new(),
             derived: false,
@@ -3142,14 +3142,14 @@ fn save_compact_chunk(
 #[derive(Default)]
 struct PageHashes {
     hashes: Vec<String>,
-    page_digest: Sha256,
+    page_digest: FastSha256,
     used: usize,
 }
 
 impl PageHashes {
     fn finish_page(&mut self) {
         let digest = std::mem::take(&mut self.page_digest).finalize();
-        self.hashes.push(format!("{digest:x}"));
+        self.hashes.push(crate::analysis::hex(&digest));
         self.used = 0;
     }
 
@@ -3214,7 +3214,7 @@ impl<W: Write> Write for LimitedWriter<W> {
 
 struct HashingWriter<W> {
     target: W,
-    hasher: Sha256,
+    hasher: FastSha256,
     index: Option<PageHashes>,
 }
 
@@ -3272,7 +3272,7 @@ fn encode_json_blob<T: Serialize>(
 ) -> Result<SemanticBlob> {
     let output = HashingWriter {
         target: LimitedWriter::new(pack, limit),
-        hasher: Sha256::new(),
+        hasher: FastSha256::new(),
         index: index_pages.then(PageHashes::default),
     };
     let capacity = if index_pages {
@@ -3291,7 +3291,7 @@ fn encode_json_blob<T: Serialize>(
         index.hashes
     });
     Ok(SemanticBlob {
-        sha256: format!("{:x}", output.hasher.finalize()),
+        sha256: crate::analysis::hex(&output.hasher.finalize()),
         bytes: output.target.bytes,
         page_hashes,
         derived: false,
@@ -6303,7 +6303,7 @@ mod callee_log {
             let mut graph = crate::analysis::test_x64_graph(code, ENTRY, ENTRY);
             graph.format = "pe".to_owned();
             let old = profile::for_graph(profile::before_ssa_provenance(), &graph);
-            let selected = profile::for_graph(profile::current(), &graph);
+            let selected = profile::for_graph(profile::before_source_forms(), &graph);
             assert_eq!(profile::base_profile_id(selected.id), row);
             assert_eq!(selected.id ^ old.id, profile::SSA_PROVENANCE_PROFILE_OFFSET);
             let previous = Recording::for_graph(&image, old, &graph);
@@ -11107,7 +11107,14 @@ mod tests {
         // Bits 93, 94, 96, 98 and 106 to 108 all select an ELF x86-64 graph.
         assert_eq!(
             after.profile.id ^ status.id,
-            (1 << 93) | (1 << 94) | (1 << 96) | (1 << 98) | (1 << 106) | (1 << 107) | (1 << 108)
+            (1 << 60)
+                | (1 << 93)
+                | (1 << 94)
+                | (1 << 96)
+                | (1 << 98)
+                | (1 << 106)
+                | (1 << 107)
+                | (1 << 108)
         );
         // Bits 90 to 92, the tail jump bits, the unwind-owners bit and
         // the argument layers stand over the pointer layer.
@@ -11249,11 +11256,13 @@ mod tests {
         // Bit 108 asks the callee source a question of its own.
         let now = profile::before_caller_structs();
         assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
-        // Bits 93, 94, 97 and 99 ask the callee source nothing; bits 95,
+        // Bits 93, 94, 97 and 99 ask the callee source nothing; bits 89, 95,
         // 96 and 98 each ask a question of their own.
         assert_eq!(
             profile::current().id ^ now.id,
-            (1 << 93)
+            (1 << 60)
+                | (1 << 89)
+                | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
                 | (1 << 96)
@@ -12103,8 +12112,12 @@ mod tests {
             profile::before_arm32_apcs_frames().id | (1 << 97)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_arm32_argument_reads().id,
             profile::before_explicit_returns().id | (1 << 99)
+        );
+        assert_eq!(
+            profile::before_source_forms().id,
+            profile::before_arm32_argument_reads().id | (1 << 89)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -12183,7 +12196,11 @@ mod tests {
                     old.profile
                 )))
             )),
-            pipeline::run(&graph, &pipeline::Context::current()).profile
+            pipeline::run(
+                &graph,
+                &pipeline::Context::for_profile(profile::before_source_forms())
+            )
+            .profile
         );
         assert_eq!(
             profile::with_same_callee_answers(profile::with_source_conditions(

@@ -60,7 +60,8 @@ fn v200_requires_both_the_exact_fileset_key_and_the_matching_view() -> Result<()
     expected.semantic_profile |= 1 << 109;
     expected.discovery = Some(MACHO_FILESET_X1_LDG_DISCOVERY.to_owned());
     assert!(MACHO_FILESET_X1_LDG_DISCOVERY.ends_with("+image-sweep-v200"));
-    assert_eq!(fileset_x1_ldg_key(), expected);
+    assert_eq!(without_source_forms(fileset_x1_ldg_key()), expected);
+    assert_eq!(fileset_x1_ldg_key(), with_source_forms(expected.clone()));
     assert!(valid_fileset_x1_key(&old) && valid_fileset_x1_key(&expected));
     for change in [
         (|k: &mut ProfileKey| k.semantic_profile &= !(1 << 109)) as fn(&mut ProfileKey),
@@ -242,9 +243,11 @@ fn v200_changes_only_ldg_graphs_and_reopens_both_pins_in_either_order() -> Resul
             };
             assert_ne!(first, second);
             assert_eq!(a.0, b.0);
-            assert_eq!(a.1 != b.1, ldg);
+            // The v200 key also takes bit 60, which makes a pin of its own.
+            assert_ne!(a.1, b.1);
             assert_eq!(a.2 != b.2, ldg);
-            assert_eq!(a.4 ^ b.4, if ldg { 1 << 109 } else { 0 });
+            let forms = 1 << 60;
+            assert_eq!(a.4 ^ b.4, if ldg { forms | (1 << 109) } else { forms });
             if !ldg {
                 assert_eq!(a.3, b.3);
             }
@@ -270,7 +273,7 @@ fn v198_keeps_v117_rendering_and_excludes_v196_ordered_starts() -> Result<()> {
     let (name, cpu) = fileset_profile(&parent, 0)?;
     assert_eq!(name, MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     assert_eq!(cpu, SnapshotCpu::Other);
-    let mut expected = cpu.rendering_key(name);
+    let mut expected = without_source_forms(cpu.rendering_key(name));
     assert_eq!(
         expected.discovery.as_deref(),
         Some(MACHO_UNWIND_STARTS_DISCOVERY)

@@ -144,7 +144,7 @@ pub(crate) fn check_traces(name: &str, ir: &FunctionIr, output: &Output) -> usiz
     let function = output.ssa.hir().expect("a native profile keeps its HIR");
     let mut compared = 0;
     for seed in 1..=6 {
-        let expected = match eval::run_ir_with_image(ir, seed, 64, &emitted.tree.image) {
+        let expected = match eval::run_ir_with_image(ir, seed, 64, &emitted.tree.image, false) {
             Ok(trace) => trace,
             Err(_) => continue,
         };

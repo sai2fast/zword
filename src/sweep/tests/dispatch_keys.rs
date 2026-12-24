@@ -115,7 +115,7 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
         // The key of a v183 or v184 plan, as the builds before v201 planned
         // it (with the call arguments of bit 117, which 0.2.3 does not
         // have), is what it was.
-        let released = SnapshotCpu::Other.rendering_key(earlier);
+        let released = without_source_forms(SnapshotCpu::Other.rendering_key(earlier));
         assert_eq!(
             released,
             with_arm_call_arguments(with_slot_types(with_tail_jumps(with_arm_operands(
@@ -131,7 +131,9 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
         assert_eq!(macho_arm64_float_dispatch(&released), None);
         // The new key: the same layers over row 83, with its schema, its
         // callee source digest and the status layer.
-        let fresh = SnapshotCpu::Other.rendering_key(successor);
+        let newest = SnapshotCpu::Other.rendering_key(successor);
+        let fresh = without_source_forms(newest.clone());
+        assert_eq!(newest, with_source_forms(fresh.clone()));
         let mut expected = released.clone();
         expected.name = successor.to_owned();
         expected.semantic_profile = (released.semantic_profile ^ 70) | 83;
@@ -161,14 +163,15 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
             profile_id_for(limits, &fresh)?,
             profile_id_for(limits, &released)?
         );
-        // One key began the name, and a detached lookup probes it alone.
+        // One key began the name. A detached lookup probes it after the key
+        // with bit 60.
         assert_eq!(
             detached_semantic_keys(profile(successor)).collect::<Vec<_>>(),
-            [fresh.clone()]
+            [newest.clone(), fresh.clone()]
         );
         assert_eq!(
             expression_keys(&profile(successor)).next(),
-            Some(fresh.clone())
+            Some(newest.clone())
         );
         // The requested semantic id is no other listed key's.
         for name in [
@@ -187,20 +190,25 @@ fn v201_and_v202_take_row_83_over_the_layers_of_v183_and_v184() -> Result<()> {
         ] {
             for (listed, id) in listed_semantics(name) {
                 assert_ne!(id, fresh.semantic_profile, "{listed}");
+                assert_ne!(id, newest.semantic_profile, "{listed}");
             }
         }
     }
     assert_eq!(
         profile_id_for(
             limits,
-            &SnapshotCpu::Other.rendering_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE)
+            &without_source_forms(
+                SnapshotCpu::Other.rendering_key(MACHO_FLOAT_CHECKS_SWEEP_PROFILE)
+            )
         )?,
         V201_ID
     );
     assert_eq!(
         profile_id_for(
             limits,
-            &SnapshotCpu::Other.rendering_key(MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE)
+            &without_source_forms(
+                SnapshotCpu::Other.rendering_key(MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE)
+            )
         )?,
         V202_ID
     );
@@ -220,7 +228,9 @@ fn a_v183_plan_resumes_with_its_rows_beside_a_v201_plan() -> Result<()> {
     for old_first in [true, false] {
         let fixture = Fixture::build_with_bytes(HIER);
         let (root, id) = (&fixture.root, &fixture.binary_id);
-        let released = SnapshotCpu::Other.rendering_key(MACHO_BRANCH_PROOFS_SWEEP_PROFILE);
+        let released = without_source_forms(
+            SnapshotCpu::Other.rendering_key(MACHO_BRANCH_PROOFS_SWEEP_PROFILE),
+        );
         let old = plan(root, id, released.clone())?;
         assert_eq!(
             old.sweep_id,
@@ -276,25 +286,26 @@ fn v203_takes_row_85_with_the_layers_of_a_raw_arm32_graph() -> Result<()> {
     let name = RAW_ARM32_INDIRECT_SWEEP_PROFILE;
     assert!(name.ends_with("+image-sweep-v203") && is_sealed_profile(name));
     let limits = DiscoveryLimits::default();
-    let fresh = SnapshotCpu::Other.rendering_key(name);
+    let fresh = without_source_forms(SnapshotCpu::Other.rendering_key(name));
     let semantic = semantic_profile_of(Some(&fresh));
     assert_eq!(semantic.id, fresh.semantic_profile);
     assert_eq!(semantic_profiles::base_profile_id(semantic.id), 85);
     assert_eq!((fresh.ir_schema_version, semantic.ir_schema), (61, 61));
     assert!(semantic.is_readable() && semantic.has_byte_runs());
     // The layers that read an ELF image's call index, frames and returns
-    // stay with v134: bits 95, 97, 99, 105 and 116.
-    for bit in [95, 97, 99, 105, 116] {
+    // stay with v134: bits 89, 95, 97, 99, 105 and 116.
+    for bit in [89, 95, 97, 99, 105, 116] {
         assert_eq!(fresh.semantic_profile & (1 << bit), 0, "bit {bit}");
     }
     assert_eq!(fresh, before_ssa_provenance(newest_key(profile(name))));
-    // Every layer but those five is the linked ARM32 ELF key's.
-    let elf = SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE);
-    let elf_only = (1 << 95) | (1 << 97) | (1 << 99) | (1 << 105) | (1 << 116);
+    // Every layer but those six is the linked ARM32 ELF key's.
+    let elf = without_source_forms(SnapshotCpu::Other.rendering_key(ARM32_ELF_CORE_SWEEP_PROFILE));
+    let elf_only = (1 << 89) | (1 << 95) | (1 << 97) | (1 << 99) | (1 << 105) | (1 << 116);
     assert_eq!(elf.semantic_profile & !elf_only, fresh.semantic_profile);
     assert_eq!(elf.semantic_profile & elf_only, elf_only);
     // Limits and discovery are v192's.
-    let v192 = SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE);
+    let v192 =
+        without_source_forms(SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE));
     assert_eq!(fresh.function_limits, v192.function_limits);
     assert_eq!(
         fresh.large_pe_x64_function_limits,
@@ -305,7 +316,7 @@ fn v203_takes_row_85_with_the_layers_of_a_raw_arm32_graph() -> Result<()> {
     assert_eq!(semantic_profile_of(Some(&v192)).ir_schema, 38);
     assert_eq!(
         detached_semantic_keys(profile(name)).collect::<Vec<_>>(),
-        [fresh.clone()]
+        [with_source_forms(fresh.clone()), fresh.clone()]
     );
     // The request is the one linked ARM32 ELF plans made before the call
     // arguments of bit 116: the same dispatcher and layers, under another
@@ -346,10 +357,17 @@ fn a_v192_plan_resumes_with_its_rows_beside_a_v203_plan() -> Result<()> {
         let root = &input.root;
         let view = crate::raw_firmware::cortex_m(FLASH, BASE, Some((root, &input.binary_id)))?;
         let id = view["binary_id"].as_str().unwrap();
-        let released = SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE);
+        let released =
+            without_source_forms(SnapshotCpu::Other.rendering_key(RAW_ARM32_TABLES_SWEEP_PROFILE));
         let old = plan(root, id, released)?;
         let fresh = prepare_sweep(root, id, DiscoveryLimits::default())?;
-        assert_eq!(fresh.sweep_id, V203_ID);
+        assert_eq!(
+            fresh.sweep_id,
+            profile_id_for(
+                DiscoveryLimits::default(),
+                &SnapshotCpu::Other.rendering_key(RAW_ARM32_INDIRECT_SWEEP_PROFILE)
+            )?
+        );
         assert_ne!(fresh.sweep_id, old.sweep_id);
         let starts = |sweep: &str| -> Result<Vec<u8>> {
             let page = read_sweep_page(root, id, sweep, 0, 32)?;
@@ -381,7 +399,11 @@ fn a_v192_plan_resumes_with_its_rows_beside_a_v203_plan() -> Result<()> {
                 .unwrap()
         };
         assert!(classify(&before).contains("uint64_t sub_8000104()"));
-        assert!(classify(&after).contains("uint32_t sub_8000104(uint32_t arm_r0)"));
+        let now = classify(&after);
+        assert!(
+            now.contains("uint32_t sub_8000104(uint32_t *arm_r0)"),
+            "{now}"
+        );
         let detached =
             prepare_sweep_without_snapshot(root, id, DiscoveryLimits::default(), || {
                 panic!("sealed plan")
@@ -416,8 +438,9 @@ fn assert_one_key(name: &str, model: &str, fresh: &ProfileKey) -> Result<()> {
     renamed.name = model.to_owned();
     assert_eq!(renamed, profile(model));
     // The input's CPU is the name's own.
+    let newest = with_source_forms(fresh.clone());
     for cpu in [SnapshotCpu::Other, SnapshotCpu::X64, SnapshotCpu::I386] {
-        assert_eq!(&cpu.rendering_key(name), fresh);
+        assert_eq!(cpu.rendering_key(name), newest);
     }
     assert_eq!(one_function_key(name).as_ref(), Some(fresh));
     let semantic = semantic_profile_of(Some(fresh));
@@ -425,11 +448,11 @@ fn assert_one_key(name: &str, model: &str, fresh: &ProfileKey) -> Result<()> {
     assert_eq!(semantic.ir_schema, fresh.ir_schema_version);
     assert_eq!(
         expression_keys(&profile(name)).collect::<Vec<_>>(),
-        [fresh.clone()]
+        [newest.clone(), fresh.clone()]
     );
     assert_eq!(
         detached_semantic_keys(profile(name)).collect::<Vec<_>>(),
-        [fresh.clone()]
+        [newest, fresh.clone()]
     );
     // No key another name lists has this sweep id, and none of them is
     // this key under another spelling.
@@ -469,10 +492,10 @@ fn v204_takes_row_83_and_the_status_layer_over_the_key_of_v121() -> Result<()> {
     let name = PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE;
     assert!(name.ends_with("+image-sweep-v204"));
     let limits = DiscoveryLimits::default();
-    let released = SnapshotCpu::Other.rendering_key(PE_AARCH64_SWEEP_PROFILE);
+    let released = without_source_forms(SnapshotCpu::Other.rendering_key(PE_AARCH64_SWEEP_PROFILE));
     assert_eq!(
         released,
-        current_rendering(newest_key(profile(PE_AARCH64_SWEEP_PROFILE)))
+        before_source_forms(newest_key(profile(PE_AARCH64_SWEEP_PROFILE)))
     );
     assert_eq!(
         semantic_profiles::base_profile_id(released.semantic_profile),
@@ -481,7 +504,7 @@ fn v204_takes_row_83_and_the_status_layer_over_the_key_of_v121() -> Result<()> {
     assert_eq!(released.ir_schema_version, 60);
     assert_eq!(released.semantic_profile & STATUS, 0);
     assert!(!semantic_profile_of(Some(&released)).reports_unrendered_xmm_results());
-    let fresh = SnapshotCpu::Other.rendering_key(name);
+    let fresh = without_source_forms(SnapshotCpu::Other.rendering_key(name));
     let mut expected = released.clone();
     expected.name = name.to_owned();
     expected.semantic_profile = ((released.semantic_profile ^ 80) | 83) | STATUS;
@@ -513,9 +536,10 @@ fn v205_takes_the_key_of_pe_x64_plans_with_the_candidates_of_v70() -> Result<()>
     let name = COFF_X64_OBJECT_SWEEP_PROFILE;
     assert!(name.ends_with("+image-sweep-v205"));
     let limits = DiscoveryLimits::default();
-    let image = SnapshotCpu::X64.rendering_key(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
-    let released = SnapshotCpu::Other.rendering_key(SWEEP_PROFILE);
-    let fresh = SnapshotCpu::X64.rendering_key(name);
+    let image =
+        without_source_forms(SnapshotCpu::X64.rendering_key(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE));
+    let released = without_source_forms(SnapshotCpu::Other.rendering_key(SWEEP_PROFILE));
+    let fresh = without_source_forms(SnapshotCpu::X64.rendering_key(name));
     let mut expected = image.clone();
     expected.name = name.to_owned();
     expected.discovery = None;
@@ -544,7 +568,7 @@ fn v206_takes_the_readable_row_83_request_over_the_x64_key_of_v70() -> Result<()
     let name = MACHO_X64_DISPATCH_SWEEP_PROFILE;
     assert!(name.ends_with("+image-sweep-v206"));
     let limits = DiscoveryLimits::default();
-    let released = SnapshotCpu::X64.rendering_key(SWEEP_PROFILE);
+    let released = without_source_forms(SnapshotCpu::X64.rendering_key(SWEEP_PROFILE));
     assert_eq!(
         semantic_profiles::base_profile_id(released.semantic_profile),
         83
@@ -552,7 +576,7 @@ fn v206_takes_the_readable_row_83_request_over_the_x64_key_of_v70() -> Result<()
     assert_eq!(released.ir_schema_version, 60);
     assert_eq!(released.semantic_profile & (READABLE | OBJC_MESSAGES), 0);
     assert_ne!(released.semantic_profile & STATUS, 0);
-    let fresh = SnapshotCpu::X64.rendering_key(name);
+    let fresh = without_source_forms(SnapshotCpu::X64.rendering_key(name));
     let mut expected = released.clone();
     expected.name = name.to_owned();
     expected.semantic_profile |= READABLE | OBJC_MESSAGES;
@@ -596,9 +620,14 @@ fn beside(
         let old = plan(root, binary, released.clone())?;
         assert_eq!(old.sweep_id, profile_id_for(limits, released)?);
         let fresh = fixture.prepare();
-        assert_eq!(fresh.sweep_id, id);
         let (_, manifest) = open_sweep_page_manifest(root, binary, &fresh.sweep_id)?;
         assert_eq!(manifest.profile_version.as_deref(), Some(name));
+        let key = one_function_key(name).unwrap();
+        assert_eq!(profile_id_for(limits, &key)?, id);
+        assert_eq!(
+            fresh.sweep_id,
+            profile_id_for(limits, &with_source_forms(key))?
+        );
         assert_eq!(fresh.discovery_status, old.discovery_status);
         let starts = |sweep: &str| -> Result<Vec<u8>> {
             let page = read_sweep_page(root, binary, sweep, 0, 64)?;
@@ -645,7 +674,7 @@ fn text_at(rows: &[Row], address: u64) -> &str {
 /// command does.
 #[test]
 fn a_v121_plan_resumes_with_its_rows_beside_a_v204_plan() -> Result<()> {
-    let released = SnapshotCpu::Other.rendering_key(PE_AARCH64_SWEEP_PROFILE);
+    let released = without_source_forms(SnapshotCpu::Other.rendering_key(PE_AARCH64_SWEEP_PROFILE));
     let (before, after) = beside(
         TA64,
         &released,
@@ -680,7 +709,7 @@ fn a_v121_plan_resumes_with_its_rows_beside_a_v204_plan() -> Result<()> {
 /// v70 plan.
 #[test]
 fn a_v70_plan_of_a_coff_object_resumes_beside_a_v205_or_v204_plan() -> Result<()> {
-    let released = SnapshotCpu::Other.rendering_key(SWEEP_PROFILE);
+    let released = without_source_forms(SnapshotCpu::Other.rendering_key(SWEEP_PROFILE));
     let (before, after) = beside(COFF_X64, &released, COFF_X64_OBJECT_SWEEP_PROFILE, V205_ID)?;
     assert_eq!(before.len(), 10);
     assert_eq!((partial(&before), partial(&after)), (1, 0));
@@ -701,7 +730,7 @@ fn a_v70_plan_of_a_coff_object_resumes_beside_a_v205_or_v204_plan() -> Result<()
 /// selects every function from the dispatcher of a one-function command.
 #[test]
 fn a_v70_plan_of_a_macho_x64_image_resumes_beside_a_v206_plan() -> Result<()> {
-    let released = SnapshotCpu::X64.rendering_key(SWEEP_PROFILE);
+    let released = without_source_forms(SnapshotCpu::X64.rendering_key(SWEEP_PROFILE));
     let (before, after) = beside(STACK, &released, MACHO_X64_DISPATCH_SWEEP_PROFILE, V206_ID)?;
     assert_eq!(before.len(), 4);
     assert_eq!((partial(&before), partial(&after)), (0, 0));

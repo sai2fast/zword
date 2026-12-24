@@ -339,6 +339,9 @@ struct Pass<'a> {
     /// The use-types layer over the cast-types layer: data symbols read and
     /// written at one width are named globals and arrays (`globals.rs`).
     symbols: bool,
+    /// The source-forms layer: every rule reads only the readers the text
+    /// prints.
+    forms: bool,
 }
 
 /// A variable or a parameter.
@@ -373,6 +376,7 @@ pub fn infer(
     spill_widths: bool,
     call_width: Option<&dyn Fn(VarId) -> Option<(u16, u16, bool)>>,
     arguments: Option<ArgumentInputs>,
+    forms: bool,
 ) -> Inferred {
     let mut pass = Pass {
         function,
@@ -385,6 +389,7 @@ pub fn infer(
         casts,
         uses,
         symbols: uses && casts,
+        forms,
     };
     pass.index(calls);
     let mut members: Vec<Vec<ValueId>> = vec![Vec::new(); tree.vars.len()];
@@ -587,6 +592,10 @@ pub fn infer(
         }
         nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
     }
+    if forms {
+        // The other value of a sum with one of these is the pointer.
+        nodes.retain(|(_, values)| !pass.counts(values[0]));
+    }
     for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred) {
         match owner {
             Owner::Var(var) => vars[var as usize] = Some(Decl::Pointer(bits)),
@@ -635,7 +644,8 @@ pub fn infer(
                 .into_iter()
                 .map(|(register, values)| (Owner::Param(register), values))
                 .collect();
-            for (owner, bits) in pass.argument_pointers(registers, variables, &mut inferred) {
+            for (owner, bits) in pass.argument_pointers(registers, variables, forms, &mut inferred)
+            {
                 let decl = Decl::Pointer(bits);
                 match owner {
                     Owner::Var(var) => inferred.vars[var as usize] = Some(decl),
@@ -776,7 +786,40 @@ impl Pass<'_> {
     }
 
     fn users(&self, id: ValueId) -> &[User] {
-        self.users.of(id)
+        if self.forms {
+            self.printed.of(id)
+        } else {
+            self.users.of(id)
+        }
+    }
+
+    /// Whether `value` is a number and no address: cut, masked, or counted
+    /// from a small number by small steps.
+    fn counts(&self, value: ValueId) -> bool {
+        const MOST: usize = 16;
+        let small = |id: ValueId| matches!(self.function.value(id).op, Op::Const(known) if known.get() < 0x1000);
+        let mut seen: smallvec::SmallVec<[ValueId; MOST]> = smallvec::smallvec![value];
+        let mut next = 0;
+        while let Some(&id) = seen.get(next) {
+            next += 1;
+            let mut add = |from: ValueId| {
+                if !seen.contains(&from) {
+                    seen.push(from);
+                }
+                seen.len() <= MOST
+            };
+            let known = match self.function.value(id).op {
+                Op::Ext { .. } | Op::Extract { .. } | Op::Cmp { .. } => true,
+                Op::Bin(BinaryOp::And, _, mask) if small(mask) => true,
+                Op::Bin(BinaryOp::Add | BinaryOp::Subtract, base, by) if small(by) => add(base),
+                Op::Phi { ref inputs, .. } => inputs.iter().all(|&(_, input)| add(input)),
+                _ => small(id),
+            };
+            if !known {
+                return false;
+            }
+        }
+        true
     }
 
     /// A constant printed as a literal, as a signed number of bytes.
@@ -813,6 +856,37 @@ impl Pass<'_> {
                 .map(|bytes| Stepped::Bytes(bytes.wrapping_neg())),
             _ => None,
         }
+    }
+
+    /// The node of the pointer `reader` compares `side` with: the other
+    /// side, or what that is a step of.
+    fn compared_with(
+        &self,
+        reader: ValueId,
+        side: ValueId,
+        node_of: &IdMap<ValueId, usize>,
+    ) -> Option<usize> {
+        let Op::Cmp { pred, a, b } = self.function.value(reader).op else {
+            return None;
+        };
+        if !self.forms || matches!(pred, Pred::Slt | Pred::Sle | Pred::Sgt | Pred::Sge) {
+            return None;
+        }
+        let other = if a == side { b } else { a };
+        if let Some(&node) = node_of.get(&other) {
+            return Some(node);
+        }
+        let Op::Bin(_, base, by) = self.function.value(other).op else {
+            return None;
+        };
+        (self.tree.var(other).is_none())
+            .then(|| {
+                [base, by]
+                    .into_iter()
+                    .find(|&base| self.step_of(other, base, node_of).is_some())
+            })
+            .flatten()
+            .and_then(|base| node_of.get(&base).copied())
     }
 
     /// The array-types layer: a named global every access of which is a

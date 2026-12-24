@@ -789,7 +789,12 @@ mod tests {
         let words = &[
             SUB_SP, SPILL, PC_WORD, INDIRECT, RELOAD, MOV, OUT, ADD_SP, ZERO, RET,
         ];
-        let old = run(ArmMode::Thumb, words, profile::current(), Evidence(0, 0));
+        let old = run(
+            ArmMode::Thumb,
+            words,
+            profile::before_source_forms(),
+            Evidence(0, 0),
+        );
         assert!(super::exact(&old.ir, 0, 16, 7, true).is_some());
     }
 
@@ -912,7 +917,7 @@ mod tests {
             let out = run(
                 ArmMode::Thumb,
                 &code,
-                profile::current(),
+                profile::before_source_forms(),
                 Evidence(pointers, widths),
             );
             assert_eq!(out.decompilation.status, DecompilationStatus::Complete);
@@ -1032,7 +1037,7 @@ mod tests {
             before.replace("uint32_t arm_r1", "uint16_t *arm_r1")
         );
         for mask in [Evidence(0x202, 0), Evidence(0, 4)] {
-            let new = run(ArmMode::Thumb, code, profile::current(), mask);
+            let new = run(ArmMode::Thumb, code, profile::before_source_forms(), mask);
             assert!(!new.decompilation.text().contains("uint16_t *arm_r1"));
         }
         struct Layout(bool, bool);
@@ -1055,7 +1060,12 @@ mod tests {
                 profile::before_arm32_call_arguments(),
                 &layout,
             );
-            let now = using(ArmMode::Thumb, code, profile::current(), &layout);
+            let now = using(
+                ArmMode::Thumb,
+                code,
+                profile::before_source_forms(),
+                &layout,
+            );
             assert_eq!(old.decompilation.text(), now.decompilation.text());
         }
     }
@@ -1088,8 +1098,9 @@ mod tests {
         assert!(cached.arm32_output_layout());
 
         let code = &[MOV, HALF, ZERO, RET];
-        let run =
-            |source: &dyn CalleeSource| using(ArmMode::Thumb, code, profile::current(), source);
+        let run = |source: &dyn CalleeSource| {
+            using(ArmMode::Thumb, code, profile::before_source_forms(), source)
+        };
         let live = run(names.as_ref());
         let text = live.decompilation.text();
         assert!(text.contains("uint16_t *arm_r0"), "{text}");
@@ -1137,7 +1148,7 @@ mod tests {
             let out = run(
                 ArmMode::Thumb,
                 &[MOV, HALF, ZERO, RET],
-                profile::current(),
+                profile::before_source_forms(),
                 facts,
             );
             assert!(!out.decompilation.text().contains("uint16_t *arm_r0"));
@@ -1145,7 +1156,7 @@ mod tests {
         let mut out = run(
             ArmMode::Thumb,
             &[MOV, HALF, ZERO, RET],
-            profile::current(),
+            profile::before_source_forms(),
             Evidence(0, 0),
         );
         let check = |ir: &crate::ir::FunctionIr| super::exact(ir, 0, 16, 7, false).is_some();
@@ -1169,7 +1180,12 @@ mod tests {
             ],
             &[SUB_SP, SPILL, RELOAD, ADD_SP, MOV, OUT, ZERO, RET],
         ] {
-            let bad = run(ArmMode::Thumb, code, profile::current(), Evidence(0, 0));
+            let bad = run(
+                ArmMode::Thumb,
+                code,
+                profile::before_source_forms(),
+                Evidence(0, 0),
+            );
             assert!(super::exact(&bad.ir, 0, 16, 7, true).is_none());
             assert!(!bad.decompilation.text().contains("uint16_t *arm_r0"));
         }
@@ -1183,7 +1199,7 @@ mod tests {
                 &[0x00, 0x00, 0xa0, 0xe3],
                 &[0x1e, 0xff, 0x2f, 0xe1],
             ],
-            profile::current(),
+            profile::before_source_forms(),
             Evidence(0, 0),
         );
         assert!(super::exact(&below.ir, 0, 32, 7, true).is_none());

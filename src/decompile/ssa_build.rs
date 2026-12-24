@@ -69,6 +69,9 @@ pub struct BuildOptions {
     /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
     /// of the call number to R7 before `svc 0` is an input of the call.
     pub arm32_svc_registers: bool,
+    /// 32-bit x86 code: the registers an effect names implicitly
+    /// (`Effect::X86Divide`, `Effect::X86String`) have 32-bit roots.
+    pub x86_32: bool,
 }
 
 impl Default for BuildOptions {
@@ -80,6 +83,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
+            x86_32: false,
         }
     }
 }
@@ -926,6 +930,19 @@ fn register(root: &str) -> Variable {
     Variable::Register { root: root.into() }
 }
 
+/// `variable`, with the 32-bit root of a general-purpose register.
+fn x86_32_variable(variable: Variable) -> Variable {
+    match &variable {
+        Variable::Register { root } if X86_ROOTS.contains(&root.as_str()) => {
+            register(&root.replacen('r', "e", 1))
+        }
+        _ => variable,
+    }
+}
+
+/// The general-purpose registers 32-bit x86 has, by their 64-bit names.
+const X86_ROOTS: [&str; 8] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
+
 fn is_go_internal(convention: CallConvention) -> bool {
     matches!(
         convention,
@@ -984,6 +1001,8 @@ struct Lower<'s, S: Sink> {
     ccmp_flags: bool,
     /// `BuildOptions::arm32_svc_registers`.
     svc_registers: bool,
+    /// `BuildOptions::x86_32`.
+    x86_32: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1287,9 +1306,9 @@ impl<S: Sink> Lower<'_, S> {
             return Err(Stop::Malformed);
         }
         let whole = RegisterSlice {
-            root: "rax".into(),
+            root: if self.x86_32 { "eax" } else { "rax" }.into(),
             low_bit: 0,
-            bits: 64,
+            bits: if self.x86_32 { 32 } else { 64 },
         };
         let rax = self.read_slice(&whole)?;
         let accumulator = self.fit(rax, bits)?;
@@ -1339,7 +1358,7 @@ impl<S: Sink> Lower<'_, S> {
             Basis::Derived,
         )?;
         let loaded = if bits >= 32 {
-            self.fit(old, 64)?
+            self.fit(old, u16::from(whole.bits))?
         } else {
             self.sink.emit(
                 Op::Insert {
@@ -1347,7 +1366,7 @@ impl<S: Sink> Lower<'_, S> {
                     into: rax.id,
                     v: old.id,
                 },
-                64,
+                u16::from(whole.bits),
                 Class::Int,
                 Basis::Derived,
             )?
@@ -1358,7 +1377,7 @@ impl<S: Sink> Lower<'_, S> {
                 t: rax.id,
                 f: loaded.id,
             },
-            64,
+            u16::from(whole.bits),
             Class::Int,
             Basis::Derived,
         )?;
@@ -2007,7 +2026,12 @@ impl<S: Sink> Lower<'_, S> {
         let assumption = convention.map(|convention| {
             self.sink.issue(match convention {
                 CallConvention::GoUnresolved => IssueKind::UnresolvedCallAbi,
-                CallConvention::I386(call) if call.basis == crate::ir::I386Basis::CalleeReturns => {
+                CallConvention::I386(call)
+                    if matches!(
+                        call.basis,
+                        crate::ir::I386Basis::CalleeReturns | crate::ir::I386Basis::StackBalance
+                    ) =>
+                {
                     IssueKind::UnprovenI386Stack
                 }
                 _ => IssueKind::InferredCallAbi,
@@ -2322,7 +2346,11 @@ impl<S: Sink> Lower<'_, S> {
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
     fn intrinsic_effect(&mut self, effect: &Effect) -> Result<(), Stop> {
-        let (mut reads, writes) = effect_access(effect)?;
+        let (mut reads, mut writes) = effect_access(effect)?;
+        if self.x86_32 {
+            reads = reads.into_iter().map(x86_32_variable).collect();
+            writes = writes.into_iter().map(x86_32_variable).collect();
+        }
         if self.svc_registers
             && let Effect::Arm32System { op, .. } = effect
         {
@@ -3902,7 +3930,9 @@ type VarList = smallvec::SmallVec<[VarId; 8]>;
 const VECTOR_REGISTER_START: usize = 31;
 const STACK_POINTER_REGISTER: usize = VECTOR_REGISTER_START + 32;
 const X64_INTEGER_START: usize = STACK_POINTER_REGISTER + 1;
-const REGISTER_SLOTS: usize = X64_INTEGER_START + 16;
+const ARM32_INTEGER_START: usize = X64_INTEGER_START + 16;
+const ARM32_VECTOR_START: usize = ARM32_INTEGER_START + 16;
+const REGISTER_SLOTS: usize = ARM32_VECTOR_START + 32;
 const NO_VAR: VarId = VarId::MAX;
 const _: () = assert!(MAX_VARIABLES <= NO_VAR as usize);
 
@@ -3936,6 +3966,21 @@ fn register_slot(root: &str) -> Option<usize> {
                 _ => return None,
             };
             Some(X64_INTEGER_START + index)
+        }
+        Some(b'a') => {
+            let (start, count, number) = match *root.as_bytes() {
+                [b'a', b'r', b'm', b'_', b'r', ref number @ ..] => {
+                    (ARM32_INTEGER_START, 16, number)
+                }
+                [b'a', b'r', b'm', b'_', b'd', ref number @ ..] => (ARM32_VECTOR_START, 32, number),
+                _ => return None,
+            };
+            let index = match *number {
+                [ones @ b'0'..=b'9'] => ones - b'0',
+                [tens @ b'1'..=b'3', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + ones - b'0',
+                _ => return None,
+            };
+            (index < count).then_some(start + usize::from(index))
         }
         _ => None,
     }
@@ -3996,21 +4041,16 @@ impl Vars {
             return Ok(id);
         }
         let id = self.next_id(budget)?;
-        let bits = if let Some(slot) = slot {
-            self.register_slots[slot] = id;
-            if (VECTOR_REGISTER_START..STACK_POINTER_REGISTER).contains(&slot) {
-                128
-            } else {
-                64
+        match slot {
+            Some(slot) => self.register_slots[slot] = id,
+            None => {
+                self.registers
+                    .insert(crate::ir::RegisterName::new(root), id);
             }
-        } else {
-            self.registers
-                .insert(crate::ir::RegisterName::new(root), id);
-            root_bits(root)
-        };
+        }
         self.list.push(Var {
             variable: register(root),
-            bits,
+            bits: root_bits(root),
             class: Class::Int,
         });
         Ok(id)
@@ -4042,6 +4082,9 @@ struct Recorder<'a> {
     uses: VarList,
     defs: VarList,
     conflict: bool,
+    /// Several effects of one instruction may write memory
+    /// (`BuildOptions::x86_32`).
+    composed_stores: bool,
     go_call: bool,
     /// The effect whose stores are staged.
     store_effect: Option<usize>,
@@ -4127,6 +4170,8 @@ impl Sink for Recorder<'_> {
         self.read(var)?;
         match self.store_effect {
             Some(previous) if previous == effect => {}
+            // The stores of a composed frame helper, which do not overlap.
+            Some(_) if self.composed_stores => {}
             // Two effects of one instruction write memory.
             Some(_) => self.conflict = true,
             None => {
@@ -4308,6 +4353,7 @@ impl<'a> Builder<'a> {
                 explicit_returns: false,
                 explicit_entry_returns: false,
                 void_leftovers: Vec::new(),
+                padding_pushes: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: Default::default(),
@@ -4409,6 +4455,7 @@ impl<'a> Builder<'a> {
                     uses: VarList::new(),
                     defs: VarList::new(),
                     conflict: false,
+                    composed_stores: self.options.x86_32,
                     go_call: false,
                     store_effect: None,
                     call_results: self.options.call_results,
@@ -4439,6 +4486,7 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: plan.darwin_stack_check,
                         ccmp_flags: self.options.aarch64_ccmp_flags,
                         svc_registers: self.options.arm32_svc_registers,
+                        x86_32: self.options.x86_32,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -4468,6 +4516,7 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: None,
                         ccmp_flags: false,
                         svc_registers: false,
+                        x86_32: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -4864,15 +4913,17 @@ impl<'a> Builder<'a> {
                 for root in PRESERVED_CANDIDATES.iter().chain(mips) {
                     // A register some call in this function clobbers under
                     // its convention is not one this function preserves.
-                    let preserved = STACK_POINTERS.contains(root)
-                        || *root == "mips_r29"
-                        || self
-                            .call_masks
-                            .iter()
-                            .all(|((convention, _), _)| convention.preserves_register(root));
-                    if preserved
-                        && let Some(var) = lookup(root)
+                    let preserved = || {
+                        STACK_POINTERS.contains(root)
+                            || *root == "mips_r29"
+                            || self
+                                .call_masks
+                                .iter()
+                                .all(|((convention, _), _)| convention.preserves_register(root))
+                    };
+                    if let Some(var) = lookup(root)
                         && !result.iter().any(|(_, seen)| *seen == var)
+                        && preserved()
                     {
                         result.push((RetLoc::Preserved(var), var));
                     }
@@ -5178,13 +5229,17 @@ impl<'a> Builder<'a> {
                 self.push_definition(id, Reach::Value(result.id));
                 continue;
             }
-            // Both x86-64 conventions return with the direction flag clear
+            // The x86 conventions return with the direction flag clear
             // (System V ABI 3.2.1 and Microsoft x64 "Caller/callee saved
             // registers": DF must be clear on function entry and return),
             // so under the assumed convention the call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::I386(_)
+                )
             ) && !restarts
                 && self.var_list()[var].variable == Variable::DirectionFlag
             {
@@ -5367,6 +5422,7 @@ impl<'a> Builder<'a> {
             );
             let ccmp_flags = self.options.aarch64_ccmp_flags;
             let svc_registers = self.options.arm32_svc_registers;
+            let x86_32 = self.options.x86_32;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -5377,6 +5433,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check,
                     ccmp_flags,
                     svc_registers,
+                    x86_32,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -5389,6 +5446,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_32: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -5402,6 +5460,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_32: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };

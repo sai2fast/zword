@@ -109,6 +109,19 @@ pub(super) fn lift(
             if let Some((_, shift)) = index {
                 address.scale = 1 << shift;
             }
+            if record.jump_table.is_some() {
+                // Every row of the table has the Thumb bit.
+                let row = read_location(Location::Memory { address, bits: 32 });
+                return Some((
+                    LiftStatus::Exact,
+                    vec![Effect::Branch {
+                        target: ControlTarget::Indirect {
+                            value: binary(BinaryOp::And, row, constant(!1), 32),
+                        },
+                        condition: None,
+                    }],
+                ));
+            }
             Some(partial(
                 Effect::Branch {
                     target: ControlTarget::Indirect {
@@ -226,6 +239,23 @@ fn decode_t16(halfword: u16) -> Option<Transfer> {
         (rm != PC).then_some(Transfer::Call(rm))
     } else {
         (rm != LR && rm != PC).then_some(Transfer::Branch(rm))
+    }
+}
+
+/// The base and index register and the row size of `TBB`, `TBH` or
+/// `LDR.W PC, [Rn, Rm, LSL #2]`.
+pub(crate) fn thumb_table_branch(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let &[a, b, c, d] = bytes else { return None };
+    match decode_t32(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))? {
+        Transfer::Table { rn, rm, halfword } => {
+            Some((rn as usize, rm as usize, 1 + usize::from(halfword)))
+        }
+        Transfer::Load {
+            base,
+            index: Some((rm, 2)),
+            ..
+        } => Some((base as usize, rm as usize, 4)),
+        _ => None,
     }
 }
 

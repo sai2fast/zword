@@ -316,7 +316,7 @@ fn raw_arm32_sweep_rows_equal_one_function_answers() {
         .expect("classify");
     let text = classify.text.as_deref().unwrap();
     assert!(
-        text.contains("uint32_t sub_8000104(uint32_t arm_r0)"),
+        text.contains("uint32_t sub_8000104(uint32_t *arm_r0)"),
         "{text}"
     );
 }

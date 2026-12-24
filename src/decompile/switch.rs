@@ -206,6 +206,8 @@ struct Evaluate<'a> {
     reload: Option<(ValueId, ValueId)>,
     /// The first load that read the selector again.
     reloaded: Option<ValueId>,
+    /// `x` and `c` when the selector is `x - c` ([`origin`]).
+    origin: Option<(ValueId, u128)>,
     /// With the layer, a load from the store that made its memory state
     /// reads the stored value.
     forward: bool,
@@ -331,6 +333,9 @@ impl Evaluate<'_> {
         if id == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
         }
+        if let Some((_, bias)) = self.origin.filter(|&(x, _)| x == id) {
+            return Some(self.value.wrapping_add(bias) & mask(self.function.value(id).bits));
+        }
         if self.reloads(id) {
             self.reloaded.get_or_insert(id);
             return Some(self.value & mask(self.function.value(id).bits));
@@ -436,6 +441,22 @@ impl Evaluate<'_> {
     }
 }
 
+/// `x` and `c` when `sel` is `x - c`: the address of the row may be computed
+/// from `x`, as `sel` fixes it.
+fn origin(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
+    let Op::Bin(op, x, c) = function.value(sel).op else {
+        return None;
+    };
+    let Op::Const(c) = function.value(c).op else {
+        return None;
+    };
+    match op {
+        BinaryOp::Subtract => Some((x, c.get())),
+        BinaryOp::Add => Some((x, c.get().wrapping_neg())),
+        _ => None,
+    }
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 /// With `reloads`, a load of the guard's selector from the same address in
 /// the same memory state is the selector too: unoptimized code compares a
@@ -501,6 +522,12 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    // Only new ARM32 graphs have tables, so no earlier text changes.
+    let origin = evidence
+        .encoding
+        .starts_with("arm32_")
+        .then(|| origin(function, sel))
+        .flatten();
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -517,6 +544,7 @@ fn recover_one(
             sel,
             reload,
             reloaded,
+            origin,
             forward: reloads,
             value: u128::from(value),
             table: &table,
@@ -568,7 +596,7 @@ fn recover_masked(
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
 ) -> Option<Switch> {
-    if !evidence.encoding.starts_with("x86_64_")
+    if !evidence.encoding.starts_with("x86_")
         || evidence.index_remap.is_some()
         || evidence.selector_proof.is_some()
     {
@@ -601,6 +629,7 @@ fn recover_masked(
             sel,
             reload: None,
             reloaded: None,
+            origin: None,
             forward: false,
             value: u128::from(value),
             table: &table,

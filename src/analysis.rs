@@ -1350,6 +1350,7 @@ pub struct FunctionGraph {
 
 mod go_recovery;
 mod hybrid_scope;
+mod i386_ends;
 mod record_fields;
 pub(crate) use record_fields::HexArg;
 pub use record_fields::{Flow, HexText, RecordBytes, Successors};
@@ -1359,6 +1360,7 @@ mod mips_delay;
 mod noreturn_closure;
 mod pe_seh;
 mod slot_targets;
+pub(crate) use slot_targets::written as aarch64_written;
 mod sparc_delay;
 pub(crate) use go_recovery::MAX_INSTRUCTIONS as MAX_GO_RECOVERY_INSTRUCTIONS;
 pub(crate) use macho_cleanup::MAX_CLEANUP_ROWS;
@@ -1446,22 +1448,43 @@ mod arm32_apcs {
 
     thread_local! {
         static BEFORE: Cell<bool> = const { Cell::new(false) };
+        static FILLER: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Restores the previous setting when dropped.
-    pub(super) struct Guard(bool);
+    pub(super) struct Guard(bool, bool);
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            let previous = self.0;
-            BEFORE.with(|before| before.set(previous));
+            BEFORE.set(self.0);
+            FILLER.set(self.1);
         }
     }
 
     /// `before` is whether the analysis is that of
-    /// `AnalysisProfile::PreArm32ApcsFrames`.
-    pub(super) fn enter(before: bool) -> Guard {
-        Guard(BEFORE.with(|cell| cell.replace(before)))
+    /// `AnalysisProfile::PreArm32ApcsFrames`. `filler` is whether a call
+    /// ends at the filler of the linker ([`ends_at_filler`]).
+    pub(super) fn enter(before: bool, filler: bool) -> Guard {
+        Guard(BEFORE.replace(before), FILLER.replace(filler))
+    }
+
+    pub(super) fn reads_filler() -> bool {
+        FILLER.get()
+    }
+
+    /// Whether lld's Thumb filler is at `next`, after a call. It decodes as
+    /// a conditional branch, but a call leaves no flags to test.
+    pub(super) fn ends_at_filler(
+        image: &super::Image,
+        isa: super::InstructionSet,
+        next: u64,
+    ) -> bool {
+        reads_filler()
+            && isa == super::InstructionSet::Arm32(super::ArmMode::Thumb)
+            && image.info.format == "elf"
+            && image
+                .read_code(next, 2)
+                .is_ok_and(|bytes| bytes == crate::arm32::THUMB_FILLER)
     }
 
     pub(super) fn active() -> bool {
@@ -2428,6 +2451,10 @@ pub(crate) enum AnalysisProfile {
     /// every other format and architecture; keeps analyzer
     /// `+reachable-disassembly-arm32-elf-core-v1`.
     PreArm32ApcsFrames,
+    /// `Current` as ARM32 ELF sweeps before v207 saved it: a Thumb jump
+    /// table stays an unresolved branch. Identical to `Current` for every
+    /// other format and architecture.
+    PreThumbTables,
     /// `Current` as Mach-O arm64 sweeps from v110 to v147 (v117 and v147
     /// among them) and one-function commands before v148 saved it: the
     /// compact unwind index is read with strictly increasing function
@@ -2563,6 +2590,7 @@ impl AnalysisProfile {
                 | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
                 | Self::PreArm32ApcsFrames
+                | Self::PreThumbTables
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
                 | Self::PreClampedTables
@@ -2576,6 +2604,12 @@ impl AnalysisProfile {
                 | Self::PreDylinkerTables
                 | Self::Current
         )
+    }
+
+    /// Whether sweeps of this profile claim candidates in chunks and store
+    /// their results deflated, several batches to a directory sync.
+    pub(crate) fn groups_results(self) -> bool {
+        self.recovers_function_bounds() || self == Self::I386CallerCleanup
     }
 
     /// The profile whose decoding and annotation rules this one shares.
@@ -2605,6 +2639,7 @@ impl AnalysisProfile {
             | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
             | Self::PreArm32ApcsFrames
+            | Self::PreThumbTables
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
             | Self::PreClampedTables
@@ -3114,9 +3149,14 @@ fn analyze_whole_function(
     // sweep v134 keys with semantic bit 97). Earlier v134 plans arrive as
     // `PreArm32ApcsFrames`, which is `Current` without them.
     let apcs_before = profile == AnalysisProfile::PreArm32ApcsFrames;
-    let _apcs_scope = arm32_apcs::enter(apcs_before);
+    // Only `Current` itself reads Thumb jump tables (`arm32_jump_table`;
+    // one-function commands and sweeps from v207).
+    let thumb_tables = profile == AnalysisProfile::Current;
+    let _apcs_scope = arm32_apcs::enter(apcs_before, thumb_tables);
     let profile = match profile {
-        AnalysisProfile::PreArm32ApcsFrames => AnalysisProfile::Current,
+        AnalysisProfile::PreArm32ApcsFrames | AnalysisProfile::PreThumbTables => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     let unguarded_tables = profile == AnalysisProfile::Current;
@@ -3209,6 +3249,9 @@ fn analyze_whole_function(
             | AnalysisProfile::PreTindexChanges
             | AnalysisProfile::PreMachoNoreturn
     ) && macho_arm64;
+    let traced_tables = matches!(profile, AnalysisProfile::Current)
+        && matches!(image.info.format.as_str(), "macho" | "pe")
+        && image.info.architecture == "aarch64";
     // Only `Current`, `PreAuthSlots`, `PreSystemSummaries`, `PreCalleeKeeps`,
     // `PreClosureLimits` and `PreTindexChanges` settle the calls of Mach-O arm64 code that do not
     // return over the direct-call graph, with the
@@ -3318,10 +3361,12 @@ fn analyze_whole_function(
     // their graphs keep the tables they were made with.
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
         clamped: clamped_tables,
+        traced: traced_tables,
         legacy_shifted_immediates,
         unguarded: unguarded_tables
             && image.info.format == "elf"
             && image.info.architecture == "x86_64",
+        thumb: thumb_tables,
         ..dispatch_forms(image, profile)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
@@ -3454,6 +3499,11 @@ pub(crate) fn dispatch_forms(
         AnalysisProfile::Current | AnalysisProfile::PreShiftedDispatch
     ) && x64;
     let elf = current && image.info.format == "elf";
+    let macho = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::MachoEarlyStackFailure
+    ) && x64
+        && image.info.format == "macho";
     let pe = x64
         && image.info.format == "pe"
         && match profile {
@@ -3462,14 +3512,17 @@ pub(crate) fn dispatch_forms(
             _ => false,
         };
     crate::jump_table::DispatchForms {
-        unoptimized: elf || pe,
-        masked: pe,
-        shifted: matches!(profile, AnalysisProfile::Current) && (elf || pe),
+        unoptimized: elf || macho || pe,
+        masked: macho || pe,
+        shifted: macho || (matches!(profile, AnalysisProfile::Current) && (elf || pe)),
         legacy_shifted_immediates: false,
         clamped: false,
+        traced: false,
         // Only `Current` itself reads them, decided before the profiles
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
+        thumb: false,
+        macho,
     }
 }
 
@@ -3617,6 +3670,23 @@ pub(crate) fn noreturn_closure_applies(format: &str, architecture: &str) -> bool
     format == "elf" && matches!(architecture, "x86_64" | "aarch64")
 }
 
+/// The graph of a PE i386 function as `AnalysisProfile::I386CallerCleanup`
+/// has it before `x86_32_abi::annotate`.
+pub(crate) fn analyze_i386_callee(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+) -> Result<FunctionGraph> {
+    let _ends = i386_ends::enter(true);
+    analyze_function_with_profile(
+        image,
+        entry,
+        limits,
+        AnalysisProfile::PreXbeKernelImports,
+        None,
+    )
+}
+
 /// `analyze_function` with PE x64 language handlers read by kind, whatever
 /// [`pe_seh::HANDLER_KINDS_IN_CURRENT`] says.
 #[cfg(test)]
@@ -3666,6 +3736,7 @@ fn analyze_function_as(
             | AnalysisProfile::I386Returns
             | AnalysisProfile::I386CallerCleanup
     ) {
+        let _ends = i386_ends::enter(matches!(profile, AnalysisProfile::I386CallerCleanup));
         let mut graph = analyze_function_as(
             image,
             entry,
@@ -3685,6 +3756,7 @@ fn analyze_function_as(
         crate::x86_32_abi::annotate(image, &mut graph, profile);
         return Ok(graph);
     }
+    let noreturn_closure = noreturn_closure || i386_ends::active();
     let profile = match profile {
         AnalysisProfile::PrePeFh4Rethrows => AnalysisProfile::Current,
         profile => profile,
@@ -4060,6 +4132,9 @@ fn analyze_function_as(
     if function_bounds && annotate_imports && isa == InstructionSet::X86 {
         annotate_guard_dispatch_jumps(image, &mut graph);
         annotate_delay_load_jump(image, &mut graph);
+    }
+    if function_bounds && annotate_imports && isa == InstructionSet::Aarch64 {
+        annotate_arm64_delay_load_jump(image, &mut graph);
     }
     if function_bounds && let Some(go) = go {
         annotate_go_abi(&mut graph, go, isa);
@@ -4609,6 +4684,48 @@ fn annotate_delay_load_jump(image: &Image, graph: &mut FunctionGraph) {
     }
 }
 
+/// [`annotate_delay_load_jump`] for ARM64: the thunk is
+/// `adrp x17, row; add x17, x17, row; b merge`.
+fn annotate_arm64_delay_load_jump(image: &Image, graph: &mut FunctionGraph) {
+    let Some((row, merge)) = image
+        .read_code(graph.entry, 12)
+        .ok()
+        .and_then(|code| crate::aarch64_pe_thunks::delay_load(graph.entry, &code))
+    else {
+        return;
+    };
+    let Ok(Some(imports)) = image.pe_import_index() else {
+        return;
+    };
+    let Some(target) = imports
+        .get(&row)
+        .filter(|target| target.table == crate::pe_metadata::PeImportTable::DelayLoad)
+    else {
+        return;
+    };
+    let Some(found) = crate::aarch64_pe_thunks::tail_merge(image, merge) else {
+        return;
+    };
+    if image.pe_file_offset(found.descriptor) != Some(target.descriptor_file_offset) {
+        return;
+    }
+    let jump = graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|record| record.address == found.jump);
+    if let Some(record) = jump {
+        record.pe_import = Some(Box::new(PeImportTransfer {
+            use_site: pe_import_calls::PeImportUse {
+                slot_address: row,
+                load_address: graph.entry,
+                setup_address: Some(found.call),
+            },
+            target: target.clone(),
+        }));
+    }
+}
+
 /// Attribute every jump through the PE control-flow guard dispatch slot
 /// ([`Image::pe_guard_dispatch_slot`]). Such a jump hands its target in RAX
 /// to the routine the loader stores in the slot, so it is a tail call
@@ -4953,12 +5070,16 @@ fn refine(
     let mut proposals = TableProposals::default();
     // Mach-O arm64 under `Current` itself follows a `BR` to the address an
     // ADRP and an ADD on its one path form (sweeps from v168).
-    let register_branches = isa == InstructionSet::Aarch64
-        && image.info.format == "macho"
-        && callee_keeps::setting().is_some_and(|setting| setting.auth_slots);
-    let branch_proofs = register_branches
-        && callee_keeps::setting()
-            .is_some_and(|setting| setting.profile == AnalysisProfile::Current);
+    let pe_branches =
+        isa == InstructionSet::Aarch64 && image.info.format == "pe" && unoptimized_dispatch.traced;
+    let register_branches = pe_branches
+        || isa == InstructionSet::Aarch64
+            && image.info.format == "macho"
+            && callee_keeps::setting().is_some_and(|setting| setting.auth_slots);
+    let branch_proofs = pe_branches
+        || register_branches
+            && callee_keeps::setting()
+                .is_some_and(|setting| setting.profile == AnalysisProfile::Current);
     let _register_branches = register_branches.then(register_branches::enter);
     for _ in 0..MAX_REFINEMENTS {
         let mut changed = false;
@@ -4994,6 +5115,7 @@ fn refine(
             infer_dispatches(
                 image,
                 &graph,
+                isa,
                 analysis_profile,
                 go.is_some(),
                 pe_unwind,
@@ -5061,6 +5183,7 @@ fn refine(
         let current = infer_dispatches(
             image,
             &graph,
+            isa,
             analysis_profile,
             go.is_some(),
             pe_unwind,
@@ -5577,6 +5700,7 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
 fn infer_dispatches(
     image: &Image,
     graph: &FunctionGraph,
+    isa: InstructionSet,
     profile: AnalysisProfile,
     has_go_table: bool,
     pe_unwind: PeUnwindRule,
@@ -5594,7 +5718,9 @@ fn infer_dispatches(
     let bounded_dispatch =
         has_go_table && (extended || matches!(profile, AnalysisProfile::PreExtendedDispatch));
     match (image.info.format.as_str(), image.info.architecture.as_str()) {
-        ("elf" | "pe", "x86_64") => {
+        ("elf" | "macho" | "pe", "x86_64")
+            if image.info.format != "macho" || unoptimized_dispatch.macho =>
+        {
             use crate::jump_table::PeSwitchProfile;
             let pe_profile = match profile {
                 AnalysisProfile::Current | AnalysisProfile::PrePeFh4 => PeSwitchProfile::Bounds,
@@ -5611,6 +5737,7 @@ fn infer_dispatches(
                 unoptimized_dispatch,
             )
         }
+        ("pe", "i386") if i386_ends::active() => crate::jump_table::infer_i386(image, graph),
         ("elf" | "macho" | "pe", "aarch64") => {
             let mut tables = crate::aarch64_jump_table::infer_all(image, graph, bounded_dispatch);
             if bounded_dispatch {
@@ -5618,20 +5745,30 @@ fn infer_dispatches(
                     image, graph, extended,
                 ));
             }
+            let mut more = Vec::new();
             if unoptimized_dispatch.clamped {
-                for dispatch in crate::aarch64_jump_table::infer_clamped(image, graph) {
-                    if !tables
-                        .iter()
-                        .any(|known| known.jump_address == dispatch.jump_address)
-                    {
-                        tables.push(dispatch);
-                    }
+                more = crate::aarch64_jump_table::infer_clamped(image, graph);
+            }
+            if unoptimized_dispatch.traced {
+                more.extend(crate::aarch64_jump_table::infer_traced(image, graph));
+            }
+            for dispatch in more {
+                if !tables
+                    .iter()
+                    .any(|known| known.jump_address == dispatch.jump_address)
+                {
+                    tables.push(dispatch);
                 }
             }
             tables
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
+        }
+        ("elf", "arm")
+            if unoptimized_dispatch.thumb && isa == InstructionSet::Arm32(ArmMode::Thumb) =>
+        {
+            crate::arm32_jump_table::infer_all(image, graph)
         }
         _ => Vec::new(),
     }
@@ -5737,6 +5874,15 @@ fn noreturn_calls_by(
                                 true,
                             ));
                         }
+                        let next = address.saturating_add(u64::from(record.size));
+                        if arm32_apcs::ends_at_filler(image, isa, next) {
+                            return Some((
+                                format!(
+                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: linker filler follows the call"
+                                ),
+                                true,
+                            ));
+                        }
                         let (reason, needs_call_site) = target_evidence(target)?;
                         let evidence = if needs_call_site {
                             let next = address.checked_add(u64::from(record.size))?;
@@ -5752,19 +5898,20 @@ fn noreturn_calls_by(
                         Some((evidence, !needs_call_site))
                     })
                 }
-                "indirect_call" => {
-                    pe_import_calls::find_slot(isa, block, index).and_then(|slot| {
-                        image.noreturn_slot_name(slot.slot_address).map(|name| {
-                            (
-                                format!(
-                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} through import slot 0x{:x}: {name} does not return",
-                                    slot.slot_address
-                                ),
-                                true,
-                            )
-                        })
+                "indirect_call" => pe_import_calls::find_slot(isa, block, index)
+                    .and_then(|slot| {
+                        let name = image.noreturn_slot_name(slot.slot_address)?;
+                        Some((slot.slot_address, name))
                     })
-                }
+                    .or_else(|| i386_ends::noreturn_import(image, record))
+                    .map(|(slot, name)| {
+                        (
+                            format!(
+                                "{NORETURN_WARNING_PREFIX}call at 0x{address:x} through import slot 0x{slot:x}: {name} does not return"
+                            ),
+                            true,
+                        )
+                    }),
                 _ => None,
             };
             if let Some((evidence, strong)) = evidence {
@@ -6144,6 +6291,10 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
                 return None;
             }
         }
+        InstructionSet::X86_32 if i386_ends::active() => {
+            i386_ends::slot(&decode_x86(32, bytes, target))
+                .filter(|_| bytes.starts_with(&[0xff, 0x25]))?
+        }
         _ => return None,
     };
     Some(slot)
@@ -6170,7 +6321,8 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
 ///   instructions decode as `Current` reads them (bit 28).
 /// - Under [`linux_syscalls`] an ELF AArch64 `svc #0` can continue
 ///   (bit 27). The OS ABI selecting syscall numbers belongs to the image.
-/// - Under [`arm32_apcs`] an A32 APCS frame load returns (bit 26).
+/// - Under [`arm32_apcs`] an A32 APCS frame load returns (bit 26), and a
+///   Thumb call before the filler of the linker does not return (bit 25).
 ///
 /// [`tindex_changes`] does not reach proof graphs: it only decodes in the
 /// rendered traversal. [`closure_limits`] does not change a bounded proof;
@@ -6191,6 +6343,9 @@ fn proof_key(isa: InstructionSet, depth: u32) -> u32 {
     }
     if linux_syscalls::active() {
         key |= 1 << 27;
+    }
+    if arm32_apcs::reads_filler() {
+        key |= 1 << 25;
     }
     key
 }
@@ -6260,7 +6415,11 @@ fn examine_no_return(
     darwin_ends: bool,
     handler_free: impl FnOnce(&FunctionGraph) -> bool,
 ) -> Option<NoReturnProof> {
-    let all_strong = strengths.iter().all(|(_, _, strong)| *strong);
+    let weak: Vec<u64> = strengths
+        .iter()
+        .filter(|(_, _, strong)| !strong)
+        .map(|(address, ..)| *address)
+        .collect();
     let noreturn: BTreeMap<u64, String> = strengths
         .into_iter()
         .map(|(address, evidence, _)| (address, evidence))
@@ -6349,8 +6508,8 @@ fn examine_no_return(
     // catch what a call on its way raises and return, and a Go function
     // that defers a recovering function returns after a panic through
     // its own deferred return. None of that is in the graph.
-    let grounded = all_strong
-        && !noreturn.is_empty()
+    // Calls past an ended path, often of the next function, say nothing.
+    let grounded = !noreturn.is_empty()
         && image.go_call_index().is_none()
         && handler_free(graph)
         && graph
@@ -6361,7 +6520,7 @@ fn examine_no_return(
                 matches!(
                     record.flow.as_str(),
                     "next" | "call" | "indirect_call" | "conditional_branch" | "branch"
-                )
+                ) && !weak.contains(&record.address)
             });
     (explained && closed && graph.instruction_count != 0).then_some(NoReturnProof {
         instructions: graph.instruction_count,

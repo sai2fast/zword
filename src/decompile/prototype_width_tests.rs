@@ -42,7 +42,7 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
     // The later type layers change no text here: these frames have no
     // locals, and no function of the image hands on a pointer.
     let prior = run(profile::before_string_slots());
-    let current = run(profile::current());
+    let current = run(profile::before_source_forms());
     assert_eq!(
         prior.profile.id ^ new.profile.id,
         (1 << 115) | profile::X64_LOCAL_TYPE_OFFSETS | profile::CALL_POINTERS_PROFILE_OFFSET

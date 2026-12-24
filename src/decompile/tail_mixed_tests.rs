@@ -100,7 +100,7 @@ fn an_authenticated_register_jump_beside_a_direct_tail_jump_is_a_tail_call() {
     assert_eq!(tail_calls(&old), (1, 0), "{old_text}");
     assert!(old_text.contains("__jump_indirect("), "{old_text}");
     assert_eq!(old.decompilation.status, DecompilationStatus::Partial);
-    let new = run(&graph, profile::current());
+    let new = run(&graph, profile::before_source_forms());
     assert!(new.profile.has_mixed_tail_jumps());
     let text = new.decompilation.text();
     println!("{old_text}\n----\n{text}");
@@ -148,7 +148,7 @@ fn every_register_jump_form_in_tail_position_is_a_tail_call() {
         let graph = callback_or_free(LOAD_CONTEXT, jump);
         let old = run(&graph, profile::before_mixed_tail_jumps());
         assert_eq!(tail_calls(&old), (1, 0), "{name}");
-        let new = run(&graph, profile::current());
+        let new = run(&graph, profile::before_source_forms());
         let text = new.decompilation.text();
         assert_eq!(tail_calls(&new), (1, 1), "{name}: {text}");
         assert!(!text.contains("__jump_indirect"), "{name}: {text}");
@@ -173,7 +173,10 @@ fn every_register_jump_form_in_tail_position_is_a_tail_call() {
 /// The register jump stays an indirect jump and the function partial,
 /// under the layer as before it.
 fn stays_a_jump(name: &str, graph: &FunctionGraph) {
-    for profile in [profile::before_mixed_tail_jumps(), profile::current()] {
+    for profile in [
+        profile::before_mixed_tail_jumps(),
+        profile::before_source_forms(),
+    ] {
         let output = run(graph, profile);
         let text = output.decompilation.text();
         assert_eq!(tail_calls(&output), (1, 0), "{name}: {text}");
@@ -198,7 +201,7 @@ fn a_register_jump_through_a_table_stays_a_jump() {
     // is accepted, as for a function with one such jump.
     let unscaled = run(
         &callback_or_free("4200018b", "40001fd6"),
-        profile::current(),
+        profile::before_source_forms(),
     );
     assert_eq!(
         tail_calls(&unscaled),
@@ -248,7 +251,7 @@ fn no_longer_a_tail_call(name: &str, graph: &FunctionGraph) {
         DecompilationStatus::Complete,
         "{name}"
     );
-    let new = run(graph, profile::current());
+    let new = run(graph, profile::before_source_forms());
     let text = new.decompilation.text();
     assert_eq!(tail_calls(&new), (0, 0), "{name}: {text}");
     assert!(text.contains("__jump_indirect("), "{name}: {text}");
@@ -262,7 +265,10 @@ fn no_longer_a_tail_call(name: &str, graph: &FunctionGraph) {
 /// The lone jump is a tail call of a complete function before and under
 /// bit 101.
 fn still_a_tail_call(name: &str, graph: &FunctionGraph) {
-    for profile in [profile::before_mixed_tail_jumps(), profile::current()] {
+    for profile in [
+        profile::before_mixed_tail_jumps(),
+        profile::before_source_forms(),
+    ] {
         let output = run(graph, profile);
         let text = output.decompilation.text();
         assert_eq!(tail_calls(&output), (0, 1), "{name}: {text}");
@@ -327,7 +333,7 @@ fn a_direct_jump_with_another_return_address_is_no_tail_call() {
     );
     // The jump behind `mov x30, x4` is refused, so the stub is put back
     // into the function and neither jump to it leaves the function.
-    let new = run(&graph, profile::current());
+    let new = run(&graph, profile::before_source_forms());
     let text = new.decompilation.text();
     assert_eq!(tail_calls(&new), (0, 0), "{text}");
     assert!(!text.contains("/* tail call */"), "{text}");

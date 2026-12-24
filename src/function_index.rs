@@ -110,8 +110,10 @@ const ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-arm32-el
 /// v18 is v15 with one more kind of start: a direct branch of decoded code
 /// that leaves the function it lies in starts a function at its target, in
 /// the branch's mode (`CandidateEvidence::TailJump`). An ARM32 index under
-/// v15 lacks those starts, so it is built again.
-const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// v15 lacks those starts, so it is built again. Superseded by v22.
+const ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE: &str = "function-index-v18-arm32-elf-branch-starts";
+/// v22 is v18 with the starts of sweep v207 in a stripped Thumb-only image.
+const ARM32_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v22-arm32-elf-thumb-layout";
 /// An ELF image with PLT stubs that discovery named `<symbol>@plt`
 /// (x86-64 `.plt.sec` and `.plt.got` entries, Orbis PLT entries): each stub
 /// also answers to the bare `<symbol>`, as an import thunk (PR #35). An
@@ -130,8 +132,12 @@ const ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v17-arm32-elf-core-plt-aliases";
 /// v18 and v16 together, as v17 was v15 and v16: an ARM32 ELF with branch
 /// starts whose `<symbol>@plt` stubs also answer to the bare `<symbol>`.
-const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+/// Superseded by v23.
+const ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
     "function-index-v19-arm32-elf-branch-starts-plt-aliases";
+/// v22 and v16 together.
+const ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str =
+    "function-index-v23-arm32-elf-thumb-layout-plt-aliases";
 /// Kernel symbol analysis v4 changes the kmod_info names and starts of a
 /// collection. Older indexes of thin kernels (v11 on arm64, v6 on x86-64)
 /// and fileset members (v6) can lack them even when they have no kernel
@@ -1026,7 +1032,7 @@ fn is_macho64(header: &FunctionIndexHeader) -> bool {
 /// `build_index` and `FunctionIndex::lacks_plt_stub_aliases` share this
 /// test, so an index built again for lacking the names has them.
 /// The index profile of an ELF image whose PLT stubs answer to their bare
-/// symbol: v19 for a linked ARM32 ELF, which also keeps v18's rules (its
+/// symbol: v23 for a linked ARM32 ELF, which also keeps v22's rules (its
 /// declared Thumb-only core is mode evidence, and a branch that leaves its
 /// function starts one), and v16 for every other architecture.
 fn plt_alias_profile(architecture: &str) -> &'static str {
@@ -1038,8 +1044,8 @@ fn plt_alias_profile(architecture: &str) -> &'static str {
 }
 
 /// Whether an index of this profile was built with the bare-symbol names of
-/// its PLT stubs: v16 and v19. ARM32's v18 was not, so an ARM32 index under
-/// v18 whose stubs are named `<symbol>@plt` is built again, under v19. (A
+/// its PLT stubs: v16 and v23. ARM32's v22 was not, so an ARM32 index under
+/// v22 whose stubs are named `<symbol>@plt` is built again, under v23. (A
 /// v17 index is built again whatever its stubs: `superseded_arm32_profile`.)
 fn is_plt_alias_profile(profile: &str) -> bool {
     profile == ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
@@ -1047,10 +1053,16 @@ fn is_plt_alias_profile(profile: &str) -> bool {
 }
 
 /// The ARM32 ELF profiles an index is built again from: v15 and v17, which
-/// predate the branch starts of v18 and v19.
+/// predate the branch starts of v18 and v19, and those two, which predate
+/// the Thumb starts of v22 and v23.
 fn superseded_arm32_profile(profile: &str) -> bool {
-    profile == ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
-        || profile == ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    matches!(
+        profile,
+        ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE
+            | ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+    )
 }
 
 fn plt_stub_symbol(name: &str, kind: NameKind, thunk: bool) -> Option<&str> {
@@ -1227,7 +1239,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
                 Stored::Absent
             }
             // An ARM32 index built before direct branches that leave their
-            // function started one (v15, v17).
+            // function started one (v15, v17), or before v207's starts.
             Ok(index) if superseded_arm32_profile(&index.header.profile) => Stored::Absent,
             // Built before ELF PLT stubs answered to their bare symbol (v15).
             Ok(index) if index.lacks_plt_stub_aliases() => Stored::Absent,
@@ -4276,7 +4288,7 @@ mod tests {
 
     /// An ARM32 ELF index lists the starts that only a branch from another
     /// function reaches, with the branch's mode (the branches fixture's
-    /// listing: `arm_tail` A32, `thumb_tail` T32), under profile v18. One
+    /// listing: `arm_tail` A32, `thumb_tail` T32), under profile v22. One
     /// saved under v15 or v17, which predate those starts, is built again,
     /// to the same index.
     #[test]
@@ -4449,10 +4461,9 @@ mod tests {
         assert_eq!(again.index_id(), index.index_id());
         assert_eq!(again.header.profile, ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE);
 
-        // An ARM32 ELF with such stubs needs both rules: v19. ARM32's v18
-        // has the core and branch-start rules only, so a v18 index with
-        // such stubs is built again; v16 and v19 have the names. v15 and
-        // v17 predate the branch starts and are built again.
+        // An ARM32 ELF with such stubs needs both rules: v23. ARM32's v22
+        // has no such names, so a v22 index with such stubs is built again.
+        // v15 and v17 to v19 predate its starts and are built again.
         assert_eq!(
             plt_alias_profile("arm"),
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
@@ -4473,6 +4484,8 @@ mod tests {
         for profile in [
             ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
         ] {
             assert!(superseded_arm32_profile(profile), "{profile}");
         }
@@ -4485,6 +4498,8 @@ mod tests {
         let profiles = [
             ARM32_ELF_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_FUNCTION_INDEX_PROFILE,
+            ARM32_ELF_BRANCH_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE,
             ARM32_ELF_CORE_PLT_ALIAS_FUNCTION_INDEX_PROFILE,

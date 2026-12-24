@@ -84,6 +84,8 @@ pub const MAX_REPORTED: usize = 256;
 /// layer reads, in call-table order: the first ones only, so the work of
 /// one function is bounded.
 pub const MAX_BODY_SIGNATURES: usize = 32;
+/// Tail calls followed from a callee to the function that returns.
+const MAX_HANDED_ON: usize = 4;
 
 /// Reserved prototype rows the name source answers for the image's own
 /// entry point (`CalleeSource::prototype(Callee::Address(entry))`). Call
@@ -430,6 +432,10 @@ pub struct BodySignature {
     /// convention, by index; `None` where its text gives none.
     pub params: Vec<Option<SharedType>>,
     pub returns: BodyReturn,
+    /// Where it returns unknown: the functions of the image it ends in
+    /// tail calls of. It is `void` if one of them is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_on: Vec<u64>,
 }
 
 /// What a function's own text returns.
@@ -447,7 +453,9 @@ pub enum BodyReturn {
 impl BodySignature {
     /// Whether it says nothing a call could use.
     pub fn is_empty(&self) -> bool {
-        self.params.iter().all(Option::is_none) && self.returns == BodyReturn::Unknown
+        self.params.iter().all(Option::is_none)
+            && self.returns == BodyReturn::Unknown
+            && self.handed_on.is_empty()
     }
 }
 
@@ -841,6 +849,8 @@ pub struct VoidExits {
     /// Tail calls whose callee's prototype declares no result: the block
     /// and the callee.
     pub tails: Vec<(u32, VoidCallee)>,
+    /// The functions of the image the other tail calls go to.
+    pub others: Vec<u64>,
     /// The function's own prototype, found by its symbol, declares no
     /// result: the symbol.
     pub own: Option<String>,
@@ -1071,6 +1081,12 @@ impl Typing {
     /// summarised (`readable_declarations::forget_void_results`).
     pub fn forgot_void_results(&mut self, callees: Vec<VoidCallee>) {
         self.void_exits.forgotten = callees;
+    }
+
+    /// Leave out whose result a function hands on, as the layers before the
+    /// source-forms one do.
+    pub fn forget_handed_on(&mut self) {
+        self.void_exits.others = Vec::new();
     }
 
     /// Record the call sites the return-types layer found ignoring the
@@ -1590,11 +1606,20 @@ pub fn infer_all(
     typing
 }
 
-/// The integer results of the calls whose callee's prototype declares no
-/// result (`void`), with the callees' names and whether a symbol's name
-/// gave the prototype (readable-declarations layer). The register such a
-/// call leaves is no value of the callee's. None when a tail call of the
-/// function may return a result: its returns then decide nothing alone.
+/// The calls of a function whose callee declares no result (`void`).
+#[derive(Default)]
+pub struct VoidCalls {
+    /// The register each leaves, which is no value of the callee's.
+    pub results: Vec<(ValueId, VoidCallee)>,
+    /// The callees of tail calls.
+    pub tails: Vec<VoidCallee>,
+    /// Another tail call may return a result.
+    pub open: bool,
+}
+
+/// The calls whose callee's prototype declares no result (`void`), with the
+/// callees' names and whether a symbol's name gave the prototype
+/// (readable-declarations layer).
 ///
 /// With `callee_types` (the callee-types layer), a callee no prototype
 /// types whose own text is declared `void` counts too.
@@ -1605,9 +1630,9 @@ pub fn void_call_results(
     format: &str,
     architecture: &str,
     callee_types: Option<&'static SemanticProfile>,
-) -> Vec<(ValueId, VoidCallee)> {
+) -> VoidCalls {
     let Some(abi) = AbiId::default_for(format, architecture) else {
-        return Vec::new();
+        return VoidCalls::default();
     };
     let mut pass = Pass {
         function,
@@ -1646,16 +1671,17 @@ pub fn void_call_results(
         forwarded_pointers: false,
     };
     pass.bodies = pass.collect_bodies(callee_types);
-    let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
-        !matches!(block.term, Terminator::TailCall { .. })
-            || table
-                .of_block(index as u32)
-                .is_some_and(|call| pass.void_callee(call).is_some())
-    });
-    if !tails_void {
-        return Vec::new();
+    let mut calls = VoidCalls::default();
+    for (index, block) in function.blocks.iter().enumerate() {
+        if matches!(block.term, Terminator::TailCall { .. }) {
+            let call = table.of_block(index as u32);
+            match call.and_then(|call| pass.void_callee(call)) {
+                Some(callee) => calls.tails.push(callee),
+                None => calls.open = true,
+            }
+        }
     }
-    table
+    calls.results = table
         .calls
         .iter()
         .filter(|call| !call.tail)
@@ -1663,7 +1689,8 @@ pub fn void_call_results(
             let result = call.result?;
             Some((result, pass.void_callee(call)?))
         })
-        .collect()
+        .collect();
+    calls
 }
 
 /// The union-find root of `x`.
@@ -1957,10 +1984,15 @@ impl<'a> Pass<'a> {
             if !matches!(block.term, Terminator::TailCall { .. }) {
                 continue;
             }
-            if let Some(call) = self.table.of_block(index as u32)
-                && let Some(callee) = self.void_callee(call)
-            {
+            let Some(call) = self.table.of_block(index as u32) else {
+                continue;
+            };
+            if let Some(callee) = self.void_callee(call) {
                 exits.tails.push((index as u32, callee));
+            } else if let Some(target) = self.body_target(call)
+                && !exits.others.contains(&target)
+            {
+                exits.others.push(target);
             }
         }
         exits.own = self.own_void();
@@ -1992,9 +2024,15 @@ impl<'a> Pass<'a> {
                 break;
             }
             asked.push(target);
-            if let Some(body) = self.callees.body_signature(target, profile)
+            if let Some(mut body) = self.callees.body_signature(target, profile)
                 && !body.is_empty()
             {
+                if !body.handed_on.is_empty()
+                    && self.hands_on_a_result(target)
+                    && self.returns_nothing(&body, profile, 0)
+                {
+                    Arc::make_mut(&mut body).returns = BodyReturn::Void;
+                }
                 bodies.insert(target, body);
             }
         }
@@ -2003,6 +2041,29 @@ impl<'a> Pass<'a> {
 
     /// The image function a call reaches directly when no prototype types
     /// the call.
+    /// Whether a call of the function at `target` may leave a result.
+    fn hands_on_a_result(&self, target: u64) -> bool {
+        self.table.calls.iter().any(|call| {
+            (call.tail || call.result.is_some()) && self.body_target(call) == Some(target)
+        })
+    }
+
+    /// Whether a callee is `void`, or ends in a tail call of one that is.
+    fn returns_nothing(
+        &self,
+        body: &BodySignature,
+        profile: &'static SemanticProfile,
+        depth: usize,
+    ) -> bool {
+        body.returns == BodyReturn::Void
+            || depth < MAX_HANDED_ON
+                && body.handed_on.iter().any(|&target| {
+                    self.callees
+                        .body_signature(target, profile)
+                        .is_some_and(|body| self.returns_nothing(&body, profile, depth + 1))
+                })
+    }
+
     fn body_target(&self, call: &RecoveredCall) -> Option<u64> {
         if !matches!(
             call.kind,

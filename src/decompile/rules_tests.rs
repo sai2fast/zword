@@ -57,6 +57,7 @@ impl Sketch {
                 explicit_returns: false,
                 explicit_entry_returns: false,
                 void_leftovers: Vec::new(),
+                padding_pushes: Vec::new(),
             },
             block: 0,
             current: 0,

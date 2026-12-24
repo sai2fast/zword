@@ -44,8 +44,8 @@
 //! [__imp__X]` on every path), as the x86-64 graph annotation does for
 //! RIP-relative slots.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -132,6 +132,8 @@ pub enum I386Basis {
     /// The caller removes the pushed arguments right after the call
     /// (inferred `__cdecl`).
     CallerCleanup,
+    /// The caller's stack depth before and after the call (inferred).
+    StackBalance,
     /// The function's own returns (its own interface).
     OwnReturns,
     /// The registers the function's own entry reads (its own interface):
@@ -141,6 +143,9 @@ pub enum I386Basis {
     /// (observed): `__guard_check_icall_fptr`, called with the target in
     /// ECX and removing nothing.
     GuardCheck,
+    /// Nothing but the jump itself, made with the caller's frame in place:
+    /// the callee's arguments are not known.
+    TailJump,
 }
 
 impl I386Basis {
@@ -151,9 +156,11 @@ impl I386Basis {
             Self::Decoration => "decorated name",
             Self::ImportPrototype => "import prototype",
             Self::CallerCleanup => "caller cleanup",
+            Self::StackBalance => "stack balance",
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
+            Self::TailJump => "tail jump",
         }
     }
 }
@@ -184,6 +191,10 @@ pub(crate) struct CalleeStack {
     /// Keep it separate so a nested walk cannot use it as a proven depth
     /// for stack reads, frame restoration or a tail transfer.
     pub inferred_pops: Option<u16>,
+    /// Bytes of stack arguments the callee reads if `inferred_pops` holds.
+    inferred_read: Option<u16>,
+    /// The nesting limit cut nothing off. Never serialized.
+    settled: bool,
     /// v188 can use independently witnessed caller cleanup for a
     /// conditional plain return. Older graph pins lack this word.
     caller_cleanup_first: bool,
@@ -223,6 +234,8 @@ impl Default for CalleeStack {
         Self {
             pops: Err("not analyzed".to_owned()),
             inferred_pops: None,
+            inferred_read: None,
+            settled: true,
             caller_cleanup_first: false,
             noreturn_import: false,
             ecx: false,
@@ -238,37 +251,39 @@ impl Default for CalleeStack {
     }
 }
 
+#[path = "x86_32_balance.rs"]
+mod balance;
 #[path = "x86_32_inline.rs"]
 mod inline;
+#[path = "x86_32_tails.rs"]
+mod tails;
+pub(crate) use tails::conventions as tail_conventions;
 
 /// Distinct callees summarized per function.
 const MAX_SUMMARIZED_CALLEES: usize = 128;
+/// The depth of a cached summary that holds at every depth.
+const SETTLED: u32 = u32::MAX;
 /// Levels of nested direct callees a summary follows.
-const NESTED_DEPTH: u32 = 2;
+const NESTED_DEPTH: u32 = 3;
 /// Bounds of one callee's traversal.
 const SUMMARY_LIMITS: Limits = Limits {
     max_instructions: 4096,
     max_blocks: 512,
 };
-/// Summaries one thread keeps per image.
+/// Summaries kept per image.
 const MAX_CACHED: usize = 1 << 16;
 /// Most stack argument words a call is shown with.
 const MAX_STACK_WORDS: u16 = 64;
 
-/// The callee summaries one thread keeps for the image it is analysing.
-///
-/// `image` is that image's [`Image::pe32_evidence_id`], which no other
-/// binary has: a thread that goes on to another binary starts over, also
-/// when the two have the same layout and entry bytes.
+/// The callee summaries of one image, shared by every thread analysing it.
 #[derive(Default)]
-struct SummaryCache {
-    image: u64,
-    summaries: HashMap<(u64, u32, AnalysisProfile), CalleeStack>,
-    noreturn_slots: HashMap<u64, bool>,
+pub(crate) struct SummaryCache {
+    summaries: Mutex<HashMap<(u64, u32, AnalysisProfile), CalleeStack>>,
+    noreturn_slots: Mutex<HashMap<u64, bool>>,
 }
 
-thread_local! {
-    static CACHE: RefCell<SummaryCache> = RefCell::new(SummaryCache::default());
+fn locked<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 use crate::pe_metadata::PeImportIndex;
@@ -299,6 +314,9 @@ impl CalleeStack {
             if self.caller_cleanup_first {
                 words.push("caller-cleanup-first".to_owned());
             }
+            if let Some(bytes) = self.inferred_read {
+                words.push(format!("unproven-args={bytes}"));
+            }
         }
         if self.ecx {
             words.push("ecx".to_owned());
@@ -326,6 +344,21 @@ impl CalleeStack {
         words
     }
 
+    fn infer(&mut self, profile: AnalysisProfile, pops: Option<u16>) {
+        self.inferred_pops = pops;
+        self.caller_cleanup_first = profile == AnalysisProfile::I386CallerCleanup
+            && pops == Some(0)
+            && !self.ecx
+            && !self.edx;
+    }
+
+    /// The code of a frame helper, which no convention describes.
+    fn frame_code(&self) -> Option<&[u8]> {
+        self.straight
+            .as_deref()
+            .filter(|_| !self.probe && (self.pops.is_err() || self.other.is_some()))
+    }
+
     fn parse(words: &[String]) -> Option<Self> {
         let mut summary = Self::default();
         for word in words {
@@ -347,6 +380,8 @@ impl CalleeStack {
                             return None;
                         }
                         summary.inferred_pops = Some(bytes);
+                    } else if let Some(bytes) = word.strip_prefix("unproven-args=") {
+                        summary.inferred_read = Some(bytes.parse().ok()?);
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -393,6 +428,7 @@ const REGISTERS: [(Register, &str); 8] = [
     (Register::ESI, "esi"),
     (Register::EDI, "edi"),
 ];
+const ECX: usize = 1;
 const ESP: usize = 4;
 const EBP: usize = 5;
 /// EAX, ECX and EDX: what a call under every convention may change.
@@ -458,29 +494,35 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
             guarded = true;
         }
     }
-    if targets.is_empty() && !guarded {
-        return;
-    }
-    let mut summaries: BTreeMap<u64, Vec<String>> = targets
+    let mut callees: HashMap<u64, CalleeStack> = targets
         .into_iter()
         .take(MAX_SUMMARIZED_CALLEES)
-        .map(|target| {
-            (
-                target,
-                summarize(image, target, NESTED_DEPTH, profile).words(),
-            )
-        })
+        .map(|target| (target, summarize(image, target, NESTED_DEPTH, profile)))
         .collect();
     if let Some(slot) = guard.filter(|_| guarded) {
-        summaries.insert(
+        callees.insert(
             slot,
             CalleeStack {
                 guard: true,
                 ..CalleeStack::default()
-            }
-            .words(),
+            },
         );
     }
+    if profile == AnalysisProfile::I386CallerCleanup {
+        let tails = tails::cut(image, graph, &callees);
+        if !tails.is_empty() {
+            callees.retain(|target, callee| callee.guard || graph.call_targets.contains(target));
+        }
+        for target in tails {
+            callees
+                .entry(target)
+                .or_insert_with(|| summarize(image, target, NESTED_DEPTH, profile));
+        }
+    }
+    let summaries: BTreeMap<u64, Vec<String>> = callees
+        .iter()
+        .map(|(&target, callee)| (target, callee.words()))
+        .collect();
     for warning in crate::callee_effects::warnings(CALLEE_STACK_WARNING_PREFIX, &summaries) {
         if !graph.warnings.contains(&warning) {
             graph.warnings.push(warning);
@@ -638,39 +680,24 @@ fn decode(record: &InstructionRecord) -> Option<Instruction> {
 /// The summary of the callee at `target`, `depth` levels into its own
 /// direct callees.
 fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -> CalleeStack {
-    let key = image.pe32_evidence_id();
-    // A thread can alternate between saved v128 and v187 plans and a new sweep.
-    let cache_key = (target, depth, profile);
-    let cached = CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.image != key {
-            cache.image = key;
-            cache.summaries.clear();
-            cache.noreturn_slots.clear();
+    let cache = &image.pe32_callee_stacks().summaries;
+    {
+        let summaries = locked(cache);
+        if let Some(summary) = [SETTLED, depth]
+            .iter()
+            .find_map(|&depth| summaries.get(&(target, depth, profile)))
+        {
+            return summary.clone();
         }
-        cache.summaries.get(&cache_key).cloned()
-    });
-    if let Some(summary) = cached {
-        return summary;
     }
-    // A summary in progress answers as unknown to a recursive call.
-    CACHE.with(|cache| {
-        cache.borrow_mut().summaries.insert(
-            cache_key,
-            CalleeStack {
-                pops: Err("recursive".to_owned()),
-                ..CalleeStack::default()
-            },
-        );
-    });
+    // Nested calls ask at a smaller depth, so recursion ends without a mark.
     let summary = summarize_uncached(image, target, depth, profile);
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.summaries.len() >= MAX_CACHED {
-            cache.summaries.clear();
-        }
-        cache.summaries.insert(cache_key, summary.clone());
-    });
+    let mut summaries = locked(cache);
+    if summaries.len() >= MAX_CACHED {
+        summaries.clear();
+    }
+    let depth = if summary.settled { SETTLED } else { depth };
+    summaries.insert((target, depth, profile), summary.clone());
     summary
 }
 
@@ -706,13 +733,23 @@ fn summarize_uncached(
             ..CalleeStack::default()
         };
     }
-    let Ok(graph) = crate::analysis::analyze_function_with_profile(
-        image,
-        target,
-        SUMMARY_LIMITS,
-        AnalysisProfile::PreXbeKernelImports,
-        None,
-    ) else {
+    if profile == AnalysisProfile::I386CallerCleanup
+        && let Some(summary) = import_thunk(image, target)
+    {
+        return summary;
+    }
+    let graph = if profile == AnalysisProfile::I386CallerCleanup {
+        crate::analysis::analyze_i386_callee(image, target, SUMMARY_LIMITS)
+    } else {
+        crate::analysis::analyze_function_with_profile(
+            image,
+            target,
+            SUMMARY_LIMITS,
+            AnalysisProfile::PreXbeKernelImports,
+            None,
+        )
+    };
+    let Ok(graph) = graph else {
         return unknown("unanalyzed");
     };
     let imports = pe32_imports(image);
@@ -733,6 +770,7 @@ fn summarize_uncached(
                 if depth == 0 {
                     CalleeStack {
                         pops: Err("depth".to_owned()),
+                        settled: false,
                         ..CalleeStack::default()
                     }
                 } else {
@@ -756,23 +794,59 @@ fn summarize_uncached(
                 };
                 // An import's no-return contract is shared by all callers and
                 // profiles of this image. Avoid repeating prototype lookups.
-                CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    if cache.noreturn_slots.len() >= MAX_CACHED {
-                        cache.noreturn_slots.clear();
-                    }
-                    *cache
-                        .noreturn_slots
-                        .entry(slot)
-                        .or_insert_with(|| noreturn_import(import))
-                })
+                *locked(&image.pe32_callee_stacks().noreturn_slots)
+                    .entry(slot)
+                    .or_insert_with(|| noreturn_import(import))
             },
         )
     };
     if summary.pops.is_err() || summary.other.is_some() {
         summary.straight = straight_code(&graph);
     }
+    if profile == AnalysisProfile::I386CallerCleanup
+        && summary.inferred_pops.is_none()
+        && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
+    {
+        summary.infer(profile, stated_pops(&graph));
+    }
+    summary.settled = nested.values().all(|callee| callee.settled);
     summary
+}
+
+/// How a call to a frame helper moves the stack and frame pointers.
+fn frame_step(
+    graph: &FunctionGraph,
+    record: &InstructionRecord,
+    state: &State,
+    callee: &CalleeStack,
+) -> Option<CallStep> {
+    let code = callee.frame_code()?;
+    let target = decode(record)?.near_branch_target();
+    let (block, index) = locate(graph, record.address)?;
+    let (_, esp, ebp) = inline::compose(
+        target,
+        code,
+        record.address,
+        record.size,
+        &inline::CallSite {
+            ebp: state.esp.zip(state.ebp).map(|(esp, ebp)| ebp - esp),
+            pushed: pushes_before(block, index),
+        },
+        crate::ir::I386_ABI_IR_SCHEMA_VERSION,
+    )
+    .ok()?;
+    Some(CallStep::Frame { esp, ebp })
+}
+
+/// The block and position of the instruction at `address`.
+fn locate(graph: &FunctionGraph, address: u64) -> Option<(&crate::analysis::Block, usize)> {
+    let at = graph.blocks.partition_point(|block| block.start <= address);
+    let block = graph.blocks.get(at.checked_sub(1)?)?;
+    let index = block
+        .instructions
+        .binary_search_by_key(&address, |record| record.address)
+        .ok()?;
+    Some((block, index))
 }
 
 /// The bytes of a graph that is one block, entered at its start, with no
@@ -800,6 +874,26 @@ fn straight_code(graph: &FunctionGraph) -> Option<Vec<u8>> {
     (code.len() <= inline::MAX_HELPER_BYTES).then_some(code)
 }
 
+/// The summary of a callee that only jumps to an import.
+fn import_thunk(image: &Image, target: u64) -> Option<CalleeStack> {
+    let bytes = image.read_code(target, 6).ok()?;
+    let slot = bytes
+        .strip_prefix(&[0xff, 0x25])
+        .and_then(|slot| slot.try_into().ok())
+        .map(|slot| u64::from(u32::from_le_bytes(slot)))?;
+    let import = pe32_imports(image)?.get(&slot)?;
+    let evidence = import_evidence(import).ok()?;
+    let takes = |root| evidence.kind.argument_registers().contains(&root);
+    Some(CalleeStack {
+        pops: Ok(evidence.pops),
+        ecx: takes("ecx"),
+        edx: takes("edx"),
+        stack_read: evidence.words.map_or(0, |words| u16::from(words) * 4),
+        escapes: evidence.words.is_none(),
+        ..CalleeStack::default()
+    })
+}
+
 fn call_slot(instruction: &Instruction, state: &State) -> Option<u64> {
     if instruction.op0_kind() == OpKind::Register {
         let index = index_of(instruction.op0_register())?;
@@ -823,7 +917,7 @@ pub(crate) fn summarize_graph(
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
         graph,
-        &mut |_record, instruction, state| {
+        &mut |record, instruction, state| {
             if let Some(slot) = call_slot(instruction, state)
                 && let Some(pops) = import_pops(slot)
             {
@@ -842,6 +936,9 @@ pub(crate) fn summarize_graph(
                 }
                 if callee.probe {
                     return CallStep::Unknown;
+                }
+                if let Some(step) = frame_step(graph, record, state, &callee) {
+                    return step;
                 }
                 if let Ok(pops) = callee.pops {
                     return CallStep::Pops(i64::from(pops));
@@ -947,15 +1044,32 @@ fn summarize_with_returns(
         },
     );
     summary.noreturn_import = blocked.get();
-    if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
-    {
-        summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_pops, nested_of);
-        summary.caller_cleanup_first = profile == AnalysisProfile::I386CallerCleanup
-            && summary.inferred_pops == Some(0)
-            && !summary.ecx
-            && !summary.edx;
+    if matches!(&summary.pops, Err(reason) if reason == "depth-unknown") {
+        let inferred = (!summary.noreturn_import)
+            .then(|| infer_return_pops(profile, graph, is_slot, import_pops, nested_of))
+            .flatten();
+        summary.inferred_read = inferred.and_then(|(_, read)| read);
+        summary.infer(profile, inferred.map(|(bytes, _)| bytes));
     }
     summary
+}
+
+/// The `N` every `ret N` of a graph has, wherever its stack pointer is there.
+fn stated_pops(graph: &FunctionGraph) -> Option<u16> {
+    let mut returns = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(decode)
+        .filter_map(|instruction| match instruction.code() {
+            Code::Retnd => Some(0),
+            Code::Retnd_imm16 => Some(instruction.immediate16()),
+            _ => None,
+        });
+    returns
+        .next()
+        .filter(|&bytes| bytes % 4 == 0 && bytes <= MAX_STACK_WORDS * 4)
+        .filter(|&bytes| returns.all(|other| other == bytes))
 }
 
 /// Retry only a depth-unknown summary, without collecting argument reads
@@ -973,7 +1087,7 @@ fn infer_return_pops(
     is_slot: &dyn Fn(u64) -> bool,
     import_pops: &dyn Fn(u64) -> Option<u16>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
-) -> Option<u16> {
+) -> Option<(u16, Option<u16>)> {
     // The analyzer marks ordinary indirect calls partial. Any further
     // gap could hide a different exit or a nonreturning call.
     if (graph.status != crate::analysis::AnalysisStatus::Complete && graph.warnings.is_empty())
@@ -986,9 +1100,10 @@ fn infer_return_pops(
     }
     let mut valid = true;
     let mut factory = InstructionInfoFactory::new();
+    let mut reads = CalleeStack::default();
     let report = walk(
         graph,
-        &mut |_, instruction, state| {
+        &mut |record, instruction, state| {
             match instruction.code() {
                 Code::Call_rm32 => {
                     if let Some(slot) = call_slot(instruction, state) {
@@ -1010,6 +1125,9 @@ fn infer_return_pops(
                     if nested.probe {
                         return CallStep::Unknown;
                     }
+                    if let Some(step) = frame_step(graph, record, state, &nested) {
+                        return step;
+                    }
                     match (nested.pops, nested.inferred_pops) {
                         (Ok(bytes), _) | (_, Some(bytes)) => CallStep::Pops(i64::from(bytes)),
                         // Only v187 assumed a zero pop at the nesting
@@ -1027,7 +1145,8 @@ fn infer_return_pops(
                 _ => CallStep::Unknown,
             }
         },
-        &mut |_, instruction, state| {
+        &mut |record, instruction, state| {
+            observe_body(&mut reads, &mut factory, record, instruction, state);
             // Leaving the tracked frame, even transiently, can move the
             // return address. Reject visible writes overlapping its slot.
             // The ordinary frame transfer models only 32-bit ENTER/LEAVE.
@@ -1071,7 +1190,9 @@ fn infer_return_pops(
         }
         pops = Some(bytes);
     }
-    pops
+    let is_new = profile == AnalysisProfile::I386CallerCleanup;
+    let read = (is_new && !reads.escapes).then_some(reads.stack_read);
+    pops.map(|bytes| (bytes, read))
 }
 
 /// What one instruction of a summarized body reads.
@@ -1559,6 +1680,10 @@ fn transfer(
             CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
             CallStep::Frame { esp, ebp } => {
                 state.ebp = ebp.and_then(|ebp| esp_before.map(|before| before + ebp));
+                if state.ebp.is_some() {
+                    state.entry &= !(1 << EBP);
+                    state.written_bytes[EBP] = 0b1111;
+                }
                 esp_before.map(|before| before + esp)
             }
             CallStep::Unknown => None,
@@ -1807,16 +1932,19 @@ pub(crate) fn model_calls(
             let straight = match target {
                 ControlTarget::Direct { address } if record.pe_import.is_none() => callees
                     .get(address)
-                    .filter(|callee| {
-                        !callee.probe && (callee.pops.is_err() || callee.other.is_some())
-                    })
-                    .and_then(|callee| callee.straight.clone())
-                    .map(|code| (*address, code)),
+                    .and_then(CalleeStack::frame_code)
+                    .map(|code| (*address, code.to_vec())),
                 _ => None,
             };
             let decision = match straight {
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
-                _ => decide(target, record, &callees, cleanup, returns).map(Decision::Call),
+                _ => {
+                    let direct = match target {
+                        ControlTarget::Direct { address } => Some(*address),
+                        ControlTarget::Indirect { .. } => None,
+                    };
+                    decide(direct, record, &callees, cleanup, returns).map(Decision::Call)
+                }
             };
             if matches!(decision, Ok(Decision::Inline(..))) {
                 pushed.insert(record.address, pushes_before(block, index));
@@ -1827,63 +1955,75 @@ pub(crate) fn model_calls(
     if decisions.is_empty() {
         return 0;
     }
-    // Follow the stack with the modeled calls: every return must find the
-    // stack pointer at the return address, and joins must agree. A frame
-    // helper's call is composed with what the walk knows at it.
-    let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
-    let report = walk(
+    let unsolved = decisions.values().any(Result::is_err);
+    let mut states = HashMap::new();
+    let (mut composed, mut failure) = follow(
         graph,
-        &mut |record, instruction, state| match decisions.get(&record.address) {
-            Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
-                CallStep::Unknown
-            }
-            Some(Ok(Decision::Call(call))) => CallStep::Pops(i64::from(call.callee_pops)),
-            Some(Ok(Decision::Inline(entry, code))) => {
-                let site = inline::CallSite {
-                    ebp: state.esp.zip(state.ebp).map(|(esp, ebp)| ebp - esp),
-                    pushed: pushed.get(&record.address).cloned().unwrap_or_default(),
-                };
-                match inline::compose(
-                    *entry,
-                    code,
+        &decisions,
+        &pushed,
+        schema_version,
+        |record, state| {
+            if unsolved {
+                states.insert(
                     record.address,
-                    record.size,
-                    &site,
-                    schema_version,
-                ) {
-                    Ok((effects, esp, ebp)) => {
-                        composed.insert(record.address, Ok(effects));
-                        CallStep::Frame { esp, ebp }
-                    }
-                    Err(reason) => {
-                        composed.insert(record.address, Err(reason));
-                        CallStep::Unknown
-                    }
-                }
+                    balance::Before {
+                        ebp: state.ebp,
+                        entry: state.entry,
+                    },
+                );
             }
-            None if instruction.op0_kind() == OpKind::NearBranch32
-                && instruction.near_branch_target() == instruction.next_ip() =>
-            {
-                CallStep::Pops(-4)
-            }
-            _ => CallStep::Unknown,
         },
-        &mut |_, _, _| {},
-        &|_| false,
     );
-    let unbalanced = report
-        .returns
-        .values()
-        .any(|esp| matches!(esp, Some(esp) if *esp != 0));
-    let failure = if report.conflict {
-        Some("the stack depth disagrees where paths join under the modeled calls")
-    } else if unbalanced {
-        Some(
-            "a return does not find the stack pointer at the return address under the modeled calls",
-        )
-    } else {
-        None
-    };
+    if unsolved
+        && failure.is_none()
+        && let Some(solved) = balance::solve(graph, &states, &|record| {
+            Some(match decisions.get(&record.address) {
+                Some(Ok(Decision::Call(call))) if call.kind != I386Kind::StackProbe => (
+                    CallStep::Pops(i64::from(call.callee_pops)),
+                    match call.callee_pops {
+                        0 => call.stack_words.map(|words| i64::from(words) * 4),
+                        _ => Some(0),
+                    },
+                ),
+                Some(Ok(Decision::Inline(..))) => match composed.get(&record.address) {
+                    Some(Ok((_, step))) => (*step, None),
+                    _ => (CallStep::Unknown, None),
+                },
+                Some(Ok(_)) => (CallStep::Unknown, None),
+                Some(Err(_)) => return None,
+                None => (CallStep::Pops(-4), Some(0)),
+            })
+        })
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .all(|record| {
+                !solved.contains_key(&record.address) || !says_what_it_pops(record, &callees)
+            })
+    {
+        let mut balanced = decisions.clone();
+        for (block, index, record) in graph.blocks.iter().flat_map(|block| {
+            (0..)
+                .zip(&block.instructions)
+                .map(move |(index, record)| (block, index, record))
+        }) {
+            if let Some(&bytes) = solved.get(&record.address) {
+                let call = I386Call {
+                    kind: balanced_kind(&callees, block, index, bytes),
+                    callee_pops: bytes,
+                    stack_words: (bytes > 0).then(|| u8::try_from(bytes / 4).ok()).flatten(),
+                    basis: I386Basis::StackBalance,
+                };
+                balanced.insert(record.address, Ok(Decision::Call(call)));
+            }
+        }
+        let retry = follow(graph, &balanced, &pushed, schema_version, |_, _| {});
+        if retry.1.is_none() {
+            decisions = balanced;
+            (composed, failure) = retry;
+        }
+    }
     let mut exact = 0;
     for lifted in blocks.iter_mut() {
         for instruction in &mut lifted.instructions {
@@ -1901,7 +2041,7 @@ pub(crate) fn model_calls(
                 (Ok(Decision::Call(call)), None) => modeled(target, *call),
                 (Ok(Decision::Inline(entry, _)), None) => {
                     match composed.get(&instruction.address) {
-                        Some(Ok(effects)) => {
+                        Some(Ok((effects, _))) => {
                             instruction.status = LiftStatus::Exact;
                             exact += 1;
                             effects.clone()
@@ -1924,6 +2064,153 @@ pub(crate) fn model_calls(
     exact
 }
 
+/// The effects of each frame helper's call, with its step, or why it has none.
+type Composed = HashMap<u64, Result<(Vec<Effect>, CallStep), String>>;
+
+/// Follow the stack with the modeled calls: every return must find the
+/// stack pointer at the return address, and joins must agree; otherwise
+/// the reason they do not. A frame helper's call is composed with what the
+/// walk knows at it.
+fn follow(
+    graph: &FunctionGraph,
+    decisions: &HashMap<u64, Result<Decision, String>>,
+    pushed: &HashMap<u64, Vec<(i64, u32)>>,
+    schema_version: u32,
+    mut visit: impl FnMut(&InstructionRecord, &State),
+) -> (Composed, Option<&'static str>) {
+    let mut composed = Composed::new();
+    let report = walk(
+        graph,
+        &mut |record, instruction, state| match decisions.get(&record.address) {
+            Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
+                CallStep::Unknown
+            }
+            Some(Ok(Decision::Call(call))) => CallStep::Pops(i64::from(call.callee_pops)),
+            Some(Ok(Decision::Inline(entry, code))) => {
+                let site = inline::CallSite {
+                    ebp: state.esp.zip(state.ebp).map(|(esp, ebp)| ebp - esp),
+                    pushed: pushed.get(&record.address).cloned().unwrap_or_default(),
+                };
+                match inline::compose(
+                    *entry,
+                    code,
+                    record.address,
+                    record.size,
+                    &site,
+                    schema_version,
+                ) {
+                    Ok((effects, esp, ebp)) => {
+                        let step = CallStep::Frame { esp, ebp };
+                        composed.insert(record.address, Ok((effects, step)));
+                        step
+                    }
+                    Err(reason) => {
+                        composed.insert(record.address, Err(reason));
+                        CallStep::Unknown
+                    }
+                }
+            }
+            None if instruction.op0_kind() == OpKind::NearBranch32
+                && instruction.near_branch_target() == instruction.next_ip() =>
+            {
+                CallStep::Pops(-4)
+            }
+            _ => CallStep::Unknown,
+        },
+        &mut |record, _, state| visit(record, state),
+        &|_| false,
+    );
+    let unbalanced = report
+        .returns
+        .values()
+        .any(|esp| matches!(esp, Some(esp) if *esp != 0));
+    let failure = if report.conflict {
+        Some("the stack depth disagrees where paths join under the modeled calls")
+    } else if unbalanced {
+        Some(
+            "a return does not find the stack pointer at the return address under the modeled calls",
+        )
+    } else {
+        None
+    };
+    (composed, failure)
+}
+
+/// The convention of a call whose stack bytes the caller's balance gives:
+/// `this` is in ECX where the callee reads it, or where the block sets ECX
+/// and nothing but the call can use it.
+/// Whether the callee of a call says what it removes. Such a call is left
+/// undecided only where its caller contradicts that.
+fn says_what_it_pops(record: &InstructionRecord, callees: &HashMap<u64, CalleeStack>) -> bool {
+    if let Some(import) = &record.pe_import {
+        return import_evidence(&import.target).is_ok();
+    }
+    // The return of a frame helper does not say where it leaves the stack.
+    decode(record)
+        .and_then(|call| callees.get(&call.near_branch_target()))
+        .filter(|callee| callee.other.is_none())
+        .is_some_and(|callee| callee.pops.is_ok() || callee.inferred_pops.is_some())
+}
+
+fn balanced_kind(
+    callees: &HashMap<u64, CalleeStack>,
+    block: &crate::analysis::Block,
+    index: usize,
+    bytes: u16,
+) -> I386Kind {
+    let plain = if bytes > 0 {
+        I386Kind::Stdcall
+    } else {
+        I386Kind::Cdecl
+    };
+    let Some(call) = decode(&block.instructions[index]) else {
+        return plain;
+    };
+    if call.op0_kind() == OpKind::NearBranch32 {
+        return match callees.get(&call.near_branch_target()) {
+            Some(callee) if callee.edx => I386Kind::Fastcall,
+            Some(callee) if callee.ecx => I386Kind::Thiscall,
+            _ => plain,
+        };
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut reads = |instruction: &Instruction, access: fn(OpAccess) -> bool| {
+        factory
+            .info(instruction)
+            .used_registers()
+            .iter()
+            .any(|used| index_of(used.register()) == Some(ECX) && access(used.access()))
+    };
+    let is_read = |access| !matches!(access, OpAccess::Write | OpAccess::None);
+    if reads(&call, is_read) {
+        return plain;
+    }
+    for record in block.instructions[..index].iter().rev() {
+        let Some(instruction) = decode(record) else {
+            return plain;
+        };
+        if record.flow != "next" {
+            return plain;
+        }
+        // The load of the table of virtual functions reads `this` too.
+        let table =
+            instruction.code() == Code::Mov_r32_rm32 && instruction.memory_base() == Register::ECX;
+        if reads(&instruction, |access| {
+            matches!(access, OpAccess::Write | OpAccess::ReadWrite)
+        }) {
+            return if matches!(instruction.mnemonic(), Mnemonic::Pop) {
+                plain
+            } else {
+                I386Kind::Thiscall
+            };
+        }
+        if reads(&instruction, is_read) && !table {
+            return plain;
+        }
+    }
+    plain
+}
+
 /// How one call is modeled.
 #[derive(Debug, Clone)]
 enum Decision {
@@ -1932,7 +2219,7 @@ enum Decision {
     Inline(u64, Vec<u8>),
 }
 
-/// The constants the `push imm` instructions right before the call at
+/// The constants the `push imm` instructions before the call at
 /// `index` leave at the call's stack pointer, by offset from it.
 fn pushes_before(block: &crate::analysis::Block, index: usize) -> Vec<(i64, u32)> {
     let mut pushed = Vec::new();
@@ -1941,6 +2228,11 @@ fn pushes_before(block: &crate::analysis::Block, index: usize) -> Vec<(i64, u32)
         let Some(instruction) = decode(record) else {
             break;
         };
+        // `push size; mov eax, handler; call __EH_prolog3`.
+        if instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() != Register::ESP
+        {
+            continue;
+        }
         if !matches!(instruction.code(), Code::Pushd_imm32 | Code::Pushd_imm8) {
             break;
         }
@@ -2112,7 +2404,7 @@ fn caller_cleanup(
 
 /// The convention of one call, or why it is not fixed.
 fn decide(
-    target: &ControlTarget,
+    target: Option<u64>,
     record: &InstructionRecord,
     callees: &HashMap<u64, CalleeStack>,
     cleanup: Option<u16>,
@@ -2136,8 +2428,8 @@ fn decide(
             basis: evidence.basis,
         });
     }
-    if let ControlTarget::Direct { address } = target {
-        let Some(callee) = callees.get(address) else {
+    if let Some(address) = target {
+        let Some(callee) = callees.get(&address) else {
             return Err(format!("no evidence about the callee 0x{address:x}"));
         };
         if callee.probe {
@@ -2170,7 +2462,7 @@ fn decide(
                 } else if !callee.escapes {
                     words(callee.stack_read.div_ceil(4) * 4)
                 } else {
-                    None
+                    cleanup.and_then(words)
                 };
                 return Ok(I386Call {
                     kind,
@@ -2212,7 +2504,9 @@ fn decide(
                         kind: kind_for(bytes),
                         callee_pops: bytes,
                         stack_words: if bytes == 0 {
-                            cleanup.and_then(words)
+                            cleanup
+                                .or(callee.inferred_read.map(|bytes| bytes.div_ceil(4) * 4))
+                                .and_then(words)
                         } else {
                             words(bytes)
                         },
@@ -2326,7 +2620,13 @@ pub(crate) fn header_conventions(
 /// list on a function that does not have it. The frame pointer EBP is
 /// excepted: a prologue helper may set it without this walk modelling the
 /// helper's write.
-pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
+///
+/// A function that only leaves by jumps to others (`tails`) pops what they
+/// pop.
+pub(crate) fn own_convention(
+    ir: &crate::ir::FunctionIr,
+    tails: &[(u64, I386Call)],
+) -> CallConvention {
     let mut pops: Option<u16> = None;
     let mut mixed = false;
     for effect in ir
@@ -2342,7 +2642,11 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
             }
         }
     }
-    let pops = if mixed { 0 } else { pops.unwrap_or(0) };
+    let pops = match pops {
+        _ if mixed => 0,
+        Some(pops) => pops,
+        None => tails.first().map_or(0, |(_, call)| call.callee_pops),
+    };
     let by_returns = if pops > 0 {
         I386Kind::Stdcall
     } else {

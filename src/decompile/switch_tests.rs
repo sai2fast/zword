@@ -161,7 +161,8 @@ fn traces(ir: &FunctionIr, output: &Output) -> Vec<(u64, eval::TreeTrace)> {
     let function = output.ssa.hir().expect("native HIR");
     (1..=8)
         .map(|seed| {
-            let expected = eval::run_ir_with_image(ir, seed, 64, &emitted.tree.image).unwrap();
+            let expected =
+                eval::run_ir_with_image(ir, seed, 64, &emitted.tree.image, false).unwrap();
             let actual =
                 eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000).unwrap();
             eval::check_refines_tree(&expected, &actual)
@@ -529,7 +530,7 @@ fn the_default_of_a_folded_guard_takes_values_past_the_table_and_entries_that_go
         };
         let index = (entry & 7) as usize;
         reached[index] = true;
-        let expected = eval::run_ir_with_image(&ir, seed, 64, &emitted.tree.image).unwrap();
+        let expected = eval::run_ir_with_image(&ir, seed, 64, &emitted.tree.image, false).unwrap();
         let actual = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000).unwrap();
         eval::check_refines_tree(&expected, &actual)
             .unwrap_or_else(|error| panic!("seed {seed}: {error}\n{text}"));
@@ -646,7 +647,8 @@ fn a_guard_that_skips_to_the_join_prints_no_empty_default() {
             else {
                 panic!("seed {seed}: rcx and rax have initial values");
             };
-            let expected = eval::run_ir_with_image(&ir, seed, 64, &emitted.tree.image).unwrap();
+            let expected =
+                eval::run_ir_with_image(&ir, seed, 64, &emitted.tree.image, false).unwrap();
             let actual =
                 eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000).unwrap();
             eval::check_refines_tree(&expected, &actual).unwrap_or_else(|error| {

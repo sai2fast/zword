@@ -5,6 +5,9 @@ use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
 
+#[path = "aarch64_jump_table_traced.rs"]
+mod traced;
+
 const MAX_ENTRIES: u32 = 128;
 const ABSOLUTE_ROW_BYTES: usize = 8;
 const NOP: u32 = 0xd503_201f;
@@ -116,6 +119,12 @@ pub(crate) fn infer_all(
             })
         })
         .collect()
+}
+
+/// The guarded dispatches of a Mach-O or PE function that need its register
+/// values followed (`traced`).
+pub(crate) fn infer_traced(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
+    traced::infer(image, graph)
 }
 
 /// The encoding of a clamped table's evidence: rows as in

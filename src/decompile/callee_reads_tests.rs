@@ -715,6 +715,7 @@ fn signatures_keep_one_answer_for_the_profiles_it_answers() {
             name: name.to_owned(),
             params: Vec::new(),
             returns: BodyReturn::Void,
+            handed_on: Vec::new(),
         }))
     };
     let mut signatures = Signatures::default();
@@ -874,7 +875,7 @@ fn a_thumb_coprocessor_callee_is_summarized_under_the_layer_its_caller_has() {
         output.decompilation.text()
     };
     let before = profile::before_thumb_coprocessors();
-    let now = profile::current();
+    let now = profile::before_arm32_argument_reads();
 
     // Before the layer, both from the one shared cache and in either order:
     // the caller drops the argument the callee reads.
@@ -894,18 +895,18 @@ fn a_thumb_coprocessor_callee_is_summarized_under_the_layer_its_caller_has() {
             );
         }
     }
+    // The callee stores R0 alone: bit 89 drops what the caller left in R1.
+    let latest = text(CALLER, profile::current());
+    assert!(
+        latest.contains("g_20000000 = sub_8000040(g_20000000) /* arguments inferred */;"),
+        "{latest}"
+    );
     // The scope ends with the decompilation that opened it.
     assert_eq!(callees.0.argument_reads(CALLEE, convention), Some(0));
     {
         let _layer = thumb_coprocessor_reads(true);
         assert_eq!(callees.0.argument_reads(CALLEE, convention), None);
         assert_eq!(callees.0.argument_reads(0x0800_0038, convention), Some(1));
-        assert_eq!(
-            callees
-                .0
-                .closed_argument_reads(CALLEE, convention, |_| None),
-            None
-        );
         {
             let _earlier = thumb_coprocessor_reads(false);
             assert_eq!(callees.0.argument_reads(CALLEE, convention), Some(0));
@@ -917,7 +918,7 @@ fn a_thumb_coprocessor_callee_is_summarized_under_the_layer_its_caller_has() {
         callees
             .0
             .closed_argument_reads(CALLEE, convention, |_| None),
-        Some(0)
+        Some(0x1_0001)
     );
 
     // What the callee prints on its own, under each.

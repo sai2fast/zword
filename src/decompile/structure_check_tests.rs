@@ -370,7 +370,7 @@ fn structure_check_of_real_binaries() {
             let mut tree_compared = 0;
             for seed in 1..4 {
                 let Ok(expected) =
-                    eval::run_ir_with_image(&output.ir, seed, 16, &emitted.tree.image)
+                    eval::run_ir_with_image(&output.ir, seed, 16, &emitted.tree.image, false)
                 else {
                     continue;
                 };

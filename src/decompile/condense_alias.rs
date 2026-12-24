@@ -51,8 +51,6 @@
 //! `eval::run_tree` evaluates a moved load where the text reads it and fails
 //! the run when a store in between wrote any byte it reads.
 
-use std::collections::HashMap;
-
 use super::hir::{Function, Op, ValueId, VarId};
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
@@ -246,33 +244,26 @@ impl Aliasing {
         indexes_reach_frame: bool,
     ) -> Self {
         let mut rmw = vec![false; function.values.len()];
-        // (address, instruction) -> (accesses, has a load, has a store).
-        // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-        // Most pairs have one or two accesses: held inline.
-        let mut halves: HashMap<(ValueId, u32), (smallvec::SmallVec<[ValueId; 2]>, bool, bool)> =
-            HashMap::new();
+        // One entry per access: (address, instruction, is a store, access).
+        // Sorting puts loads before stores, so checking the first and last
+        // entry of a group shows whether it has both.
+        let mut halves: Vec<(ValueId, u32, bool, ValueId)> = Vec::new();
         for block in &function.blocks {
             for &id in &block.body {
                 let value = function.value(id);
-                let (addr, is_load) = match value.op {
-                    Op::Load { addr, .. } => (addr, true),
-                    Op::Store { addr, .. } => (addr, false),
+                let (addr, is_store) = match value.op {
+                    Op::Load { addr, .. } => (addr, false),
+                    Op::Store { addr, .. } => (addr, true),
                     _ => continue,
                 };
-                for &insn in function.origins.members(value.origin) {
-                    let entry = halves.entry((addr, insn)).or_default();
-                    entry.0.push(id);
-                    if is_load {
-                        entry.1 = true;
-                    } else {
-                        entry.2 = true;
-                    }
-                }
+                let insns = function.origins.members(value.origin);
+                halves.extend(insns.iter().map(|&insn| (addr, insn, is_store, id)));
             }
         }
-        for (ids, loads, stores) in halves.into_values() {
-            if loads && stores {
-                for id in ids {
+        halves.sort_unstable();
+        for group in halves.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            if !group[0].2 && group[group.len() - 1].2 {
+                for &(.., id) in group {
                     rmw[id as usize] = true;
                 }
             }

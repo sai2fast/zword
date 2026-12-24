@@ -258,12 +258,12 @@ fn a_scaled_index_step_is_not_scaled() {
 
 #[test]
 fn an_unresolved_step_leaves_the_answer_and_the_signature_partial() {
-    // `mov eax, [rsi + rdi*4]; ret`: the stored body reads
-    // `*(uint32_t *)(rsi + rdi * 4)`. Under the prototype `out + rdi * 4`
-    // would be sixteen bytes a step in C, and the step cannot be printed in
+    // `mov eax, [rsi + rdi*2]; ret`: the stored body reads
+    // `*(uint32_t *)(rsi + rdi * 2)`. Under the prototype `out + rdi * 2`
+    // would be eight bytes a step in C, and the step cannot be printed in
     // elements: neither the type nor the answer is complete.
     let scratch = fixtures::Scratch::new("typed-step-unresolved");
-    let path = write_image(&scratch, "typed-step-unresolved", &[0x8b, 0x04, 0xbe, 0xc3]);
+    let path = write_image(&scratch, "typed-step-unresolved", &[0x8b, 0x04, 0x7e, 0xc3]);
     let applied = apply_signature(&scratch, &path, "uint32_t *f(uint64_t n, uint32_t *out)");
     let answer = typed(&scratch, &path);
     assert!(step_unresolved(&answer), "{answer}");

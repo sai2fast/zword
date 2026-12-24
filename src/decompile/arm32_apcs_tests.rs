@@ -269,7 +269,7 @@ fn profiling_calls_are_named_and_leave_the_arguments() {
         );
         let text = output.decompilation.text();
         assert!(
-            text.contains("(uint32_t arm_r0, uint32_t arm_r1) {"),
+            text.contains("(uint32_t *arm_r0, uint32_t arm_r1) {"),
             "{fixture}: {text}"
         );
         assert!(
@@ -337,7 +337,7 @@ fn other_arm32_code_keeps_its_graphs_and_profiles() {
             serde_json::to_value(&before).unwrap(),
             "{entry:#x}"
         );
-        let chosen = profile::for_graph(profile::current(), &now);
+        let chosen = profile::for_graph(profile::before_arm32_argument_reads(), &now);
         assert!(!chosen.has_arm32_apcs_frames(), "{entry:#x}");
         assert_eq!(
             chosen,
@@ -500,7 +500,7 @@ fn registers_a_profiling_entry_may_change_are_unknown_after_it() {
             "{name}: {text}"
         );
         assert!(text.contains(unknown), "{name}: {text}");
-        assert!(text.contains("*(uint32_t*)arm_r0 ="), "{name}: {text}");
+        assert!(text.contains("*arm_r0 ="), "{name}: {text}");
     }
 }
 

@@ -1506,19 +1506,19 @@ fn table_references(
         (
             "elf" | "macho" | "pe",
             InstructionSet::Aarch64,
-            "aarch64_pc_relative_u8_scaled4",
+            "aarch64_pc_relative_u8_scaled4" | "aarch64_pc_relative_i8_scaled4",
             Some(base),
         ) => (1, base),
         (
             "elf" | "macho" | "pe",
             InstructionSet::Aarch64,
-            "aarch64_pc_relative_u16_scaled4",
+            "aarch64_pc_relative_u16_scaled4" | "aarch64_pc_relative_i16_scaled4",
             Some(base),
         ) => (2, base),
         (
             "elf" | "macho" | "pe",
             InstructionSet::Aarch64,
-            "aarch64_pc_relative_i32",
+            "aarch64_pc_relative_i32" | "aarch64_pc_relative_i32_scaled4",
             Some(base),
         ) => (4, base),
         _ => return None,
@@ -1578,6 +1578,8 @@ fn table_references(
         return None;
     }
 
+    let signed = evidence.encoding.contains("_relative_i");
+    let scaled = evidence.encoding.ends_with("_scaled4");
     let mut targets = Vec::with_capacity(evidence.entries.len());
     for (index, entry) in evidence.entries.iter().enumerate() {
         let delta = index as u64 * width;
@@ -1590,9 +1592,13 @@ fn table_references(
         }
         let encoded = decode_hex(&entry.bytes)?;
         let offset = match encoded.as_slice() {
+            [low] if signed => i64::from(*low as i8) * 4,
             [low] => i64::from(*low) * 4,
+            [low, high] if signed => i64::from(i16::from_le_bytes([*low, *high])) * 4,
             [low, high] => i64::from(u16::from_le_bytes([*low, *high])) * 4,
-            [a, b, c, d] => i64::from(i32::from_le_bytes([*a, *b, *c, *d])),
+            [a, b, c, d] => {
+                i64::from(i32::from_le_bytes([*a, *b, *c, *d])) * if scaled { 4 } else { 1 }
+            }
             _ => return None,
         };
         if base.checked_add_signed(offset)? != entry.target_address

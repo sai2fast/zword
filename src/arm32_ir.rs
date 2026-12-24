@@ -47,6 +47,8 @@ mod vfp;
 #[path = "arm32_wide_alu_ir.rs"]
 mod wide_alu;
 
+pub(crate) use indirect::thumb_table_branch;
+
 /// Whether schema 61 lifts the VFP word `word` (see `float::modeled`).
 pub(super) fn vfp_modeled(mode: ArmMode, word: u32) -> bool {
     float::modeled(mode, word)

@@ -24,6 +24,10 @@ mod arm32_apcs_tests;
 mod arm32_call_argument_tests;
 pub mod arm32_caller_widths;
 pub mod arm32_calls;
+pub(crate) mod arm32_padding;
+pub(crate) mod arm32_reads;
+#[cfg(test)]
+mod arm32_reads_tests;
 #[cfg(test)]
 mod arm_semantics_tests;
 #[cfg(test)]
@@ -48,6 +52,7 @@ pub mod calls;
 pub mod cancel;
 #[cfg(test)]
 mod cast_types_tests;
+mod cleared_returns;
 pub mod condense;
 pub(crate) mod condense_alias;
 pub mod condense_canary;
@@ -112,12 +117,16 @@ pub mod liveness;
 mod load_reuse_tests;
 #[cfg(test)]
 mod loop_counter_names_tests;
+mod loop_exits;
+mod loop_guards;
+mod loop_steps;
 pub(crate) mod m68k_results;
 pub mod macho_cleanup;
 #[cfg(test)]
 mod named_objects_tests;
 pub mod names;
 pub mod narrow_args;
+mod narrow_joins;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
@@ -128,6 +137,7 @@ pub mod pair_results;
 mod partial_causes_tests;
 pub(crate) mod pe32_thunks;
 pub(crate) mod pe_catch;
+mod pe_guard_check;
 mod pe_stack_probe;
 #[cfg(test)]
 mod pe_stack_probe_tests;
@@ -161,6 +171,8 @@ mod source_conditions_tests;
 #[cfg(test)]
 mod source_expressions_tests;
 #[cfg(test)]
+mod source_forms_tests;
+#[cfg(test)]
 mod spill_width_tests;
 pub mod ssa_build;
 mod stack;
@@ -186,6 +198,7 @@ mod tail_paths_tests;
 mod tail_register_tests;
 pub mod tailcall;
 pub mod tokens;
+mod unset_returns;
 pub mod unwind_parts;
 #[cfg(test)]
 mod use_types_tests;
@@ -3584,6 +3597,7 @@ mod tests {
         let fixtures = [
             &include_bytes!("../tests/fixtures/explicit_returns/returns-gcc-O2.x64")[..],
             &include_bytes!("../tests/fixtures/explicit_returns/returns-clang-O2.a64")[..],
+            &include_bytes!("../tests/fixtures/arm32_gcc/m4-hard-O2.elf")[..],
         ];
         for format in ["elf", "pe", "fixtures"] {
             let graphs: Vec<FunctionGraph> = match format {

@@ -31,7 +31,7 @@ fn run(format: &str, words: &[u32], dispatcher: &'static SemanticProfile) -> Out
 // register uses and all other text against the earlier print of the same IR.
 fn check(format: &str, words: &[u32], former: &str, current: &str) {
     let old = run(format, words, profile::before_aarch64_call_arguments());
-    let new = run(format, words, profile::current());
+    let new = run(format, words, profile::before_source_forms());
     let prior = run(format, words, profile::before_ssa_provenance());
     assert_eq!(old.profile.id ^ prior.profile.id, 1 << 117);
     assert_eq!(prior.profile.id ^ new.profile.id, 1 << 105);
@@ -185,7 +185,7 @@ fn a_label_does_not_establish_a_float_return() {
     // SCVTF D0, X0 followed by RET, without a proven use of D0.
     let code = &[0x9e62_0000];
     let before = run("elf", code, profile::before_aarch64_call_arguments());
-    let now = run("elf", code, profile::current());
+    let now = run("elf", code, profile::before_source_forms());
     assert_eq!(before.decompilation.status, DecompilationStatus::Partial);
     assert_eq!(now.decompilation.status, DecompilationStatus::Partial);
     assert_eq!(now.decompilation.text(), before.decompilation.text());
@@ -200,14 +200,14 @@ fn other_operations_and_profiles_keep_their_names() {
     check("elf", &[0x1e62_1820], divide, divide);
     let code = &[0x9e60_0000]; // fcvtns x0, d0
     let before = run("pe", code, old);
-    let pe = run("pe", code, profile::current());
+    let pe = run("pe", code, profile::before_source_forms());
     let prior = run("pe", code, profile::before_ssa_provenance());
     assert_eq!(before.profile.id, prior.profile.id);
     assert_eq!(prior.profile.id ^ pe.profile.id, 1 << 105);
     assert_eq!(before.decompilation.status, pe.decompilation.status);
     assert_eq!(before.decompilation.text(), pe.decompilation.text());
 
-    let output = run("elf", code, profile::current());
+    let output = run("elf", code, profile::before_source_forms());
     let earlier = run("elf", code, old);
     for value in [&output, &earlier] {
         assert_eq!(value.decompilation.status, DecompilationStatus::Complete);
@@ -235,7 +235,7 @@ fn other_operations_and_profiles_keep_their_names() {
     assert!(baseline.contains(&format!("{helper}__x0(")), "{baseline}");
     assert_eq!(reprint(output.profile, true), output.decompilation.text());
     assert_eq!(reprint(earlier.profile, true), baseline);
-    assert_eq!(reprint(profile::current(), true), baseline);
+    assert_eq!(reprint(profile::before_source_forms(), true), baseline);
     assert_eq!(reprint(output.profile, false), baseline);
     let legacy = reprint(profile::without_valid_c(output.profile), true);
     assert!(

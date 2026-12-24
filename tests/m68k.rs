@@ -310,7 +310,7 @@ fn raw_image_at_a_user_given_base() {
         text.contains("m68k_sp + 4") && text.contains("uint8_t"),
         "{text}"
     );
-    assert!(text.contains("return 0;"), "{text}");
+    assert!(text.contains("uint32_t v2 = 0;"), "{text}");
 
     // `mix`: shifts by a constant and by a register, a save and restore of
     // D2 on the stack. The restored D2 is not reported; the scratch D1 is.

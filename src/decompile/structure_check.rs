@@ -28,7 +28,7 @@ use crate::ir::FunctionIr;
 
 use super::emit::Cond;
 use super::emit_text::{self, Piece, Recorded, label_name, landing_name};
-use super::eval::{self, Exit, ExitStep, StopReason, TreeDriver, TreeTrace};
+use super::eval::{self, Event, Exit, ExitStep, StopReason, TreeDriver, TreeTrace};
 use super::hir::{BlockId, Function, ValueId};
 use super::limits::Budget;
 use super::pipeline::Output;
@@ -37,6 +37,9 @@ use super::pipeline::Output;
 const CHECK_BUDGET: u64 = 1 << 40;
 /// Deepest nesting of conditions or constructs the parser follows.
 const MAX_DEPTH: usize = 512;
+/// How far from the entry stack pointer a register save is looked for.
+/// Windows x64 code also saves above it, in the home space of its caller.
+const MAX_FRAME: u64 = 1 << 20;
 
 /// The outcome of checking one function's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,8 @@ enum Step {
         atoms: Vec<(Cond, Vec<Piece>)>,
         when: bool,
         target: usize,
+        /// The test of a `while`.
+        first: bool,
     },
     Jump(usize),
     Goto(String),
@@ -251,13 +256,23 @@ impl Parser<'_> {
     /// The condition that starts at byte `start` of line `line`, after the
     /// opening bracket, up to its closing bracket.
     fn condition(&self, line: usize, start: usize) -> Result<Condition, String> {
+        self.condition_of(line, start, &self.runs[line])
+    }
+
+    /// As `condition`, for the condition `pieces` record.
+    fn condition_of(
+        &self,
+        line: usize,
+        start: usize,
+        pieces: &[Piece],
+    ) -> Result<Condition, String> {
         let text = self.lines[line];
         // Each condition, and the statements that print nothing recorded
         // just before it: they run when the test reaches it.
         let mut atoms: Vec<Atom> = Vec::new();
         let mut pre: Vec<Vec<Piece>> = Vec::new();
         let mut waiting = Vec::new();
-        for piece in &self.runs[line] {
+        for piece in pieces {
             match piece {
                 Piece::Atom {
                     cond,
@@ -488,6 +503,7 @@ impl Parser<'_> {
                 atoms: condition.atoms,
                 when: false,
                 target: PATCH,
+                first: true,
             });
             self.at += 1;
             self.open(Some(ContinueAt::Known(top)));
@@ -526,6 +542,7 @@ impl Parser<'_> {
                 atoms: condition.atoms,
                 when: true,
                 target: top,
+                first: false,
             });
             self.at += 1;
             self.close();
@@ -562,41 +579,77 @@ impl Parser<'_> {
     /// after `Arm { then_: true }` are what runs when it holds, those after
     /// `Arm { then_: false }` what runs when it does not.
     fn choice(&mut self, line: usize, start: usize, pieces: &[Piece]) -> Result<(), String> {
-        let condition = self.condition(line, start)?;
-        if !self.lines[line][condition.end..].trim_end().ends_with(';') {
+        if !self.lines[line].trim_end().ends_with(';') {
             return err(line, "a choice does not end as a statement");
         }
-        let arm = |then_: bool| {
-            pieces
-                .iter()
-                .position(|piece| matches!(piece, Piece::Arm { then_: at } if *at == then_))
-        };
-        let (Some(yes), Some(no)) = (arm(true), arm(false)) else {
+        self.arms(line, start, pieces)?;
+        self.at += 1;
+        Ok(())
+    }
+
+    /// A choice of the line and what its arms run, choices of their own
+    /// included. `pieces` start with its condition and end with its arms.
+    fn arms(&mut self, line: usize, start: usize, pieces: &[Piece]) -> Result<(), String> {
+        let mut depth = 0;
+        let mut arms = [None; 2];
+        for (at, piece) in pieces.iter().enumerate() {
+            match piece {
+                Piece::Choice { .. } if arms[0].is_some() => depth += 1,
+                Piece::ChoiceEnd => depth -= 1,
+                Piece::Arm { then_ } if depth == 0 => arms[usize::from(!then_)] = Some(at),
+                _ => {}
+            }
+        }
+        let [Some(yes), Some(no)] = arms else {
             return err(line, "a choice without its two arms");
         };
         if no < yes {
             return err(line, "a choice's arms are out of order");
         }
-        let (yes, no) = (pieces[yes + 1..no].to_vec(), pieces[no + 1..].to_vec());
-        if yes
-            .iter()
-            .chain(&no)
-            .any(|piece| !matches!(piece, Piece::Stmt { .. }))
-        {
-            return err(line, "an arm of a choice runs more than statements");
-        }
+        let condition = self.condition_of(line, start, &pieces[..yes])?;
         let test = self.push(Step::Test {
             formula: condition.formula,
             atoms: condition.atoms,
             when: false,
             target: PATCH,
+            first: false,
         });
-        self.pieces(yes);
+        self.arm(line, &pieces[yes + 1..no])?;
         let skip = self.push(Step::Jump(PATCH));
         self.patch(test);
-        self.pieces(no);
+        self.arm(line, &pieces[no + 1..])?;
         self.patch(skip);
-        self.at += 1;
+        Ok(())
+    }
+
+    /// What one arm of a choice runs.
+    fn arm(&mut self, line: usize, pieces: &[Piece]) -> Result<(), String> {
+        let choice = pieces
+            .iter()
+            .position(|piece| matches!(piece, Piece::Choice { .. }));
+        let end = pieces
+            .iter()
+            .rposition(|piece| matches!(piece, Piece::ChoiceEnd));
+        let statements = |pieces: &[Piece]| {
+            if pieces
+                .iter()
+                .all(|piece| matches!(piece, Piece::Stmt { .. }))
+            {
+                Ok(pieces.to_vec())
+            } else {
+                err(line, "an arm of a choice runs more than statements")
+            }
+        };
+        let (Some(at), Some(end)) = (choice, end) else {
+            self.pieces(statements(pieces)?);
+            return Ok(());
+        };
+        let Piece::Choice { start } = pieces[at] else {
+            unreachable!("`choice` finds a choice");
+        };
+        self.pieces(statements(&pieces[..at])?);
+        self.arms(line, start as usize, &pieces[at + 1..end])?;
+        self.pieces(statements(&pieces[end + 1..])?);
         Ok(())
     }
 
@@ -712,6 +765,7 @@ impl Parser<'_> {
             atoms: condition.atoms,
             when: false,
             target: PATCH,
+            first: false,
         });
         if rest != "{" {
             // One statement on the line of its `if`: what the line runs
@@ -1010,12 +1064,18 @@ fn run(
                 atoms,
                 when,
                 target,
-            } => match evaluate(&mut driver, formula, atoms)? {
-                Err(reason) => break Exit::Stop(reason),
-                Ok(None) => break Exit::Stop(StopReason::PoisonBranch),
-                Ok(Some(value)) if value == *when => pc = *target,
-                Ok(Some(_)) => {}
-            },
+                first,
+            } => {
+                driver.pre_test(*first);
+                let value = evaluate(&mut driver, formula, atoms)?;
+                driver.pre_test(false);
+                match value {
+                    Err(reason) => break Exit::Stop(reason),
+                    Ok(None) => break Exit::Stop(StopReason::PoisonBranch),
+                    Ok(Some(value)) if value == *when => pc = *target,
+                    Ok(Some(_)) => {}
+                }
+            }
             Step::Jump(target) => pc = *target,
             Step::Goto(name) => pc = label(name)?,
             Step::Switch {
@@ -1078,6 +1138,67 @@ pub fn dump(output: &Output) -> String {
     text
 }
 
+/// Which stores save a register the text only lists: they are on no line, so
+/// where they run is not part of what it says.
+fn saves(events: &[Event], saved: &[String], seed: u64) -> Vec<bool> {
+    let entry =
+        ["rsp", "esp", "sp", "arm_r13"].map(|root| eval::initial_register(seed, root) as u64);
+    let saved: Vec<u128> = saved
+        .iter()
+        .map(|register| eval::initial_register(seed, register))
+        .collect();
+    events
+        .iter()
+        .map(|event| {
+            matches!(event, Event::Store { address, value: Some(value), .. }
+                if saved.contains(value)
+                    && entry.iter().any(|sp| sp.abs_diff(*address) <= MAX_FRAME))
+        })
+        .collect()
+}
+
+/// Drop the [`saves`] from both traces.
+fn drop_saves(ir: &mut eval::IrTrace, tree: &mut eval::TreeTrace, saved: &[String], seed: u64) {
+    if saved.is_empty() {
+        return;
+    }
+    let drop = saves(&tree.events, saved, seed);
+    let known = saves(&ir.events, saved, seed);
+    // A signed return address is unknown to the IR: it is the store to the
+    // place of a save that only the text knows.
+    let mut unknown: HashMap<u64, i64> = HashMap::new();
+    for (events, drop, by) in [(&tree.events, &drop, 1), (&ir.events, &known, -1)] {
+        for (event, _) in events.iter().zip(drop).filter(|(_, drop)| **drop) {
+            if let Event::Store { address, .. } = event {
+                *unknown.entry(*address).or_default() += by;
+            }
+        }
+    }
+    let mut known = known.into_iter();
+    ir.events.retain(|event| {
+        if known.next().unwrap_or(false) {
+            return false;
+        }
+        let Event::Store {
+            address,
+            value: None,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        let left = unknown.get_mut(address).filter(|left| **left > 0);
+        let paired = left.is_some();
+        left.into_iter().for_each(|left| *left -= 1);
+        !paired
+    });
+    for call in &mut tree.named_calls {
+        *call -= drop[..*call].iter().filter(|drop| **drop).count();
+    }
+    let mut drop = drop.into_iter();
+    tree.events.retain(|_| !drop.next().unwrap_or(false));
+}
+
 /// Check the text of one function's output against its IR on `seeds`.
 pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> TextCheck {
     let (Some(emitted), Some(function)) = (output.emitted.as_ref(), output.ssa.hir()) else {
@@ -1131,13 +1252,18 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
         Ok(program) => program,
         Err(error) => return TextCheck::Failed(format!("parse: {error}")),
     };
+    let x86_32 = output
+        .side
+        .as_ref()
+        .is_some_and(|side| side.architecture == "i386");
     let mut compared = 0;
     for seed in seeds {
-        let expected = match eval::run_ir_with_image(ir, seed, 16, &emitted.tree.image) {
+        let mut expected = match eval::run_ir_with_image(ir, seed, 16, &emitted.tree.image, x86_32)
+        {
             Ok(trace) => trace,
             Err(eval::Unmodeled(_)) => continue,
         };
-        let actual = match run(function, output, &program, seed, 100_000) {
+        let mut actual = match run(function, output, &program, seed, 100_000) {
             Ok(trace) => trace,
             Err(error) if error.starts_with("Unmodeled") => continue,
             // A memory join on no line leaves its memory state unset; a run
@@ -1150,8 +1276,11 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
             }
             Err(error) => return TextCheck::Failed(format!("seed {seed}: {error}")),
         };
-        if let Err(error) = eval::check_refines_tree(&expected, &actual) {
-            return TextCheck::Failed(format!("seed {seed}: {error}"));
+        if eval::check_refines_tree(&expected, &actual).is_err() {
+            drop_saves(&mut expected, &mut actual, &emitted.tree.hidden_saves, seed);
+            if let Err(error) = eval::check_refines_tree(&expected, &actual) {
+                return TextCheck::Failed(format!("seed {seed}: {error}"));
+            }
         }
         compared += 1;
     }

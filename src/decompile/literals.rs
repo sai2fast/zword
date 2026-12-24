@@ -555,6 +555,7 @@ pub(crate) fn resolve_layered(
     let names = profile.filter(|p| p.has_names());
     let import_slots = names.is_some_and(|p| p.has_use_types());
     let code_addresses = names.is_some_and(|p| p.has_code_addresses());
+    let shared_strings = profile.is_some_and(|p| p.has_source_forms());
     let users = users(function);
     let reserved = Reserved::new(function);
     for id in candidates {
@@ -576,7 +577,7 @@ pub(crate) fn resolve_layered(
         let string = (!uses.address && !uses.offset && !uses.compare)
             .then(|| {
                 // A short read first: most strings end within it.
-                let mut read = |max: usize, retry: bool| {
+                let mut read = |address: u64, max: usize, retry: bool| {
                     let left = MAX_BYTES.checked_sub(out.stats.bytes_read as usize);
                     let available = if bounded_reads {
                         // Each successful probe also charges the preceding byte.
@@ -602,16 +603,25 @@ pub(crate) fn resolve_layered(
                     }
                     answer.into_bytes()
                 };
-                let window = read(FIRST_READ_BYTES, false)?;
+                let window = read(address, FIRST_READ_BYTES, false)?;
                 let ended = window.bytes.len() < FIRST_READ_BYTES
                     || (!window.wide && window.bytes.contains(&0));
                 if let Some(literal) = string_literal(&window, address) {
                     return Some(literal);
                 }
                 if ended {
-                    return None;
+                    return shared_strings
+                        .then(|| {
+                            let mut before =
+                                |bytes| read(address.checked_sub(bytes as u64)?, bytes, false);
+                            pooled_string(&window, BACK.into_iter().find_map(&mut before)?)
+                        })
+                        .flatten();
                 }
-                string_literal(&read(MAX_STRING_BYTES.saturating_add(2), true)?, address)
+                string_literal(
+                    &read(address, MAX_STRING_BYTES.saturating_add(2), true)?,
+                    address,
+                )
             })
             .flatten();
         if let Some(literal) = string {
@@ -945,6 +955,41 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
     }
     let (body, truncated) = escape_bytes(run);
     Some(Literal {
+        text: format!("\"{body}\""),
+        truncated: truncated.then_some(run.len()),
+    })
+}
+
+/// Bytes read before a string to see what it stands in; fewer near the
+/// start of a section.
+const BACK: [usize; 4] = [64, 16, 4, 2];
+
+/// The string at the start of `window` that the bytes `before` it tell from
+/// other constants, where it alone says too little: a linker keeps strings
+/// one after the other, and one that ends another only once (`"r"` and `""`
+/// as the end of `"for"`).
+fn pooled_string(window: &StringWindow, before: StringWindow) -> Option<Literal> {
+    if window.wide || window.pure {
+        return None;
+    }
+    let text = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .is_ok_and(|text| text.chars().count() >= 2 && text.chars().all(textual))
+    };
+    let mut runs = window.bytes.split(|&byte| byte == 0);
+    let run = runs.next()?;
+    let mut earlier = before.bytes.rsplit(|&byte| byte == 0);
+    let head = earlier.next()?;
+    let found = if head.is_empty() {
+        run.iter().all(|&byte| textual(char::from(byte)))
+            && run.len() < 2
+            && text(earlier.next()?)
+            && text(runs.next()?)
+    } else {
+        text(&[head, run].concat())
+    };
+    let (body, truncated) = escape_bytes(run);
+    found.then(|| Literal {
         text: format!("\"{body}\""),
         truncated: truncated.then_some(run.len()),
     })

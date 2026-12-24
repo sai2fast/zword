@@ -10,6 +10,9 @@ pub enum ArmMode {
     Thumb,
 }
 
+/// The trap lld fills the gaps of Thumb code with.
+pub(crate) const THUMB_FILLER: [u8; 2] = [0xd4, 0xd4];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArmLocation {
     Code(ArmMode),

@@ -585,24 +585,11 @@ pub(crate) struct ArmUnapplied {
 /// handles of one sweep share one ([`Image::reuse_pe32_evidence`]), and any
 /// other handle has its own: nothing here is found by a key two binaries
 /// could share.
+#[derive(Default)]
 pub(crate) struct Pe32Evidence {
-    /// Unique in the process. A cache of results computed from this image
-    /// (the callee summaries one thread keeps, see `crate::x86_32_abi`) is
-    /// keyed by it, so that it never answers for another binary.
-    id: u64,
     imports: OnceLock<Option<Arc<PeImportIndex>>>,
     guard_check_slot: OnceLock<Option<u64>>,
-}
-
-impl Default for Pe32Evidence {
-    fn default() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self {
-            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            imports: OnceLock::new(),
-            guard_check_slot: OnceLock::new(),
-        }
-    }
+    callee_stacks: crate::x86_32_abi::SummaryCache,
 }
 
 #[derive(Default)]
@@ -2182,10 +2169,11 @@ impl Image {
     /// The well-known noreturn name bound to an import slot, if any.
     pub(crate) fn noreturn_slot_name(&self, slot: u64) -> Option<String> {
         if self.info.format == "pe" {
-            return self
-                .pe_import_index()
-                .ok()
-                .flatten()
+            let imports = match self.info.architecture.as_str() {
+                "i386" => self.pe32_import_index().map(|imports| &**imports),
+                _ => self.pe_import_index().ok().flatten(),
+            };
+            return imports
                 .and_then(|imports| imports.get(&slot))
                 .and_then(|target| target.name.as_ref())
                 .map(|name| name.text.clone())
@@ -3494,6 +3482,20 @@ impl Image {
         self.elf_metadata.arm32
     }
 
+    /// A linked, static, Thumb-only ARM ELF without function symbols:
+    /// Cortex-M firmware whose functions only its code and tables name.
+    pub(crate) fn is_stripped_thumb_firmware(&self) -> bool {
+        self.elf_metadata.arm32_static_executable
+            && self.elf_metadata.linked_sections
+            && self
+                .info
+                .entry
+                .is_some_and(|entry| self.arm32_elf_core_mode(entry & !1).is_some())
+            && self
+                .arm32_mode_index()
+                .is_ok_and(|index| index.symbols.is_empty())
+    }
+
     /// v197 sweep discovery only. The mode index verifies the section's
     /// extent and file backing. Additionally require a stripped, fixed
     /// image, a unique immutable .text and no metadata overlay there.
@@ -4269,12 +4271,10 @@ impl Image {
             .get_or_init(|| Arc::clone(&self.function_evidence.tables.pe32))
     }
 
-    /// What identifies this image's bytes to a cache of results computed
-    /// from its PE32 evidence: equal for two handles only when they share
-    /// that evidence (one verified capture, one snapshot, or one sweep of
-    /// one binary), and never reused in the process.
-    pub(crate) fn pe32_evidence_id(&self) -> u64 {
-        self.pe32_evidence().id
+    /// Equal for two handles only when they share their evidence.
+    #[cfg(test)]
+    pub(crate) fn pe32_evidence_id(&self) -> usize {
+        Arc::as_ptr(self.pe32_evidence()) as usize
     }
 
     /// The import slots of a PE32 image, read once for every handle that
@@ -4285,6 +4285,11 @@ impl Image {
             .imports
             .get_or_init(|| self.read_pe32_import_index().ok().flatten().map(Arc::new))
             .as_ref()
+    }
+
+    /// The callee summaries computed from this image.
+    pub(crate) fn pe32_callee_stacks(&self) -> &crate::x86_32_abi::SummaryCache {
+        &self.pe32_evidence().callee_stacks
     }
 
     /// The Control Flow Guard check slot of a PE32 image's load
@@ -4763,14 +4768,28 @@ impl Image {
             .map_err(|_| anyhow!("image file lock poisoned"))?;
         let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
-        let object::File::Pe64(image) = object::File::parse(&bounded)? else {
-            return Ok((Vec::new(), false));
-        };
         let endian = object::LittleEndian;
-        let image_base = image.nt_headers().optional_header.image_base.get(endian);
-        let sections = image.section_table();
-        let Some(config) = image
-            .data_directories()
+        // GuardCFFunctionTable, GuardCFFunctionCount and GuardFlags in
+        // IMAGE_LOAD_CONFIG_DIRECTORY64 and 32, and the width of an address.
+        let (image_base, sections, directories, fields, width) =
+            match object::File::parse(&bounded)? {
+                object::File::Pe64(image) => (
+                    image.nt_headers().optional_header.image_base.get(endian),
+                    image.section_table(),
+                    image.data_directories(),
+                    [0x80, 0x88, 0x90],
+                    8,
+                ),
+                object::File::Pe32(image) if bounded_fields => (
+                    u64::from(image.nt_headers().optional_header.image_base.get(endian)),
+                    image.section_table(),
+                    image.data_directories(),
+                    [0x50, 0x54, 0x58],
+                    4,
+                ),
+                _ => return Ok((Vec::new(), false)),
+            };
+        let Some(config) = directories
             .get(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
             .filter(|config| config.virtual_address.get(endian) != 0)
         else {
@@ -4801,11 +4820,11 @@ impl Image {
             value[..width].copy_from_slice(bytes.get(offset..offset + width)?);
             Some(u64::from_le_bytes(value))
         };
-        // IMAGE_LOAD_CONFIG_DIRECTORY64: GuardCFFunctionTable at 0x80,
-        // GuardCFFunctionCount at 0x88, GuardFlags at 0x90.
-        let (Some(table), Some(count), Some(flags)) =
-            (field(0x80, 8), field(0x88, 8), field(0x90, 4))
-        else {
+        let (Some(table), Some(count), Some(flags)) = (
+            field(fields[0], width),
+            field(fields[1], width),
+            field(fields[2], 4),
+        ) else {
             return Ok((Vec::new(), false));
         };
         let flags = flags as u32;
@@ -6130,6 +6149,24 @@ impl Image {
         Ok((offset, bytes.to_vec()))
     }
 
+    /// The file offset and bytes of constants of a PE32 image: they are in
+    /// one section the program does not write. The loader only slides the
+    /// addresses among them with the image.
+    pub(crate) fn read_pe32_constant(&self, address: u64, len: usize) -> Option<(u64, Vec<u8>)> {
+        let end = address.checked_add(len as u64)?;
+        let segment = self.info.segments.iter().find(|segment| {
+            address >= segment.address
+                && end <= segment.address + segment.file_size.min(segment.memory_size)
+        })?;
+        if segment.writable || !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
+            return None;
+        }
+        let offset = segment.file_offset.checked_add(address - segment.address)?;
+        let mut bytes = vec![0; len];
+        self.read_source(0, offset, &mut bytes).ok()?;
+        Some((offset, bytes))
+    }
+
     pub(crate) fn read_static_jump_table(
         &self,
         address: u64,
@@ -7367,7 +7404,7 @@ fn verify_macho_static_table(
     let fixups_decoded = fixups.is_some_and(|fixups| fixups.is_exhaustive());
     let header = MachHeader64::parse(data, 0)?;
     if header.endian()? != endian
-        || header.cputype(endian) != CPU_TYPE_ARM64
+        || !matches!(header.cputype(endian), CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
         || !(matches!(header.filetype(endian), MH_EXECUTE | MH_DYLIB)
             // A dynamic linker's dispatch read (`dylinker`): its table
             // lies in a segment without write protection whose bytes the

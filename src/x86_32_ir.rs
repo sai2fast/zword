@@ -70,9 +70,18 @@ pub(super) fn lift_record_with_leavew(
 }
 
 fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix()
-        || instruction.has_rep_prefix()
-        || instruction.has_repne_prefix()
+    // The x86-64 lifter covers what has no 32-bit rule of its own.
+    let shared = schema_version >= I386_ABI_IR_SCHEMA_VERSION;
+    if shared && let Some(effects) = lift_string_step(instruction) {
+        return (LiftStatus::Exact, effects);
+    }
+    if shared && (instruction.has_lock_prefix() || instruction.is_string_instruction()) {
+        return super::lift_x86_32(instruction, schema_version);
+    }
+    if !shared
+        && (instruction.has_lock_prefix()
+            || instruction.has_rep_prefix()
+            || instruction.has_repne_prefix())
     {
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
@@ -178,8 +187,69 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
     };
     match effects {
         Some(effects) => (LiftStatus::Exact, effects),
+        None if shared => super::lift_x86_32(instruction, schema_version),
         None => unsupported("instruction or operand form is not modeled for 32-bit x86"),
     }
+}
+
+/// MOVS, STOS or LODS without a repeat prefix, as a load, a store and the
+/// step of each index register. The direction flag is taken to be clear,
+/// as the calling conventions have it.
+fn lift_string_step(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let (loads, stores, bits) = match instruction.code() {
+        Code::Movsb_m8_m8 => (true, true, 8),
+        Code::Movsw_m16_m16 => (true, true, 16),
+        Code::Movsd_m32_m32 => (true, true, 32),
+        Code::Stosb_m8_AL => (false, true, 8),
+        Code::Stosw_m16_AX => (false, true, 16),
+        Code::Stosd_m32_EAX => (false, true, 32),
+        Code::Lodsb_AL_m8 => (true, false, 8),
+        Code::Lodsw_AX_m16 => (true, false, 16),
+        Code::Lodsd_EAX_m32 => (true, false, 32),
+        _ => return None,
+    };
+    if instruction.has_rep_prefix()
+        || instruction.has_repne_prefix()
+        || instruction.has_lock_prefix()
+        || instruction.segment_prefix() != Register::None
+        || (0..instruction.op_count()).any(|operand| {
+            !matches!(
+                instruction.op_kind(operand),
+                OpKind::Register | OpKind::MemorySegESI | OpKind::MemoryESEDI
+            )
+        })
+    {
+        return None;
+    }
+    let accumulator = Location::Register {
+        slice: RegisterSlice {
+            bits: bits as u8,
+            ..full_register("eax")
+        },
+    };
+    let source = if loads {
+        base_memory("esi", bits, 0)
+    } else {
+        accumulator.clone()
+    };
+    let destination = if stores {
+        base_memory("edi", bits, 0)
+    } else {
+        accumulator
+    };
+    let step = |root| {
+        let index = Location::Register {
+            slice: full_register(root),
+        };
+        write(
+            index.clone(),
+            binary_constant(BinaryOp::Add, read(index), u64::from(bits / 8), 32),
+        )
+    };
+    let mut effects = vec![write(destination, read(source))];
+    effects.extend(loads.then(|| step("esi")));
+    effects.extend(stores.then(|| step("edi")));
+    Some(effects)
 }
 
 fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -404,7 +474,7 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let bits = (bytes * 8) as u16;
     let value = operands.value(0, bits)?;
     Some(vec![
-        write(stack_memory("esp", bits, -i64::from(bytes)), value),
+        write(base_memory("esp", bits, -i64::from(bytes)), value),
         adjust_stack_pointer(BinaryOp::Subtract, bytes as u64),
     ])
 }
@@ -439,7 +509,7 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
             effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
         }
     }
-    effects.push(write(destination, read(stack_memory("esp", bits, 0))));
+    effects.push(write(destination, read(base_memory("esp", bits, 0))));
     Some(effects)
 }
 
@@ -457,7 +527,7 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
     )
 }
 
-fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
+fn base_memory(base: &str, bits: u16, displacement: i64) -> Location {
     Location::Memory {
         address: EffectiveAddress::from(EffectiveAddressParts {
             segment: None,
@@ -529,7 +599,10 @@ impl Operands<'_> {
     }
 }
 
-fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option<EffectiveAddress> {
+pub(super) fn effective_address(
+    instruction: &Instruction,
+    segment: Option<&str>,
+) -> Option<EffectiveAddress> {
     let base = match instruction.memory_base() {
         Register::None => None,
         register => Some(register_slice(register)?),
@@ -562,7 +635,7 @@ fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option
     }))
 }
 
-fn register_slice(register: Register) -> Option<RegisterSlice> {
+pub(super) fn register_slice(register: Register) -> Option<RegisterSlice> {
     let root = match register.full_register32() {
         Register::EAX => "eax",
         Register::ECX => "ecx",

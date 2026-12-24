@@ -140,10 +140,12 @@ pub(super) fn discover_x64(
         macho_unwind_rows: crate::macho_unwind::RowOrder::Strict,
         arm32_elf_core: false,
         arm32_literal_pools: false,
+        thumb_layout: None,
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
         // The x64 ranges of ARM64X images keep the padding rule of v121.
         strict_padding: false,
+        pe32_pointers: false,
         unwind_row_interiors: false,
         interior_prologues: 0,
         interior_rows: BTreeMap::new(),

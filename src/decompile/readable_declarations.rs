@@ -21,8 +21,10 @@
 //! Every type the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with its evidence.
 
+use std::collections::HashSet;
+
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
-use super::library_types::{VoidCallee, VoidExits};
+use super::library_types::{VoidCallee, VoidCalls, VoidExits};
 use super::summary::{FunctionSummary, Returns};
 
 /// Joins followed from a forgotten result.
@@ -146,6 +148,46 @@ pub(crate) fn forget_void_results(
         function.recount();
     }
     forgotten
+}
+
+/// A function one of whose paths returns what a `void` callee left in the
+/// result register, or ends in a tail call of one, returns nothing on any
+/// path: drop its integer results. Returns that callee.
+pub(crate) fn ends_void(function: &mut Function, calls: &VoidCalls) -> Option<VoidCallee> {
+    let mut pending = Vec::new();
+    for block in &function.blocks {
+        if let Terminator::Return { values, .. } = &block.term {
+            pending.extend(
+                values
+                    .iter()
+                    .filter_map(|&(loc, value)| matches!(loc, RetLoc::Integer(_)).then_some(value)),
+            );
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut found = calls.tails.first();
+    while let Some(id) = pending.pop()
+        && found.is_none()
+    {
+        found = calls
+            .results
+            .iter()
+            .find(|(result, _)| *result == id)
+            .map(|(_, callee)| callee);
+        if let Op::Phi { inputs, .. } = &function.value(id).op
+            && seen.insert(id)
+        {
+            pending.extend(inputs.iter().map(|&(_, input)| input));
+        }
+    }
+    let found = found?.clone();
+    for block in &mut function.blocks {
+        if let Terminator::Return { values, .. } = &mut block.term {
+            values.retain(|(loc, _)| matches!(loc, RetLoc::Vector(_)));
+        }
+    }
+    function.recount();
+    Some(found)
 }
 
 /// Why a function that returns a value under the layers before is declared

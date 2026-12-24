@@ -54,32 +54,10 @@ impl Arm32Calls {
     /// a bound is reached or a read fails (no answer is then better than
     /// one that missed a call).
     pub fn build(image: &Image) -> Option<Self> {
-        if image.info.format != "elf" || image.info.architecture != "arm" {
-            return None;
-        }
-        let segments: Vec<(u64, u64)> = image
-            .info
-            .segments
-            .iter()
-            .filter(|segment| segment.executable)
-            .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
-            .filter(|&(_, backed)| backed != 0)
-            .collect();
-        let total = segments
-            .iter()
-            .try_fold(0u64, |sum, &(_, backed)| sum.checked_add(backed))?;
-        if segments.is_empty() || total > MAX_CODE_BYTES {
-            return None;
-        }
-        // A core that runs Thumb only (Cortex-M) holds no A32 code.
-        let thumb_only = image.arm32_elf_core_mode(segments[0].0).is_some();
         let mut calls = Self::default();
-        for &(address, backed) in &segments {
-            let bytes = read_segment(image, address, backed)?;
-            calls.scan::<MAX_TARGETS>(address, &bytes, thumb_only, &|target| {
-                image.is_executable_address(target)
-            })?;
-        }
+        visit_image(image, &mut |target, mode, _| {
+            calls.keep::<MAX_TARGETS>(target, mode, &|target| image.is_executable_address(target))
+        })?;
         calls.thumb.sort_unstable();
         calls.thumb.dedup();
         calls.arm.sort_unstable();
@@ -168,9 +146,30 @@ impl Arm32Calls {
         calls
     }
 
-    /// The calls of one executable segment's bytes, which start at
-    /// `address`. Count before deduplication across both instruction sets.
-    /// If one more destination would exceed the limit, discard the index.
+    /// Add one destination. Count before deduplication across both
+    /// instruction sets: past the limit there is no index.
+    fn keep<const LIMIT: usize>(
+        &mut self,
+        target: u64,
+        mode: ArmMode,
+        executable: &dyn Fn(u64) -> bool,
+    ) -> Option<()> {
+        let full = self.len() >= LIMIT;
+        let (targets, align) = match mode {
+            ArmMode::Thumb => (&mut self.thumb, 2),
+            ArmMode::Arm => (&mut self.arm, 4),
+        };
+        if target.is_multiple_of(align) && executable(target) {
+            if full {
+                return None;
+            }
+            targets.push(target);
+        }
+        Some(())
+    }
+
+    /// The calls of one executable segment's bytes (tests).
+    #[cfg(test)]
     fn scan<const LIMIT: usize>(
         &mut self,
         address: u64,
@@ -178,54 +177,9 @@ impl Arm32Calls {
         thumb_only: bool,
         executable: &dyn Fn(u64) -> bool,
     ) -> Option<()> {
-        address.checked_add(bytes.len().saturating_sub(1) as u64)?;
-        let mut keep = |target: u64, mode: ArmMode| {
-            let aligned = match mode {
-                ArmMode::Thumb => target.is_multiple_of(2),
-                ArmMode::Arm => target.is_multiple_of(4),
-            };
-            if aligned && executable(target) {
-                if self.thumb.len() + self.arm.len() >= LIMIT {
-                    return None;
-                }
-                match mode {
-                    ArmMode::Thumb => self.thumb.push(target),
-                    ArmMode::Arm => self.arm.push(target),
-                }
-            }
-            Some(())
-        };
-        // Thumb, swept one instruction at a time from the segment's start.
-        if address.is_multiple_of(2) {
-            let mut at = 0usize;
-            while at + 2 <= bytes.len() {
-                let first = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-                if first < 0xe800 {
-                    at += 2;
-                    continue;
-                }
-                if let Some((target, mode)) =
-                    direct_call(ArmMode::Thumb, &bytes[at..], address + at as u64)
-                {
-                    keep(target, mode)?;
-                }
-                at += 4;
-            }
-        }
-        // A32, at every word, unless the core runs Thumb only.
-        if !thumb_only {
-            let skip = ((4 - address % 4) % 4) as usize;
-            let mut at = skip;
-            while at + 4 <= bytes.len() {
-                if let Some((target, mode)) =
-                    direct_call(ArmMode::Arm, &bytes[at..], address + at as u64)
-                {
-                    keep(target, mode)?;
-                }
-                at += 4;
-            }
-        }
-        Some(())
+        visit_calls(address, bytes, thumb_only, &mut |target, mode, _| {
+            self.keep::<LIMIT>(target, mode, executable)
+        })
     }
 
     /// Destinations in the index.
@@ -271,6 +225,72 @@ impl Arm32Calls {
         calls.arm.dedup();
         calls
     }
+}
+
+/// Takes the target of a call, the set it enters and the call's address.
+type Visit<'a> = dyn FnMut(u64, ArmMode, u64) -> Option<()> + 'a;
+
+/// Visit the direct calls of an ARM32 ELF image; `None` for any other image,
+/// or when a bound is reached or a read fails.
+pub(super) fn visit_image(image: &Image, visit: &mut Visit<'_>) -> Option<()> {
+    if image.info.format != "elf" || image.info.architecture != "arm" {
+        return None;
+    }
+    let segments: Vec<(u64, u64)> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
+        .filter(|&(_, backed)| backed != 0)
+        .collect();
+    let total = segments
+        .iter()
+        .try_fold(0u64, |sum, &(_, backed)| sum.checked_add(backed))?;
+    if segments.is_empty() || total > MAX_CODE_BYTES {
+        return None;
+    }
+    // A core that runs Thumb only (Cortex-M) holds no A32 code.
+    let thumb_only = image.arm32_elf_core_mode(segments[0].0).is_some();
+    for &(address, backed) in &segments {
+        let bytes = read_segment(image, address, backed)?;
+        visit_calls(address, &bytes, thumb_only, visit)?;
+    }
+    Some(())
+}
+
+/// Visit the calls of one executable segment's bytes, which start at
+/// `address`.
+fn visit_calls(address: u64, bytes: &[u8], thumb_only: bool, visit: &mut Visit<'_>) -> Option<()> {
+    address.checked_add(bytes.len().saturating_sub(1) as u64)?;
+    // Thumb, swept one instruction at a time from the segment's start.
+    if address.is_multiple_of(2) {
+        let mut at = 0usize;
+        while at + 2 <= bytes.len() {
+            let first = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+            if first < 0xe800 {
+                at += 2;
+                continue;
+            }
+            let site = address + at as u64;
+            if let Some((target, mode)) = direct_call(ArmMode::Thumb, &bytes[at..], site) {
+                visit(target, mode, site)?;
+            }
+            at += 4;
+        }
+    }
+    // A32, at every word, unless the core runs Thumb only.
+    if !thumb_only {
+        let mut at = ((4 - address % 4) % 4) as usize;
+        while at + 4 <= bytes.len() {
+            let site = address + at as u64;
+            if let Some((target, mode)) = direct_call(ArmMode::Arm, &bytes[at..], site) {
+                visit(target, mode, site)?;
+            }
+            at += 4;
+        }
+    }
+    Some(())
 }
 
 /// The file-backed bytes of the executable segment at `address`, read in

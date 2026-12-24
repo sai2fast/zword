@@ -174,7 +174,7 @@ fn no_dependency_without_a_register_parameter() {
     let graph = crate::analysis::test_x64_graph(&[0xb8, 7, 0, 0, 0, 0xc3], ENTRY, ENTRY);
     let result = pipeline::run_owned_with(
         graph,
-        &Context::for_profile(profile::current()),
+        &Context::for_profile(profile::before_source_forms()),
         &Answers {
             pointers: None,
             widths: None,
@@ -201,11 +201,11 @@ fn widths(format: &str, bytes: &[u8], mask: u16, name: Option<&'static str>) -> 
         )
     };
     let old = run(profile::before_call_widths(), None);
-    let new = run(profile::current(), Some(mask));
+    let new = run(profile::before_source_forms(), Some(mask));
     assert_eq!(old.profile.id ^ new.profile.id, 1 << 124);
     assert!(old.fallback.is_none() && new.fallback.is_none());
     assert_eq!(old.decompilation.status, new.decompilation.status);
-    let empty = run(profile::current(), Some(0));
+    let empty = run(profile::before_source_forms(), Some(0));
     assert_eq!(old.decompilation.text(), empty.decompilation.text());
     (old.decompilation.text(), new)
 }
@@ -315,7 +315,7 @@ fn string_slots_refine_only_compatible_parameters_and_keep_word_accesses_explici
         let mut graph = crate::analysis::test_x64_graph(code, ENTRY, ENTRY);
         graph.format = "elf".to_owned();
         let profile = if new {
-            profile::current()
+            profile::before_source_forms()
         } else {
             profile::before_string_slots()
         };

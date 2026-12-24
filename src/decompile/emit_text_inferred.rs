@@ -1080,6 +1080,20 @@ impl Printer<'_> {
                 .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    /// Whether both print as pointers to one type, which C compares as they
+    /// are.
+    pub(super) fn same_pointers(&self, a: ValueId, b: ValueId) -> bool {
+        let to = |id: ValueId| match self.pointer_decl(id) {
+            Some(decl @ (Decl::Pointer(_) | Decl::Struct(_))) => Some(decl),
+            Some(_) => None,
+            None if self.tree.var(id).is_some() => None,
+            None => (self.decls.step(id))
+                .and_then(|(base, _)| self.typed_pointer(base))
+                .map(Decl::Pointer),
+        };
+        to(a).is_some_and(|pointer| to(b) == Some(pointer))
+    }
+
     pub(super) fn string_slot(&self, address: ValueId, bits: u16) -> bool {
         self.decls.string_slots
             && bits == 64

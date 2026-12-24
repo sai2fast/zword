@@ -164,6 +164,11 @@ impl Pe32 {
         self.relocations.push(rva);
     }
 
+    /// List a word of the code as an address.
+    pub fn relocate(&mut self, rva: u32) {
+        self.relocations.push(rva);
+    }
+
     /// Consecutive pointers from `rva`.
     pub fn pointers(&mut self, rva: u32, targets: &[u32]) {
         for (index, target) in targets.iter().enumerate() {

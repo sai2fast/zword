@@ -32,7 +32,11 @@ fn leaf(code: &[u8]) -> FunctionGraph {
 }
 
 fn run(code: &[u8], source: &dyn CalleeSource) -> Output {
-    pipeline::run_owned_with(leaf(code), &Context::current(), source)
+    pipeline::run_owned_with(
+        leaf(code),
+        &Context::for_profile(profile::before_source_forms()),
+        source,
+    )
 }
 
 #[test]
@@ -41,7 +45,11 @@ fn earlier_printers_omit_inferred_words_even_when_reusing_the_new_summary() {
     let source = Ordinary("first");
     let before = profile::before_elf_i386_stack_words();
     let old = pipeline::run_with(&graph, &Context::for_profile(before), &source);
-    let now = pipeline::run_with(&graph, &Context::current(), &source);
+    let now = pipeline::run_with(
+        &graph,
+        &Context::for_profile(profile::before_source_forms()),
+        &source,
+    );
     assert_eq!(old.profile.id ^ now.profile.id, 1 << 104);
     let baseline = &old.decompilation;
     let plain = baseline.text();

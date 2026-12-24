@@ -611,9 +611,9 @@ const FORGET_SIGNATURES_EVERY: usize = 64;
 /// Extra jobs to queue between publications.
 const BACKLOG_FEED: usize = 4;
 /// While the coordinator is writing and syncing a group it cannot refill
-/// the queue. Give the workers up to two batches of already claimed work
+/// the queue. Give the workers up to four batches of already claimed work
 /// at that point. The rest stays in the compact backlog.
-const PUBLICATION_FEED: usize = 2 * MAX_SWEEP_SLICE_CANDIDATES;
+const PUBLICATION_FEED: usize = 4 * MAX_SWEEP_SLICE_CANDIDATES;
 /// Candidates one claim takes at most while the run claims a whole sweep:
 /// claims of a few thousand at a time keep the list of claims taken short.
 const MAX_CLAIM_BATCH: usize = 4096;
@@ -951,7 +951,7 @@ impl SweepRunner {
         // publication groups and another group to overlap their work.
         let pipeline = export.is_some()
             && self.batched
-            && self.context.analysis_profile.recovers_function_bounds()
+            && self.context.analysis_profile.groups_results()
             && options.max_candidates.is_none()
             && workers > 1
             && self.addresses.len() > 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
@@ -1006,7 +1006,7 @@ impl SweepRunner {
         // them are left, two claim chunks at a time or more, so a claim
         // (one results scan, one lock per chunk) is shared by many
         // candidates.
-        let claimed_target = (4 * workers).max(4 * CLAIM_CHUNK);
+        let claimed_target = (4 * workers).max(MAX_PACK_GROUP_BATCHES * CLAIM_CHUNK);
         // Once the image's call order is known, a sweep large enough keeps
         // every candidate claimed, as far as its descriptors allow, so that
         // its workers take each callee before its callers
@@ -1054,7 +1054,7 @@ impl SweepRunner {
         let bulk_writer = if !use_pipeline
             && count <= 2 * bulk_group_rows
             && self.context.no_published_candidates
-            && self.context.analysis_profile.recovers_function_bounds()
+            && self.context.analysis_profile.groups_results()
             && options.max_candidates.is_none()
             && options.time_budget.is_none()
             && options.cancel.is_none()
@@ -1440,9 +1440,11 @@ impl SweepRunner {
                     container_rows.min(ready.len())
                 } else if ready_bytes >= group_staged_bytes()
                     && ready.len() >= MAX_SWEEP_SLICE_CANDIDATES
+                    && pool.inbox_staged.load(Ordering::Relaxed) == 0
                 {
                     // The rows waiting for their group hold enough staged
-                    // packs: publish the whole batches among them now.
+                    // packs and no finished row is left to join them:
+                    // publish the whole batches among them now.
                     ready.len() - ready.len() % MAX_SWEEP_SLICE_CANDIDATES
                 } else {
                     break;
@@ -2101,7 +2103,7 @@ impl SweepRunner {
         let mut claims = claims.into_iter();
         let publication_rows = if self.containers
             && self.batched
-            && self.context.analysis_profile.recovers_function_bounds()
+            && self.context.analysis_profile.groups_results()
             && rows.len() > MAX_SWEEP_SLICE_CANDIDATES
         {
             rows.len()
@@ -2313,6 +2315,7 @@ mod tests {
     use crate::discovery::DiscoveryLimits;
     use crate::store::snapshot_input;
 
+    const FULL_GROUP: usize = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
     const BASE: u64 = 0x1000;
 
@@ -2777,10 +2780,10 @@ mod tests {
     -> Result<()> {
         use crate::store::SYNCED_DIRECTORIES;
 
-        let store = Store::new(270);
+        let row_count = 2 * FULL_GROUP;
+        let store = Store::new(row_count + 14);
         let runner = store.runner(None);
         let results = runner.directory.join("results");
-        let row_count = 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
         let mut seen = Vec::new();
         let mut claims = runner
             .claim_pending(row_count, &mut seen, true)?
@@ -3058,7 +3061,7 @@ mod tests {
 
     #[test]
     fn pipelined_export_reports_durable_progress_cancels_and_resumes() -> Result<()> {
-        let store = Store::new(544);
+        let store = Store::new(4 * FULL_GROUP + 32);
         let runner = store.runner(None);
         let cancel = Arc::new(AtomicBool::new(false));
         let output = store.root.join("cancelled.tsv");
@@ -4447,16 +4450,16 @@ mod tests {
 
     #[test]
     fn a_page_that_fails_mid_run_keeps_earlier_rows_and_leaves_the_rest_pending() {
-        const LEAVES: usize = 200;
+        const LEAVES: usize = FULL_GROUP + 32;
         let elf = Store::elf_with_symbols(LEAVES, "abort");
         let clean = clean_capture_rows(&elf, LEAVES + 1);
 
-        // One worker, in order: the code page changes when candidate 150
-        // starts. The first group of 128 rows is published by then.
+        // One worker, in order: the code page changes after the
+        // first full group is published.
         let store = Store::from_elf(&elf, LEAVES + 1);
         let result = store.complete_on_capture(
             1,
-            Some((150, {
+            Some((FULL_GROUP + 22, {
                 let corrupt = store.corrupter(0x180);
                 Box::new(move |capture| {
                     corrupt();
@@ -4469,8 +4472,8 @@ mod tests {
         for (index, row) in rows.iter().enumerate() {
             assert!(row == "null" || *row == clean[index], "{index}: {row}");
         }
-        assert!(rows[..128].iter().all(|row| row != "null"));
-        assert!(rows[150..].iter().all(|row| row == "null"));
+        assert!(rows[..FULL_GROUP].iter().all(|row| row != "null"));
+        assert!(rows[FULL_GROUP + 22..].iter().all(|row| row == "null"));
 
         // A read that fails without any change to the file ends the run the
         // same way: it is the capture that failed, not a candidate, and no
@@ -4510,7 +4513,7 @@ mod tests {
         // capture that failed. Given a fresh, intact capture of the same
         // file, the same runner still records nothing: the sweep has to be
         // opened again.
-        const LEAVES: usize = 200;
+        const LEAVES: usize = FULL_GROUP + 32;
         let elf = Store::elf_with_symbols(LEAVES, "abort");
         let clean = clean_capture_rows(&elf, LEAVES + 1);
         let store = Store::from_elf(&elf, LEAVES + 1);
@@ -4519,7 +4522,7 @@ mod tests {
         let hook: FaultHook = {
             let (input, done) = (Arc::clone(&first), AtomicBool::new(false));
             Arc::new(move |index| {
-                if index == 150 && !done.swap(true, Ordering::SeqCst) {
+                if index == FULL_GROUP + 22 && !done.swap(true, Ordering::SeqCst) {
                     let capture = input.capture().expect("the worker opened the capture");
                     capture.forget_resident_pages();
                     capture.inject_read_failures(usize::MAX);
@@ -4546,7 +4549,7 @@ mod tests {
         };
         assert_input_failed(run(first), "injected page read failure");
         let rows = store.rows();
-        assert!(rows[..128].iter().all(|row| row != "null"));
+        assert!(rows[..FULL_GROUP].iter().all(|row| row != "null"));
 
         assert_input_failed(
             run(Arc::new(SweepImageInput::for_workers(1))),
@@ -4591,7 +4594,7 @@ mod tests {
     #[test]
     fn rows_that_hold_many_staged_bytes_publish_as_smaller_groups_of_whole_batches() {
         // 320 candidates on one worker, with no timed flush: a full group
-        // is four batches of 32 rows.
+        // is `FULL_GROUP`.
         let containers = |bound: Option<usize>| {
             let store = Store::new(319);
             let runner = store.runner(None);
@@ -4624,10 +4627,11 @@ mod tests {
             packs
         };
         let by_rows = containers(None);
-        // Every row holds more than the bound: each whole batch is a group.
+        // Every row holds more than the bound: a whole batch is a group,
+        // with any other that is finished by then.
         let by_bytes = containers(Some(1));
         assert!(by_rows <= 4, "{by_rows}");
-        assert!(by_bytes >= 10, "{by_bytes}");
+        assert!((6..=11).contains(&by_bytes), "{by_bytes}");
     }
 
     #[test]

@@ -369,7 +369,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         )
     ));
 
-    let current = pipeline::Context::current();
+    let current = pipeline::Context::for_profile(profile::before_source_forms());
     let mut saved_x12 = graph.clone();
     let instructions = &mut saved_x12.blocks[0].instructions;
     instructions[1].bytes = crate::analysis::RecordBytes::from_hex("6c2480d2").unwrap(); // movz x12, #0x123

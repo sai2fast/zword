@@ -51,6 +51,15 @@ fn adrp(word: u32, address: u64) -> Option<(u32, u64)> {
     Some((word & 0x1f, page))
 }
 
+/// The address an `ADR` of `register` forms.
+fn adr(word: u32, address: u64, register: u32) -> Option<u64> {
+    if word & 0x9f00_001f != 0x1000_0000 | register {
+        return None;
+    }
+    let immediate = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3);
+    address.checked_add_signed(i64::from(((immediate << 11) as i32) >> 11))
+}
+
 /// `ADD Xd, Xn, #imm{, LSL #12}` (64-bit, flags not set): `(d, n, imm)`.
 /// Register 31 is SP here.
 fn add_immediate(word: u32) -> Option<(u32, u32, u64)> {
@@ -75,19 +84,23 @@ fn load_unsigned(word: u32) -> Option<(u32, u32, u64)> {
 }
 
 /// Whether an A64 instruction may write general register `n` (below 31).
-/// A superset: an instruction that names the register other than as the
-/// tested register of `CBZ`, `CBNZ`, `TBZ` and `TBNZ`, or the data or base
-/// (without writeback) of a plain store, counts.
 fn may_write(word: u32, n: u32) -> bool {
+    written(word) >> n & 1 == 1
+}
+
+/// The general registers an A64 instruction may write, one bit each.
+/// A superset: a register the instruction names other than as the tested
+/// register of `CBZ`, `CBNZ`, `TBZ` and `TBNZ`, or the data or base
+/// (without writeback) of a plain store, counts.
+pub(crate) fn written(word: u32) -> u32 {
     // CBZ, CBNZ, TBZ and TBNZ only read their register.
     if matches!(word & 0x7e00_0000, 0x3400_0000 | 0x3600_0000) {
-        return false;
+        return 0;
     }
     let Ok(instruction) = crate::aarch64::decode(&word.to_le_bytes()) else {
-        return true;
+        return u32::MAX;
     };
     use yaxpeax_arm::armv8::a64::{Opcode, Operand};
-    let n = n as u16;
     let store = matches!(
         instruction.opcode,
         Opcode::STR
@@ -102,17 +115,22 @@ fn may_write(word: u32, n: u32) -> bool {
             | Opcode::STLRB
             | Opcode::STLRH
     );
-    instruction.operands.iter().any(|operand| match *operand {
-        Operand::Register(_, register)
-        | Operand::RegisterOrSP(_, register)
-        | Operand::RegShift(_, _, _, register) => register == n && !store,
-        Operand::RegisterPair(_, register) => register == n || register + 1 == n,
-        Operand::RegRegOffset(base, index, ..) => (base == n || index == n) && !store,
-        Operand::RegPreIndex(base, _, writeback) => base == n && (writeback || !store),
-        Operand::RegPostIndex(base, _) => base == n,
-        Operand::RegPostIndexReg(base, index) => base == n || (index == n && !store),
-        _ => false,
-    })
+    let bit = |register: u16, counts: bool| u32::from(counts) << (register & 31);
+    instruction
+        .operands
+        .iter()
+        .map(|operand| match *operand {
+            Operand::Register(_, register)
+            | Operand::RegisterOrSP(_, register)
+            | Operand::RegShift(_, _, _, register) => bit(register, !store),
+            Operand::RegisterPair(_, register) => bit(register, true) | bit(register + 1, true),
+            Operand::RegRegOffset(base, index, ..) => bit(base, !store) | bit(index, !store),
+            Operand::RegPreIndex(base, _, writeback) => bit(base, writeback || !store),
+            Operand::RegPostIndex(base, _) => bit(base, true),
+            Operand::RegPostIndexReg(base, index) => bit(base, true) | bit(index, !store),
+            _ => 0,
+        })
+        .fold(0, |all, one| all | one)
 }
 
 /// The `BR` jumps of `graph` the traversal left unresolved whose register
@@ -179,6 +197,7 @@ fn resolve_branches(
             }
         }
     }
+    let pe = image.info.format == "pe";
     let mut found = Vec::new();
     for &jump in jumps {
         let Some(&record) = records.get(&jump) else {
@@ -191,7 +210,7 @@ fn resolve_branches(
         if register == 31 {
             continue;
         }
-        if let Some(target) = constant_before(jump, register, &records, &predecessors)
+        if let Some(target) = constant_before(jump, register, &records, &predecessors, pe)
             && image.is_executable_address(target)
         {
             found.push((jump, target));
@@ -200,45 +219,67 @@ fn resolve_branches(
     found
 }
 
-/// The value of `register` before the instruction at `at`, when the one path
+/// The value of `register` before the instruction at `at`, when every path
 /// back from it reaches an `ADRP` of the register through `ADD`s of it and
-/// instructions that do not write it.
+/// instructions that do not write it, with the same result. Only PE code
+/// (`pe`) may have more than one path, and may use `ADR`.
 fn constant_before(
-    mut at: u64,
-    mut register: u32,
+    at: u64,
+    register: u32,
     records: &BTreeMap<u64, &InstructionRecord>,
     predecessors: &BTreeMap<u64, Vec<u64>>,
+    pe: bool,
 ) -> Option<u64> {
-    let mut addend = 0_u64;
-    for _ in 0..MAX_STEPS {
-        let [previous] = predecessors.get(&at)?.as_slice() else {
-            return None;
-        };
-        let record = records.get(previous)?;
-        // A call may change any register a caller does not keep.
-        if matches!(record.flow.as_str(), "call" | "indirect_call") {
+    let mut result = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![(at, register, 0_u64)];
+    while let Some((at, register, addend)) = pending.pop() {
+        let previous = predecessors.get(&at)?;
+        if previous.len() > 1 && !pe {
             return None;
         }
-        let word = word(record)?;
-        if let Some((destination, page)) = adrp(word, record.address)
-            && destination == register
-        {
-            return page.checked_add(addend);
-        }
-        if let Some((destination, source, immediate)) = add_immediate(word)
-            && destination == register
-        {
-            if source == 31 {
+        for address in previous {
+            let record = records.get(address)?;
+            // A call may change any register a caller does not keep.
+            if matches!(record.flow.as_str(), "call" | "indirect_call") {
                 return None;
             }
-            addend = addend.checked_add(immediate)?;
-            register = source;
-        } else if may_write(word, register) {
-            return None;
+            let word = word(record)?;
+            let formed = match adrp(word, record.address) {
+                Some((destination, page)) if destination == register => Some(page),
+                _ if pe => adr(word, record.address, register),
+                _ => None,
+            };
+            if let Some(formed) = formed {
+                let value = formed.checked_add(addend)?;
+                if *result.get_or_insert(value) != value {
+                    return None;
+                }
+                continue;
+            }
+            let next = match add_immediate(word) {
+                Some((destination, source, immediate)) if destination == register => {
+                    if source == 31 {
+                        return None;
+                    }
+                    (*address, source, addend.checked_add(immediate)?)
+                }
+                // Barriers and system register moves write at most Rt.
+                _ if pe && word >> 22 == 0x354 && word & 31 != register => {
+                    (*address, register, addend)
+                }
+                _ if may_write(word, register) => return None,
+                _ => (*address, register, addend),
+            };
+            if seen.insert(next) {
+                if seen.len() > MAX_STEPS {
+                    return None;
+                }
+                pending.push(next);
+            }
         }
-        at = *previous;
     }
-    None
+    result
 }
 
 /// A call through a pointer slot whose chained fixup rebases it to the

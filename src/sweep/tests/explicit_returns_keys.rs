@@ -293,3 +293,47 @@ fn graphs_of_other_formats_select_no_explicit_returns() -> Result<()> {
     }
     Ok(())
 }
+
+/// Every key a new plan takes is listed, so the plan stays writable, and
+/// so is the key plans of its kind took before bit 60.
+#[test]
+fn new_plans_and_the_plans_before_bit_60_stay_listed() {
+    for version in versions() {
+        let name = format!("{}+image-sweep-v{version}", identity_version!());
+        let listed: Vec<_> = expression_keys(&profile(&name)).collect();
+        for cpu in [SnapshotCpu::Other, SnapshotCpu::X64, SnapshotCpu::I386] {
+            let key = cpu.rendering_key(&name);
+            if !is_sealed_profile(&name) || !listed.contains(&without_source_forms(key.clone())) {
+                continue;
+            }
+            assert!(listed.contains(&key), "{name} {cpu:?}");
+        }
+    }
+    for (cpu, name) in [
+        (SnapshotCpu::X64, ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE),
+        (SnapshotCpu::X64, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+        (SnapshotCpu::X64, MACHO_X64_DISPATCH_SWEEP_PROFILE),
+        (SnapshotCpu::X64, COFF_X64_OBJECT_SWEEP_PROFILE),
+        (SnapshotCpu::I386, SWEEP_PROFILE),
+        (SnapshotCpu::I386, PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
+        (SnapshotCpu::Other, SWEEP_PROFILE),
+        (SnapshotCpu::Other, ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
+        (SnapshotCpu::Other, ARM32_ELF_CORE_SWEEP_PROFILE),
+        (SnapshotCpu::Other, RAW_ARM32_INDIRECT_SWEEP_PROFILE),
+        (SnapshotCpu::Other, PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+        (SnapshotCpu::Other, MACHO_FLOAT_CHECKS_SWEEP_PROFILE),
+        (
+            SnapshotCpu::Other,
+            MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE,
+        ),
+    ] {
+        let listed: Vec<_> = expression_keys(&profile(name)).collect();
+        let key = cpu.rendering_key(name);
+        assert!(semantic_profile_of(Some(&key)).has_source_forms());
+        assert!(listed.contains(&key), "{name} {cpu:?}");
+        assert!(
+            listed.contains(&without_source_forms(key)),
+            "{name} {cpu:?}"
+        );
+    }
+}
