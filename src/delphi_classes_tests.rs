@@ -171,6 +171,10 @@ fn class_tables_are_read() {
     );
     let methods = classes.methods();
     assert_eq!(methods[&DRAW_CHILD], CHILD);
+    assert_eq!(
+        classes.published_names(),
+        BTreeMap::from([(CLICK, "TChild.Click".to_owned())])
+    );
     for method in [DRAW, DRAW_SIBLING, NUMBERED, CLICK] {
         assert!(methods.contains_key(&method), "{method:x}");
     }
@@ -304,4 +308,33 @@ fn a_method_is_called_by_number() {
         BTreeSet::from([NUMBERED])
     );
     assert_ne!(site.key(), virtual_site(CHILD, 0xb012).key());
+}
+
+#[test]
+fn a_table_with_too_much_code_is_given_up() {
+    let mut code = Code::new();
+    code.put(MAIN, &[0xc3]);
+    let memory = Memory {
+        code: vec![(u64::from(BASE), code.0)],
+        data: vec![],
+    };
+    let read = |mut budget| read_function(&memory, MAIN, MAIN + 1, &mut budget).is_some();
+    assert!(read(1));
+    assert!(!read(0));
+}
+
+#[test]
+fn a_frame_slot_keeps_its_object() {
+    // push ebp; mov ebp, esp; mov [ebp-4], eax; test edx, edx; je +7;
+    // mov ecx, [esi]; mov [ebp-4], ecx; nop; nop; mov eax, [ebp-4]; the call.
+    let mut code = Code::new();
+    let start = [
+        0x55, 0x8b, 0xec, 0x89, 0x45, 0xfc, 0x85, 0xd2, 0x74, 7, 0x8b, 0x0e, 0x89, 0x4d, 0xfc,
+        0x90, 0x90, 0x8b, 0x45, 0xfc,
+    ];
+    code.word(CHILD, MORE);
+    code.put(MORE, &start);
+    let call = call_method(&mut code, MORE + 20, 0);
+    let model = code.model(&[]);
+    assert_eq!(model.sites, HashMap::from([(call, virtual_site(CHILD, 0))]));
 }

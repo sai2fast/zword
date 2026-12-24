@@ -48,8 +48,21 @@ const MAX_TABLE: u32 = 0x4000;
 /// Rounds in which the classes of variables, fields, arguments and results
 /// are followed through the program; after them nothing is kept.
 const MAX_ROUNDS: usize = 24;
-/// Visits of one function's instructions in a round.
-const MAX_VISITS: usize = 200_000;
+/// Bounds on what one image may make this do. Past any of them there are no
+/// classes, or no class for any object: part of an answer could be wrong.
+const MAX_CLASSES: usize = 1 << 14;
+/// Entries of all class tables together.
+const MAX_ENTRIES: usize = 1 << 20;
+/// Instructions, and ways between them, of all functions together.
+const MAX_CODE: usize = 1 << 23;
+/// Instructions followed, places joined and methods looked up in all rounds.
+const MAX_WORK: usize = 1 << 29;
+/// Instructions of one function that is followed.
+const MAX_INSTRUCTIONS: usize = 1 << 15;
+/// Rows of one jump table.
+const MAX_ROWS: u32 = 1024;
+/// Frame slots known at one place of a function; others are forgotten.
+const MAX_SLOTS: usize = 256;
 /// Parents of one class.
 const MAX_PARENTS: usize = 64;
 
@@ -156,13 +169,21 @@ impl Classes {
     /// The class tables of the image's code.
     fn read(memory: &Memory) -> Self {
         let mut by_address = BTreeMap::new();
+        let mut entries = 0;
         for (start, bytes) in &memory.code {
-            for (at, word) in bytes.chunks_exact(4).enumerate() {
+            for (at, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let address = (*start as u32).wrapping_add(at as u32 * 4);
-                let class = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                let class = u32::from_le_bytes(*word);
                 if class == address.wrapping_add(SELF_POINTER)
                     && let Some(table) = read_class(memory, class)
                 {
+                    entries += table.virtuals.len()
+                        + table.dynamics.len()
+                        + table.fields.len()
+                        + table.published.len();
+                    if by_address.len() == MAX_CLASSES || entries > MAX_ENTRIES {
+                        return Self::default();
+                    }
                     by_address.insert(class, table);
                 }
             }
@@ -302,6 +323,26 @@ impl Classes {
         reached
     }
 
+    /// `Class.Method` for each published method. One that several classes
+    /// list goes by the highest of them.
+    pub(crate) fn published_names(&self) -> BTreeMap<u32, String> {
+        let mut names: BTreeMap<u32, (usize, String)> = BTreeMap::new();
+        for (&class, table) in &self.by_address {
+            let depth = self.line(class).len();
+            for (method, name) in &table.published {
+                let name = || (depth, format!("{}.{name}", table.name));
+                let known = names.entry(*method).or_insert_with(name);
+                if depth < known.0 {
+                    *known = name();
+                }
+            }
+        }
+        names
+            .into_iter()
+            .map(|(method, (_, name))| (method, name))
+            .collect()
+    }
+
     fn published_field(&self, class: u32, offset: u32) -> Option<u32> {
         self.line(class)
             .iter()
@@ -435,7 +476,8 @@ enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
     registers: [Known; 8],
-    /// Frame slots by their distance from EBP.
+    /// Frame slots by their distance from EBP; nothing is known about the
+    /// others.
     frame: BTreeMap<i32, Known>,
 }
 
@@ -480,6 +522,8 @@ struct Program<'a> {
     by_entry: HashMap<u32, usize>,
     places: HashMap<Place, Known>,
     changed: bool,
+    /// What is left of [`MAX_WORK`].
+    work: usize,
     sites: HashMap<u64, Site>,
     /// `@CallDynaInst` and the like: the method's number is in SI.
     by_number: HashSet<u32>,
@@ -598,7 +642,11 @@ impl Program<'_> {
         };
         if function.framed && instruction.memory_base() == Register::EBP {
             let slot = displacement as i32;
-            state.frame.insert(slot, known);
+            if known == Known::Other {
+                state.frame.remove(&slot);
+            } else if state.frame.len() < MAX_SLOTS || state.frame.contains_key(&slot) {
+                state.frame.insert(slot, known);
+            }
             return;
         }
         match state.registers[base] {
@@ -686,6 +734,8 @@ impl Program<'_> {
         }
         if let Some(site) = site {
             let reached = self.classes.reached(site);
+            let derived = self.classes.derived.get(&site.class).map_or(0, Vec::len);
+            self.work = self.work.saturating_sub(derived);
             if !reached.is_empty() {
                 self.sites.insert(instruction.ip(), site);
                 for &method in &reached {
@@ -818,15 +868,14 @@ impl Program<'_> {
             frame: BTreeMap::new(),
         });
         let mut work = vec![0usize];
-        let mut visits = 0;
         while let Some(at) = work.pop() {
-            visits += 1;
-            if visits > MAX_VISITS {
-                return;
-            }
             let Some(mut state) = states[at].clone() else {
                 continue;
             };
+            self.work = self.work.saturating_sub(8 + state.frame.len());
+            if self.work == 0 {
+                return;
+            }
             self.step(factory, function, &mut state, &function.code[at]);
             for &next in &function.next[at] {
                 let next = next as usize;
@@ -837,11 +886,12 @@ impl Program<'_> {
                         for (known, other) in joined.registers.iter_mut().zip(state.registers) {
                             *known = self.join(*known, other);
                         }
-                        joined
-                            .frame
-                            .retain(|slot, _| state.frame.contains_key(slot));
-                        for (slot, known) in &mut joined.frame {
-                            *known = self.join(*known, state.frame[slot]);
+                        for (&slot, &other) in &state.frame {
+                            if let Some(known) = joined.frame.get_mut(&slot) {
+                                *known = self.join(*known, other);
+                            } else if joined.frame.len() < MAX_SLOTS {
+                                joined.frame.insert(slot, other);
+                            }
                         }
                         joined
                     }
@@ -858,7 +908,7 @@ impl Program<'_> {
 /// The instructions of the function at `entry`, and how control goes between
 /// them. A jump through a table goes to every entry of it that lies in the
 /// function: `end` is where the next function starts.
-fn read_function(memory: &Memory, entry: u32, end: u32) -> Option<Function> {
+fn read_function(memory: &Memory, entry: u32, end: u32, budget: &mut usize) -> Option<Function> {
     let mut found: BTreeMap<u32, (Instruction, Vec<u32>)> = BTreeMap::new();
     let mut work = vec![entry];
     while let Some(at) = work.pop() {
@@ -882,9 +932,11 @@ fn read_function(memory: &Memory, entry: u32, end: u32) -> Option<Function> {
                     && instruction.memory_base() == Register::None =>
             {
                 let table = instruction.memory_displacement32();
-                (0..1024)
+                (0..MAX_ROWS)
                     .map_while(|row| memory.word(table.wrapping_add(4 * row)))
                     .take_while(|&target| target >= entry && target < end)
+                    .collect::<BTreeSet<u32>>()
+                    .into_iter()
                     .collect()
             }
             // `push L; ...; ret` of a `finally`: control goes on at L.
@@ -905,6 +957,10 @@ fn read_function(memory: &Memory, entry: u32, end: u32) -> Option<Function> {
             if target > at && target < end {
                 work.push(target);
             }
+        }
+        *budget = budget.checked_sub(1 + next.len())?;
+        if found.len() == MAX_INSTRUCTIONS {
+            return None;
         }
         work.extend(&next);
         found.insert(at, (instruction, next));
@@ -1025,12 +1081,13 @@ impl Model {
         entries.extend(classes.methods().into_keys());
         entries.extend(entry);
         let entries: Vec<u32> = entries.into_iter().collect();
+        let mut budget = MAX_CODE;
         let functions: Vec<Function> = entries
             .iter()
             .enumerate()
             .filter_map(|(index, &entry)| {
                 let end = entries.get(index + 1).copied().unwrap_or(u32::MAX);
-                read_function(memory, entry, end)
+                read_function(memory, entry, end, &mut budget)
             })
             .collect();
         let by_entry: HashMap<u32, usize> = functions
@@ -1061,6 +1118,7 @@ impl Model {
             functions: Vec::new(),
             places: HashMap::new(),
             changed: false,
+            work: MAX_WORK,
             sites: HashMap::new(),
         };
         program.functions = functions;
@@ -1083,6 +1141,9 @@ impl Model {
                 program.functions[index].creates = function.creates;
                 program.follow(&mut factory, &function);
                 program.functions[index] = function;
+            }
+            if program.work == 0 {
+                break;
             }
             if !program.changed {
                 settled = true;

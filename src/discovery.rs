@@ -1542,6 +1542,13 @@ fn discover_core(
                 },
             );
         }
+        for (method, name) in model.classes.published_names() {
+            if let Some(candidate) = state.candidates.get_mut(&u64::from(method))
+                && candidate.name.is_none()
+            {
+                candidate.name = Some(name);
+            }
+        }
     }
     // The user's starts, after every seed the image gives: callers
     // validated each one against the image (crate::function_definitions);
