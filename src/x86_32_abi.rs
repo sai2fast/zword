@@ -182,6 +182,9 @@ pub enum I386Basis {
     /// The code of every method with the number, of any class
     /// (`call` by number with no known object, `@CallDynaInst`).
     NumberedMethods,
+    /// The code of the method at the slot of every object type whose table
+    /// pointer is the one the call loads (`mov r,[eax+P]; call [r+slot]`).
+    ObjectMethods,
 }
 
 impl I386Basis {
@@ -201,6 +204,7 @@ impl I386Basis {
             Self::EventTypes => "type of every event at the offset",
             Self::Interface => "the interface's declaration",
             Self::NumberedMethods => "every method with the number",
+            Self::ObjectMethods => "every object type whose table is there",
         }
     }
 }
@@ -935,24 +939,10 @@ fn method_calls(
                 }
                 MethodTarget::Fixed(fixed) => Some(fixed_summary(fixed)),
                 MethodTarget::Numbered(number) => {
-                    let methods: Vec<CalleeStack> = model
-                        .classes
-                        .numbered(number)
-                        .into_iter()
-                        .take(MAX_METHODS + 1)
-                        .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
-                        .collect();
-                    let unknown = methods.is_empty()
-                        || methods.len() > MAX_METHODS
-                        || methods.iter().any(|method| {
-                            method.other.is_some()
-                                || (method.pops.is_err() && method.inferred_pops.is_none())
-                        });
-                    if unknown {
-                        None
-                    } else {
-                        methods_together(&methods)
-                    }
+                    together_known(image, model.classes.numbered(number), profile)
+                }
+                MethodTarget::Object(pointer, slot) => {
+                    together_known(image, model.classes.object_methods(pointer, slot), profile)
                 }
             };
             if let Some(together) = summary {
@@ -974,6 +964,30 @@ fn method_calls(
     lines
 }
 
+/// The summary of the methods together, when there are some, not too many,
+/// and all of them are known as [`methods_together`] needs them.
+fn together_known(
+    image: &Image,
+    found: BTreeSet<u32>,
+    profile: AnalysisProfile,
+) -> Option<CalleeStack> {
+    let methods: Vec<CalleeStack> = found
+        .into_iter()
+        .take(MAX_METHODS + 1)
+        .map(|method| summarize(image, u64::from(method), NESTED_DEPTH, profile))
+        .collect();
+    let unknown = methods.is_empty()
+        || methods.len() > MAX_METHODS
+        || methods.iter().any(|method| {
+            method.other.is_some() || (method.pops.is_err() && method.inferred_pops.is_none())
+        });
+    if unknown {
+        None
+    } else {
+        methods_together(&methods)
+    }
+}
+
 /// The object a call of a Delphi image goes to, as [`method_calls`] reads it.
 enum MethodTarget {
     /// A method of the class the object is found to have.
@@ -982,6 +996,8 @@ enum MethodTarget {
     Fixed(crate::delphi_classes::Fixed),
     /// A method by its number, of any class.
     Numbered(u16),
+    /// A method at a slot of the object types with a table pointer.
+    Object(u32, u32),
 }
 
 /// The key of a call's methods and what they are, for a call at `address`.
@@ -999,11 +1015,19 @@ fn method_target(
             | u64::from(fixed.words);
         return Some((key, MethodTarget::Fixed(fixed)));
     }
-    let &number = model.by_number_only.get(&address)?;
-    Some((
-        crate::delphi_classes::numbered_key(number),
-        MethodTarget::Numbered(number),
-    ))
+    if let Some(&number) = model.by_number_only.get(&address) {
+        return Some((
+            crate::delphi_classes::numbered_key(number),
+            MethodTarget::Numbered(number),
+        ));
+    }
+    let &(pointer, slot) = model.by_table.get(&address)?;
+    // Both below 1 << 24, or the key would not tell them apart.
+    if pointer >= 1 << 24 || slot >= 1 << 24 {
+        return None;
+    }
+    let key = 5u64 << 48 | u64::from(pointer) << 24 | u64::from(slot);
+    Some((key, MethodTarget::Object(pointer, slot)))
 }
 
 /// What a call of a fixed method returns and removes. An event handler with
@@ -3680,6 +3704,27 @@ fn model_calls_without(
                     let unknown = key >> 48 == 4 && key >> 8 & 1 == 0;
                     !unknown || event_setup_agrees(block, index, (key & 0xff) as u8)
                 })
+                .filter(|key| {
+                    // The evidence comes from types that may be unrelated: the
+                    // registers the methods take (ECX, EDX, else EAX) must be set
+                    // up. Methods that take only EAX get EDX holding the table.
+                    if key >> 48 != 5 {
+                        return true;
+                    }
+                    let Some(summary) = callees.get(key) else {
+                        return false;
+                    };
+                    let taken = if summary.ecx {
+                        3
+                    } else if summary.edx {
+                        2
+                    } else if summary.eax {
+                        1
+                    } else {
+                        0
+                    };
+                    prepared_registers(block, index).0 >= taken
+                })
                 .and_then(|key| Some((key, callees.get(&key)?)));
             if let Some((key, reached)) = methods
                 && let Ok(call) = decide(
@@ -3692,6 +3737,7 @@ fn model_calls_without(
             {
                 let basis = match (key >> 48, key >> 8 & 1) {
                     (3, _) => I386Basis::NumberedMethods,
+                    (5, _) => I386Basis::ObjectMethods,
                     (4, _) if key >> 9 & 1 == 1 => I386Basis::Interface,
                     (4, 1) => I386Basis::EventType,
                     (4, _) => I386Basis::EventTypes,
@@ -3999,6 +4045,7 @@ fn model_calls_without(
                     | I386Basis::EventTypes
                     | I386Basis::Interface
                     | I386Basis::NumberedMethods
+                    | I386Basis::ObjectMethods
             ))
         })
     {

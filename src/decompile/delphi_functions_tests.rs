@@ -902,3 +902,61 @@ fn a_call_through_a_directx_interface_without_its_iid_says_no_declaration() {
     let shown = text_at(&directx_object([0; 16]), true, 0x40_1020);
     assert!(!shown.contains("the interface's declaration"), "{shown}");
 }
+
+/// The function at 0x401020 (`mov edx, [eax+5]; call [edx+4]; ret`), whose
+/// object is no known class, and two object types with the table pointer 5
+/// (in the cells at 0x401100 and 0x401120): their methods at slot 4 are
+/// `first` (at 0x401060) and `second` (at 0x401080).
+fn object_call(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x90; 0x200];
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    put(0x20, &[0x8b, 0x50, 0x05, 0xff, 0x52, 0x04, 0xc3]);
+    put(0x60, first);
+    put(0x80, second);
+    put(0x40, &[0xc3]);
+    // Two object types: size 16, table pointer 5, then the methods: the
+    // first at slot 0, the one called at slot 4.
+    let cell = |bytes: &mut [u8], at: usize, methods: &[u32]| {
+        let base = 0x40_1000 + at as u32;
+        let mut words = vec![base + 12, 16, 5];
+        words.extend(methods);
+        words.push(0);
+        for (index, word) in words.iter().enumerate() {
+            bytes[at + 4 * index..at + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    cell(&mut bytes, 0x100, &[0x40_1040, 0x40_1060]);
+    cell(&mut bytes, 0x120, &[0x40_1040, 0x40_1080]);
+    bytes
+}
+
+#[test]
+fn an_object_call_whose_methods_take_only_eax_is_no_mark() {
+    let shown = text_at(
+        &object_call(&[0x85, 0xc0, 0xc3], &[0x85, 0xc0, 0xc3]),
+        true,
+        0x40_1020,
+    );
+    assert!(
+        shown.contains("every object type whose table is there"),
+        "{shown}"
+    );
+    assert!(!shown.contains("/*?*/"), "{shown}");
+}
+
+#[test]
+fn an_object_call_whose_methods_take_edx_too_keeps_its_mark() {
+    let both = [0x85, 0xc0, 0x85, 0xd2, 0xc3];
+    let shown = text_at(&object_call(&both, &both), true, 0x40_1020);
+    assert!(shown.contains("/*?*/"), "{shown}");
+}
+
+#[test]
+fn an_object_call_whose_methods_pop_different_words_keeps_its_mark() {
+    let shown = text_at(
+        &object_call(&[0x85, 0xc0, 0xc3], &[0x85, 0xc0, 0xc2, 4, 0]),
+        true,
+        0x40_1020,
+    );
+    assert!(shown.contains("/*?*/"), "{shown}");
+}
