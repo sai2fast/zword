@@ -108,6 +108,17 @@ impl Site {
     }
 }
 
+/// The key of the methods of every class with the number, as [`Site::key`]
+/// gives one (kind 3, no class).
+pub(crate) fn numbered_key(number: u16) -> u64 {
+    3 << 48 | u64::from(number) << 32
+}
+
+/// Whether a key is that of [`numbered_key`].
+pub(crate) fn is_numbered_key(key: u64) -> bool {
+    key >> 48 == 3
+}
+
 /// Which method of the class is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Slot {
@@ -305,6 +316,16 @@ impl Classes {
         owners
             .into_iter()
             .map(|(method, (_, class))| (method, class))
+            .collect()
+    }
+
+    /// Every method with the number in the dynamics of any class, without
+    /// the shared ones ([`Self::implementations`]).
+    pub(crate) fn numbered(&self, number: u16) -> BTreeSet<u32> {
+        self.by_address
+            .values()
+            .filter_map(|class| class.dynamics.get(&number).copied())
+            .filter(|method| !self.shared.contains(method))
             .collect()
     }
 
@@ -783,6 +804,9 @@ struct Program<'a> {
     work: Cell<usize>,
     sites: HashMap<u64, Site>,
     fixed: HashMap<u64, Fixed>,
+    /// The calls by number whose object has no known class: the number is
+    /// in SI and EAX is no object ([`Model::by_number_only`]).
+    by_number_only: HashMap<u64, u16>,
     /// `@CallDynaInst` and the like: the method's number is in SI.
     by_number: HashSet<u32>,
     /// `@AsClass`, the `as` operator.
@@ -948,6 +972,7 @@ impl Program<'_> {
         {
             self.give(Place::Global(at), Object(class));
         }
+        self.by_number_only.remove(&instruction.ip());
         let mut site = None;
         let mut fixed: Option<Fixed> = None;
         let index = function
@@ -964,6 +989,11 @@ impl Program<'_> {
                     }),
                     _ => None,
                 };
+                if let Number(number) = registers[ESI]
+                    && !matches!(registers[EAX], Object(_))
+                {
+                    self.by_number_only.insert(instruction.ip(), number);
+                }
             } else if self.casts.contains(&target) {
                 // `Sender as TButton`.
                 result = match registers[EDX] {
@@ -1361,6 +1391,9 @@ pub(crate) struct Model {
     pub(crate) sites: HashMap<u64, Site>,
     /// The calls of event handlers, by address.
     pub(crate) fixed: HashMap<u64, Fixed>,
+    /// The calls by number (`@CallDynaInst`) whose object has no known class,
+    /// with the number: their methods are every one with the number.
+    pub(crate) by_number_only: HashMap<u64, u16>,
 }
 
 /// A call of an event handler: `call [obj+N]` with EAX loaded from
@@ -1462,6 +1495,7 @@ impl Model {
                 classes,
                 sites: HashMap::new(),
                 fixed: HashMap::new(),
+                by_number_only: HashMap::new(),
             };
         }
         let mut entries: BTreeSet<u32> = called.iter().map(|&entry| entry as u32).collect();
@@ -1508,6 +1542,7 @@ impl Model {
             work: Cell::new(MAX_WORK),
             sites: HashMap::new(),
             fixed: HashMap::new(),
+            by_number_only: HashMap::new(),
         };
         program.functions = functions;
         let mut factory = InstructionInfoFactory::new();
@@ -1549,10 +1584,16 @@ impl Model {
         } else {
             (HashMap::new(), HashMap::new())
         };
+        let by_number_only = if settled {
+            std::mem::take(&mut program.by_number_only)
+        } else {
+            HashMap::new()
+        };
         Self {
             classes,
             sites,
             fixed,
+            by_number_only,
         }
     }
 }
