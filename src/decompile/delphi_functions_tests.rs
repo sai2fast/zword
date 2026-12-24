@@ -694,3 +694,100 @@ fn a_numbered_call_whose_methods_take_different_words_keeps_its_mark() {
     let shown = text_at(&numbered(&[0xc2, 4, 0]), true, 0x40_1020);
     assert!(shown.contains("/*?*/"), "{shown}");
 }
+
+/// A function at 0x401020 that calls `setup` (code ending in the call and
+/// `ret`) on an object in EBX of no known class. The class at 0x401100 has
+/// no parent, a size of 0x10, one method at 0x401060 and one event at offset
+/// 8, whose handler at 0x401150 takes Self and one integer.
+fn unknown_event(setup: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x90; 0x200];
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    put(0, &call(0, 0x20));
+    put(5, &[0xc3]);
+    put(0x20, setup);
+    put(0x60, &[0xc3]);
+    // The class: its type info at 0x401110, its name at 0x401104.
+    let class = 0x40_1100u32;
+    let info = 0x40_1110u32;
+    // The slots from -72 to -48 hold no table: zeros, not the fill.
+    let words = [
+        (0xb4, class),
+        (0xb8, 0),
+        (0xbc, 0),
+        (0xc0, 0),
+        (0xc4, info),
+        (0xc8, 0),
+        (0xcc, 0),
+        (0xd0, 0),
+        (0xd4, class + 4),
+        (0xd8, 0x10),
+        (0xdc, 0),
+        (0x100, 0x40_1060),
+    ];
+    for (at, word) in words {
+        put(at, &word.to_le_bytes());
+    }
+    put(0x104, b"\x03TIt");
+    // The type info: the class's name, its unit, one property: its type (a
+    // cell at 0x401144 holding the handler at 0x401150), its getter a field
+    // at 8, its name.
+    put(0x110, &[7, 6]);
+    put(0x112, b"TChild");
+    put(0x122, &[1, b'U']);
+    put(0x124, &[1, 0]);
+    put(0x126, &0x40_1144u32.to_le_bytes());
+    put(0x12a, &0xff00_0008u32.to_le_bytes());
+    put(0x140, &[1, b'E']);
+    put(0x144, &0x40_1150u32.to_le_bytes());
+    // The handler: a procedure of Self and one integer parameter.
+    put(0x150, &[8, 7]);
+    put(0x152, b"TNotify");
+    put(0x159, &[0, 1]);
+    put(0x15b, &[0, 6]);
+    put(0x15d, b"Sender");
+    put(0x163, &[7]);
+    put(0x164, b"Integer");
+    bytes
+}
+
+#[test]
+fn an_event_whose_setup_is_the_handlers_is_no_mark() {
+    // `mov edx, ebx; mov eax, [ebx+0xc]; call [ebx+8]; ret`
+    let shown = text_at(
+        &unknown_event(&[0x89, 0xda, 0x8b, 0x43, 0x0c, 0xff, 0x53, 0x08, 0xc3]),
+        true,
+        0x40_1020,
+    );
+    assert!(shown.contains("type of every event"), "{shown}");
+    assert!(!shown.contains("/*?*/"), "{shown}");
+}
+
+#[test]
+fn an_event_without_the_edx_of_its_handler_keeps_its_mark() {
+    // `mov eax, [ebx+0xc]; call [ebx+8]; ret`
+    let shown = text_at(
+        &unknown_event(&[0x8b, 0x43, 0x0c, 0xff, 0x53, 0x08, 0xc3]),
+        true,
+        0x40_1020,
+    );
+    assert!(shown.contains("/*?*/"), "{shown}");
+    assert!(!shown.contains("type of every event"), "{shown}");
+}
+
+#[test]
+fn an_event_with_a_push_its_handler_does_not_take_keeps_its_mark() {
+    // `push ecx; mov edx, ebx; mov eax, [ebx+0xc]; call [ebx+8]; pop ecx; ret`:
+    // the stack balances, so only the setup (one push short) refuses it.
+    let balanced = [
+        0x51, 0x89, 0xda, 0x8b, 0x43, 0x0c, 0xff, 0x53, 0x08, 0x59, 0xc3,
+    ];
+    let shown = text_at(&unknown_event(&balanced), true, 0x40_1020);
+    assert!(shown.contains("opaque memory"), "{shown}");
+    assert!(!shown.contains("type of every event"), "{shown}");
+    // `mov edx, ebx; mov eax, [ebx+0xc]; push eax; call [ebx+8]; ret`:
+    // the stack balance itself refuses this one, not the setup filter.
+    let unbalanced = [0x89, 0xda, 0x8b, 0x43, 0x0c, 0x50, 0xff, 0x53, 0x08, 0xc3];
+    let shown = text_at(&unknown_event(&unbalanced), true, 0x40_1020);
+    assert!(shown.contains("/*?*/"), "{shown}");
+    assert!(!shown.contains("type of every event"), "{shown}");
+}
