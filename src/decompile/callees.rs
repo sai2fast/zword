@@ -33,6 +33,7 @@
 //! and the prototype database alone, so [`source_digest`] names them for a
 //! cache key.
 
+use super::image_tables::{self, TableStore};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -3172,12 +3173,18 @@ impl CalleeNames {
         Self::build_with_tables(
             image,
             tables.map(|(root, snapshot)| CalleeTables::Stored(root, snapshot)),
+            None,
         )
     }
 
-    fn build_with_tables(image: &Image, tables: Option<CalleeTables<'_>>) -> Self {
+    fn build_with_tables(
+        image: &Image,
+        tables: Option<CalleeTables<'_>>,
+        kept: Option<TableStore>,
+    ) -> Self {
         let mut builder = Builder {
             format: image.info.format.clone(),
+            kept: kept.clone(),
             ..Builder::default()
         };
         builder.go(image);
@@ -3251,7 +3258,12 @@ impl CalleeNames {
             Some(tables) if image.info.format == "macho" => macho_sections(tables),
             _ => Default::default(),
         };
-        names.address_book = super::names::AddressBook::build(image, &cf_strings, &data_sections);
+        names.address_book = super::names::AddressBook::build_kept(
+            image,
+            &cf_strings,
+            &data_sections,
+            kept.as_ref(),
+        );
         if image.info.format == "macho" && tables.is_some() {
             (names.import_pointers, names.constant_data) = macho_layer_facts(image);
         }
@@ -4101,7 +4113,30 @@ impl CalleeNames {
         let Some(image) = reads.image() else {
             return Default::default();
         };
-        index.pointer_arguments(self, &self.runtime_starts, image, forwarded)
+        let build = || index.pointer_arguments(self, &self.runtime_starts, image, forwarded);
+        let tables = reads
+            .tables()
+            .filter(|_| image.info.architecture == "x86_64" && image.code_capture().is_none());
+        // The names and starts the evidence is read with are part of what
+        // a kept table must have been built from.
+        let fingerprint = self
+            .runtime_starts
+            .iter()
+            .fold(self.census_fingerprint(), |sum, start| {
+                sum.rotate_left(5).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ start
+            });
+        image_tables::kept(
+            tables.as_ref(),
+            if forwarded {
+                "evidence-forwarded"
+            } else {
+                "evidence"
+            },
+            fingerprint,
+            super::return_uses::call_pointers::Answers::encode,
+            super::return_uses::call_pointers::Answers::decode,
+            build,
+        )
     }
 
     fn is_arm(&self) -> bool {
@@ -5078,6 +5113,9 @@ fn first_row_names<T>(
 #[derive(Default)]
 struct Builder {
     format: String,
+    /// Where the tables read from the image's whole code are kept, for a
+    /// binary of a store.
+    kept: Option<TableStore>,
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,
     elf_i386_entries: Vec<u32>,
@@ -5239,7 +5277,26 @@ impl Builder {
         if image.info.architecture != "x86_64" {
             return;
         }
-        let (slots, complete) = vtable_slots(image, self.image_base);
+        let (slots, complete) = image_tables::kept(
+            self.kept.as_ref(),
+            "vtables",
+            self.image_base.unwrap_or(u64::MAX),
+            |(slots, complete): &(Vec<(u64, String)>, bool), writer| {
+                writer.u8(u8::from(*complete));
+                writer.list(slots, |writer, (function, name)| {
+                    writer.u64(*function);
+                    writer.text(name);
+                });
+            },
+            |reader| {
+                let complete = reader.flag()?;
+                let slots = reader.list(16, |reader| {
+                    Some((reader.u64()?, reader.text()?.to_owned()))
+                })?;
+                Some((slots, complete))
+            },
+            || vtable_slots(image, self.image_base),
+        );
         if !complete {
             self.warn(format!(
                 "vtables were looked for within the first {MAX_THUNK_SCAN_BYTES} code bytes and \
@@ -5441,7 +5498,43 @@ impl Builder {
             functions: &functions,
             thunks: &thunks,
         };
-        for found in crate::libid::identify(image, image.function_extents(), &tables) {
+        // The rules read the names of the tables above.
+        let row = |kind: u64, address: u64, name: &str| {
+            (address ^ fnv1a(name).rotate_left(29))
+                .wrapping_add(kind)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(31)
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        };
+        let fingerprint = [(1, &slots), (2, &functions)]
+            .into_iter()
+            .flat_map(|(kind, names)| names.iter().map(move |(at, name)| (kind, *at, name)))
+            .map(|(kind, at, name)| row(kind, at, name))
+            .chain(thunks.iter().map(|at| row(3, *at, "")))
+            .fold(0_u64, u64::wrapping_add);
+        let found = image_tables::kept(
+            self.kept.as_ref(),
+            "libid",
+            fingerprint,
+            |found: &Vec<crate::libid::Identified>, writer| {
+                writer.list(found, |writer, found| {
+                    writer.u64(found.address);
+                    writer.text(&found.name);
+                    writer.text(found.rule);
+                });
+            },
+            |reader| {
+                reader.list(24, |reader| {
+                    Some(crate::libid::Identified {
+                        address: reader.u64()?,
+                        name: reader.text()?.to_owned(),
+                        rule: crate::libid::rule_named(reader.text()?)?,
+                    })
+                })
+            },
+            || crate::libid::identify(image, image.function_extents(), &tables),
+        );
+        for found in found {
             self.identified.push((found.address, found.rule));
             self.candidates
                 .push((found.address, NameSource::Identified, found.name, None));
@@ -5566,33 +5659,56 @@ impl Builder {
         if image.info.architecture != "x86_64" {
             return;
         }
-        let mut found: BTreeMap<u64, Option<calls::MsvcX64Helper>> = BTreeMap::new();
-        let mut add = |address: u64, helper: calls::MsvcX64Helper| {
-            found
-                .entry(address)
-                .and_modify(|known| {
-                    if *known != Some(helper) {
-                        *known = None;
-                    }
-                })
-                .or_insert(Some(helper));
-        };
-        for address in crate::libid::msvc_x64_stack_probes(image) {
-            add(address, calls::MsvcX64Helper::StackProbe);
-        }
-        for (address, routine) in image.pe_x64_gs_routines() {
-            let helper = match routine {
-                crate::image::GsRoutine::Handler(name) => {
-                    match calls::MsvcX64Helper::handler_named(name) {
-                        Some(helper) => helper,
-                        None => continue,
-                    }
-                }
-                crate::image::GsRoutine::Common => calls::MsvcX64Helper::GsHandlerCheckCommon,
-                crate::image::GsRoutine::Check => calls::MsvcX64Helper::CookieCheck,
+        let read = || {
+            let mut found: BTreeMap<u64, Option<calls::MsvcX64Helper>> = BTreeMap::new();
+            let mut add = |address: u64, helper: calls::MsvcX64Helper| {
+                found
+                    .entry(address)
+                    .and_modify(|known| {
+                        if *known != Some(helper) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(helper));
             };
-            add(address, helper);
-        }
+            for address in crate::libid::msvc_x64_stack_probes(image) {
+                add(address, calls::MsvcX64Helper::StackProbe);
+            }
+            for (address, routine) in image.pe_x64_gs_routines() {
+                let helper = match routine {
+                    crate::image::GsRoutine::Handler(name) => {
+                        match calls::MsvcX64Helper::handler_named(name) {
+                            Some(helper) => helper,
+                            None => continue,
+                        }
+                    }
+                    crate::image::GsRoutine::Common => calls::MsvcX64Helper::GsHandlerCheckCommon,
+                    crate::image::GsRoutine::Check => calls::MsvcX64Helper::CookieCheck,
+                };
+                add(address, helper);
+            }
+            found
+                .into_iter()
+                .filter_map(|(address, helper)| Some((address, helper?)))
+                .collect::<Vec<_>>()
+        };
+        let found = image_tables::kept(
+            self.kept.as_ref(),
+            "msvc-helpers",
+            0,
+            |found: &Vec<(u64, calls::MsvcX64Helper)>, writer| {
+                writer.list(found, |writer, (address, helper)| {
+                    writer.u64(*address);
+                    writer.u8(helper.code());
+                });
+            },
+            |reader| {
+                reader.list(9, |reader| {
+                    Some((reader.u64()?, calls::MsvcX64Helper::of_code(reader.u8()?)?))
+                })
+            },
+            read,
+        );
         // A function a table of the image names keeps that name; the
         // probe's contract holds under any name.
         let named: std::collections::HashSet<u64> = self
@@ -5603,7 +5719,6 @@ impl Builder {
             .collect();
         self.msvc_x64_helpers = found
             .into_iter()
-            .filter_map(|(address, helper)| Some((address, helper?)))
             .filter(|(address, helper)| {
                 *helper == calls::MsvcX64Helper::StackProbe || !named.contains(address)
             })
@@ -7274,14 +7389,17 @@ fn build_stored(
             let tables = owned
                 .and_then(|owned| owned.thin_arm64_macho_bytes(&snapshot))
                 .map_or(CalleeTables::Stored(root, &snapshot), CalleeTables::Compact);
-            CalleeNames::build_with_tables(image, Some(tables))
+            let kept = owned.is_none().then(|| TableStore::new(root, binary_id));
+            CalleeNames::build_with_tables(image, Some(tables), kept)
         }
         None => match crate::lookup::open_image(&snapshot, |path| {
             crate::native_view::ImageSource::resolve_in_store(root, path)
         }) {
-            Ok(crate::lookup::OpenedImage::Image(image)) => {
-                CalleeNames::build(&image, Some((root, &snapshot)))
-            }
+            Ok(crate::lookup::OpenedImage::Image(image)) => CalleeNames::build_with_tables(
+                &image,
+                Some(CalleeTables::Stored(root, &snapshot)),
+                Some(TableStore::new(root, binary_id)),
+            ),
             _ => return failed(),
         },
     };
@@ -7499,7 +7617,8 @@ fn elf_i386_stack_entry_needs_an_unambiguous_definition() {
     let check = |bytes: Vec<u8>| {
         let bytes: Arc<[u8]> = bytes.into();
         let image = Image::open_snapshot_bytes(Path::new("probe.elf"), bytes.clone()).unwrap();
-        let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+        let names =
+            CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)), None);
         names.elf_i386_stack_entry(ENTRY.into())
     };
     let mut plain = crate::strings::fixtures::elf32();

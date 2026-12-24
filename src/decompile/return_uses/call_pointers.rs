@@ -21,6 +21,7 @@
 
 use super::{CODE_PAGE_BYTES, CalleeSource, CallerIndex, Code, Image};
 use crate::decompile::id_hash::IdMap;
+use crate::decompile::image_tables::{Reader, Writer, ascending};
 use crate::image::Segment;
 use iced_x86::InstructionInfoFactory;
 
@@ -185,7 +186,58 @@ pub(in crate::decompile) struct Answers(
     pointees::Pointees,
 );
 
+/// Entries with an id per argument position, as `Structs` and `Pointees`
+/// hold them, and the prototype parameter that names each id.
+type Named = (Box<[(u64, [u8; ARGS])]>, Box<[(u32, u8)]>);
+
+fn encode_named(entries: &[(u64, [u8; ARGS])], table: &[(u32, u8)], writer: &mut Writer) {
+    writer.list(entries, |writer, (entry, ids)| {
+        writer.u64(*entry);
+        writer.bytes(ids);
+    });
+    writer.list(table, |writer, &(row, parameter)| {
+        writer.u32(row);
+        writer.u8(parameter);
+    });
+}
+
+/// `None` when an id of an entry has no row in the table.
+fn decode_named(reader: &mut Reader<'_>) -> Option<Named> {
+    let entries = reader.list(8 + ARGS, |reader| Some((reader.u64()?, reader.array()?)))?;
+    let table = reader.list(5, |reader| Some((reader.u32()?, reader.u8()?)))?;
+    (ascending(&entries, |row| row.0)
+        && entries
+            .iter()
+            .all(|(_, ids)| ids.iter().all(|&id| usize::from(id) <= table.len())))
+    .then(|| (entries.into_boxed_slice(), table.into_boxed_slice()))
+}
+
 impl Answers {
+    /// The answers as a stored table (`image_tables`).
+    pub(in crate::decompile) fn encode(&self, writer: &mut Writer) {
+        writer.list(&self.0, |writer, &(entry, pointers, widths)| {
+            writer.u64(entry);
+            writer.bytes(&pointers.to_le_bytes());
+            writer.bytes(&widths.to_le_bytes());
+        });
+        self.1.encode(writer);
+        self.2.encode(writer);
+        self.3.encode(writer);
+    }
+
+    pub(in crate::decompile) fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+        let rows = reader.list(12, |reader| {
+            Some((reader.u64()?, reader.u16()?, reader.u16()?))
+        })?;
+        let answers = Self(
+            rows.into_boxed_slice(),
+            string_slots::Candidates::decode(reader)?,
+            structs::Structs::decode(reader)?,
+            pointees::Pointees::decode(reader)?,
+        );
+        ascending(&answers.0, |row| row.0).then_some(answers)
+    }
+
     fn row(&self, entry: u64) -> (u16, u16) {
         self.0
             .binary_search_by_key(&entry, |s| s.0)

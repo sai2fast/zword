@@ -1552,6 +1552,14 @@ impl StoredReads {
         }
     }
 
+    /// Where whole-image tables of this binary are kept. A sweep's private
+    /// input keeps none: its workers share one build of each table.
+    pub(super) fn tables(&self) -> Option<super::image_tables::TableStore> {
+        self.snapshot
+            .is_none()
+            .then(|| super::image_tables::TableStore::new(&self.root, &self.binary_id))
+    }
+
     /// Set the input before publishing this private reader to sweep workers.
     pub(super) fn use_owned_snapshot(&mut self, snapshot: OwnedSnapshot) {
         self.snapshot = Some(snapshot);
@@ -2296,7 +2304,7 @@ impl StoredReads {
             return known.clone();
         }
         let image = self.image()?;
-        let built = CallerIndex::build(image).map(Arc::new);
+        let built = CallerIndex::build_kept(image, self.tables().as_ref()).map(Arc::new);
         if image.capture_failure().is_some() {
             // An index cut short by a failed read of the verified capture
             // is not kept, and the sweep keeps nothing computed after it.

@@ -522,6 +522,23 @@ impl Names<'_> {
     }
 }
 
+/// The rule of [`Identified::rule`] with this name.
+pub(crate) fn rule_named(name: &str) -> Option<&'static str> {
+    RULES.iter().copied().find(|rule| *rule == name)
+}
+
+/// Every rule that identifies a routine.
+const RULES: [&str; 8] = [
+    "msvc_onexit",
+    "msvc_atexit",
+    "msvc_atexit_inlined",
+    "msvc_delete_forward",
+    "msvc_sized_delete",
+    "ucrt_vsnprintf",
+    "ucrt_printf_options",
+    "gcc_crtstuff",
+];
+
 /// Identify the run-time routines of an x86-64 image. `starts` are the
 /// function starts the image's own tables declare (PE exception directory,
 /// symbols, unwind data), with their ends where given.

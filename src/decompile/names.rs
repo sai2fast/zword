@@ -89,6 +89,17 @@ impl AddressBook {
         cf_string_sections: &[(u64, u64)],
         data_sections: &[(u64, u64)],
     ) -> Self {
+        Self::build_kept(image, cf_string_sections, data_sections, None)
+    }
+
+    /// [`build`](Self::build), with the landings, which are looked for in
+    /// all of the code, kept in `store`.
+    pub(crate) fn build_kept(
+        image: &crate::image::Image,
+        cf_string_sections: &[(u64, u64)],
+        data_sections: &[(u64, u64)],
+        store: Option<&super::image_tables::TableStore>,
+    ) -> Self {
         let mut book = AddressBook::default();
         for segment in &image.info.segments {
             if segment.memory_size == 0 || segment.executable || !segment.readable {
@@ -110,7 +121,26 @@ impl AddressBook {
             }
         }
         book.data = merged;
-        book.landings_complete = book.scan_landings(image);
+        (book.landings, book.landings_complete) = super::image_tables::kept(
+            store,
+            "landings",
+            0,
+            |(landings, complete): &(Vec<u64>, bool), writer| {
+                writer.u8(u8::from(*complete));
+                writer.list(landings, |writer, &address| writer.u64(address));
+            },
+            |reader| {
+                let complete = reader.flag()?;
+                let landings = reader.list(8, super::image_tables::Reader::u64)?;
+                super::image_tables::ascending(&landings, |address| *address)
+                    .then_some((landings, complete))
+            },
+            || {
+                let mut scanned = AddressBook::default();
+                let complete = scanned.scan_landings(image);
+                (scanned.landings, complete)
+            },
+        );
         if image.info.format == "macho" {
             book.read_cf_strings(image, cf_string_sections);
         }
