@@ -86,8 +86,9 @@ pub(crate) struct Class {
     /// Published methods and their names.
     published: Vec<(u32, String)>,
     /// The event fields by their offset in the object: the words (Self and
-    /// one per parameter) of the handler they are called with.
-    events: BTreeMap<u32, u8>,
+    /// one per parameter) of the handler they are called with, or `None`
+    /// when the handler is refused or the offset is named twice.
+    events: BTreeMap<u32, Option<u8>>,
 }
 
 /// The object a method call goes to.
@@ -234,16 +235,45 @@ impl Classes {
         self.by_address.get(&class)
     }
 
-    /// The words of the event at `offset` of the class: its own, or else
-    /// that of the nearest parent which has one.
-    pub(crate) fn event(&self, class: u32, offset: u32) -> Option<u8> {
-        self.line(class).iter().find_map(|class| {
-            self.by_address
-                .get(class)?
-                .events
-                .get(&offset)
-                .copied()
-        })
+    /// The words of the event field at `offset` of an object of `class`.
+    /// The field is declared in a parent, and published by the classes that
+    /// derive from it: every class that has it at `offset`, of the class and
+    /// its descendants and of the parents large enough to hold it, must give
+    /// the same words. `spend` is charged the work of the lookup.
+    pub(crate) fn event(&self, class: u32, offset: u32, spend: impl Fn(usize)) -> Option<u8> {
+        spend(MAX_PARENTS);
+        let table = self.by_address.get(&class)?;
+        let end = offset.checked_add(8)?;
+        if end > table.size {
+            return None;
+        }
+        let mut candidates = self.derived.get(&class).cloned().unwrap_or_default();
+        for parent in self.line(class).into_iter().skip(1) {
+            if self
+                .by_address
+                .get(&parent)
+                .is_some_and(|parent| parent.size >= end)
+            {
+                candidates.push(parent);
+            }
+        }
+        spend(candidates.len());
+        let mut agreed: Option<Option<u8>> = None;
+        for candidate in candidates {
+            let Some(words) = self
+                .by_address
+                .get(&candidate)
+                .and_then(|t| t.events.get(&offset))
+            else {
+                continue;
+            };
+            match agreed {
+                None => agreed = Some(*words),
+                Some(seen) if seen == *words => {}
+                Some(_) => return None,
+            }
+        }
+        agreed.flatten()
     }
 
     /// The words of the event at `offset` when every class with one there
@@ -696,20 +726,22 @@ fn settle_events(
             *named.entry(*offset).or_insert(0) += 1;
         }
         for (offset, signature) in &properties.events {
-            if named[offset] > 1 {
-                continue;
-            }
-            if let Some(words) = event_words(&kinds, signature) {
-                table.events.insert(*offset, words);
-                events
-                    .entry(*offset)
-                    .and_modify(|agreed| {
-                        if *agreed != Some(words) {
-                            *agreed = None;
-                        }
-                    })
-                    .or_insert(Some(words));
-            }
+            // A refused event, or one named twice, is no event here: the
+            // offset then has no agreed words, whatever the other classes say.
+            let words = if named[offset] > 1 {
+                None
+            } else {
+                event_words(&kinds, signature)
+            };
+            table.events.insert(*offset, words);
+            events
+                .entry(*offset)
+                .and_modify(|agreed| {
+                    if *agreed != words {
+                        *agreed = None;
+                    }
+                })
+                .or_insert(words);
         }
     }
     events
@@ -1046,7 +1078,9 @@ impl Program<'_> {
                     _ => None,
                 };
                 let words = match object {
-                    Some(class) => self.classes.event(class, offset),
+                    Some(class) => {
+                        self.classes.event(class, offset, |work| self.spend(work))
+                    }
                     None => self.classes.any_event(offset),
                 };
                 fixed = words.map(|words| Fixed {

@@ -30,7 +30,7 @@ impl Code {
     /// Four classes: a parent with the methods `Draw` and an abstract one, a
     /// child and a sibling that override `Draw`, and one unrelated to them.
     fn new() -> Self {
-        let mut code = Self(vec![0; 0xa00]);
+        let mut code = Self(vec![0; 0x1000]);
         for (index, class) in [PARENT, CHILD, SIBLING, STRANGER].into_iter().enumerate() {
             code.word(CELLS + 4 * index as u32, class);
         }
@@ -425,4 +425,169 @@ fn a_method_gets_the_objects_its_calls_pass() {
     code.word(CHILD + 4, DRAW_CHILD);
     let model = code.model(&[]);
     assert_eq!(model.sites.get(&call), Some(&virtual_site(CHILD, 0)));
+}
+
+/// Gives `class` an event field at `offset`, in the type info at `info`,
+/// whose handler takes `params` parameters of the type `ty`. Its method
+/// type is at `info + 0x100`, reached through the cell at `info + 0xf0`.
+fn event_field(code: &mut Code, class: u32, info: u32, offset: u32, params: u8, ty: &[u8]) {
+    let handler = info + 0x100;
+    code.word(class - 60, info);
+    // The class's name, its unit's name, then one property: its type, its
+    // getter (a field at `offset`), and its name.
+    code.put(info, &[7, 6]);
+    code.put(info + 2, b"TChild");
+    code.put(info + 18, &[1, b'U']);
+    code.put(info + 20, &[1, 0]);
+    // The property's type is a pointer to a cell that holds the method type.
+    code.word(info + 0xf0, handler);
+    code.word(info + 22, info + 0xf0);
+    code.word(info + 26, 0xff00_0000 | offset);
+    code.put(info + 48, &[1, b'E']);
+    // The method type: a procedure of `params` parameters named `Sender`.
+    code.put(handler, &[8, 7]);
+    code.put(handler + 2, b"TNotify");
+    code.put(handler + 9, &[0, params]);
+    let mut at = handler + 11;
+    for _ in 0..params {
+        code.put(at, &[0, 6]);
+        code.put(at + 2, b"Sender");
+        code.put(at + 8, &[ty.len() as u8]);
+        code.put(at + 9, ty);
+        at += 9 + ty.len() as u32;
+    }
+}
+
+/// `mov eax, [edx+offset+4]; call [edx+offset]; ret` at `MAIN`, the object in
+/// EDX (`offset` 8): the call's address.
+fn event_call(code: &mut Code, offset: u8) -> u64 {
+    code.put(MAIN, &[0x8b, 0x42, offset + 4]);
+    code.put(MAIN + 3, &[0xff, 0x52, offset]);
+    code.put(MAIN + 6, &[0xc3]);
+    u64::from(MAIN) + 3
+}
+
+#[test]
+fn an_event_of_two_and_of_five_words_is_fixed_by_its_handler() {
+    for (params, words) in [(1, 2), (4, 5)] {
+        let mut code = Code::new();
+        event_field(&mut code, CHILD, BASE + 0xb00, 8, params, b"Integer");
+        let call = event_call(&mut code, 8);
+        let model = code.model(&[]);
+        assert_eq!(
+            model.fixed.get(&call),
+            Some(&Fixed {
+                words,
+                known_class: false
+            }),
+            "{params} parameters"
+        );
+    }
+}
+
+#[test]
+fn a_float_parameter_or_a_load_of_another_word_is_no_event() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Double");
+    let call = event_call(&mut code, 8);
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    let call = event_call(&mut code, 8);
+    code.put(MAIN, &[0x8b, 0x42, 0x08]);
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+}
+
+#[test]
+fn classes_that_disagree_about_an_event_are_no_event() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    event_field(&mut code, SIBLING, BASE + 0xd00, 8, 2, b"Integer");
+    let call = event_call(&mut code, 8);
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+}
+
+#[test]
+fn a_method_called_by_number_from_no_object_is_by_number_only() {
+    let mut code = Code::new();
+    // mov si, 0xb012; call @CallDynaInst; ret, with EAX no object.
+    code.put(MAIN, &[0x66, 0xbe, 0x12, 0xb0]);
+    code.call(MAIN + 4, HELPER);
+    code.put(MAIN + 9, &[0xc3]);
+    code.put(HELPER, &[0x50, 0x51, 0x8b, 0x00]);
+    code.call(HELPER + 4, MORE);
+    code.put(HELPER + 9, &[0x59, 0x58, 0x74, 2, 0xff, 0xe6, 0xc3]);
+    code.put(MORE, &[0xc3]);
+    let model = code.model(&[HELPER, MORE]);
+    assert_eq!(
+        model.by_number_only,
+        HashMap::from([(u64::from(MAIN) + 4, 0xb012)])
+    );
+}
+
+#[test]
+fn a_refused_event_in_one_class_is_no_event_for_another() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Double");
+    event_field(&mut code, SIBLING, BASE + 0xd00, 8, 1, b"Integer");
+    let call = event_call(&mut code, 8);
+    assert!(!code.model(&[]).fixed.contains_key(&call));
+}
+
+/// An object of `class` in EAX (`create` from `cell`), moved to EDX, then
+/// `mov eax, [edx+12]; call [edx+8]`: the call's address.
+fn event_on_new(code: &mut Code, cell: u32) -> u64 {
+    constructor(code);
+    let at = create(code, MAIN, cell);
+    code.put(at, &[0x8b, 0xd0, 0x8b, 0x42, 12, 0xff, 0x52, 8, 0xc3]);
+    u64::from(at) + 5
+}
+
+#[test]
+fn an_event_on_an_object_of_known_class_says_so() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    let call = event_on_new(&mut code, CELLS + 4);
+    let model = code.model(&[NEW, HELPER]);
+    assert_eq!(
+        model.fixed.get(&call),
+        Some(&Fixed {
+            words: 2,
+            known_class: true
+        })
+    );
+}
+
+#[test]
+fn an_event_of_a_base_class_is_the_known_classes_when_it_holds_the_field() {
+    let mut code = Code::new();
+    code.word(PARENT - 40, 16);
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    let call = event_on_new(&mut code, CELLS);
+    let model = code.model(&[NEW, HELPER]);
+    assert_eq!(
+        model.fixed.get(&call),
+        Some(&Fixed {
+            words: 2,
+            known_class: true
+        })
+    );
+}
+
+#[test]
+fn a_base_class_too_small_for_the_field_gives_no_event() {
+    let mut code = Code::new();
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    let call = event_on_new(&mut code, CELLS);
+    assert!(!code.model(&[NEW, HELPER]).fixed.contains_key(&call));
+}
+
+#[test]
+fn classes_that_disagree_about_a_base_classs_field_give_no_event() {
+    let mut code = Code::new();
+    code.word(PARENT - 40, 16);
+    event_field(&mut code, CHILD, BASE + 0xb00, 8, 1, b"Integer");
+    event_field(&mut code, SIBLING, BASE + 0xd00, 8, 2, b"Integer");
+    let call = event_on_new(&mut code, CELLS);
+    assert!(!code.model(&[NEW, HELPER]).fixed.contains_key(&call));
 }

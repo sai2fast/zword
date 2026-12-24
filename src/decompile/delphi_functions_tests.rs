@@ -631,3 +631,66 @@ fn a_call_to_raise_does_not_return() {
     let shown = text(&raising(&[0x90, 0xc3]), true);
     assert!(shown.contains("return 2"), "{shown}");
 }
+
+/// A numbered call from the function at 0x401020 (`mov si, 0xb012; call
+/// @CallDynaInst; ret`) whose object is no known class: the parent's method
+/// at 0x401060 (`ret`) and the child's at 0x401080 (`second`) both have the
+/// number 0xb012, in the dynamic tables of the parent at 0x4011a0 and of the
+/// child at 0x4011b0.
+fn numbered(second: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x90; 0x200];
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    put(0, &call(0, 0x20));
+    put(5, &[0xc3]);
+    put(0x20, &[0x66, 0xbe, 0x12, 0xb0]);
+    put(0x24, &call(0x24, 0x40));
+    put(0x29, &[0xc3]);
+    // @CallDynaInst: push eax; push ecx; mov eax, [eax]; call the lookup;
+    // pop ecx; pop eax; je; jmp esi; ret.
+    put(0x40, &[0x50, 0x51, 0x8b, 0x00]);
+    put(0x44, &call(0x44, 0x50));
+    put(0x49, &[0x59, 0x58, 0x74, 2, 0xff, 0xe6, 0xc3]);
+    put(0x50, &[0xc3]);
+    put(0x60, &[0xc3]);
+    put(0x80, second);
+    let table = |class: u32, parent: u32, method: u32, dynamics: u32| {
+        let mut table = vec![0; 76 + 8];
+        for (at, word) in [
+            (0, class),
+            (76 - 48, dynamics),
+            (76 - 44, class + 4),
+            (76 - 40, 8),
+            (76 - 36, parent),
+            (76, method),
+        ] {
+            table[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        table[80..].copy_from_slice(b"\x03TIt");
+        table
+    };
+    let mut dynamics = |at: usize, method: u32| {
+        bytes[at..at + 4].copy_from_slice(&[1, 0, 0x12, 0xb0]);
+        bytes[at + 4..at + 8].copy_from_slice(&method.to_le_bytes());
+    };
+    dynamics(0x1a0, 0x40_1060);
+    dynamics(0x1b0, 0x40_1080);
+    let parent = table(0x40_1100, 0, 0x40_1060, 0x40_11a0);
+    bytes[0xb4..0xb4 + parent.len()].copy_from_slice(&parent);
+    let child = table(0x40_1180, 0x40_1100, 0x40_1080, 0x40_11b0);
+    bytes[0x134..0x134 + child.len()].copy_from_slice(&child);
+    bytes
+}
+
+#[test]
+fn a_numbered_call_whose_methods_take_the_same_words_is_no_mark() {
+    let shown = text_at(&numbered(&[0xc3]), true, 0x40_1020);
+    assert!(shown.contains("every method with the number"), "{shown}");
+    assert!(!shown.contains("/*?*/"), "{shown}");
+}
+
+#[test]
+fn a_numbered_call_whose_methods_take_different_words_keeps_its_mark() {
+    // The child's method returns with `ret 4`.
+    let shown = text_at(&numbered(&[0xc2, 4, 0]), true, 0x40_1020);
+    assert!(shown.contains("/*?*/"), "{shown}");
+}
