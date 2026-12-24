@@ -750,13 +750,16 @@ impl Program<'_> {
             }
         }
         if let Some(site) = site {
-            let reached = self.classes.reached(site);
             let derived = self.classes.derived.get(&site.class).map_or(0, Vec::len);
             let each = match site.slot {
                 Slot::Virtual(_) => 1,
                 Slot::Dynamic(_) => MAX_PARENTS,
             };
             self.spend(derived * each);
+            if self.work.get() == 0 {
+                return;
+            }
+            let reached = self.classes.reached(site);
             if !reached.is_empty() {
                 self.sites.insert(instruction.ip(), site);
                 for &method in &reached {
@@ -894,6 +897,9 @@ impl Program<'_> {
                 continue;
             };
             self.spend(8 + state.frame.len());
+            if self.work.get() == 0 {
+                return;
+            }
             self.step(factory, function, &mut state, &function.code[at]);
             for &next in &function.next[at] {
                 let next = next as usize;
@@ -1150,6 +1156,9 @@ impl Model {
         for _ in 0..MAX_ROUNDS {
             program.changed = false;
             for index in 0..program.functions.len() {
+                if program.work.get() == 0 {
+                    break;
+                }
                 let function = std::mem::replace(
                     &mut program.functions[index],
                     Function {
