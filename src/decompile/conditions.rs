@@ -76,6 +76,7 @@ pub fn result_op(rule: FlagRule, op: BinaryOp) -> Option<BinaryOp> {
             BinaryOp::X86ShiftLeft | BinaryOp::X86ShiftRight | BinaryOp::X86ShiftArithmeticRight
         )
         .then_some(op),
+        FlagRule::X86TestedBit => (op == BinaryOp::And).then_some(op),
         _ => None,
     }
 }
@@ -154,6 +155,14 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
         FlagRule::X86Rotate => match cc {
             E | Ne | S | Ns | P | Np => Previous,
             _ => return None,
+        },
+        // CF is the masked bit, ZF is kept, the other flags are undefined.
+        FlagRule::X86TestedBit => match cc {
+            B => ResultZero(Pred::Ne),
+            Ae => ResultZero(Pred::Eq),
+            E | Ne => Previous,
+            Be | A => return None,
+            _ => Undefined,
         },
         FlagRule::X86StoreAh => match cc {
             O | No => Previous,
@@ -407,6 +416,11 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
         }
         (FlagRule::X86Rotate, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => Previous,
         (FlagRule::X86StoreAh, Flag::Overflow) => Previous,
+        (FlagRule::X86TestedBit, Flag::Carry) => ResultZero(Pred::Ne),
+        (FlagRule::X86TestedBit, Flag::Zero) => Previous,
+        (FlagRule::X86TestedBit, Flag::Sign | Flag::Overflow | Flag::Parity | Flag::Adjust) => {
+            Undefined
+        }
         (
             FlagRule::X86Andn
             | FlagRule::X86Blsi

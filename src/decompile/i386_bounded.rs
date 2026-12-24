@@ -64,7 +64,10 @@ pub(super) fn bound_unmodeled(ir: &mut FunctionIr) -> usize {
                 bounded += 1;
                 continue;
             }
-            if let Some(effects) = crate::ir::i386_moves(&decoded) {
+            let exact_effects = crate::ir::i386_moves(&decoded)
+                .or_else(|| crate::ir::i386_bit_test(&decoded))
+                .or_else(|| crate::ir::i386_locked_counter(&decoded));
+            if let Some(effects) = exact_effects {
                 instruction.effects = effects;
                 instruction.status = LiftStatus::Exact;
                 exact += 1;

@@ -1,6 +1,6 @@
 //! Facts of the public DirectX 7 interfaces, used to give calls through them
-//! their argument count. Generated once from the DirectX 7 declarations
-//! (data/directx7.txt); edit the data and regenerate rather than this file.
+//! their argument count: IIDs, the order of the methods and the number of
+//! their parameters, taken from the interface declarations in Wine's headers.
 //!
 //! Each interface has its IID as 16 bytes in memory order (Data1, Data2 and
 //! Data3 little-endian, then Data4 as written). Each method is keyed by its

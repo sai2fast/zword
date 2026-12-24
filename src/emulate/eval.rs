@@ -1790,6 +1790,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     Some(msb(result, bits)),
                 )
             }
+            FlagRule::X86TestedBit => X86Flags {
+                cf: Some(left & right != 0),
+                pf: None,
+                af: None,
+                zf: previous.zf,
+                sf: None,
+                of: None,
+                df: previous.df,
+            },
             FlagRule::X86StoreAh => X86Flags {
                 cf: Some(left & 1 != 0),
                 pf: Some(left & 4 != 0),

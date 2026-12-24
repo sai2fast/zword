@@ -31,7 +31,7 @@ const OPS: [BinaryOp; 18] = [
     BinaryOp::BitExtract,
 ];
 
-const X86_RULES: [FlagRule; 17] = [
+const X86_RULES: [FlagRule; 18] = [
     FlagRule::X86Add,
     FlagRule::X86Subtract,
     FlagRule::X86AddCarry,
@@ -49,6 +49,7 @@ const X86_RULES: [FlagRule; 17] = [
     FlagRule::X86Bextr,
     FlagRule::X86Bzhi,
     FlagRule::X86StoreAh,
+    FlagRule::X86TestedBit,
 ];
 
 const NZCV_RULES: [FlagRule; 10] = [
@@ -103,6 +104,7 @@ fn operators(rule: FlagRule) -> Vec<BinaryOp> {
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
         | FlagRule::Arm32LogicSetC => OPS.to_vec(),
+        FlagRule::X86TestedBit => vec![BinaryOp::And],
         FlagRule::X86Rotate => vec![BinaryOp::RotateLeft, BinaryOp::RotateRight],
         FlagRule::X86Shift => vec![
             BinaryOp::X86ShiftLeft,

@@ -9,8 +9,8 @@ use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_SEGMENT_IR_SCHEMA_VERSION,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86BitUpdate, binary, binary_constant, decode_hex_into, location_bits, opaque,
+    operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -47,6 +47,132 @@ pub(super) fn store_flags(instruction: &Instruction) -> Option<Vec<Effect>> {
             bits: 8,
         }]
     })
+}
+
+/// A `bt`, `bts`, `btr` or `btc` of 32-bit code, with CF the tested bit.
+///
+/// Memory with a register index `n` names bit `n & 31` of the dword at
+/// `m + 4 * (n sar 5)`. That is bit `n & 7` of the byte at `m + (n sar 3)`,
+/// and the byte is what this models: `n sar 3` is bits 3 to 31 of the
+/// register, sign-extended, so it is a plain index of the address. Only an
+/// operand without an index and a segment of its own has room for it.
+pub(super) fn bit_test(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let update = match instruction.mnemonic() {
+        Mnemonic::Bt => None,
+        Mnemonic::Bts => Some(X86BitUpdate::Set),
+        Mnemonic::Btr => Some(X86BitUpdate::Reset),
+        Mnemonic::Btc => Some(X86BitUpdate::Complement),
+        _ => return None,
+    };
+    if instruction.has_lock_prefix() || instruction.op_count() != 2 {
+        return None;
+    }
+    let operands = Operands {
+        instruction,
+        model_segments: true,
+    };
+    let mut target = operands.location(0)?;
+    let mut bits = location_bits(&target);
+    if !matches!(bits, 16 | 32) {
+        return None;
+    }
+    let index = match instruction.op1_kind() {
+        OpKind::Immediate8 => Value::Constant {
+            value: u64::from(instruction.immediate8()),
+            bits: 8,
+        },
+        OpKind::Register => {
+            let slice = register_slice(instruction.op1_register())?;
+            if u16::from(slice.bits) != bits {
+                return None;
+            }
+            if let Location::Memory { address, .. } = &target {
+                let mut parts = address.clone().into_parts();
+                if bits != 32
+                    || parts.segment.is_some()
+                    || parts.index.is_some()
+                    || parts.address_bits != 32
+                {
+                    return None;
+                }
+                if let Some(absolute) = parts.absolute.take() {
+                    parts.displacement = i64::try_from(absolute).ok()?;
+                }
+                parts.index = Some(RegisterSlice {
+                    root: slice.root.clone(),
+                    low_bit: 3,
+                    bits: 29,
+                });
+                parts.index_signed = true;
+                parts.scale = 1;
+                bits = 8;
+                target = Location::Memory {
+                    address: EffectiveAddress::from(parts),
+                    bits,
+                };
+            }
+            read(Location::Register { slice })
+        }
+        _ => return None,
+    };
+    if matches!(target, Location::Register { .. }) {
+        return Some(vec![Effect::X86BitTest {
+            target,
+            index,
+            update,
+            bits,
+        }]);
+    }
+    let constant = |value| Value::Constant { value, bits };
+    let mask = match index {
+        Value::Constant { value, .. } => constant(1 << (value % u64::from(bits))),
+        index => binary(
+            BinaryOp::ShiftLeft,
+            constant(1),
+            binary(BinaryOp::And, index, constant(u64::from(bits) - 1), bits),
+            bits,
+        ),
+    };
+    let before = read(target.clone());
+    let mut effects = vec![Effect::Flags {
+        op: BinaryOp::And,
+        rule: FlagRule::X86TestedBit,
+        left: before.clone(),
+        right: mask.clone(),
+        bits,
+    }];
+    if let Some(update) = update {
+        let all = u64::MAX >> (64 - bits);
+        let value = match update {
+            X86BitUpdate::Set => binary(BinaryOp::Or, before, mask, bits),
+            X86BitUpdate::Reset => {
+                let kept = binary(BinaryOp::Xor, mask, constant(all), bits);
+                binary(BinaryOp::And, before, kept, bits)
+            }
+            X86BitUpdate::Complement => binary(BinaryOp::Xor, before, mask, bits),
+        };
+        effects.push(Effect::Write {
+            destination: target,
+            value,
+            zero_extend_upper: false,
+        });
+    }
+    Some(effects)
+}
+
+/// `lock inc` or `lock dec` on memory: the effects of the instruction
+/// without its prefix.
+pub(super) fn locked_counter(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if !instruction.has_lock_prefix()
+        || instruction.op0_kind() != OpKind::Memory
+        || !matches!(instruction.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+    {
+        return None;
+    }
+    let mut unlocked = *instruction;
+    unlocked.set_has_lock_prefix(false);
+    let (status, effects) = lift(&unlocked, I386_ABI_IR_SCHEMA_VERSION);
+    (status == LiftStatus::Exact).then_some(effects)
 }
 
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {

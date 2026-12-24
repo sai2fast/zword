@@ -2566,3 +2566,84 @@ fn conditional_compare_flags_refine_the_ir() {
         }
     }
 }
+
+/// `bt`, `bts`, `btr` and `btc` on `[ebx]` with a register index `n`: the
+/// byte form tests bit `n & 7` of the byte at `m + (n sar 3)`, the bit the
+/// dword form names at `m + 4 * (n sar 5)`, bit `n & 31`.
+#[test]
+fn register_indexed_bit_tests_on_memory_match_the_dword_form() {
+    use iced_x86::{Decoder, DecoderOptions};
+    const BASE: u64 = 0x2000;
+    let byte_at = |address: u64| (address.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+    let dword_at = |address: u64| {
+        u32::from_le_bytes(std::array::from_fn(|i| {
+            byte_at(address.wrapping_add(i as u64))
+        }))
+    };
+    // bt, bts, btr and btc [ebx], ecx.
+    let forms: [(&[u8], Option<X86BitUpdate>); 4] = [
+        (&[0x0f, 0xa3, 0x0b], None),
+        (&[0x0f, 0xab, 0x0b], Some(X86BitUpdate::Set)),
+        (&[0x0f, 0xb3, 0x0b], Some(X86BitUpdate::Reset)),
+        (&[0x0f, 0xbb, 0x0b], Some(X86BitUpdate::Complement)),
+    ];
+    for n in [0i64, 31, 32, 200, -1] {
+        for (bytes, update) in &forms {
+            let instruction = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE).decode();
+            let effects = crate::ir::i386_bit_test(&instruction)
+                .unwrap_or_else(|| panic!("register-indexed bit test is exact: n = {n}"));
+            let mut program: Vec<_> = (-8i64..40)
+                .map(|offset| {
+                    let address = BASE.wrapping_add_signed(offset);
+                    exact(vec![write(
+                        absolute(address, 8),
+                        constant(u64::from(byte_at(address)), 8),
+                        false,
+                    )])
+                })
+                .collect();
+            program.push(exact(vec![write(
+                register("ebx", 0, 32),
+                constant(BASE, 32),
+                false,
+            )]));
+            program.push(exact(vec![write(
+                register("ecx", 0, 32),
+                constant(u64::from(n as u32), 32),
+                false,
+            )]));
+            program.push(exact(effects));
+            let byte_address = BASE.wrapping_add_signed(n.div_euclid(8));
+            program.push(exact(vec![write(
+                register("rdx", 0, 64),
+                read(absolute(byte_address, 8)),
+                true,
+            )]));
+            let trace = run_program(program);
+            // The dword form's definition.
+            let dword_address = BASE.wrapping_add_signed(4 * n.div_euclid(32));
+            let old = dword_at(dword_address);
+            let bit = n.rem_euclid(32) as u32;
+            let cf = (old >> bit) & 1 == 1;
+            assert_eq!(
+                flags_of(&trace).cf,
+                Some(cf),
+                "CF for n = {n}, {bytes:02x?}"
+            );
+            let new = match update {
+                None => old,
+                Some(X86BitUpdate::Set) => old | (1 << bit),
+                Some(X86BitUpdate::Reset) => old & !(1 << bit),
+                Some(X86BitUpdate::Complement) => old ^ (1 << bit),
+            };
+            // The byte the form stores is the dword's byte that holds the bit.
+            let offset = byte_address.wrapping_sub(dword_address) as u32;
+            let stored = u128::from((new >> (8 * offset)) & 0xff);
+            assert_eq!(
+                trace.machine.register("rdx"),
+                Some(stored),
+                "stored byte for n = {n}, {bytes:02x?}"
+            );
+        }
+    }
+}

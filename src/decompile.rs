@@ -984,6 +984,7 @@ fn render_instructions(
                         FlagRule::X86Bextr => "x86_bextr_flags",
                         FlagRule::X86Bzhi => "x86_bzhi_flags",
                         FlagRule::X86StoreAh => "x86_sahf_flags",
+                        FlagRule::X86TestedBit => "x86_tested_bit_flags",
                     };
                     let lhs = expression.value(left);
                     let rhs = expression.value(right);

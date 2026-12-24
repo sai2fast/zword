@@ -1394,8 +1394,23 @@ impl<S: Sink> Lower<'_, S> {
                     sum = Some(self.fit(base, bits)?);
                 }
                 if let Some(index) = &address.index {
-                    let mut index = self.read_slice(index)?;
-                    index = if address.index_signed && index.bits < bits {
+                    // The upper bits of a whole register, sign-extended, are
+                    // its arithmetic shift.
+                    let shift = index.low_bit;
+                    let upper = address.index_signed
+                        && shift != 0
+                        && u16::from(shift) + u16::from(index.bits) == bits
+                        && Self::check_slice(index)? == bits;
+                    let mut index = if upper {
+                        let var = self.sink.register(&index.root)?;
+                        self.sink.read(var)?
+                    } else {
+                        self.read_slice(index)?
+                    };
+                    index = if upper {
+                        let count = self.sink.constant(u128::from(shift), bits)?;
+                        self.binary(BinaryOp::ShiftArithmeticRight, index, count)?
+                    } else if address.index_signed && index.bits < bits {
                         self.sink.emit(
                             Op::Ext {
                                 signed: true,

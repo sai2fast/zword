@@ -976,3 +976,73 @@ fn the_prologue_loop_that_clears_the_locals_leaves_ecx_zero() {
     assert!(shown.contains("local_14 = 0;"), "{shown}");
     assert!(shown.contains("return 0;"), "{shown}");
 }
+
+/// `body` and a jump over `xor eax, eax; ret` to `mov eax, 1; ret`.
+fn chooses(body: &[u8], jump: u8) -> Vec<u8> {
+    let mut code = body.to_vec();
+    code.extend([jump, 0x03, 0x33, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3]);
+    code
+}
+
+/// `bt [eax], edx`, `bt [eax], 5`, `bt eax, edx`, `bt ds:[401000h], edx`
+/// and `bts [eax], edx`, each with `jb` and `jae`.
+#[test]
+fn a_bit_test_and_its_jump_are_one_plain_condition() {
+    for body in [
+        &[0x0f, 0xa3, 0x10][..],
+        &[0x0f, 0xba, 0x20, 0x05],
+        &[0x0f, 0xa3, 0xd0],
+        &[0x0f, 0xa3, 0x15, 0x00, 0x10, 0x40, 0x00],
+        &[0x0f, 0xab, 0x10],
+    ] {
+        for jump in [0x72, 0x73] {
+            let shown = text(&chooses(body, jump), true);
+            for mark in [
+                "__opaque",
+                "unknown",
+                "__x86",
+                "flags",
+                "__sext",
+                "__extract",
+            ] {
+                assert!(!shown.contains(mark), "{mark}: {shown}");
+            }
+        }
+    }
+    let shown = text(&chooses(&[0x0f, 0xba, 0x20, 0x05], 0x72), true);
+    assert!(
+        shown.contains("if ((*eax & 0x20) != 0) return 1;"),
+        "{shown}"
+    );
+    let shown = text(&chooses(&[0x0f, 0xba, 0x20, 0x05], 0x73), true);
+    assert!(
+        shown.contains("if ((*eax & 0x20) == 0) return 1;"),
+        "{shown}"
+    );
+}
+
+/// `bts [eax], edx` stores the byte with the bit set, and a bit test leaves
+/// ZF as `cmp ecx, 7` before it set it.
+#[test]
+fn a_bit_test_stores_its_byte_and_keeps_the_zero_flag() {
+    let shown = text(&chooses(&[0x0f, 0xab, 0x10], 0x72), true);
+    assert!(shown.contains(" | "), "{shown}");
+    let shown = text(&chooses(&[0x83, 0xf9, 0x07, 0x0f, 0xa3, 0x10], 0x74), true);
+    assert!(shown.contains("ecx == 7"), "{shown}");
+}
+
+/// `lock dec [eax]` with `jne`: a decrement and a comparison.
+#[test]
+fn a_locked_counter_is_a_plain_one() {
+    let shown = text(&chooses(&[0xf0, 0xff, 0x08], 0x75), true);
+    assert!(shown.contains("*eax = v1 - 1;"), "{shown}");
+    assert!(shown.contains("if (v1 != 1) return 1;"), "{shown}");
+}
+
+#[test]
+fn outside_delphi_a_bit_test_stays_opaque() {
+    for body in [&[0x0f, 0xa3, 0x10][..], &[0xf0, 0xff, 0x08]] {
+        let shown = text(&chooses(body, 0x72), false);
+        assert!(shown.contains("__opaque"), "{shown}");
+    }
+}

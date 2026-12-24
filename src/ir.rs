@@ -1669,6 +1669,10 @@ pub enum FlagRule {
     /// SAHF: the 8-bit left operand is AH (right is zero). SF, ZF, AF, PF
     /// and CF load from its bits 7, 6, 4, 2 and 0. OF is preserved.
     X86StoreAh,
+    /// BT, BTS, BTR and BTC on memory: the right operand is a mask of one
+    /// bit, and CF is whether that bit of the left operand is set. ZF is
+    /// preserved; OF, SF, AF and PF become undefined.
+    X86TestedBit,
     /// A 32-bit ARM32 shift of the left operand by the right operand, as
     /// `op` (`ShiftLeft`, `ShiftRight` or `ShiftArithmeticRight`) gives
     /// it: N and Z from the result, V preserved, and C the last bit shifted
@@ -1702,6 +1706,7 @@ impl FlagRule {
                 | Self::X86SubtractBorrow
                 | Self::X86Rotate
                 | Self::X86StoreAh
+                | Self::X86TestedBit
                 | Self::Aarch64AddCarry
                 | Self::Aarch64SubtractCarry
                 | Self::Arm32LogicKeepCv
@@ -1723,6 +1728,7 @@ impl FlagRule {
                 | Self::X86Bextr
                 | Self::X86Bzhi
                 | Self::X86StoreAh
+                | Self::X86TestedBit
         )
     }
 
@@ -6845,6 +6851,17 @@ pub(crate) fn i386_store_flags(instruction: &Instruction) -> Option<Vec<Effect>>
 /// A 32-bit string instruction or exchange with memory (`x86_32_ir`).
 pub(crate) fn i386_moves(instruction: &Instruction) -> Option<Vec<Effect>> {
     x86_32_ir::string(instruction).or_else(|| x86_32_ir::exchange_memory(instruction))
+}
+
+/// A 32-bit bit test with a register or an immediate index (`x86_32_ir`).
+pub(crate) fn i386_bit_test(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::bit_test(instruction)
+}
+
+/// A `lock inc` or `lock dec` on memory, as the same instruction without
+/// the prefix (`x86_32_ir`).
+pub(crate) fn i386_locked_counter(instruction: &Instruction) -> Option<Vec<Effect>> {
+    x86_32_ir::locked_counter(instruction)
 }
 
 /// A 32-bit multiply or divide of EDX:EAX (`x86_32_ir`).

@@ -425,6 +425,11 @@ pub fn flags(
                 Some(msb(result, bits)),
             )
         }
+        FlagRule::X86TestedBit => FlagsValue {
+            cf: Some(left & right & all != 0),
+            zf: previous.zf,
+            ..FlagsValue::default()
+        },
         FlagRule::X86StoreAh => FlagsValue {
             cf: Some(left & 1 != 0),
             pf: Some(left & 4 != 0),
