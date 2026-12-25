@@ -2040,9 +2040,11 @@ struct HeldAddresses {
     holders: Vec<u32>,
 }
 
-/// Addresses [`HeldAddresses`] keeps in all; past it, containers are
-/// opened as before.
-const MAX_HELD_ADDRESSES: usize = 1 << 18;
+/// Addresses [`HeldAddresses`] keeps in all, 12 bytes each; past it,
+/// containers are opened as before. A sweep must stay below it: a lookup
+/// past it opens every container whose range covers the address, thousands
+/// in a large store. So it is the most functions one sweep can have.
+const MAX_HELD_ADDRESSES: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
 
 impl HeldAddresses {
     /// The numbers of the containers that hold `address`, ascending.
