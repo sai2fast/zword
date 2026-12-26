@@ -2365,6 +2365,19 @@ impl Image {
 
     /// The well-known noreturn name bound to an import slot, if any.
     pub(crate) fn noreturn_slot_name(&self, slot: u64) -> Option<String> {
+        if let Some(view) = self.dyld_cache_view() {
+            let pointer = view.files.pointer_at(slot).ok()?;
+            if pointer.issue.is_some()
+                || matches!(pointer.provenance.as_str(), "not_a_fixup" | "no_slide_info")
+            {
+                return None;
+            }
+            let bound = view.binding(pointer.target? & 0x00ff_ffff_ffff_ffff)?;
+            let raw = bound.raw.strip_prefix('_')?;
+            return (bound.provider == "/usr/lib/libSystem.B.dylib"
+                && crate::analysis::is_noreturn_name(raw, false))
+            .then(|| raw.to_owned());
+        }
         if self.info.format == "pe" {
             // The shared index has no slots of a 32-bit image.
             let imports = match self.info.architecture.as_str() {

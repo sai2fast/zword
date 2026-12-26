@@ -35,6 +35,7 @@ use crate::{
 
 /// Distinct foreign call targets named per image.
 const MAX_FOREIGN_TARGETS: usize = 8192;
+pub(crate) mod binding;
 /// Opened views kept by one process.
 const MAX_OPEN_VIEWS: usize = 4;
 /// Stubs resolved per image.
@@ -67,6 +68,10 @@ pub(crate) struct ForeignTargetIssue {
 }
 
 pub(crate) struct CacheAware {
+    guard: OnceLock<Option<u64>>,
+    bindings: Mutex<BTreeMap<u64, Option<binding::Binding>>>,
+    provider_paths: OnceLock<Option<BTreeMap<u64, Vec<Vec<String>>>>>,
+    image_indices: OnceLock<BTreeMap<String, Option<u64>>>,
     pub files: DyldFiles,
     pub layout: Arc<ImageLayout>,
     foreign: OnceLock<ForeignTargets>,
@@ -139,6 +144,10 @@ impl CacheAware {
             }
         }
         let view = Arc::new(Self {
+            guard: OnceLock::new(),
+            bindings: Mutex::new(BTreeMap::new()),
+            provider_paths: OnceLock::new(),
+            image_indices: OnceLock::new(),
             files,
             layout,
             foreign: OnceLock::new(),
@@ -178,6 +187,10 @@ impl CacheAware {
         let files = DyldFiles::open_sparse(sources)?;
         let layout = files.layout(image_index)?;
         let view = Arc::new(Self {
+            guard: OnceLock::new(),
+            bindings: Mutex::new(BTreeMap::new()),
+            provider_paths: OnceLock::new(),
+            image_indices: OnceLock::new(),
             files,
             layout,
             foreign: OnceLock::new(),
@@ -521,7 +534,7 @@ pub(crate) fn foreign_targets(
     for target in targets {
         match dyld_code::resolve_target(files, target) {
             Ok(resolved) => out.push(resolved),
-            Err(error) if files.is_sparse() => {
+            Err(error) => {
                 complete = false;
                 if issues.len() < 32 {
                     issues.push(ForeignTargetIssue {
@@ -533,7 +546,6 @@ pub(crate) fn foreign_targets(
                     });
                 }
             }
-            Err(_) => complete = false,
         }
     }
     Ok((out, complete, issues))

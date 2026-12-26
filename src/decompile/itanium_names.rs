@@ -675,6 +675,12 @@ impl LiteralSource for ItaniumNames<'_> {
         self.inner.constant_literals()?.import_pointer(slot)
     }
 
+    fn cache_guard(&self, slot: u64) -> bool {
+        self.inner
+            .constant_literals()
+            .is_some_and(|source| source.cache_guard(slot))
+    }
+
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
         self.inner
             .constant_literals()?

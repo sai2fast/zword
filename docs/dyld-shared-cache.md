@@ -289,10 +289,19 @@ and [corpus policy](../benchmarks/corpus-policy.md).
 
 ## Limits and open work
 
-- Direct cross-image branches are named in pseudocode and by the cache
-  `callers` action, but the per-view reference index records only targets
-  inside the image, so `callers <view> _write` lists calls through stubs and
-  not direct branches into another image.
+- In ARM64 cache-aware views (`quick-references-v4-dyld-branches-v1`), the
+  per-view reference index retains direct branches leaving the selected image
+  and `callees` resolves them on demand per page (`named_by: ["dyld_cache"]`,
+  verified `binding` or `withheld` reason, and `resolution`). `callers` on a
+  foreign symbol still requires the cache `callers` action across dependent
+  images.
+- Cross-image runtime and library contracts (ARC prototypes/registers, Darwin
+  and POSIX library declarations, `libSystem.B.dylib` noreturn stops, and
+  `___stack_chk_guard` canary folding) apply only when slide info verifies
+  every stub hop and a bounded walk of the selected image's `LC_LOAD_DYLIB` /
+  `LC_REEXPORT_DYLIB` / `LC_LOAD_UPWARD_DYLIB` graph proves a unique provider
+  with compatible export aliases; shared-cache canary folding additionally
+  requires a proven `libSystem.B.dylib!__stack_chk_fail` failure arm.
 - There is no persisted whole-cache cross-image call index: cross-image
   callers are found by scanning at most `max_images` dependent images per
   call. Record the selected count, wall time, CPU and peak RAM for any
