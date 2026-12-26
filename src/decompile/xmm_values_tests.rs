@@ -1281,3 +1281,29 @@ fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
         .collect();
     assert_eq!(params, ["xmm0", "rdx", "r8", "r9", "stack_28"]);
 }
+
+#[test]
+fn packed_double_multiply_is_lifted_not_opaque() {
+    // `movupd xmm0, [rcx]; mulpd xmm0, [rdx]; movupd [r8], xmm0` (a
+    // component-wise product of two double pairs) left an opaque
+    // instruction and every lane unknown.
+    let render = |multiply: &[u8]| {
+        let graph = graph(&[(
+            &[
+                &[0x66, 0x0f, 0x10, 0x01], // movupd xmm0, [rcx]
+                multiply,
+                &[0x66, 0x41, 0x0f, 0x11, 0x00], // movupd [r8], xmm0
+                RET,
+            ],
+            &[],
+        )]);
+        run_with(&graph, profile::for_graph(profile::current(), &graph)).text()
+    };
+    let lifted = render(&[0x66, 0x0f, 0x59, 0x02]); // mulpd xmm0, [rdx]
+    assert!(!lifted.contains("__opaque"), "{lifted}");
+    assert!(!lifted.contains("unknown_xmm"), "{lifted}");
+    assert!(lifted.contains("packed_multiply"), "{lifted}");
+    // Control: the VEX form stays outside the lift and says so.
+    let vex = render(&[0xc5, 0xf9, 0x59, 0x02]); // vmulpd xmm0, xmm0, [rdx]
+    assert!(vex.contains("__opaque"), "{vex}");
+}

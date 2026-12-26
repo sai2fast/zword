@@ -217,7 +217,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
             let mut value = digest.to_owned();
             for (enabled, suffix) in [
                 (coverage, "\0stack-store-coverage/v1"),
-                (evidence, "\0x64-call-evidence/v1"),
+                (evidence, "\0x64-call-evidence/v1+packed-double-lift"),
                 (code_addresses, "\0function-value-names/v1"),
                 (thumb_coprocessors, "\0thumb-coprocessor-reads/v1"),
                 (float_calls, "\0float-result-calls/v1"),

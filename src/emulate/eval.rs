@@ -1884,6 +1884,13 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             return Ok(());
         }
         let left = self.machine.register_of(&register.root);
+        if op.is_packed_arithmetic() {
+            self.write_root(
+                &register.root,
+                x86_packed_arithmetic(op, bits, left, source),
+            );
+            return Ok(());
+        }
         let float = |value: u128, bits: u16| Float::new(value, bits);
         let result: Option<u128> = match op {
             X86FloatOp::Add
@@ -1970,7 +1977,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | X86FloatOp::PackedWiden
             | X86FloatOp::PackedNarrow
             | X86FloatOp::PackedToSigned
-            | X86FloatOp::PackedToSignedTruncate => None,
+            | X86FloatOp::PackedToSignedTruncate
+            | X86FloatOp::PackedSquareRoot
+            | X86FloatOp::PackedAdd
+            | X86FloatOp::PackedSubtract
+            | X86FloatOp::PackedMultiply
+            | X86FloatOp::PackedDivide
+            | X86FloatOp::PackedMinimum
+            | X86FloatOp::PackedMaximum => None,
         };
         if let Some(result) = result {
             let merged = (left & !mask(bits)) | (result & mask(bits));
@@ -2360,7 +2374,127 @@ pub(crate) fn x86_packed_convert(op: X86FloatOp, bits: u16, source: u128) -> u12
         (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 64) => {
             lanes32(&|index| to_signed(f64::from_bits(qword(index))), 2)
         }
+        (X86FloatOp::PackedSquareRoot, 32 | 64) => x86_lanes(bits, source, source, |_, lane| {
+            x86_lane_square_root(bits, lane)
+        }),
         _ => 0,
+    }
+}
+
+/// The 128-bit result of SSE packed arithmetic
+/// ([`X86FloatOp::is_packed_arithmetic`]) of the register value `left`
+/// with `source`, lane by lane, under the default MXCSR. Any other
+/// operation gives zero.
+pub(crate) fn x86_packed_arithmetic(op: X86FloatOp, bits: u16, left: u128, source: u128) -> u128 {
+    if !op.is_packed_arithmetic() || !matches!(bits, 32 | 64) {
+        return 0;
+    }
+    x86_lanes(bits, left, source, |a, b| x86_lane_binary(op, bits, a, b))
+}
+
+/// Every lane of `bits` of `left` and `source` through `lane`, packed
+/// back in place.
+fn x86_lanes(bits: u16, left: u128, source: u128, lane: impl Fn(u64, u64) -> u64) -> u128 {
+    let width = u32::from(bits);
+    let mask = mask(bits);
+    (0..128 / width).fold(0, |result, index| {
+        let shift = width * index;
+        let a = ((left >> shift) & mask) as u64;
+        let b = ((source >> shift) & mask) as u64;
+        result | ((u128::from(lane(a, b)) & mask) << shift)
+    })
+}
+
+/// The quiet bit and the default NaN ("QNaN floating-point indefinite")
+/// of a lane of `bits`.
+fn x86_nan_bits(bits: u16) -> (u64, u64) {
+    if bits == 32 {
+        (1 << 22, 0xffc0_0000)
+    } else {
+        (1 << 51, 0xfff8_0000_0000_0000)
+    }
+}
+
+fn x86_lane_is_nan(bits: u16, lane: u64) -> bool {
+    if bits == 32 {
+        f32::from_bits(lane as u32).is_nan()
+    } else {
+        f64::from_bits(lane).is_nan()
+    }
+}
+
+/// One lane of ADDPx, SUBPx, MULPx, DIVPx, MINPx or MAXPx: the SDM's rules
+/// for NaN operands (the first operand's NaN, quieted, before the
+/// source's) and the default NaN for an invalid operation; MINPx and
+/// MAXPx return the source when either lane is a NaN or both are zero.
+fn x86_lane_binary(op: X86FloatOp, bits: u16, a: u64, b: u64) -> u64 {
+    let (quiet, indefinite) = x86_nan_bits(bits);
+    let (a_nan, b_nan) = (x86_lane_is_nan(bits, a), x86_lane_is_nan(bits, b));
+    let value = |lane: u64| {
+        if bits == 32 {
+            f64::from(f32::from_bits(lane as u32))
+        } else {
+            f64::from_bits(lane)
+        }
+    };
+    match op {
+        X86FloatOp::PackedMinimum => return if value(a) < value(b) { a } else { b },
+        X86FloatOp::PackedMaximum => return if value(a) > value(b) { a } else { b },
+        _ => {}
+    }
+    if a_nan {
+        return a | quiet;
+    }
+    if b_nan {
+        return b | quiet;
+    }
+    let result = if bits == 32 {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        let r = match op {
+            X86FloatOp::PackedAdd => x + y,
+            X86FloatOp::PackedSubtract => x - y,
+            X86FloatOp::PackedMultiply => x * y,
+            _ => x / y,
+        };
+        if r.is_nan() {
+            indefinite
+        } else {
+            u64::from(r.to_bits())
+        }
+    } else {
+        let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+        let r = match op {
+            X86FloatOp::PackedAdd => x + y,
+            X86FloatOp::PackedSubtract => x - y,
+            X86FloatOp::PackedMultiply => x * y,
+            _ => x / y,
+        };
+        if r.is_nan() { indefinite } else { r.to_bits() }
+    };
+    result
+}
+
+/// One lane of SQRTPx: a NaN quieted, the default NaN below zero (minus
+/// zero is its own root), otherwise the correctly rounded root.
+fn x86_lane_square_root(bits: u16, lane: u64) -> u64 {
+    let (quiet, indefinite) = x86_nan_bits(bits);
+    if x86_lane_is_nan(bits, lane) {
+        return lane | quiet;
+    }
+    if bits == 32 {
+        let x = f32::from_bits(lane as u32);
+        if x < 0.0 {
+            indefinite
+        } else {
+            u64::from(x.sqrt().to_bits())
+        }
+    } else {
+        let x = f64::from_bits(lane);
+        if x < 0.0 {
+            indefinite
+        } else {
+            x.sqrt().to_bits()
+        }
     }
 }
 
