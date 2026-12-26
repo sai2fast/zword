@@ -980,11 +980,48 @@ impl SwiftMetadata {
                 out.push((address, format!("type metadata accessor for {name}")));
             }
         }
+        for af in &self.accessible_functions {
+            if let (Some(address), Some(name)) = (af.function, af.name.as_ref()) {
+                out.push((address, format!("accessible function {name}")));
+            }
+        }
         if let Some(entry) = self.entry_point {
             out.push((entry, "main".to_owned()));
         }
         out.sort();
         out.dedup_by_key(|row| row.0);
         out
+    }
+}
+
+/// Resolve a Swift mangled-type reference pair `(rel_i32, len_u32)` at
+/// `ref_addr` inside `meta`, returning the demangled type name (including
+/// symbolic references `0x01`/`0x02`).
+pub fn demangle_type_ref(
+    meta: &MachoMeta,
+    pointers: &dyn PointerSource,
+    ref_addr: u64,
+) -> Option<String> {
+    let raw = meta.bytes(ref_addr, 8)?;
+    let rel = i32::from_le_bytes(raw[0..4].try_into().ok()?);
+    let len = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
+    if len == 0 || len > 1024 {
+        return None;
+    }
+    let str_addr = ref_addr.wrapping_add_signed(i64::from(rel));
+    let bytes = meta.bytes(str_addr, len)?;
+    let parser = Parser {
+        meta,
+        pointers,
+        warnings: BTreeSet::new(),
+        names: BTreeMap::new(),
+        nesting: Cell::new(0),
+        steps: Cell::new(0),
+        symbolic_cut: Cell::new(0),
+    };
+    let resolver = |kind: u8, target: u64| parser.resolve_symbolic(kind, target);
+    match demangle_swift::demangle_type(bytes, str_addr, Some(&resolver)) {
+        Demangled::Full(text) => Some(text),
+        _ => None,
     }
 }

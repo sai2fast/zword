@@ -112,8 +112,21 @@ pub fn read(files: &DyldFiles, layout: &ImageLayout) -> Result<ImageMetadata, St
     Ok(ImageMetadata { meta, objc, swift })
 }
 
+/// Demangle a Swift concrete-type reference pair `(rel_i32, len_u32)` inside a
+/// dyld shared-cache image using its slide-aware pointer source.
+pub(crate) fn demangle_type_ref(
+    files: &DyldFiles,
+    meta: &MachoMeta,
+    ref_addr: u64,
+) -> Option<String> {
+    let pointers = DyldPointers {
+        reads: CacheReads::new(files),
+    };
+    swift::demangle_type_ref(meta, &pointers, ref_addr)
+}
+
 /// The metadata sections of one cache image.
-fn sections(files: &DyldFiles, layout: &ImageLayout) -> Result<MachoMeta, String> {
+pub(crate) fn sections(files: &DyldFiles, layout: &ImageLayout) -> Result<MachoMeta, String> {
     let error = |error: anyhow::Error| format!("{error:#}");
     let first = files.read_vm_vec(layout.address, 32).map_err(error)?;
     let commands = u32::from_le_bytes(first[20..24].try_into().unwrap_or([0; 4])) as usize;

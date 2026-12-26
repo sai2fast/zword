@@ -3721,6 +3721,12 @@ mod callee_log {
         /// of `argument_reads`. Written after the used arguments, which are
         /// then written even when empty.
         reads_from: BTreeMap<u64, u32>,
+        /// `CalleeSource::objc_method_signature` answers (bit 89), by IMP.
+        objc_method_sigs: BTreeMap<u64, String>,
+        /// `CalleeSource::objc_selector_signature` answers (bit 89), by selector key.
+        objc_selector_sigs: BTreeMap<String, String>,
+        /// `CalleeSource::swift_mangled_type_at` answers (bit 89), by `(helper, ref_addr)`.
+        swift_mangled_types: BTreeMap<(u64, u64), String>,
     }
 
     /// Of a packed vector-read answer: the function was asked about by
@@ -3890,6 +3896,9 @@ mod callee_log {
                 && self.guarded_reads.is_empty()
                 && self.used_reads.is_empty()
                 && self.reads_from.is_empty()
+                && self.objc_method_sigs.is_empty()
+                && self.objc_selector_sigs.is_empty()
+                && self.swift_mangled_types.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3912,7 +3921,10 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let from = !self.reads_from.is_empty();
+            let swift_types = !self.swift_mangled_types.is_empty();
+            let objc_sel_sigs = !self.objc_selector_sigs.is_empty() || swift_types;
+            let objc_meth_sigs = !self.objc_method_sigs.is_empty() || objc_sel_sigs;
+            let from = !self.reads_from.is_empty() || objc_meth_sigs;
             let used = !self.used_reads.is_empty() || from;
             let guarded = !self.guarded_reads.is_empty() || used;
             let most = !self.reads_at_most.is_empty() || guarded;
@@ -4209,6 +4221,32 @@ mod callee_log {
             }
             if from {
                 push_masks(out, entry, &self.reads_from);
+            }
+            if objc_meth_sigs {
+                push_varint(out, self.objc_method_sigs.len() as u64);
+                let mut previous = entry;
+                for (&address, sig) in &self.objc_method_sigs {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_str(out, sig);
+                    previous = address;
+                }
+            }
+            if objc_sel_sigs {
+                push_varint(out, self.objc_selector_sigs.len() as u64);
+                for (sel, sig) in &self.objc_selector_sigs {
+                    push_str(out, sel);
+                    push_str(out, sig);
+                }
+            }
+            if swift_types {
+                push_varint(out, self.swift_mangled_types.len() as u64);
+                let mut previous = entry;
+                for (&(helper, ref_addr), ty) in &self.swift_mangled_types {
+                    push_varint(out, zigzag(helper.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(ref_addr.wrapping_sub(entry) as i64));
+                    push_str(out, ty);
+                    previous = helper;
+                }
             }
         }
 
@@ -4860,10 +4898,82 @@ mod callee_log {
                         .context("callee answer has an invalid argument mask")
                 })?;
                 ensure!(
-                    !answers.is_empty() && answers.values().all(|&places| places != 0),
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&places| places != 0),
                     "callee answers have an invalid section of reads from a place on"
                 );
                 answers
+            };
+            let objc_method_sigs = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_keyed(input, entry, |input| {
+                    let sig = input.string()?;
+                    ensure!(
+                        !sig.is_empty(),
+                        "callee answer has an empty ObjC method sig"
+                    );
+                    Ok(sig)
+                })?;
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty ObjC method sig section"
+                );
+                entries
+            };
+            let objc_selector_sigs = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.count()?;
+                let mut entries: BTreeMap<String, String> = BTreeMap::new();
+                for _ in 0..count {
+                    let sel = input.string()?;
+                    let sig = input.string()?;
+                    ensure!(
+                        !sel.is_empty() && !sig.is_empty(),
+                        "callee answer has an empty ObjC selector sig"
+                    );
+                    ensure!(
+                        entries
+                            .last_key_value()
+                            .is_none_or(|(last, _)| last.as_str() < sel.as_str()),
+                        "callee ObjC selector sig answers are not in selector order"
+                    );
+                    entries.insert(sel, sig);
+                }
+                ensure!(
+                    !entries.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty ObjC selector sig section"
+                );
+                entries
+            };
+            let swift_mangled_types = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let count = input.count()?;
+                ensure!(
+                    count != 0,
+                    "callee answers have an empty Swift mangled type section"
+                );
+                let mut entries: BTreeMap<(u64, u64), String> = BTreeMap::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let helper = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let ref_addr = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let ty = input.string()?;
+                    ensure!(
+                        !ty.is_empty(),
+                        "callee answer has an empty Swift mangled type"
+                    );
+                    let key = (helper, ref_addr);
+                    ensure!(
+                        entries.last_key_value().is_none_or(|(&last, _)| last < key),
+                        "callee Swift mangled type answers are not in address order"
+                    );
+                    entries.insert(key, ty);
+                    previous = helper;
+                }
+                entries
             };
             let extension = Self {
                 defined_names,
@@ -4917,6 +5027,9 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                objc_method_sigs,
+                objc_selector_sigs,
+                swift_mangled_types,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5701,6 +5814,21 @@ mod callee_log {
             self.objc_classes.get(&slot).cloned()
         }
 
+        fn objc_method_signature(&self, entry: u64) -> Option<String> {
+            self.extension.objc_method_sigs.get(&entry).cloned()
+        }
+
+        fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+            self.extension.objc_selector_sigs.get(selector).cloned()
+        }
+
+        fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+            self.extension
+                .swift_mangled_types
+                .get(&(helper, ref_addr))
+                .cloned()
+        }
+
         fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
             match *callee {
                 Callee::Import {
@@ -6367,6 +6495,42 @@ mod callee_log {
                     .borrow_mut()
                     .objc_classes
                     .insert(slot, class.clone());
+            }
+            answer
+        }
+
+        fn objc_method_signature(&self, entry: u64) -> Option<String> {
+            let answer = self.inner.objc_method_signature(entry);
+            if let Some(sig) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .objc_method_sigs
+                    .insert(entry, sig.clone());
+            }
+            answer
+        }
+
+        fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+            let answer = self.inner.objc_selector_signature(selector);
+            if let Some(sig) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .objc_selector_sigs
+                    .insert(selector.to_owned(), sig.clone());
+            }
+            answer
+        }
+
+        fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+            let answer = self.inner.swift_mangled_type_at(helper, ref_addr);
+            if let Some(ty) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .swift_mangled_types
+                    .insert((helper, ref_addr), ty.clone());
             }
             answer
         }
@@ -14567,8 +14731,12 @@ mod tests {
             profile::before_explicit_returns().id | (1 << 99)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_objc_swift_sigs().id,
             profile::before_outputs_025().id | (1 << 60)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_objc_swift_sigs().id | (1 << 89)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -15492,6 +15660,63 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn objc_swift_sigs_round_trip_with_empty_preceding_sections() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+
+        struct SigSource;
+        impl CalleeSource for SigSource {
+            fn objc_method_signature(&self, entry: u64) -> Option<String> {
+                (entry == ENTRY).then(|| "- (void)run".to_owned())
+            }
+            fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+                match selector {
+                    "+create" => Some("+ (id)create".to_owned()),
+                    "-doThing:" => Some("- (void)doThing:(id)arg1".to_owned()),
+                    _ => None,
+                }
+            }
+            fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+                (helper == ENTRY + 0x80 && ref_addr == ENTRY + 0x200)
+                    .then(|| "Swift.Array<CGSWindow>".to_owned())
+            }
+        }
+
+        let recording = Recording::new(&SigSource);
+        assert_eq!(
+            recording.objc_method_signature(ENTRY).as_deref(),
+            Some("- (void)run")
+        );
+        assert_eq!(
+            recording.objc_selector_signature("+create").as_deref(),
+            Some("+ (id)create")
+        );
+        assert_eq!(
+            recording.objc_selector_signature("-doThing:").as_deref(),
+            Some("- (void)doThing:(id)arg1")
+        );
+        assert_eq!(
+            recording
+                .swift_mangled_type_at(ENTRY + 0x80, ENTRY + 0x200)
+                .as_deref(),
+            Some("Swift.Array<CGSWindow>")
+        );
+        let log = recording.into_log();
+        let encoded = log.encode(ENTRY)?;
+        let decoded = CalleeLog::decode(&encoded, ENTRY)?;
+        assert_eq!(decoded, log);
+        assert_eq!(
+            decoded
+                .swift_mangled_type_at(ENTRY + 0x80, ENTRY + 0x200)
+                .as_deref(),
+            Some("Swift.Array<CGSWindow>")
+        );
+        let mut trailing_zero = encoded.clone();
+        trailing_zero.push(0);
+        assert!(CalleeLog::decode(&trailing_zero, ENTRY).is_err());
         Ok(())
     }
 }

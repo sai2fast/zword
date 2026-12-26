@@ -3837,6 +3837,14 @@ fn typed_text(
             let mut decompilation = result.decompilation;
             if profile.renders_objc_messages() {
                 super::objc_messages::annotate(function, &table, callees, &mut decompilation);
+                if profile.has_objc_swift_sigs() {
+                    super::objc_messages::annotate_metadata_signatures(
+                        function,
+                        &table,
+                        callees,
+                        &mut decompilation,
+                    );
+                }
             }
             // A 32-bit x86 call shown with fewer arguments than
             // its evidence fixes (`calls::i386`).
