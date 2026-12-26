@@ -85,6 +85,10 @@ pub const METHOD_LIST_RELATIVE: u32 = 0x8000_0000;
 /// `method_list_t` flag of a relative list in the shared cache: name
 /// offsets are relative to the cache's selector base, not to the entry.
 pub const METHOD_LIST_DIRECT_SELECTORS: u32 = 0x4000_0000;
+/// `method_list_t` flag of a relative list in modern shared caches: type
+/// encoding offsets are also relative to the cache's selector base, not to the
+/// entry.
+pub const METHOD_LIST_DIRECT_TYPES: u32 = 0x2000_0000;
 /// `objc_image_info::flags` bit: categories carry class properties.
 pub const IMAGE_HAS_CATEGORY_CLASS_PROPERTIES: u32 = 1 << 6;
 
@@ -576,9 +580,22 @@ impl<'a> Parser<'a> {
                         }
                     })
                 };
-                let types = self
-                    .relative(entry + 4)
-                    .and_then(|target| self.text(target));
+                let types = if direct && flags & METHOD_LIST_DIRECT_TYPES != 0 {
+                    let offset = self.offset(entry + 4).filter(|&value| value != 0);
+                    let encoding = offset.and_then(|offset| {
+                        let base = self.meta.relative_selector_base?;
+                        self.text(base.checked_add_signed(offset)?)
+                    });
+                    if offset.is_some() && encoding.is_none() {
+                        problems.add(format!(
+                            "method {index} of list {address:#x} has unreadable shared types"
+                        ));
+                    }
+                    encoding
+                } else {
+                    self.relative(entry + 4)
+                        .and_then(|target| self.text(target))
+                };
                 let imp = self
                     .offset(entry + 8)
                     .filter(|&offset| offset != 0 && with_imps)
