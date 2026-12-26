@@ -187,7 +187,9 @@ pub fn answer(files: &DyldFiles, action: DyldAction, query: &DyldQuery) -> Resul
             let text = query.address.as_deref().or(query.query.as_deref());
             dyld_query::symbols(files, image()?, text, query.exact, offset, limit)
         }
-        DyldAction::Exports => dyld_query::exports(files, image()?, offset, limit),
+        DyldAction::Exports => {
+            dyld_query::exports(files, image()?, query.query.as_deref(), offset, limit)
+        }
         DyldAction::Resolve => dyld_query::resolve(files, address(query, action)?),
         DyldAction::Pointers => {
             dyld_query::pointers(files, address(query, action)?, limit.min(512))

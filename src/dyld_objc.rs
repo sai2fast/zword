@@ -837,30 +837,33 @@ fn method_names_from(
     Ok((names, reason))
 }
 
-/// Class names of one image's class list, bounded.
+/// Class names of one image's class list, paged, with the total count.
 pub fn class_names(
     files: &DyldFiles,
     layout: &ImageLayout,
+    offset: usize,
     limit: usize,
-) -> Result<Vec<(u64, Option<String>)>> {
+) -> Result<(Vec<(u64, Option<String>)>, usize)> {
     let word = if layout.is_64 { 8 } else { 4 };
     let reads = CacheReads::new(files);
     let mut out = Vec::new();
+    let mut total = 0usize;
     for section in layout
         .sections
         .iter()
         .filter(|s| s.name == "__objc_classlist")
     {
-        for index in 0..section.size / word {
-            if out.len() >= limit {
-                return Ok(out);
+        let count = (section.size / word) as usize;
+        for index in 0..count {
+            if total >= offset && out.len() < limit {
+                let class = reads.pointer(section.address + (index as u64) * word)?;
+                out.push((
+                    class,
+                    class_name(&reads, class, layout.is_64).ok().flatten(),
+                ));
             }
-            let class = reads.pointer(section.address + index * word)?;
-            out.push((
-                class,
-                class_name(&reads, class, layout.is_64).ok().flatten(),
-            ));
+            total += 1;
         }
     }
-    Ok(out)
+    Ok((out, total))
 }
