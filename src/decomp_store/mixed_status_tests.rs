@@ -103,6 +103,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             PREVIOUS
                 | STATUS_BIT
                 | (1 << 60)
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)

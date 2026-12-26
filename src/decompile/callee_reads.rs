@@ -2393,6 +2393,14 @@ pub struct StoredReads {
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention and the PE x64 zeroing rule used by the querying plan.
     closed: Mutex<HashMap<(u64, Discriminant<CallConvention>, bool), KeptClosed>>,
+    /// Whether `helper` is a small wrapper calling
+    /// `swift_getTypeByMangledNameInContext(2)`, by helper entry.
+    swift_type_helpers: Mutex<HashMap<u64, bool>>,
+    /// Demangled Swift concrete-type references `(rel_i32, len_u32)`, by address.
+    swift_type_refs: Mutex<HashMap<u64, Option<String>>>,
+    /// Lazily parsed `MachoMeta` reused across Swift mangled-type lookups so
+    /// load commands are parsed at most once per image.
+    swift_type_meta: Mutex<Option<Option<crate::macho_meta::MachoMeta>>>,
     /// What each body does with the second integer result register
     /// (`second_registers`), by entry and analyzer
     /// ([`question_analysis_profile`]).
@@ -2626,6 +2634,9 @@ impl StoredReads {
             looks: Default::default(),
             first_reads: Default::default(),
             closed: Mutex::new(HashMap::new()),
+            swift_type_helpers: Mutex::new(HashMap::new()),
+            swift_type_refs: Mutex::new(HashMap::new()),
+            swift_type_meta: Mutex::new(None),
             second_registers: Mutex::new(HashMap::new()),
             second_answers: Mutex::new(HashMap::new()),
             unread_handed_on: Mutex::new(HashMap::new()),
@@ -3130,6 +3141,94 @@ impl StoredReads {
         }
         let reads = self.body(entry, convention)?;
         (image.capture_failure().is_none()).then_some(reads.floats)
+    }
+
+    /// Demangled Swift concrete type for `(helper, ref_addr)` when `helper` is
+    /// a small Mach-O wrapper calling `swift_getTypeByMangledNameInContext(2)`.
+    pub fn swift_mangled_type_at(
+        &self,
+        helper: u64,
+        ref_addr: u64,
+        is_mangled_type_fn: impl Fn(u64) -> bool,
+    ) -> Option<String> {
+        let image = self.image()?;
+        if image.info.format != "macho" || !image.is_executable_address(helper) {
+            return None;
+        }
+        let is_helper = if let Some(&cached) = self
+            .swift_type_helpers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&helper)
+        {
+            cached
+        } else {
+            const HELPER_LIMITS: Limits = Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            };
+            let found = crate::analysis::analyze_function_with_profile(
+                image,
+                helper,
+                HELPER_LIMITS,
+                pinned_analysis_profile(image),
+                None,
+            )
+            .ok()
+            .is_some_and(|graph| {
+                graph
+                    .call_targets
+                    .iter()
+                    .any(|&target| is_mangled_type_fn(target))
+            });
+            if super::cancel::requested() || image.capture_failure().is_some() {
+                return None;
+            }
+            let mut cache = self
+                .swift_type_helpers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= MAX_CACHED {
+                cache.clear();
+            }
+            cache.insert(helper, found);
+            found
+        };
+        if !is_helper {
+            return None;
+        }
+        if let Some(cached) = self
+            .swift_type_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ref_addr)
+            .cloned()
+        {
+            return cached;
+        }
+        let demangled = {
+            let mut guard = self
+                .swift_type_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let meta =
+                guard.get_or_insert_with(|| crate::macho_meta_query::parse_meta_for_image(image));
+            meta.as_ref().and_then(|meta| {
+                crate::macho_meta_query::demangle_type_ref_with_meta(image, meta, ref_addr)
+            })
+        };
+        if super::cancel::requested() || image.capture_failure().is_some() {
+            return None;
+        }
+        let mut cache = self
+            .swift_type_refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED {
+            cache.clear();
+        }
+        cache.insert(ref_addr, demangled.clone());
+        demangled
     }
 
     fn vector_key(entry: u64, convention: CallConvention) -> VectorKey {
