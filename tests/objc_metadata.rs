@@ -939,3 +939,55 @@ fn swift_metadata_names_accessors_and_the_entry_point() {
     );
     assert!(named.contains(&(a(0x1000), "-[Base init]".to_owned(), NamedBy::Objc)));
 }
+
+#[test]
+fn direct_relative_method_list_decodes_shared_base_type_encodings() {
+    let mut m = fixture(CPU_TYPE_ARM64);
+    // Point Foo's relative method list at two entries using shared-base
+    // direct selectors (`0x4000_0000`) and direct types (`0x2000_0000`).
+    let base = a(0x2000);
+    // Put a selector at base + 0x40 and a type encoding at base + 0x60.
+    m.string(base + 0x40, "alphaValue");
+    m.string(base + 0x60, "f16@0:8");
+    m.string(base + 0x80, "missingTypes");
+
+    let flags = objc::METHOD_LIST_RELATIVE
+        | objc::METHOD_LIST_DIRECT_SELECTORS
+        | objc::METHOD_LIST_DIRECT_TYPES
+        | 12;
+    m.u32(a(0x5500), flags);
+    m.u32(a(0x5504), 2);
+    // Entry 0: selector at base + 0x40, types at base + 0x60, imp at 0x1010.
+    m.u32(a(0x5508), 0x40);
+    m.u32(a(0x550C), 0x60);
+    m.rel(a(0x5510), a(0x1010));
+    // Entry 1: selector at base + 0x80, unreadable type offset far outside sections.
+    m.u32(a(0x5514), 0x80);
+    m.u32(a(0x5518), 0x0010_0000);
+    m.rel(a(0x551C), a(0x1020));
+
+    let mut meta = MachoMeta::from_file_bytes(&m.finish()).expect("fixture parses");
+    meta.relative_selector_base = Some(base);
+    let parsed = objc::parse(&meta, &PlainPointers { meta: &meta });
+    let foo = parsed
+        .classes
+        .iter()
+        .find(|class| class.name.as_deref() == Some("Foo"))
+        .expect("Foo class");
+    assert_eq!(foo.methods.instance.len(), 2);
+    assert_eq!(foo.methods.instance[0].selector, "alphaValue");
+    assert_eq!(foo.methods.instance[0].types.as_deref(), Some("f16@0:8"));
+    assert_eq!(
+        foo.methods.instance[0].signature.as_deref(),
+        Some("- (float)alphaValue")
+    );
+    assert_eq!(foo.methods.instance[1].selector, "missingTypes");
+    assert_eq!(foo.methods.instance[1].types, None);
+    assert!(
+        foo.problems
+            .iter()
+            .any(|p| p.contains("unreadable shared types")),
+        "{:?}",
+        foo.problems
+    );
+}
