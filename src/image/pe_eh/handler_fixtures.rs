@@ -157,6 +157,37 @@ fn helper(at: u64, check: u64, tail: bool) -> Bytes {
     routine.finish()
 }
 
+/// A cookie helper that reads a list of codes from RDX, one switch case a
+/// code, as `__GSHandlerCheckCommon` does in MSVC 14.51. A code it does
+/// not know calls `failure`.
+pub(super) fn unwind_code_helper(at: u64, check: u64, failure: u64) -> Bytes {
+    const TABLE: u64 = 84;
+    const MAP: u64 = TABLE + 8;
+    let mut routine = Routine::new(at);
+    // mov [rsp+8],rbx; push rdi; sub rsp,0x20; mov ebx,[r8]; xor edi,edi
+    routine.push(&[
+        0x48, 0x89, 0x5c, 0x24, 8, 0x57, 0x48, 0x83, 0xec, 0x20, 0x41, 0x8b, 0x18, 0x33, 0xff,
+    ]);
+    routine.branch(&[0x4c, 0x8d, 0x15], 0); // lea r10,[image base]
+    routine.push(&[0x0f, 0xb6, 0x04, 0x3a, 0x3c, 3, 0x77, 48]); // next: movzx eax,byte [rdx+rdi]; cmp al,3; ja unknown
+    routine.push(&[0x41, 0x0f, 0xb6, 0x84, 0x02]); // movzx eax,byte [r10+rax+map]
+    routine.push(&((at + MAP) as u32).to_le_bytes());
+    routine.push(&[0x41, 0x8b, 0x8c, 0x82]); // mov ecx,[r10+rax*4+table]
+    routine.push(&((at + TABLE) as u32).to_le_bytes());
+    routine.push(&[0x49, 0x03, 0xca, 0xff, 0xe1]); // add rcx,r10; jmp rcx
+    routine.push(&[0xff, 0xc7, 0xeb, 3, 0x83, 0xc7, 2]); // one: inc edi; jmp done; two: add edi,2
+    routine.push(&[0x3b, 0xfb, 0x72, 0xd7]); // done: cmp edi,ebx; jb next
+    routine.push(&[0x48, 0x8b, 0x5c, 0x24, 0x30, 0x48, 0x83, 0xc4, 0x20, 0x5f]); // mov rbx,[rsp+0x30]; add rsp,0x20; pop rdi
+    routine.branch(&[0xe9], check);
+    routine.branch(&[0xe8], failure); // unknown:
+    routine.push(&[0xcc]);
+    for case in [52, 56] {
+        routine.push(&((at + case) as u32).to_le_bytes());
+    }
+    routine.push(&[0, 1, 1, 0]);
+    routine.finish()
+}
+
 fn handler(at: u64, check: u64, inline: bool) -> Bytes {
     let mut routine = Routine::new(at);
     if inline {

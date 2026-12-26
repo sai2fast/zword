@@ -2963,6 +2963,7 @@ impl AnalysisProfile {
             | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
+                cookie_loops: false,
                 in_code: true,
                 any_size: image.pe_x64_large_exception_directory(),
             },
@@ -3779,6 +3780,10 @@ fn analyze_whole_function(
         macho: intel_macho_tables,
         ..dispatch_forms(image, profile, intel_macho_tables)
     };
+    // Only `Current` itself follows a PE x64 stack-cookie helper through
+    // its loops (`PeUnwindRule::cookie_loops`). Sweeps v139 and v144 keep
+    // the graphs they were made with.
+    let cookie_loops = matches!(profile, AnalysisProfile::Current) && !legacy_shifted_immediates;
     // Only `Current` itself settles the calls of PE x64 code that do not
     // return over the direct-call graph ([`settles_pe_noreturn_closure`]).
     // Sweeps v137 (ELF x86-64) and v139 (PE x64) arrive as
@@ -3832,7 +3837,10 @@ fn analyze_whole_function(
     // unwind records in read-only code (`AnalysisProfile::pe_unwind_rule`).
     // Sweeps v112 to v123 arrive as `PrePeUnwindInCode` and keep every
     // other rule of `Current`.
-    let unwind_in_code = profile.pe_unwind_rule(image);
+    let unwind_in_code = PeUnwindRule {
+        cookie_loops,
+        ..profile.pe_unwind_rule(image)
+    };
     // Only `Current` settles calls that do not return over the direct-call
     // graph and ends a path where a call's fallthrough leaves the function
     // (issue #24), and only for the images of [`settles_noreturn_closure`].

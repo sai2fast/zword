@@ -11,7 +11,11 @@
 //! module does not model becomes a fresh opaque value, which equals nothing
 //! else, so an unmodeled computation can only fail a later check.
 
-use std::{collections::BTreeMap, ops::Range, rc::Rc};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    ops::Range,
+    rc::Rc,
+};
 
 use iced_x86::{
     Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
@@ -34,6 +38,8 @@ const HOME_SPACE: i64 = 0x20;
 const RSP: usize = 4;
 /// RBX, RBP, RSI, RDI and R12 to R15: a callee returns them unchanged.
 const NONVOLATILE: [usize; 8] = [3, 5, 6, 7, 12, 13, 14, 15];
+/// What joined paths disagree on. Two of these are two different values.
+const UNKNOWN: Value = Value::Opaque(0);
 
 /// An expression over the routine's entry state.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,6 +118,38 @@ impl Value {
             bits,
             signed,
             epoch,
+        }
+    }
+
+    /// The expression both are, with [`UNKNOWN`] in place of each part they
+    /// disagree on.
+    fn common(&self, other: &Self) -> Self {
+        let both = |a: &Rc<Self>, b: &Rc<Self>| Rc::new(a.common(b));
+        match (self, other) {
+            (a, b) if a == b => a.clone(),
+            (Self::Off(a, by), Self::Off(b, other)) if by == other => Self::Off(both(a, b), *by),
+            (Self::Shl(a, by), Self::Shl(b, other)) if by == other => Self::Shl(both(a, b), *by),
+            (Self::Sum(a, c), Self::Sum(b, d)) => Self::Sum(both(a, b), both(c, d)),
+            (
+                Self::Load {
+                    address: a,
+                    bits,
+                    signed,
+                    epoch,
+                },
+                Self::Load {
+                    address: b,
+                    bits: other_bits,
+                    signed: other_signed,
+                    epoch: other_epoch,
+                },
+            ) if (bits, signed, epoch) == (other_bits, other_signed, other_epoch) => Self::Load {
+                address: both(a, b),
+                bits: *bits,
+                signed: *signed,
+                epoch: *epoch,
+            },
+            _ => UNKNOWN,
         }
     }
 
@@ -201,6 +239,40 @@ struct State {
     steps: usize,
 }
 
+impl State {
+    /// Let another path that reaches the same instruction join this one.
+    /// What the two disagree on is unknown from here on. Returns whether
+    /// that changed this state.
+    fn join(&mut self, other: &Self) -> Result<bool, &'static str> {
+        let same_transfers = self.transfers.len() == other.transfers.len()
+            && self
+                .transfers
+                .iter()
+                .zip(&other.transfers)
+                .all(|(a, b)| (a.target, a.tail, a.stack) == (b.target, b.tail, b.stack));
+        if !same_transfers || self.registers[RSP] != other.registers[RSP] {
+            return Err("paths with different transfers or stacks join");
+        }
+        let mut changed = false;
+        let arguments = self.transfers.iter_mut().flat_map(|t| &mut t.arguments);
+        let other_arguments = other.transfers.iter().flat_map(|t| &t.arguments);
+        for (value, other) in self
+            .registers
+            .iter_mut()
+            .chain(arguments)
+            .zip(other.registers.iter().chain(other_arguments))
+        {
+            let common = value.common(other);
+            changed |= common != *value;
+            *value = common;
+        }
+        let slots = self.slots.len();
+        self.slots
+            .retain(|at, value| other.slots.get(at) == Some(value));
+        Ok(changed || self.slots.len() != slots)
+    }
+}
+
 fn full(register: Register) -> Option<usize> {
     let full = register.full_register();
     (Register::RAX..=Register::R15)
@@ -217,6 +289,8 @@ struct Machine<'a> {
     /// Whether a store to this image range (RVA, size) is accepted. `None`
     /// accepts no store outside the frame.
     image_stores: Option<&'a dyn Fn(u64, u64) -> bool>,
+    /// Whether paths join and a switch is followed ([`explore_joined`]).
+    joins: bool,
 }
 
 impl Machine<'_> {
@@ -525,6 +599,55 @@ impl Machine<'_> {
         Ok(())
     }
 
+    /// The cases of a switch as MSVC writes one: `image + table[map[x]]`,
+    /// with a table of image-relative rows and, from its end to the end of
+    /// the routine, a byte map. That `x` stays inside the map is assumed.
+    fn cases(&self, target: &Value) -> Option<Vec<u64>> {
+        fn in_image(value: &Value) -> Option<&Value> {
+            match value {
+                Value::Sum(base, offset) if **base == Value::Image(0) => Some(offset),
+                _ => None,
+            }
+        }
+        /// The array an element of `width` bits is loaded from, and its
+        /// scaled index.
+        fn element(value: &Value, width: u8) -> Option<(u64, &Value)> {
+            let Value::Load {
+                address,
+                bits,
+                signed: false,
+                ..
+            } = value
+            else {
+                return None;
+            };
+            let Value::Off(place, array) = &**address else {
+                return None;
+            };
+            (*bits == width).then_some((u64::try_from(*array).ok()?, in_image(place)?))
+        }
+        let (table, row) = element(in_image(target)?, 32)?;
+        let Value::Shl(row, 2) = row else {
+            return None;
+        };
+        let (map, _) = element(row, 8)?;
+        let own = |from: u64, to: u64| {
+            let at = |rva: u64| Some(rva.checked_sub(self.extent.start)? as usize);
+            self.bytes.get(at(from)?..at(to)?)
+        };
+        let cases: Vec<u64> = own(table, map)?
+            .chunks_exact(4)
+            .map(|row| u64::from(u32::from_le_bytes([row[0], row[1], row[2], row[3]])))
+            .collect();
+        let map = own(map, self.extent.end)?;
+        (!map.is_empty()
+            && map.iter().all(|&row| usize::from(row) < cases.len())
+            && cases
+                .iter()
+                .all(|case| (self.extent.start..table).contains(case)))
+        .then_some(cases)
+    }
+
     /// Execute one instruction. `Ok(Some(exit))` ends the path. A
     /// conditional branch pushes its taken state onto `pending`.
     fn step(
@@ -584,6 +707,16 @@ impl Machine<'_> {
                             && instruction.mnemonic() == Mnemonic::Jmp =>
                     {
                         Target::Slot(instruction.memory_displacement64())
+                    }
+                    OpKind::Register if self.joins => {
+                        let target = self.read_register(state, instruction.op0_register());
+                        let cases = self.cases(&target).ok_or("unsupported indirect jump")?;
+                        if pending.len() + cases.len() > MAX_PATHS {
+                            return Err("the routine exceeds the path exploration budget");
+                        }
+                        *rva = cases[0];
+                        pending.extend(cases[1..].iter().map(|&case| (case, state.clone())));
+                        return Ok(None);
                     }
                     _ => return Err("unsupported indirect jump"),
                 };
@@ -803,6 +936,44 @@ impl Machine<'_> {
         }
         Ok(None)
     }
+
+    /// The routine's exits, with the paths that reach an instruction joined
+    /// there. A loop is done when another round changes nothing.
+    fn joined_paths(&mut self, mut pending: Vec<(u64, State)>) -> Result<Vec<Path>, &'static str> {
+        let mut seen: BTreeMap<u64, State> = BTreeMap::new();
+        let mut exits = BTreeMap::new();
+        // The lowest address first, so the paths to a join arrive before
+        // the code behind it is followed.
+        while let Some(lowest) = (0..pending.len()).min_by_key(|&index| pending[index].0) {
+            let (at, arriving) = pending.swap_remove(lowest);
+            let mut state = match seen.entry(at) {
+                Entry::Vacant(first) => first.insert(arriving).clone(),
+                Entry::Occupied(mut known) => {
+                    if !known.get_mut().join(&arriving)? {
+                        continue;
+                    }
+                    known.get().clone()
+                }
+            };
+            state.steps = 0;
+            let mut rva = at;
+            match self.step(&mut state, &mut rva, &mut pending)? {
+                None => pending.push((rva, state)),
+                // A later round replaces the exit an earlier one reached.
+                Some(exit) => {
+                    exits.insert(
+                        at,
+                        Path {
+                            preserved: Self::preserved(&state),
+                            transfers: state.transfers,
+                            exit,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(exits.into_values().collect())
+    }
 }
 
 /// The extent of a routine with no unwind row: through the first return,
@@ -894,6 +1065,17 @@ pub(super) fn explore<'data>(
     explore_with(rva, unwind_end, read_code, None)
 }
 
+/// [`explore`], for a routine with loops or a switch: paths join where they
+/// meet, so an exit says what holds on every path to it. The switch is
+/// assumed to stay inside its table ([`Machine::cases`]).
+pub(super) fn explore_joined<'data>(
+    rva: u64,
+    unwind_end: Option<u64>,
+    read_code: impl Fn(u64, u64) -> Option<(u64, &'data [u8])>,
+) -> Result<Exploration, &'static str> {
+    run(rva, unwind_end, read_code, None, true)
+}
+
 /// [`explore`], for a routine that may also store into the image ranges
 /// (RVA, size) `image_stores` accepts.
 pub(super) fn explore_with<'data>(
@@ -901,6 +1083,16 @@ pub(super) fn explore_with<'data>(
     unwind_end: Option<u64>,
     read_code: impl Fn(u64, u64) -> Option<(u64, &'data [u8])>,
     image_stores: Option<&dyn Fn(u64, u64) -> bool>,
+) -> Result<Exploration, &'static str> {
+    run(rva, unwind_end, read_code, image_stores, false)
+}
+
+fn run<'data>(
+    rva: u64,
+    unwind_end: Option<u64>,
+    read_code: impl Fn(u64, u64) -> Option<(u64, &'data [u8])>,
+    image_stores: Option<&dyn Fn(u64, u64) -> bool>,
+    joins: bool,
 ) -> Result<Exploration, &'static str> {
     let (file_offset, bytes, end) = routine_bytes(rva, unwind_end, MAX_BODY_BYTES, read_code)?;
     let mut machine = Machine {
@@ -910,6 +1102,7 @@ pub(super) fn explore_with<'data>(
         total: 0,
         info: InstructionInfoFactory::new(),
         image_stores,
+        joins,
     };
     let first = machine.decode(rva)?;
     let registers = std::array::from_fn(|index| match index {
@@ -930,6 +1123,14 @@ pub(super) fn explore_with<'data>(
             steps: 0,
         },
     )];
+    if joins {
+        return Ok(Exploration {
+            extent: rva..end,
+            file_offset,
+            first,
+            paths: machine.joined_paths(pending)?,
+        });
+    }
     let mut paths = Vec::new();
     while let Some((mut at, mut state)) = pending.pop() {
         let exit = loop {
@@ -965,6 +1166,7 @@ pub(super) fn cpp_rethrow_slot(bytes: &[u8], start: u64) -> Option<u64> {
         total: 0,
         info: InstructionInfoFactory::new(),
         image_stores: None,
+        joins: false,
     };
     let mut state = State {
         registers: std::array::from_fn(|index| match index {
@@ -1068,6 +1270,7 @@ pub(super) fn handler_data() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::handler_fixtures::unwind_code_helper;
     use super::*;
 
     #[test]
@@ -1409,6 +1612,69 @@ mod tests {
             Some((at as u64, immediate.get(at..at + length as usize)?))
         };
         assert!(explore_with(0x1000, Some(0x1000 + 11), read, Some(&data)).is_err());
+    }
+
+    /// `handler_fixtures::unwind_code_helper` at 0x1000, with some bytes
+    /// changed.
+    fn run_joined(changes: &[(usize, &[u8])]) -> Result<Exploration, &'static str> {
+        let mut code = unwind_code_helper(0x1000, 0x2000, 0x3000).bytes;
+        for (at, bytes) in changes {
+            code[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        let read = |rva: u64, length: u64| {
+            let at = rva.checked_sub(0x1000)? as usize;
+            Some((0x400 + at as u64, code.get(at..at + length as usize)?))
+        };
+        let end = Some(0x1000 + code.len() as u64);
+        assert!(explore(0x1000, end, read).is_err());
+        explore_joined(0x1000, end, read)
+    }
+
+    #[test]
+    fn joined_paths_follow_a_loop_and_its_switch_to_what_every_path_keeps() {
+        let exits = |changes: &[(usize, &[u8])]| {
+            run_joined(changes).map(|found| {
+                found
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        let targets: Vec<_> = path.transfers.iter().map(|t| t.target).collect();
+                        (targets, path.exit.clone(), path.preserved)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refused = |preserved| {
+            [
+                (vec![Target::Direct(0x2000)], Exit::Tail, preserved),
+                (vec![Target::Direct(0x3000)], Exit::Trap, false),
+            ]
+        };
+        assert_eq!(exits(&[]).unwrap(), refused(true));
+        // One case writes RBP, which the routine does not save: add ebp,2.
+        assert_eq!(exits(&[(56, &[0x83, 0xc5])]).unwrap(), refused(false));
+        // RBX is not restored: mov rcx,[rsp+0x30].
+        assert_eq!(exits(&[(64, &[0x8b, 0x4c])]).unwrap(), refused(false));
+        // One case leaves RSP lower than the other: push rax twice.
+        assert_eq!(
+            exits(&[(56, &[0x50, 0x50, 0x90])]).unwrap_err(),
+            "paths with different transfers or stacks join"
+        );
+        // A map entry past the table, a row outside the routine, and a jump
+        // to the row itself: nop for add rcx,r10.
+        for change in [(92, &[2][..]), (84, &[0, 0x20]), (47, &[0x90, 0x90, 0x90])] {
+            assert_eq!(
+                exits(&[change]).unwrap_err(),
+                "unsupported indirect jump",
+                "{change:?}"
+            );
+        }
+        // A store through a pointer is refused in a loop too: mov [rcx],eax
+        // for inc edi.
+        assert_eq!(
+            exits(&[(52, &[0x89, 0x01])]).unwrap_err(),
+            "the routine writes memory outside its own frame"
+        );
     }
 
     #[test]

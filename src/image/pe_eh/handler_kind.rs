@@ -25,6 +25,10 @@
 //! as system imports or, in a module that implements them, as its own
 //! exports. That those routines behave as documented is an assumption, and
 //! the identification says which names it rests on.
+//!
+//! A cookie helper with loops or a switch (`__GSHandlerCheckCommon` in
+//! MSVC 14.51, which walks the unwind codes) is followed only when
+//! [`identify`] is asked for `joined` paths.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +37,8 @@ use iced_x86::{Mnemonic, OpKind, Register};
 use super::{
     HandlerName, ScopeEvidence, ScopeKind,
     handler_flow::{
-        Exit, Exploration, Path, Target, Transfer, Value, explore, explore_with, handler_data,
+        Exit, Exploration, Path, Target, Transfer, Value, explore, explore_joined, explore_with,
+        handler_data,
     },
     handler_scan::{Scan, scan},
 };
@@ -256,6 +261,8 @@ fn body_witnesses(base: u64, explored: &Exploration, bytes: &[u8]) -> Option<Vec
 
 struct Roles<'l, 'e, 'data> {
     lookup: &'l Lookup<'e, 'data>,
+    /// Follow a cookie helper with its paths joined.
+    joined: bool,
     cookie: BTreeMap<u64, Result<Option<Cookie>, String>>,
     common: BTreeMap<u64, Result<Option<Cookie>, String>>,
     endings: BTreeMap<u64, Result<Ending, String>>,
@@ -282,8 +289,13 @@ impl<'data> Roles<'_, '_, 'data> {
         })
     }
 
-    fn explore(&self, rva: u64) -> Result<(Exploration, &'data [u8]), &'static str> {
-        let explored = explore(rva, (self.lookup.unwind_end)(rva), self.lookup.read_code)?;
+    fn explore(&self, rva: u64, joined: bool) -> Result<(Exploration, &'data [u8]), &'static str> {
+        let (end, read_code) = ((self.lookup.unwind_end)(rva), self.lookup.read_code);
+        let explored = if joined {
+            explore_joined(rva, end, read_code)?
+        } else {
+            explore(rva, end, read_code)?
+        };
         let length = explored.extent.end - explored.extent.start;
         let (_, bytes) = (self.lookup.read_code)(rva, length)
             .ok_or("the routine has no original executable bytes")?;
@@ -913,7 +925,7 @@ impl<'data> Roles<'_, '_, 'data> {
 
     fn cookie_check_uncached(&mut self, rva: u64) -> Result<Option<Cookie>, String> {
         let lookup = self.lookup;
-        let Ok((explored, bytes)) = self.explore(rva) else {
+        let Ok((explored, bytes)) = self.explore(rva, false) else {
             return Ok(None);
         };
         let first = &explored.first;
@@ -1010,7 +1022,7 @@ impl<'data> Roles<'_, '_, 'data> {
     }
 
     fn cookie_helper_uncached(&mut self, rva: u64) -> Result<Option<Cookie>, String> {
-        let Ok((explored, bytes)) = self.explore(rva) else {
+        let Ok((explored, bytes)) = self.explore(rva, self.joined) else {
             return Ok(None);
         };
         let Some(mut witnesses) = body_witnesses(self.lookup.base, &explored, bytes) else {
@@ -1024,6 +1036,14 @@ impl<'data> Roles<'_, '_, 'data> {
             let Target::Direct(target) = transfer.target else {
                 return Ok(None);
             };
+            // What the helper does with an unwind code it does not know.
+            if self.joined
+                && path.exit == Exit::Trap
+                && let Ok(ending) = self.ends_process(target, 0)
+            {
+                witnesses.extend(ending.witnesses);
+                continue;
+            }
             let balanced = match &path.exit {
                 Exit::Return(_) => !transfer.tail,
                 Exit::Tail => transfer.tail,
@@ -1041,10 +1061,17 @@ impl<'data> Roles<'_, '_, 'data> {
             return Ok(None);
         };
         witnesses.extend(cookie.witnesses);
+        let mut failure = cookie.failure;
+        if self.joined {
+            failure += &format!(
+                "; the cookie helper at 0x{:x} is followed through its loops, assuming its switch stays inside its table",
+                self.address(rva)
+            );
+        }
         Ok(Some(Cookie {
             check: cookie.check,
             witnesses,
-            failure: cookie.failure,
+            failure,
         }))
     }
 
@@ -1060,7 +1087,7 @@ impl<'data> Roles<'_, '_, 'data> {
             });
         }
         let base = self.lookup.base;
-        let (explored, bytes) = self.explore(rva).map_err(str::to_owned)?;
+        let (explored, bytes) = self.explore(rva, false).map_err(str::to_owned)?;
         let original = [0, 1, 2, 3].map(Value::Arg);
         let data = handler_data();
         let after_word = data.clone().offset(4);
@@ -1257,9 +1284,15 @@ impl<'data> Roles<'_, '_, 'data> {
 }
 
 /// Identify the language handler at `rva`, or say why it is not identified.
-pub(super) fn identify(rva: u64, lookup: &Lookup<'_, '_>) -> Result<Identified, String> {
+/// `joined`: a cookie helper may have loops and a switch.
+pub(super) fn identify(
+    rva: u64,
+    lookup: &Lookup<'_, '_>,
+    joined: bool,
+) -> Result<Identified, String> {
     Roles {
         lookup,
+        joined,
         cookie: BTreeMap::new(),
         common: BTreeMap::new(),
         endings: BTreeMap::new(),
@@ -1392,6 +1425,10 @@ mod tests {
     }
 
     fn identify_in(image: &Loaded, rva: u64) -> Result<Identified, String> {
+        identify_with(image, rva, false)
+    }
+
+    fn identify_with(image: &Loaded, rva: u64, joined: bool) -> Result<Identified, String> {
         let read_code = |rva, length| slice(&image.code, rva, length);
         let read_data = |rva, length| slice(&image.data, rva, length);
         let read_file = |offset: u64, length: u64| {
@@ -1418,6 +1455,7 @@ mod tests {
                 exports: &image.exports,
                 module: image.module.as_ref(),
             },
+            joined,
         )
     }
 
@@ -1629,6 +1667,63 @@ mod tests {
             identify_in(&image, COOKIE_HANDLER)
                 .unwrap_err()
                 .contains("which is not a named system import of a failure report"),
+        );
+    }
+
+    #[test]
+    fn a_cookie_helper_that_walks_unwind_codes_is_followed_through_its_loop() {
+        let mut fixture = import_handlers();
+        let helper = unwind_code_helper(COMMON, COOKIE_COMPARE, FAST_FAIL);
+        for row in &mut fixture.unwind_rows {
+            if row.0 == COMMON {
+                row.1 = COMMON + helper.bytes.len() as u64;
+            }
+        }
+        *fixture
+            .code
+            .iter_mut()
+            .find(|chunk| chunk.rva == COMMON)
+            .unwrap() = helper;
+        let refused = format!(
+            "it transfers to 0x{:x}, which is neither",
+            IMAGE_BASE + COMMON
+        );
+        let image = load(&fixture);
+        for (rva, expected) in [
+            (COOKIE_HANDLER, (ScopeKind::GsCheck, CookieRecord::AtData)),
+            (C_WRAPPER, (ScopeKind::C, CookieRecord::AfterScopeTable)),
+            (FH3_WRAPPER, (ScopeKind::Fh3, CookieRecord::AfterWord)),
+            (FH4_WRAPPER, (ScopeKind::Fh4, CookieRecord::AfterWord)),
+        ] {
+            // The earlier readers keep their answer.
+            assert!(identify_in(&image, rva).unwrap_err().starts_with(&refused));
+            let found = identify_with(&image, rva, true).unwrap();
+            assert_eq!((found.kind, found.cookie), expected);
+            assert!(found.provenance.ends_with(&format!(
+                "; the cookie helper at 0x{:x} is followed through its loops, assuming its switch stays inside its table",
+                IMAGE_BASE + COMMON
+            )));
+            // Its whole body, with the table and the map, is a witness.
+            assert!(
+                found
+                    .witnesses
+                    .iter()
+                    .any(|row| row.address == IMAGE_BASE + COMMON && row.bytes.len() == 96)
+            );
+        }
+        // An unknown code must end the process: mov ecx,2; ret.
+        let image = patched(&fixture, FAST_FAIL + 5, &[0xc3, 0xc3]);
+        assert!(
+            identify_with(&image, FH4_WRAPPER, true)
+                .unwrap_err()
+                .starts_with(&refused)
+        );
+        // One case writes RBP, which the helper does not save.
+        let image = patched(&fixture, COMMON + 56, &[0x83, 0xc5]);
+        assert!(
+            identify_with(&image, FH4_WRAPPER, true)
+                .unwrap_err()
+                .starts_with(&refused)
         );
     }
 

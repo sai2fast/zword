@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use super::handler_fixtures::{
-    C_THUNK, C_WRAPPER, COOKIE_HANDLER, COOKIE_SLOT, FH4_THUNK, SCOPE_ACTIONS, SCOPE_BEGIN,
-    SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, import_handlers, scope_fh4,
+    C_THUNK, C_WRAPPER, COMMON, COOKIE_COMPARE, COOKIE_HANDLER, COOKIE_SLOT, FAST_FAIL, FH4_THUNK,
+    SCOPE_ACTIONS, SCOPE_BEGIN, SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END,
+    import_handlers, scope_fh4, unwind_code_helper,
 };
 use crate::{
     analysis::{
@@ -664,6 +665,48 @@ fn owners_are_read_by_handler_kind_and_only_continuations_leave_them_partial() {
         "0x1801f3180 is named by the import api-ms-win-crt-private-l1-1-0.dll!__CxxFrameHandler4, slot 0x"
     )));
     assert_eq!(c.warnings[1], UNMODELED);
+}
+
+#[test]
+fn a_cookie_helper_with_loops_is_read_and_earlier_profiles_keep_their_graphs() {
+    let helper = unwind_code_helper(COMMON, COOKIE_COMPARE, FAST_FAIL).bytes;
+    let mut bytes = fixture_with(|pe| pe.put(COMMON as u32, &helper));
+    let pdata = Builder::new().offset(0x740000, 0x400);
+    let row = bytes[pdata..pdata + 0x400]
+        .chunks_exact(12)
+        .position(|row| super::dword(row, 0) == COMMON)
+        .unwrap();
+    let end = pdata + row * 12 + 4;
+    bytes[end..end + 4].copy_from_slice(&(COMMON as u32 + helper.len() as u32).to_le_bytes());
+    let opened = open(&bytes, "cookie-loops");
+
+    // B: the __except body inside the owner, behind the cookie wrapper.
+    const B: u64 = BASE + 0x1f2010;
+    let graph = analyze_function(&opened.0, B, LIMITS).unwrap();
+    assert_eq!(graph.warnings.len(), 2, "{:?}", graph.warnings);
+    assert!(graph.warnings[0].contains(&format!(
+        "{FAILURE}; the cookie helper at 0x{:x} is followed through its loops",
+        BASE + COMMON
+    )));
+    assert_eq!(graph.warnings[1], UNMODELED);
+    let cleanup = graph.exception_cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.blocks.len(), 1);
+    assert_eq!(cleanup.blocks[0].start, BASE + 0x1f2013);
+
+    // The graphs saved plans were made with do not change.
+    for profile in [
+        AnalysisProfile::PreSignedDispatch,
+        AnalysisProfile::PreShiftedDispatch,
+    ] {
+        let graph = analyze_function_with_profile(&opened.0, B, LIMITS, profile, None).unwrap();
+        assert_eq!(graph.warnings.len(), 1, "{:?}", graph.warnings);
+        assert!(
+            graph.warnings[0].contains("language handler at 0x1805d6190 is not identified"),
+            "{:?}",
+            graph.warnings
+        );
+        assert!(graph.exception_cleanup.is_none());
+    }
 }
 
 const UNWIND_REFUSED: &str = "PE x64 unwind information is not immutable read-only data";
