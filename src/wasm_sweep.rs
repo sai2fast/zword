@@ -1,6 +1,6 @@
 //! Bounded, resumable pseudocode sweeps of the core Wasm function index space.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -10,16 +10,19 @@ use sha2::{Digest, Sha256};
 use crate::store::{is_redirect, object_directory, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
-    self, BatchRecord, Isolated, checked_directory as child_directory, claim_batch, is_transient,
-    isolate_batch, open_checked_lock, transient_member,
+    self, BatchRecord, Isolated, checked_directory as child_directory, claim_batch,
+    claim_batch_with_hint, is_transient, isolate_batch, open_checked_lock, transient_member,
 };
 use crate::wasm::WasmStatus;
 use crate::wasm_pseudocode::Profile;
 use crate::wasm_store::{
     WasmPseudocodeArtifact, build_pseudocode_batch_with_snapshot, sweep_inventory_with_snapshot,
+    with_prepared_module,
 };
 
 pub const MAX_SWEEP_SLICE_FUNCTIONS: usize = sweep_results::MAX_BATCH_ROWS;
+/// The stack of a full run's batch thread, as the CLI gives its own work.
+const BATCH_STACK_BYTES: usize = 8 << 20;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_SWEEP_FUNCTIONS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 4096;
@@ -190,8 +193,8 @@ impl Runner {
             max_functions,
             || self.statuses(&results),
         )?;
-        let mut processed = claims.len();
-        if processed != 0 {
+        let mut processed = 0;
+        if !claims.is_empty() {
             let path = open()?;
             let indices: Vec<_> = claims.iter().map(|(index, _)| *index as u32).collect();
             // A panic in one function becomes that row's failure only.
@@ -204,40 +207,129 @@ impl Runner {
                     profile,
                 )
             })?;
-            let failed = |diagnostic| FunctionResult {
-                status: SweepResultStatus::Failed,
-                artifact_id: None,
-                error: Some(diagnostic),
-            };
-            let mut rows = Vec::with_capacity(processed);
-            for ((index, claim), artifact) in claims.iter().zip(artifacts) {
-                let result = match artifact {
-                    Isolated::Panicked(diagnostic) => failed(diagnostic),
-                    // A store or I/O error may not repeat. Leave the row
-                    // pending until its bounded attempts are used.
-                    Isolated::Built(Err(error)) if is_transient(&error) => {
-                        match transient_member(claim, &error) {
-                            Some(diagnostic) => failed(diagnostic),
-                            None => continue,
-                        }
-                    }
-                    Isolated::Built(artifact) => self.function_result(*index, artifact)?,
-                };
-                rows.push((
-                    *index,
-                    StoredResult {
-                        sweep_id: self.sweep_id.clone(),
-                        result,
-                    },
-                ));
-            }
-            processed = rows.len();
-            if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
-            }
+            processed = self.publish_claims(&results, &claims, artifacts, None)?;
         }
         drop(claims);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Run the sweep until no unclaimed body remains, one batch of
+    /// `MAX_SWEEP_SLICE_FUNCTIONS` claims after another.
+    ///
+    /// The snapshot is verified and the module scanned once for the whole
+    /// run, and every batch reuses the decoded bodies. Claims, artifacts and
+    /// result batches are those of successive full slices, so other CLI or
+    /// MCP workers can share the sweep and the store is the same as theirs.
+    /// The snapshot is resolved only when there is a claim. Panics and
+    /// transient errors are handled as in `run_with_snapshot`.
+    pub fn run_to_completion_with_snapshot(
+        &self,
+        open: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Progress> {
+        let profile = Profile::from_plan(&self.plan.profile)
+            .context("unsupported Wasm sweep profile; prepare the current profile")?;
+        let results = child_directory(&self.directory, "results", true)?;
+        let claims_dir = child_directory(&self.directory, "claims", true)?;
+        let mut statuses = self.statuses(&results)?;
+        let claim = |statuses: &mut Vec<_>| {
+            claim_batch_with_hint(
+                &claims_dir,
+                self.plan.imported_function_count,
+                MAX_SWEEP_SLICE_FUNCTIONS,
+                statuses,
+                || self.statuses(&results),
+            )
+        };
+        let mut claims = claim(&mut statuses)?;
+        let mut processed = 0;
+        if !claims.is_empty() {
+            let path = open()?;
+            with_prepared_module(&self.root, &self.plan.binary_id, &path, |module| {
+                // One index buffer for every batch.
+                let mut indices = Vec::with_capacity(MAX_SWEEP_SLICE_FUNCTIONS);
+                while !claims.is_empty() {
+                    indices.clear();
+                    indices.extend(claims.iter().map(|(index, _)| *index as u32));
+                    let build =
+                        || isolate_batch(&indices, |indices| module.build_batch(indices, profile));
+                    // Each batch runs on a thread of its own, as one slice
+                    // runs in a process of its own: the free blocks the
+                    // allocator keeps for a thread (up to seven of each small
+                    // size with glibc) are given back when it ends, and its
+                    // allocations come from an arena the next batch reuses.
+                    // On one thread they would pile up over the run and keep
+                    // its peak above that of a slice.
+                    let artifacts = std::thread::scope(|scope| {
+                        match std::thread::Builder::new()
+                            .stack_size(BATCH_STACK_BYTES)
+                            .spawn_scoped(scope, build)
+                        {
+                            Ok(batch) => batch
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                            Err(_) => build(),
+                        }
+                    })?;
+                    // A row a transient error left pending stays pending in
+                    // the hint, and its claim is released before the next
+                    // round, which claims it again.
+                    processed +=
+                        self.publish_claims(&results, &claims, artifacts, Some(&mut statuses))?;
+                    claims.clear();
+                    claims = claim(&mut statuses)?;
+                }
+                Ok(())
+            })?;
+        }
+        drop(claims);
+        Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Publish one result batch for claimed rows and their artifacts, record
+    /// each published status in `hint`, and return how many rows it holds.
+    fn publish_claims(
+        &self,
+        results: &Path,
+        claims: &[(usize, File)],
+        artifacts: Vec<Isolated<Result<WasmPseudocodeArtifact>>>,
+        hint: Option<&mut Vec<Option<SweepResultStatus>>>,
+    ) -> Result<usize> {
+        let failed = |diagnostic| FunctionResult {
+            status: SweepResultStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(claims.len());
+        for ((index, claim), artifact) in claims.iter().zip(artifacts) {
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                // A store or I/O error may not repeat. Leave the row
+                // pending until its bounded attempts are used.
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_member(claim, &error) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.function_result(*index, artifact)?,
+            };
+            rows.push((
+                *index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    result,
+                },
+            ));
+        }
+        if !rows.is_empty() {
+            sweep_results::publish_batch(results, &rows)?;
+        }
+        if let Some(hint) = hint {
+            for (index, row) in &rows {
+                hint[*index] = Some(row.result.status);
+            }
+        }
+        Ok(rows.len())
     }
 
     fn function_result(
@@ -671,5 +763,203 @@ mod tests {
                 .starts_with("panic: injected panic in function 3 at ")
         );
         assert_eq!(scans, 1, "module scans for one slice with one panic");
+    }
+
+    /// One import, then `count` local () -> () bodies; body `k` pushes and
+    /// drops `k % 64`, and every eleventh drops from an empty stack and so
+    /// fails validation.
+    fn module_with_bodies(count: u32) -> Vec<u8> {
+        fn leb(out: &mut Vec<u8>, mut value: u32) {
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                out.push(if value == 0 { byte } else { byte | 0x80 });
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        let mut functions = Vec::new();
+        leb(&mut functions, count);
+        functions.extend(std::iter::repeat_n(0, count as usize));
+        let mut code = Vec::new();
+        leb(&mut code, count);
+        for k in 0..count {
+            if k % 11 == 10 {
+                code.extend([3, 0, 0x1a, 0x0b]);
+            } else {
+                code.extend([5, 0, 0x41, (k % 64) as u8, 0x1a, 0x0b]);
+            }
+        }
+        let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0];
+        module.extend([2, 7, 1, 1, b'm', 1, b'f', 0, 0]);
+        for (id, payload) in [(3, functions), (10, code)] {
+            module.push(id);
+            leb(&mut module, payload.len() as u32);
+            module.extend(payload);
+        }
+        module
+    }
+
+    /// Every artifact and result batch of a store, by name.
+    fn stored_files(root: &Path, binary_id: &str, sweep_id: &str) -> Vec<(String, Vec<u8>)> {
+        let objects = object_directory(root, binary_id, false).unwrap();
+        let results = sweep_directory(root, binary_id, sweep_id, false)
+            .unwrap()
+            .join("results");
+        let mut files = Vec::new();
+        for directory in [&objects, &results] {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let stored = path.starts_with(&results) || name.starts_with("wasm-pseudocode-");
+                if path.is_file() && stored {
+                    files.push((name, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_full_run_scans_once_and_stores_what_full_slices_store() {
+        use crate::wasm::tests::SCANS;
+        let module = module_with_bodies(70);
+        let mut stores = Vec::new();
+        for full in [true, false] {
+            let (test_root, scratch) = test_materialization().unwrap();
+            let root = scratch.directory().to_owned();
+            let source = root.join("fixture.wasm");
+            fs::write(&source, &module).unwrap();
+            let snapshot = snapshot_input(&source, &root, 1 << 20).unwrap();
+            let binary_id = snapshot.binary_id.clone();
+            let prepared = prepare_with_snapshot(&root, &binary_id, &snapshot.path).unwrap();
+            let runner = Runner::open(&root, &binary_id, &prepared.sweep_id).unwrap();
+            SCANS.with(|scans| scans.set(0));
+            let mut opened = 0;
+            let progress = if full {
+                runner
+                    .run_to_completion_with_snapshot(|| {
+                        opened += 1;
+                        Ok(snapshot.path.clone())
+                    })
+                    .unwrap()
+            } else {
+                loop {
+                    let progress = runner
+                        .run_with_snapshot(MAX_SWEEP_SLICE_FUNCTIONS, || {
+                            opened += 1;
+                            Ok(snapshot.path.clone())
+                        })
+                        .unwrap();
+                    if progress.pending == 0 {
+                        break progress;
+                    }
+                }
+            };
+            let scans = SCANS.with(|scans| scans.get());
+            assert_eq!((scans, opened), if full { (1, 1) } else { (3, 3) });
+            assert_eq!(
+                (progress.complete, progress.failed, progress.pending),
+                (64, 6, 0)
+            );
+            if full {
+                assert_eq!(progress.processed_this_call, Some(70));
+                let again = runner
+                    .run_to_completion_with_snapshot(|| {
+                        panic!("a finished sweep needs no snapshot")
+                    })
+                    .unwrap();
+                assert_eq!(again.processed_this_call, Some(0));
+            }
+            let files = stored_files(&root, &binary_id, &prepared.sweep_id);
+            assert_eq!(files.len(), 70 + 3, "70 artifacts and 3 result batches");
+            let page = read_page(&root, &binary_id, &prepared.sweep_id, 1, 70).unwrap();
+            let text: Vec<_> = page
+                .entries
+                .iter()
+                .map(|entry| {
+                    let result = entry.result.as_ref().unwrap();
+                    let artifact_id = result.artifact_id.as_ref().unwrap();
+                    let lines = crate::wasm_store::pseudocode_page(
+                        &root,
+                        &binary_id,
+                        entry.function_index,
+                        artifact_id,
+                        0,
+                        8,
+                    )
+                    .unwrap()
+                    .lines;
+                    (
+                        result.status,
+                        lines.into_iter().map(|line| line.text).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            assert_eq!(text[0].0, SweepResultStatus::Complete);
+            assert!(!text[0].1.is_empty());
+            assert_eq!(text[10].0, SweepResultStatus::Failed);
+            stores.push((files, text, test_root, scratch));
+        }
+        assert!(
+            stores[0].0 == stores[1].0,
+            "full run and slices store the same bytes"
+        );
+        assert_eq!(stores[0].1, stores[1].1);
+    }
+
+    #[test]
+    fn a_full_run_resumes_beside_a_held_claim_and_refuses_a_changed_snapshot() {
+        let (_test_root, scratch) = test_materialization().unwrap();
+        let root = scratch.directory();
+        let source = root.join("fixture.wasm");
+        fs::write(&source, module_with_bodies(40)).unwrap();
+        let snapshot = snapshot_input(&source, root, 1 << 20).unwrap();
+        let binary_id = &snapshot.binary_id;
+        let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path).unwrap();
+        let runner = Runner::open(root, binary_id, &prepared.sweep_id).unwrap();
+        let open = || Ok(snapshot.path.clone());
+        let slice = runner.run_with_snapshot(5, open).unwrap();
+        assert_eq!((slice.processed_this_call, slice.pending), (Some(5), 35));
+
+        // Another worker holds the claim of function 20.
+        let held = open_checked_lock(&runner.directory.join("claims/20.lock")).unwrap();
+        held.lock().unwrap();
+        let partial = runner.run_to_completion_with_snapshot(open).unwrap();
+        assert_eq!(
+            (partial.processed_this_call, partial.pending),
+            (Some(34), 1)
+        );
+        drop(held);
+
+        // A snapshot file whose bytes do not match the binary ID is refused
+        // before any row is published.
+        let mut changed = fs::read(&snapshot.path).unwrap();
+        let last = changed.len() - 1;
+        changed[last - 2] ^= 1;
+        let changed_path = snapshot.path.with_file_name("changed.bin");
+        fs::write(&changed_path, &changed).unwrap();
+        let error = runner
+            .run_to_completion_with_snapshot(|| Ok(changed_path.clone()))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("digest or size mismatch"),
+            "{error:#}"
+        );
+        assert_eq!(runner.progress().unwrap().pending, 1);
+        fs::remove_file(&changed_path).unwrap();
+
+        let done = runner.run_to_completion_with_snapshot(open).unwrap();
+        assert_eq!((done.processed_this_call, done.pending), (Some(1), 0));
+        let integrity = read_integrity(root, binary_id, &prepared.sweep_id, 0, 64).unwrap();
+        assert!(
+            integrity
+                .entries
+                .iter()
+                .skip(1)
+                .all(|entry| entry.integrity == sweep_results::ResultIntegrity::Verified)
+        );
     }
 }

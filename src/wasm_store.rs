@@ -30,6 +30,12 @@ const MAX_CHUNK_BYTES: u64 = 256 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const TRAILER_MAGIC: &[u8; 8] = b"ZWORDW01";
 const TRAILER_BYTES: u64 = 16;
+// Verified manifest indexes shared by every reader in the process. At most
+// eight stay cached, and their encoded manifests total at most 2 MiB; a
+// longer manifest is read and verified but never cached. A decoded chunk
+// location (two integers and a 64-character digest, about 120 bytes with
+// its allocation) is about the size of its encoding, so the cache holds a
+// little over 2 MiB at most, whatever the number of artifacts read.
 const MAX_CACHED_MANIFESTS: usize = 8;
 const MAX_CACHED_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 static CACHED_MANIFESTS: Mutex<VecDeque<CachedManifest>> = Mutex::new(VecDeque::new());
@@ -185,7 +191,67 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
 ) -> Result<Vec<Isolated<Result<WasmPseudocodeArtifact>>>> {
     let snapshot = WasmSnapshot::open(root, binary_id, path)?;
     let prepared = wasm::prepare_pseudocode_batch(path, &snapshot.bytes, indices)?;
-    let writer = PackedWriter::new(root, binary_id, &snapshot)?;
+    build_prepared_batch(root, binary_id, &snapshot, indices, prepared, profile)
+}
+
+/// A verified snapshot and its scanned bodies, kept for a whole sweep run.
+pub(crate) struct PreparedModule<'a> {
+    root: &'a Path,
+    binary_id: &'a str,
+    path: &'a Path,
+    snapshot: &'a WasmSnapshot,
+    bodies: wasm::ModuleBodies<'a>,
+}
+
+impl PreparedModule<'_> {
+    /// Build a batch as `build_pseudocode_batch_with_snapshot` does, from
+    /// the bodies decoded once for the run: the same artifacts, without
+    /// reading, hashing and scanning the module again.
+    pub(crate) fn build_batch(
+        &self,
+        indices: &[u32],
+        profile: crate::wasm_pseudocode::Profile,
+    ) -> Result<Vec<Isolated<Result<WasmPseudocodeArtifact>>>> {
+        let prepared = self.bodies.prepare_batch(self.path, indices)?;
+        build_prepared_batch(
+            self.root,
+            self.binary_id,
+            self.snapshot,
+            indices,
+            prepared,
+            profile,
+        )
+    }
+}
+
+/// Verify the snapshot and scan the module once, then run `work` with
+/// both. The module bytes stay resident for the call, as for one batch.
+pub(crate) fn with_prepared_module<R>(
+    root: &Path,
+    binary_id: &str,
+    path: &Path,
+    work: impl FnOnce(&PreparedModule<'_>) -> Result<R>,
+) -> Result<R> {
+    let snapshot = WasmSnapshot::open(root, binary_id, path)?;
+    let bodies = wasm::prepare_module_bodies(path, &snapshot.bytes)?;
+    work(&PreparedModule {
+        root,
+        binary_id,
+        path,
+        snapshot: &snapshot,
+        bodies,
+    })
+}
+
+fn build_prepared_batch(
+    root: &Path,
+    binary_id: &str,
+    snapshot: &WasmSnapshot,
+    indices: &[u32],
+    prepared: Vec<wasm::PreparedWasmFunction<'_>>,
+    profile: crate::wasm_pseudocode::Profile,
+) -> Result<Vec<Isolated<Result<WasmPseudocodeArtifact>>>> {
+    let writer = PackedWriter::new(root, binary_id, snapshot)?;
     // The module is scanned once for the batch; a panic in one function's
     // pseudocode is that function's alone and costs no second scan.
     let artifacts: Vec<_> = indices
@@ -234,11 +300,17 @@ impl WasmSnapshot {
         );
         let input = File::open(path)?;
         let module_size = input.metadata()?.len();
+        let retained = module_size.min(MAX_MODULE_BYTES + 1);
+        // One allocation of the size read, rather than doubling up to it
+        // through smaller buffers that stay behind as heap holes.
         let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(retained)?)
+            .context("allocating the WebAssembly snapshot buffer")?;
         let mut prefix = input.take(MAX_MODULE_BYTES + 1);
         prefix.read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 == module_size.min(MAX_MODULE_BYTES + 1),
+            bytes.len() as u64 == retained,
             "WebAssembly snapshot size changed while reading"
         );
         // The bytes analyzed under this identity must be the bytes it names.
@@ -246,15 +318,17 @@ impl WasmSnapshot {
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let mut hashed = bytes.len() as u64;
-        let mut rest = prefix.into_inner();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let read = rest.read(&mut buffer)?;
-            if read == 0 {
-                break;
+        if hashed < module_size {
+            let mut rest = prefix.into_inner();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let read = rest.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                hashed += read as u64;
             }
-            hasher.update(&buffer[..read]);
-            hashed += read as u64;
         }
         ensure!(
             hashed == module_size && format!("{:x}", hasher.finalize()) == binary_id,
@@ -589,8 +663,9 @@ fn open_artifact(
             .iter()
             .position(|entry| entry.path == path && entry.file_size == size)
     {
+        // INVARIANT: `position` just returned `index` for this locked cache.
         let entry = cache.remove(index).expect("cache position exists");
-        let manifest = entry.manifest.clone();
+        let manifest = Arc::clone(&entry.manifest);
         cache.push_back(entry);
         return Ok((input, manifest));
     }
@@ -631,6 +706,9 @@ fn open_artifact(
         cache.retain(|entry| entry.path != path);
         let mut retained: u64 = cache.iter().map(|entry| entry.manifest_size).sum();
         while cache.len() >= MAX_CACHED_MANIFESTS || retained + length > MAX_CACHED_MANIFEST_BYTES {
+            // INVARIANT: an empty cache has `len() == 0 < MAX_CACHED_MANIFESTS`
+            // and `retained == 0`, and `length <= MAX_CACHED_MANIFEST_BYTES` was
+            // checked above, so the loop runs only while an entry is left.
             let expired = cache.pop_front().expect("cache exceeds budget");
             retained -= expired.manifest_size;
         }
@@ -638,7 +716,7 @@ fn open_artifact(
             path,
             file_size: size,
             manifest_size: length,
-            manifest: manifest.clone(),
+            manifest: Arc::clone(&manifest),
         });
     }
     Ok((input, manifest))
@@ -831,6 +909,48 @@ mod tests {
         let last_page = pseudocode_page(root, binary_id, 0, artifact_id, 128, 100)?;
         assert_eq!(last_page.lines.len(), 23);
         assert_eq!(last_page.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_cache_keeps_at_most_eight_indexes_and_two_mib() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("wasm-store");
+        let staging = Materialization::new(&root)?;
+        let root = staging.directory();
+        let path = root.join("module.wasm");
+        // Ten () -> () functions, each a single `nop`.
+        let mut bytes = vec![0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 11, 10];
+        bytes.extend([0; 10]);
+        bytes.extend([10, 41, 10]);
+        for _ in 0..10 {
+            bytes.extend([3, 0, 0x01, 0x0b]);
+        }
+        fs::write(&path, bytes)?;
+        let snapshot = snapshot_input(&path, root, crate::store::default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let artifacts = (0..10)
+            .map(|index| build_pseudocode_with_snapshot(root, binary_id, index, &snapshot.path))
+            .collect::<Result<Vec<_>>>()?;
+        let within_budget = || {
+            let cache = CACHED_MANIFESTS.lock().unwrap();
+            let bytes: u64 = cache.iter().map(|entry| entry.manifest_size).sum();
+            assert!(
+                cache.len() <= MAX_CACHED_MANIFESTS,
+                "{} entries",
+                cache.len()
+            );
+            assert!(bytes <= MAX_CACHED_MANIFEST_BYTES, "{bytes} bytes");
+        };
+        // Reading more artifacts than the cache holds evicts the oldest; an
+        // evicted index is verified again on its next read.
+        for _ in 0..2 {
+            for (index, artifact) in (0..).zip(&artifacts) {
+                let page = pseudocode_page(root, binary_id, index, &artifact.artifact_id, 0, 4)?;
+                assert_eq!(page.lines.len(), 2);
+                assert_eq!(page.artifact.metadata.index, index);
+                within_budget();
+            }
+        }
         Ok(())
     }
 }

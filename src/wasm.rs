@@ -9,12 +9,15 @@ use crate::wasm_pseudocode::{Control, Profile as PseudocodeProfile};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wasmparser::{
-    Encoding, ExternalKind, FuncToValidate, FuncType, FuncValidator, FunctionBody, Operator,
-    OperatorsReader, Parser, Payload, TypeRef, ValidPayload, Validator, ValidatorResources,
-    WasmModuleResources, types::Types,
+    BinaryReader, Encoding, ExternalKind, FuncToValidate, FuncType, FuncValidator, FunctionBody,
+    Operator, OperatorsReader, Parser, Payload, TypeRef, ValidPayload, Validator,
+    ValidatorResources, WasmFeatures, WasmModuleResources, types::Types,
 };
 
 pub(crate) const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+// A scanned module is at most MAX_MODULE_BYTES long, so every byte offset
+// a body table keeps fits in 32 bits.
+const _: () = assert!(MAX_MODULE_BYTES <= u32::MAX as u64);
 pub(crate) const MAX_PAGE_ITEMS: usize = 128;
 pub(crate) const MAX_OPERATORS: usize = 1_000_000;
 const MAX_TEXT_BYTES: usize = 256;
@@ -177,6 +180,168 @@ struct Scan<'a> {
     selected_bodies: Vec<(u32, SelectedBody<'a>)>,
     imported_functions: usize,
     page: WasmModulePage,
+    bodies: Option<BodyTable>,
+}
+
+/// Every local body one validating scan found, so a whole sweep scans its
+/// module once instead of once per batch. A body costs 16 bytes here: its
+/// reader, validator target and signature are rebuilt for its batch.
+#[derive(Default)]
+struct BodyTable {
+    bodies: Vec<LocalBody>,
+    shared: Option<SharedTarget>,
+    types: Option<Types>,
+    recorded: usize,
+    mismatch: bool,
+}
+
+/// What the validator targets and body readers of one module share.
+struct SharedTarget {
+    resources: ValidatorResources,
+    validator_features: WasmFeatures,
+    reader_features: WasmFeatures,
+}
+
+/// One local function: its declared type and the byte ranges of its
+/// declaration and body.
+#[derive(Clone, Copy)]
+struct LocalBody {
+    type_index: u32,
+    declaration_offset: u32,
+    start: u32,
+    end: u32,
+}
+
+impl BodyTable {
+    fn record(
+        &mut self,
+        index: usize,
+        first_body: usize,
+        body: &FunctionBody<'_>,
+        validated: &ValidPayload<'_>,
+    ) {
+        let ValidPayload::Func(target, _) = validated else {
+            self.mismatch = true;
+            return;
+        };
+        let range = body.range();
+        let entry = index
+            .checked_sub(first_body)
+            .and_then(|local| self.bodies.get_mut(local));
+        match entry {
+            Some(entry) if entry.type_index == target.ty && target.index as usize == index => {
+                entry.start = range.start as u32;
+                entry.end = range.end as u32;
+                self.recorded += 1;
+            }
+            _ => self.mismatch = true,
+        }
+        if self.shared.is_none() {
+            self.shared = Some(SharedTarget {
+                // A share of the validator's module state, not a copy.
+                resources: target.resources.clone(),
+                validator_features: target.features,
+                reader_features: body.get_binary_reader().features(),
+            });
+        }
+    }
+}
+
+/// A module scanned once, whose local bodies any number of batches reuse.
+pub(crate) struct ModuleBodies<'a> {
+    bytes: &'a [u8],
+    page: WasmModulePage,
+    first_body: u32,
+    table: BodyTable,
+}
+
+/// Scan and validate a module's metadata once, keeping its local bodies.
+pub(crate) fn prepare_module_bodies<'a>(path: &Path, bytes: &'a [u8]) -> Result<ModuleBodies<'a>> {
+    let mut scan = scan_module(path, bytes, 0, 0, Some(&[]), Some(BodyTable::default()));
+    require_complete_metadata(&scan.page)?;
+    let table = scan
+        .bodies
+        .take()
+        .context("WebAssembly scan returned no body table")?;
+    ensure!(
+        !table.mismatch
+            && table.types.is_some()
+            && table.recorded == table.bodies.len()
+            && scan.imported_functions + table.bodies.len() == scan.page.function_count,
+        "WebAssembly body table for {} is inconsistent with its validation",
+        scan.page.path
+    );
+    Ok(ModuleBodies {
+        bytes,
+        first_body: u32::try_from(scan.imported_functions)
+            .context("WebAssembly imported function count overflow")?,
+        page: scan.page,
+        table,
+    })
+}
+
+impl<'a> ModuleBodies<'a> {
+    /// Prepare strictly ascending function indices as
+    /// `prepare_pseudocode_batch` would, without scanning the module again.
+    /// A batch naming an imported or unknown index takes that path instead.
+    pub(crate) fn prepare_batch(
+        &self,
+        path: &Path,
+        indices: &[u32],
+    ) -> Result<Vec<PreparedWasmFunction<'a>>> {
+        ensure!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "WebAssembly batch indices must be strictly ascending",
+        );
+        let (Some(shared), Some(types)) = (&self.table.shared, &self.table.types) else {
+            return prepare_pseudocode_batch(path, self.bytes, indices);
+        };
+        let mut prepared = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let entry = index
+                .checked_sub(self.first_body)
+                .and_then(|local| self.table.bodies.get(local as usize));
+            let Some((entry, bytes)) = entry.and_then(|entry| {
+                let bytes = self.bytes.get(entry.start as usize..entry.end as usize)?;
+                Some((entry, bytes))
+            }) else {
+                return prepare_pseudocode_batch(path, self.bytes, indices);
+            };
+            let start = u64::from(entry.start);
+            let function = WasmFunction {
+                index,
+                type_index: entry.type_index,
+                declaration_offset: u64::from(entry.declaration_offset),
+                import: None,
+                signature: signature(types, entry.type_index),
+                body: Some(WasmSpan {
+                    byte_offset: start,
+                    byte_size: bytes.len() as u64,
+                }),
+            };
+            let target = FuncToValidate {
+                // A share of the validator's module state, not a copy.
+                resources: shared.resources.clone(),
+                index,
+                ty: entry.type_index,
+                features: shared.validator_features,
+            };
+            let body = FunctionBody::new(BinaryReader::new_features(
+                bytes,
+                start,
+                shared.reader_features,
+            ));
+            prepared.push(prepare_function(
+                &self.page,
+                index,
+                0,
+                MAX_OPERATORS,
+                Some(function),
+                Some((target, body)),
+            ));
+        }
+        Ok(prepared)
+    }
 }
 
 pub(crate) struct PreparedWasmFunction<'a> {
@@ -448,9 +613,21 @@ fn scan<'a>(
     limit: usize,
     selected: Option<&[u32]>,
 ) -> Scan<'a> {
+    scan_module(path, bytes, offset, limit, selected, None)
+}
+
+fn scan_module<'a>(
+    path: &Path,
+    bytes: &'a [u8],
+    offset: usize,
+    limit: usize,
+    selected: Option<&[u32]>,
+    bodies: Option<BodyTable>,
+) -> Scan<'a> {
     #[cfg(test)]
     tests::SCANS.with(|count| count.set(count.get() + 1));
     let mut scan = Scan {
+        bodies,
         selected_bodies: Vec::new(),
         imported_functions: 0,
         page: WasmModulePage {
@@ -556,8 +733,20 @@ fn read_module<'a>(
                 scan.imported_functions = next_body;
             }
             Payload::FunctionSection(section) => {
+                if let Some(table) = &mut scan.bodies {
+                    // The validator has bounded this count by its function limit.
+                    table.bodies.reserve_exact(section.count() as usize);
+                }
                 for item in section.into_iter_with_offsets() {
                     let (declaration_offset, type_index) = item?;
+                    if let Some(table) = &mut scan.bodies {
+                        table.bodies.push(LocalBody {
+                            type_index,
+                            declaration_offset: declaration_offset as u32,
+                            start: 0,
+                            end: 0,
+                        });
+                    }
                     let index = scan.page.function_count;
                     if includes_function(index as u32) {
                         scan.page.functions.push(WasmFunction {
@@ -598,6 +787,9 @@ fn read_module<'a>(
                 }
             }
             Payload::CodeSectionEntry(body) => {
+                if let Some(table) = &mut scan.bodies {
+                    table.record(next_body, scan.imported_functions, &body, &validated);
+                }
                 if let Ok(slot) = scan
                     .page
                     .functions
@@ -621,6 +813,9 @@ fn read_module<'a>(
                 if let ValidPayload::End(types) = validated {
                     for entry in &mut scan.page.functions {
                         entry.signature = signature(&types, entry.type_index);
+                    }
+                    if let Some(table) = &mut scan.bodies {
+                        table.types = Some(types);
                     }
                 }
             }
@@ -1019,5 +1214,100 @@ pub(crate) mod tests {
         assert!(prepare_pseudocode_batch(path, &bytes, &[2, 2]).is_err());
         assert!(sweep_inventory(path, &bytes[..bytes.len() - 1]).is_err());
         assert!(prepare_pseudocode_batch(path, &bytes[..bytes.len() - 1], &[0]).is_err());
+    }
+
+    #[test]
+    fn reused_bodies_prepare_every_batch_as_its_own_scan_does() {
+        let path = Path::new("fixture.wasm");
+        // An import, then three local bodies of two types:
+        // (func (param i32) (result i32) local.get 0 call 0)
+        // (func (local i64) nop)
+        // (func (param i32) (result i32) local.get 0)
+        let module = [
+            0, 97, 115, 109, 1, 0, 0, 0, // header
+            1, 9, 2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0, // types
+            2, 9, 1, 3, b'e', b'n', b'v', 1, b'f', 0, 0, // import
+            3, 4, 3, 0, 1, 0, // functions
+            10, 19, 3, 6, 0, 0x20, 0, 0x10, 0, 0x0b, 5, 1, 1, 0x7e, 0x01, 0x0b, 4, 0, 0x20, 0,
+            0x0b, // code
+        ];
+        // The last body reads a local it does not have: only it fails.
+        let mut malformed = module.to_vec();
+        let operand = malformed.len() - 2;
+        malformed[operand] = 5;
+        let report = |bytes: &[u8], batch: Vec<PreparedWasmFunction<'_>>| {
+            batch
+                .into_iter()
+                .map(|prepared| {
+                    let mut lines = Vec::new();
+                    let summary = visit_prepared_pseudocode(
+                        bytes,
+                        prepared,
+                        PseudocodeProfile::CURRENT,
+                        |line| {
+                            lines.push(line);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    serde_json::json!([
+                        summary.status,
+                        summary.diagnostic,
+                        summary.function_body_validated,
+                        summary.unmodeled_operator_count,
+                        summary.function,
+                        summary.total_local_groups,
+                        summary.local_groups_preview,
+                        lines,
+                    ])
+                })
+                .collect::<Vec<_>>()
+        };
+        for (bytes, last) in [
+            (&module[..], WasmStatus::Complete),
+            (&malformed[..], WasmStatus::Failed),
+        ] {
+            SCANS.with(|scans| scans.set(0));
+            let bodies = prepare_module_bodies(path, bytes).unwrap();
+            let batches: [&[u32]; 4] = [&[1, 2, 3], &[2], &[1, 3], &[3]];
+            let reused: Vec<_> = batches
+                .iter()
+                .map(|indices| report(bytes, bodies.prepare_batch(path, indices).unwrap()))
+                .collect();
+            assert_eq!(
+                SCANS.with(|scans| scans.get()),
+                1,
+                "one scan for all batches"
+            );
+            for (indices, reused) in batches.iter().zip(&reused) {
+                let scanned = report(
+                    bytes,
+                    prepare_pseudocode_batch(path, bytes, indices).unwrap(),
+                );
+                assert_eq!(reused, &scanned, "{indices:?}");
+            }
+            assert_eq!(reused[3][0][0], serde_json::json!(last));
+            assert_eq!(reused[1][0][4]["signature"]["parameter_count"], 0);
+            assert_eq!(reused[1][0][6][0]["value_type"], "i64");
+
+            // An imported index takes the scanning path and agrees with it.
+            SCANS.with(|scans| scans.set(0));
+            let mixed = report(bytes, bodies.prepare_batch(path, &[0, 1]).unwrap());
+            assert_eq!(SCANS.with(|scans| scans.get()), 1);
+            assert_eq!(
+                mixed,
+                report(
+                    bytes,
+                    prepare_pseudocode_batch(path, bytes, &[0, 1]).unwrap()
+                )
+            );
+            assert!(bodies.prepare_batch(path, &[2, 1]).is_err());
+        }
+        let truncated = &module[..module.len() - 1];
+        let error = prepare_module_bodies(path, truncated).err().unwrap();
+        let scanned = prepare_pseudocode_batch(path, truncated, &[1])
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), scanned.to_string());
     }
 }

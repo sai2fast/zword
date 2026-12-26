@@ -229,6 +229,12 @@ struct WasmSweepRunInput {
     sweep: BytecodeSweepInput,
     #[arg(long, default_value_t = 8)]
     max_functions: usize,
+    #[arg(
+        long,
+        conflicts_with = "max_functions",
+        help = "Run until no unclaimed functions remain, scanning the module once"
+    )]
+    all: bool,
 }
 
 #[derive(Args)]
@@ -1298,7 +1304,7 @@ enum Command {
     WasmReadDecompilation(WasmPseudocodePageInput),
     /// Prepare a resumable pseudocode sweep of a core WebAssembly module.
     WasmSweepPrepare(BytecodeSweepPrepareInput),
-    /// Process a bounded slice of a prepared WebAssembly sweep.
+    /// Process a bounded slice of a prepared WebAssembly sweep, or all of it with --all.
     WasmSweepRun(WasmSweepRunInput),
     /// Read durable WebAssembly sweep progress and coverage counts.
     WasmSweepProgress(BytecodeSweepInput),
@@ -3809,10 +3815,13 @@ fn run(command: Command) -> Result<()> {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
             } = input.sweep;
-            let progress = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?
-                .run_with_snapshot(input.max_functions, || {
-                    store::open_snapshot(&store, &binary_id)
-                })?;
+            let runner = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
+            let open = || store::open_snapshot(&store, &binary_id);
+            let progress = if input.all {
+                runner.run_to_completion_with_snapshot(open)?
+            } else {
+                runner.run_with_snapshot(input.max_functions, open)?
+            };
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::WasmSweepProgress(BytecodeSweepInput {
