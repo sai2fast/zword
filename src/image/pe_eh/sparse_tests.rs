@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use super::handler_fixtures::{
-    C_THUNK, C_WRAPPER, COOKIE_HANDLER, COOKIE_SLOT, FH4_THUNK, SCOPE_ACTIONS, SCOPE_BEGIN,
-    SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, import_handlers, scope_fh4,
+    C_THUNK, C_WRAPPER, COOKIE_HANDLER, COOKIE_SLOT, FH3_THUNK, FH4_THUNK, SCOPE_ACTIONS,
+    SCOPE_BEGIN, SCOPE_CATCH, SCOPE_CONTINUATION, SCOPE_DATA, SCOPE_END, import_handlers,
+    scope_fh4,
 };
 use crate::{
     analysis::{
@@ -464,6 +465,110 @@ fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
     let wrong_import = examine(&bytes, "throw-other-import", true).fh4.unwrap();
     assert_eq!(wrong_import.partial, original_fh4.partial);
     assert!(wrong_import.rethrow_catches.is_empty());
+}
+
+/// `try { f(); return 1; } catch (const E&) { return -1; }` as MSVC writes it
+/// for `__CxxFrameHandler3`: one function whose catch is typed.
+#[test]
+fn a_typed_fh3_catch_shows_its_continuation_and_earlier_profiles_keep_theirs() {
+    const ENTRY: u32 = SCOPE_BEGIN as u32;
+    const CATCH: u32 = SCOPE_CATCH as u32;
+    const CONTINUATION: u32 = ENTRY + 0x10;
+    const DATA: u32 = SCOPE_DATA as u32;
+    const INFO: u32 = DATA + 0x10;
+    const LOAD: u32 = CATCH + 13;
+    // A funclet's own unwind record names its parent's FuncInfo.
+    const CATCH_UNWIND: u32 = DATA + 0xa0;
+    let relative = |after: u32, target: u32| target.wrapping_sub(after).to_le_bytes();
+    let mut body = vec![0x48, 0x83, 0xec, 0x38, 0xe8]; // sub rsp, 38h; call f
+    body.extend(relative(ENTRY + 9, 0x1f2020));
+    body.extend([0xb8, 1, 0, 0, 0, 0xeb, 5]); // mov eax, 1; jmp to the epilogue
+    body.extend([0xb8, 0xff, 0xff, 0xff, 0xff]); // the continuation: mov eax, -1
+    body.extend([0x48, 0x83, 0xc4, 0x38, 0xc3]); // add rsp, 38h; ret
+    // mov [rsp+10h], rdx; push rbp; sub rsp, 20h; mov rbp, rdx; lea rax, ..
+    let mut catch = unhex("4889542410554883ec20488bea488d05");
+    catch.extend(relative(LOAD + 7, CONTINUATION));
+    catch.extend([0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3]); // add rsp, 20h; pop rbp; ret
+    let mut bytes = fixture_with(|pe| {
+        pe.put(ENTRY, &body);
+        pe.put(CATCH, &catch);
+        pe.words(DATA - 8, &[0x19, FH3_THUNK as u32, INFO]);
+        pe.words(CATCH_UNWIND, &[0x19, FH3_THUNK as u32, INFO]);
+        let (unwind, tries) = (INFO + 0x30, INFO + 0x40);
+        let (catches, states) = (INFO + 0x54, INFO + 0x68);
+        pe.words(
+            INFO,
+            &[0x1993_0522, 2, unwind, 1, tries, 3, states, 0x20, 0, 1],
+        );
+        pe.words(unwind, &[u32::MAX, 0, u32::MAX, 0]);
+        pe.words(tries, &[0, 0, 1, 1, catches]);
+        pe.words(catches, &[9, 0x72c000, 0x28, CATCH, 0x38]);
+        pe.words(states, &[ENTRY + 4, 0, ENTRY + 9, u32::MAX, CATCH + 13, 1]);
+    });
+    let layout = Builder::new();
+    let pdata = layout.offset(0x740000, 0x400);
+    let row = bytes[pdata..pdata + 0x400]
+        .chunks_exact(12)
+        .position(|row| super::dword(row, 0) == u64::from(CATCH))
+        .unwrap();
+    let end = pdata + row * 12 + 4;
+    bytes[end..end + 4].copy_from_slice(&(CATCH + catch.len() as u32).to_le_bytes());
+    bytes[end + 4..end + 8].copy_from_slice(&CATCH_UNWIND.to_le_bytes());
+    let opened = open(&bytes, "fh3-typed");
+    let undecoded = "Windows FH3 catch continuations are not decoded".to_owned();
+
+    let graph = analyze_function(&opened.0, BASE + SCOPE_BEGIN, LIMITS).unwrap();
+    assert!(
+        graph.warnings.contains(&UNMODELED.to_owned()),
+        "{:?}",
+        graph.warnings
+    );
+    assert!(!graph.warnings.contains(&undecoded), "{:?}", graph.warnings);
+    let cleanup = graph.exception_cleanup.as_ref().unwrap();
+    let [site] = cleanup.evidence.call_sites.as_slice() else {
+        panic!("one continuation, guarded once: {:?}", cleanup.evidence);
+    };
+    assert_eq!(site.protected_start, BASE + u64::from(ENTRY) + 4);
+    assert_eq!(site.protected_end, BASE + u64::from(ENTRY) + 9);
+    assert_eq!(site.landing_pad, Some(BASE + u64::from(CONTINUATION)));
+    assert_eq!(site.file_offset, layout.offset(LOAD, 7) as u64);
+    assert_eq!(unhex(&site.bytes), catch[13..20]);
+    for witness in &scope(&graph).witnesses {
+        let start = witness.file_offset as usize;
+        let original = unhex(&witness.bytes);
+        assert_eq!(original, bytes[start..start + original.len()]);
+    }
+
+    let context = crate::decompile::pipeline::Context::current();
+    let text: Vec<String> = crate::decompile::pipeline::run(&graph, &context)
+        .decompilation
+        .lines
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    let text = text.join("\n");
+    assert!(
+        text.contains("exception_continuation_180350510()"),
+        "{text}"
+    );
+    assert!(text.contains("return 0xffffffff;"), "{text}");
+    assert!(
+        text.contains("returned by the catch funclet at 0x1805de70d"),
+        "{text}"
+    );
+
+    // The graphs saved plans were made with do not change.
+    for profile in [
+        AnalysisProfile::PreSignedDispatch,
+        AnalysisProfile::PreShiftedDispatch,
+    ] {
+        let graph =
+            analyze_function_with_profile(&opened.0, BASE + SCOPE_BEGIN, LIMITS, profile, None)
+                .unwrap();
+        assert!(graph.warnings.contains(&undecoded), "{:?}", graph.warnings);
+        let cleanup = graph.exception_cleanup.as_ref().unwrap();
+        assert!(cleanup.evidence.call_sites.is_empty() && cleanup.blocks.is_empty());
+    }
 }
 
 /// The opened image. Its file is removed when the test ends, also by a panic.
