@@ -3721,6 +3721,8 @@ mod callee_log {
         /// of `argument_reads`. Written after the used arguments, which are
         /// then written even when empty.
         reads_from: BTreeMap<u64, u32>,
+        /// `CalleeSource::aarch64_dead_entry_args` masks (bit 89), by callee entry.
+        dead_entry_args: BTreeMap<u64, u16>,
     }
 
     /// Of a packed vector-read answer: the function was asked about by
@@ -3890,6 +3892,7 @@ mod callee_log {
                 && self.guarded_reads.is_empty()
                 && self.used_reads.is_empty()
                 && self.reads_from.is_empty()
+                && self.dead_entry_args.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3912,7 +3915,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let from = !self.reads_from.is_empty();
+            let dead_args = !self.dead_entry_args.is_empty();
+            let from = !self.reads_from.is_empty() || dead_args;
             let used = !self.used_reads.is_empty() || from;
             let guarded = !self.guarded_reads.is_empty() || used;
             let most = !self.reads_at_most.is_empty() || guarded;
@@ -4209,6 +4213,15 @@ mod callee_log {
             }
             if from {
                 push_masks(out, entry, &self.reads_from);
+            }
+            if dead_args {
+                push_varint(out, self.dead_entry_args.len() as u64);
+                let mut previous = entry;
+                for (&address, &mask) in &self.dead_entry_args {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(mask));
+                    previous = address;
+                }
             }
         }
 
@@ -4860,10 +4873,26 @@ mod callee_log {
                         .context("callee answer has an invalid argument mask")
                 })?;
                 ensure!(
-                    !answers.is_empty() && answers.values().all(|&places| places != 0),
+                    (!answers.is_empty() || !input.0.is_empty())
+                        && answers.values().all(|&places| places != 0),
                     "callee answers have an invalid section of reads from a place on"
                 );
                 answers
+            };
+            let dead_entry_args = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let entries = read_keyed(input, entry, |input| {
+                    let mask = u16::try_from(input.varint()?)
+                        .context("dead entry argument mask is too large")?;
+                    ensure!(mask != 0, "callee answer has an empty dead entry mask");
+                    Ok(mask)
+                })?;
+                ensure!(
+                    !entries.is_empty(),
+                    "callee answers have an empty dead entry section"
+                );
+                entries
             };
             let extension = Self {
                 defined_names,
@@ -4917,6 +4946,7 @@ mod callee_log {
                 guarded_reads,
                 used_reads,
                 reads_from,
+                dead_entry_args,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5736,6 +5766,14 @@ mod callee_log {
             self.argument_reads.get(&address).copied()
         }
 
+        fn aarch64_dead_entry_args(&self, address: u64) -> u16 {
+            self.extension
+                .dead_entry_args
+                .get(&address)
+                .copied()
+                .unwrap_or(0)
+        }
+
         fn reads_argument_from(&self, address: u64, _: CallConvention, place: usize) -> bool {
             let places = |answers: &BTreeMap<u64, u32>| answers.get(&address).copied();
             let behind = |mask: u32| mask.checked_shr(place as u32).unwrap_or(0) != 0;
@@ -6419,6 +6457,18 @@ mod callee_log {
                 self.log.borrow_mut().argument_reads.insert(address, mask);
             }
             answer
+        }
+
+        fn aarch64_dead_entry_args(&self, address: u64) -> u16 {
+            let mask = self.inner.aarch64_dead_entry_args(address);
+            if mask != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .dead_entry_args
+                    .insert(address, mask);
+            }
+            mask
         }
 
         fn reads_argument_from(
@@ -14567,8 +14617,12 @@ mod tests {
             profile::before_explicit_returns().id | (1 << 99)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_aapcs64_dead_args().id,
             profile::before_outputs_025().id | (1 << 60)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_aapcs64_dead_args().id | (1 << 89)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -15492,6 +15546,30 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dead_entry_args_round_trip_with_empty_preceding_sections() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+
+        struct DeadArgsSource;
+        impl CalleeSource for DeadArgsSource {
+            fn aarch64_dead_entry_args(&self, address: u64) -> u16 {
+                if address == ENTRY + 0x40 { 1 } else { 0 }
+            }
+        }
+
+        let recording = Recording::new(&DeadArgsSource);
+        assert_eq!(recording.aarch64_dead_entry_args(ENTRY + 0x40), 1);
+        let log = recording.into_log();
+        let encoded = log.encode(ENTRY)?;
+        let decoded = CalleeLog::decode(&encoded, ENTRY)?;
+        assert_eq!(decoded, log);
+        assert_eq!(decoded.aarch64_dead_entry_args(ENTRY + 0x40), 1);
+        let mut trailing_zero = encoded.clone();
+        trailing_zero.push(0);
+        assert!(CalleeLog::decode(&trailing_zero, ENTRY).is_err());
         Ok(())
     }
 }
