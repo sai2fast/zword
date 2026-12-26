@@ -6904,6 +6904,17 @@ fn named_noreturn_target(
     target: u64,
     isa: InstructionSet,
 ) -> Option<(String, bool)> {
+    if let Some(view) = image.dyld_cache_view()
+        && let Some(binding) = view.binding(target)
+        && binding.provider == "/usr/lib/libSystem.B.dylib"
+        && let Some(name) = binding.raw.strip_prefix('_')
+        && is_noreturn_name(name, false)
+    {
+        return Some((
+            format!("{}!{name} does not return", binding.provider),
+            false,
+        ));
+    }
     let name = match isa {
         InstructionSet::Power(variant) if settles_later_elf_calls(image) => {
             image.power_noreturn_name(variant, target)

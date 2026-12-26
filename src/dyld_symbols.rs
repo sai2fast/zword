@@ -694,11 +694,20 @@ pub struct ImageCaches {
     exports: Mutex<HashMap<u64, Arc<ExportNames>>>,
 }
 
+/// Maximum distinct export spellings kept at one address before marking it
+/// ambiguous for cross-image provider verification.
+const MAX_EXPORT_ALIASES_PER_ADDRESS: usize = 64;
+
 /// Exported code and data addresses of one image: the names other images
 /// bind to, so cross-image call targets are named without reading the
 /// target image's whole symbol tables.
 #[derive(Debug, Default)]
 pub struct ExportNames {
+    /// Additional export spellings beyond the primary shortest spelling in
+    /// `by_address`. A resolver is never treated as a proven regular export.
+    pub(crate) aliases: BTreeMap<u64, Vec<String>>,
+    pub(crate) ambiguous: std::collections::BTreeSet<u64>,
+    pub(crate) forwards: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub by_address: BTreeMap<u64, String>,
     pub complete: bool,
 }
@@ -806,6 +815,9 @@ impl DyldFiles {
         }
         let layout = self.layout(index)?;
         let mut names = ExportNames {
+            aliases: BTreeMap::new(),
+            ambiguous: std::collections::BTreeSet::new(),
+            forwards: BTreeMap::new(),
             by_address: BTreeMap::new(),
             complete: true,
         };
@@ -817,7 +829,13 @@ impl DyldFiles {
                 );
                 let address = layout.linkedit_address(u64::from(offset), u64::from(size))?;
                 let trie = self.read_vm_vec(address, size as usize)?;
-                Ok(walk_export_trie(&trie, layout.address, &[], MAX_EXPORTS))
+                let providers: Vec<String> = layout.dylibs.iter().map(|d| d.name.clone()).collect();
+                Ok(walk_export_trie(
+                    &trie,
+                    layout.address,
+                    &providers,
+                    MAX_EXPORTS,
+                ))
             })();
             match read {
                 Ok(walk) => {
@@ -825,9 +843,44 @@ impl DyldFiles {
                     for export in walk.exports {
                         let address = match export.kind {
                             ExportKind::Regular { address } => address,
-                            ExportKind::StubAndResolver { stub, .. } => stub,
+                            ExportKind::StubAndResolver { stub, resolver } => {
+                                names.ambiguous.insert(stub);
+                                names.ambiguous.insert(resolver);
+                                stub
+                            }
+                            ExportKind::Reexport {
+                                library: Some(provider),
+                                imported_name,
+                                ..
+                            } => {
+                                let imported = if imported_name.is_empty() {
+                                    export.name.clone()
+                                } else {
+                                    imported_name
+                                };
+                                names
+                                    .forwards
+                                    .entry(provider)
+                                    .or_default()
+                                    .entry(imported)
+                                    .or_default()
+                                    .push(export.name);
+                                continue;
+                            }
                             _ => continue,
                         };
+                        if let Some(prior) = names.by_address.get(&address) {
+                            let extra = names.aliases.entry(address).or_default();
+                            if extra.len() >= MAX_EXPORT_ALIASES_PER_ADDRESS - 1
+                                || prior == &export.name
+                            {
+                                names.ambiguous.insert(address);
+                            } else if prior.len() <= export.name.len() {
+                                extra.push(export.name.clone());
+                            } else {
+                                extra.push(prior.clone());
+                            }
+                        }
                         // Keep the shortest name at an address, as name_at does.
                         match names.by_address.get(&address) {
                             Some(kept) if kept.len() <= export.name.len() => {}

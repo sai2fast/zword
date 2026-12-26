@@ -79,6 +79,7 @@ pub(super) const MAX_ANSWERS: usize = 1 << 16;
 pub(super) struct LiteralAnswers {
     pub(super) reads: BTreeMap<(u64, u16), u64>,
     pub(super) imports: BTreeMap<u64, ImportPointer>,
+    pub(super) cache_guards: std::collections::BTreeSet<u64>,
     pub(super) symbols: BTreeMap<u64, (u64, String)>,
     pub(super) functions: BTreeMap<u64, (String, bool)>,
     pub(super) kinds: BTreeMap<u64, FunctionValue>,
@@ -158,6 +159,10 @@ impl LiteralSource for LiteralAnswers {
 
     fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
         self.imports.get(&slot)
+    }
+
+    fn cache_guard(&self, slot: u64) -> bool {
+        self.cache_guards.contains(&slot)
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -307,8 +312,19 @@ impl LiteralSource for LiteralRecorder<'_> {
         let size = text_bytes(&answer.name)
             .saturating_add(text_bytes(&answer.raw))
             .saturating_add(answer.library.as_deref().map_or(0, text_bytes));
+        let guard = self.inner.cache_guard(slot);
         self.keep(|a| &mut a.imports, slot, answer, size);
+        if guard
+            && let Some(answers) = self.pending.borrow_mut().answers.as_mut()
+            && answers.imports.contains_key(&slot)
+        {
+            answers.cache_guards.insert(slot);
+        }
         Some(answer)
+    }
+
+    fn cache_guard(&self, slot: u64) -> bool {
+        self.import_pointer(slot).is_some() && self.inner.cache_guard(slot)
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {

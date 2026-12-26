@@ -82,6 +82,8 @@ impl Entry {
 pub enum SelectorBasis {
     /// Observed: the argument is a load from this selector reference.
     SelectorReference(u64),
+    /// Observed: the shared-cache selector table holds the string at this address.
+    SelectorString(u64),
     /// Observed: the name of the selector stub the call reaches.
     StubName(u64),
     /// Inferred: SSA joins loads of these selector references, which all
@@ -97,6 +99,7 @@ impl SelectorBasis {
     pub fn label(&self) -> &'static str {
         match self {
             Self::SelectorReference(_) => "selector_reference",
+            Self::SelectorString(_) => "selector_string",
             Self::StubName(_) => "stub_name",
             Self::Dataflow(_) => "dataflow",
         }
@@ -188,6 +191,12 @@ pub fn method_of(callees: &dyn CalleeSource, entry: u64) -> Option<(String, bool
 /// The runtime entry point and, for a stub, the selector its name carries.
 fn entry_of(call: &RecoveredCall, callees: &dyn CalleeSource) -> Option<(Entry, Option<String>)> {
     if let Some(entry) = call.name.as_deref().and_then(Entry::of) {
+        if entry == Entry::Send
+            && let Some(target) = call.target
+            && let Some(selector) = callees.objc_selector(target).filter(|s| !s.is_empty())
+        {
+            return Some((Entry::Stub(target), Some(selector)));
+        }
         return Some((entry, None));
     }
     // A selector stub is printed as `objc_msgSend_<selector as identifier>`;
@@ -274,6 +283,12 @@ fn selector_of(
     value: ValueId,
     callees: &dyn CalleeSource,
 ) -> Option<(String, SelectorBasis)> {
+    if let Op::Const(address) = function.values.get(value as usize)?.op {
+        let address = u64::try_from(address.get()).ok()?;
+        return callees
+            .objc_selector(address)
+            .map(|name| (name, SelectorBasis::SelectorString(address)));
+    }
     if let Some(slot) = slot_of(function, value) {
         return callees
             .objc_selector(slot)

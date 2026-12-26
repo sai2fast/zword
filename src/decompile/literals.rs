@@ -159,6 +159,11 @@ pub trait LiteralSource {
     fn import_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
         None
     }
+    /// Whether a successful guard lookup came from a shared-cache data export.
+    /// Such a guard also requires a proven terminal failure arm before folding.
+    fn cache_guard(&self, _slot: u64) -> bool {
+        false
+    }
     /// The `bits` (8, 16, 32 or 64) the image holds at `address`, little
     /// endian, when no run can find anything else there: the bytes are
     /// file bytes of a segment that is mapped without write access and no
