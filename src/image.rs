@@ -8405,7 +8405,10 @@ fn verify_macho_static_table(
     let intel = cpu == CPU_TYPE_X86_64 && fixups.is_some() && !read_only_after_fixups;
     if header.endian()? != endian
         || !(cpu == CPU_TYPE_ARM64 || intel)
-        || !(matches!(header.filetype(endian), MH_EXECUTE | MH_DYLIB)
+        || !(matches!(
+            header.filetype(endian),
+            MH_EXECUTE | MH_DYLIB | MH_KEXT_BUNDLE
+        )
             // A dynamic linker's dispatch read (`dylinker`): its table
             // lies in a segment without write protection whose bytes the
             // decoded fixups prove dyld does not write, as for any image.

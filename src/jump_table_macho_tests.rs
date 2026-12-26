@@ -310,3 +310,15 @@ fn only_a_dispatch_read_takes_an_x86_64_image() {
     // Not across the end of the section.
     assert!(image.read_static_dispatch_table(BASE + 0x1ff8, 16).is_err());
 }
+
+/// A standalone kernel extension is a linked Mach-O and its dispatch tables
+/// are read too.
+#[test]
+fn a_kext_dispatch_read_takes_a_kext_image() {
+    let mut bytes = macho_fixture();
+    bytes[12..16].copy_from_slice(&11_u32.to_le_bytes()); // MH_KEXT_BUNDLE
+    let image = open(&bytes);
+    let (offset, read) = image.read_static_dispatch_table(GUARDED_TABLE, 16).unwrap();
+    assert_eq!(offset, 0x1034);
+    assert_eq!(read, rows(GUARDED_TABLE, guarded_cases()));
+}

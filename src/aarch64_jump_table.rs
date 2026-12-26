@@ -140,9 +140,12 @@ const MAX_CLAMPED_ENTRIES: u32 = 512;
 /// br    x16
 /// ```
 ///
-/// Whatever X16 holds before the comparison, the CSEL leaves a row from 0
-/// to N, so the destinations are exactly the N + 1 rows added to the
-/// anchor, and no guard before the sequence is needed. The table is
+/// `csneg x16, x16, xzr, ls` clamps the same way: CSNEG keeps X16 when the
+/// condition holds and otherwise negates XZR, which is zero.
+///
+/// Whatever X16 holds before the comparison, the compare-select leaves a
+/// row from 0 to N, so the destinations are exactly the N + 1 rows added
+/// to the anchor, and no guard before the sequence is needed. The table is
 /// accepted only when all eight instructions end one block (no transfer
 /// enters between them; the caller verifies that again on the graph it
 /// completes), its rows are bytes of the file no loader fixup writes, and
@@ -178,6 +181,7 @@ struct ClampedSuffix {
 /// The hardened sequence at the end of `records`, one block's instructions.
 fn clamped_suffix(records: &[InstructionRecord]) -> Option<ClampedSuffix> {
     const CSEL_X16_X16_XZR_LS: u32 = 0x9a9f_9210;
+    const CSNEG_X16_X16_XZR_LS: u32 = 0xda9f_9610;
     const LDRSW_X16_X17_X16_LSL2: u32 = 0xb8b0_7a30;
     const ADD_X16_X17_X16: u32 = 0x8b10_0230;
     const BR_X16: u32 = 0xd61f_0200;
@@ -189,7 +193,7 @@ fn clamped_suffix(records: &[InstructionRecord]) -> Option<ClampedSuffix> {
     let bound = at(compare, 0)?;
     // CMP X16, #imm12 (SUBS XZR, X16, #imm12, unshifted).
     if bound & 0xffc0_03ff != 0xf100_021f
-        || at(clamp, 1)? != CSEL_X16_X16_XZR_LS
+        || !matches!(at(clamp, 1)?, CSEL_X16_X16_XZR_LS | CSNEG_X16_X16_XZR_LS)
         || at(load, 4)? != LDRSW_X16_X17_X16_LSL2
         || at(add, 6)? != ADD_X16_X17_X16
         || at(jump, 7)? != BR_X16
@@ -1302,6 +1306,12 @@ mod clamped_tests {
             jump_address: ADDRESS + 28,
         };
         assert_eq!(clamped_suffix(&records(&WORDS, ADDRESS)), Some(expected));
+        let mut csneg = WORDS;
+        csneg[1] = 0xda9f_9610; // csneg x16, x16, xzr, ls
+        assert_eq!(
+            clamped_suffix(&records(&csneg, ADDRESS)),
+            clamped_suffix(&records(&WORDS, ADDRESS))
+        );
         // Instructions before the sequence do not matter.
         let mut longer = vec![0xaa10_03e9, 0x5280_0058];
         longer.extend(WORDS);
@@ -1328,6 +1338,8 @@ mod clamped_tests {
         reject(0, 0xf108_021f); // CMP X16, #0x200: 513 rows, above the 512 read.
         reject(1, 0x9a9f_8210); // CSEL ... HI keeps the large rows.
         reject(1, 0x9a91_9210); // CSEL X16, X16, X17, LS.
+        reject(1, 0xda9f_8610); // CSNEG ... HI keeps the large rows.
+        reject(1, 0xda91_9610); // CSNEG X16, X16, X17, LS.
         reject(2, WORDS[2] ^ 1); // ADRP X16.
         reject(3, WORDS[3] ^ 1); // ADD X16.
         reject(4, WORDS[4] ^ (1 << 12)); // Unscaled index.
