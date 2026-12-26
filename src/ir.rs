@@ -1994,6 +1994,7 @@ impl CallConvention {
                 Some(Self::Aapcs64)
             }
             ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(Self::RiscvLp64),
+            ("pe", crate::mips64::MIPS32LE_ARCHITECTURE) => Some(Self::Mips32O32),
             ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
                 .map(crate::power_ir::convention)
                 .or_else(|| {
@@ -5168,10 +5169,12 @@ fn lift_function_with_layers(
     let mut coverage = std::collections::BTreeMap::<&'static str, [usize; 3]>::new();
     // MIPS32/64: the entry whose `$t9` is the function's address, unless
     // some edge re-enters the entry block (then `$t9` may hold anything).
-    let mips64_entry = if graph
-        .blocks
-        .iter()
-        .any(|block| block.successors.contains(&graph.entry))
+    // Windows CE has no ELF PIC guarantee that t9 holds the entry.
+    let mips64_entry = if graph.format == "pe"
+        || graph
+            .blocks
+            .iter()
+            .any(|block| block.successors.contains(&graph.entry))
     {
         u64::MAX
     } else {
@@ -5217,7 +5220,11 @@ fn lift_function_with_layers(
                 .filter(|_| graph.format == "raw_firmware")
                 .map(|cpu| crate::m68k_ir::lift_block(block, cpu, convention).into_iter());
             let mut mips64 = crate::mips64::Variant::for_architecture(&graph.architecture)
-                .filter(|_| graph.format == "elf")
+                .filter(|_| {
+                    graph.format == "elf"
+                        || (graph.format == "pe"
+                            && graph.architecture == crate::mips64::MIPS32LE_ARCHITECTURE)
+                })
                 .map(|variant| {
                     crate::mips64_ir::lift_block(block, variant, mips64_entry).into_iter()
                 });

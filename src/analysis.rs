@@ -330,7 +330,9 @@ impl InstructionSet {
                 crate::m68k::Cpu::for_architecture(architecture).map(Self::M68k)
             }
             architecture
-                if format == "elf"
+                if (format == "elf"
+                    || (format == "pe"
+                        && architecture == crate::mips64::MIPS32LE_ARCHITECTURE))
                     && crate::mips64::Variant::for_architecture(architecture).is_some() =>
             {
                 crate::mips64::Variant::for_architecture(architecture).map(Self::Mips)

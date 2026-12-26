@@ -1448,6 +1448,22 @@ fn discover_core(
         }
     }
     if image.info.format == "pe" {
+        if image.info.architecture == crate::mips64::MIPS32LE_ARCHITECTURE {
+            match image.wince_mips_starts(limits.max_candidates) {
+                Ok(starts) => {
+                    for address in starts {
+                        state.candidate(
+                            address,
+                            CandidateConfidence::UnwindTable,
+                            CandidateEvidence::UnwindTable,
+                        );
+                    }
+                }
+                Err(error) => discovery
+                    .warnings
+                    .push(format!("Windows CE .pdata skipped: {error:#}")),
+            }
+        }
         match image.pe_discovery_exports(limits.max_candidates) {
             Ok((base, exports)) => {
                 if exports.next_offset.is_some() {

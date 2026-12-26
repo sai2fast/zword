@@ -1163,6 +1163,7 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
             Some(CallConvention::Aapcs64)
         }
         ("elf", crate::riscv::RV64_ARCHITECTURE) => Some(CallConvention::RiscvLp64),
+        ("pe", crate::mips64::MIPS32LE_ARCHITECTURE) => Some(CallConvention::Mips32O32),
         ("elf", architecture) => crate::power::Variant::for_architecture(architecture)
             .map(crate::power_ir::convention)
             .or_else(|| {
