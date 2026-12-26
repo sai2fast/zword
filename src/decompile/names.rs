@@ -129,6 +129,11 @@ impl AddressBook {
         self.is_data(address).then_some(AddressName::Data)
     }
 
+    /// Bytes of a verified `__cfstring` constant at `address`, if known.
+    pub(super) fn cf_string(&self, address: u64) -> Option<&[u8]> {
+        self.cf_strings.get(&address).map(Vec::as_slice)
+    }
+
     /// Check the section independently of any decoded landing bytes.
     pub(super) fn is_data(&self, address: u64) -> bool {
         self.data

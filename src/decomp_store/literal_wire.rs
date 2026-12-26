@@ -22,7 +22,10 @@ const FUNCTIONS: u8 = 8;
 const KINDS: u8 = 16;
 const ADDRESSES: u8 = 32;
 const WINDOWS: u8 = 64;
-const ALL: u8 = READS | IMPORTS | SYMBOLS | FUNCTIONS | KINDS | ADDRESSES | WINDOWS;
+const CONST_CF_SLOTS: u8 = 128;
+#[cfg(test)]
+const ALL: u8 =
+    READS | IMPORTS | SYMBOLS | FUNCTIONS | KINDS | ADDRESSES | WINDOWS | CONST_CF_SLOTS;
 
 const LAYERED: u8 = 1;
 const PREVIOUS: u8 = 2;
@@ -76,6 +79,10 @@ fn validate(answers: &LiteralAnswers, compact: bool) -> Result<u64> {
             ensure!(bytes.len() <= MAX_CF_BYTES, TOO_LARGE);
             ensure!(!bytes.contains(&0), "NUL inside a literal CFString");
         }
+    }
+    for (_, bytes) in answers.const_cf_slots.values() {
+        ensure!(bytes.len() <= MAX_CF_BYTES, TOO_LARGE);
+        ensure!(!bytes.contains(&0), "NUL inside a literal CFString slot");
     }
     let mut prior: Option<(u64, bool, u16, &StringWindow)> = None;
     let mut omitted = 0;
@@ -277,6 +284,12 @@ pub(super) fn encode(
         }
         w.bytes(&window.bytes)?;
     }
+    w.table(entry, CONST_CF_SLOTS, answers.const_cf_slots.len())?;
+    for (&slot, (target, bytes)) in &answers.const_cf_slots {
+        w.key(slot)?;
+        w.number(zigzag(target.wrapping_sub(slot).cast_signed()))?;
+        w.bytes(bytes)?;
+    }
     ensure!(w.out[w.mask] != 0, "empty literal answers");
     Ok(omitted)
 }
@@ -333,7 +346,7 @@ pub(super) fn decode(
         TOO_LARGE
     );
     let mask = input.byte()?;
-    ensure!(mask != 0 && mask & !ALL == 0, "invalid literal answer mask");
+    ensure!(mask != 0, "invalid literal answer mask");
     let mut tables = Tables {
         entry,
         mask,
@@ -405,6 +418,10 @@ pub(super) fn decode(
             WindowAnswer::Bytes(window),
         ))
     })?;
+    let const_cf_slots = tables.read(input, CONST_CF_SLOTS, |input, slot| {
+        let target = slot.wrapping_add_signed(unzigzag(input.varint()?));
+        Ok((slot, (target, bytes(input, MAX_CF_BYTES)?)))
+    })?;
     let answers = LiteralAnswers {
         reads,
         imports,
@@ -413,6 +430,7 @@ pub(super) fn decode(
         kinds,
         addresses,
         windows,
+        const_cf_slots,
     };
     let omitted = validate(&answers, compact)?;
     Ok((answers, omitted))
@@ -522,6 +540,10 @@ mod tests {
                 wide: true,
             }),
         );
+        answers
+            .const_cf_slots
+            .insert(800, (0x1200, b"hello".to_vec()));
+        answers.const_cf_slots.insert(808, (0x1220, Vec::new()));
         let bytes = encoded(&answers)?;
         assert_eq!(bytes[0], ALL);
         let mut input = Reader(&bytes);
@@ -655,6 +677,7 @@ mod tests {
             &[WINDOWS, 2, 0, 0, 1, 1, 1, 0, 0, 2, 2, 2, 1], // conflicting bytes
             &[WINDOWS, 2, 0, 0, 1, 1, 1, 0, PURE, 2, 1, 1],
             &[WINDOWS, 2, 0, 0, 2, 1, 1, 0, 0, 3, 2, 1, 2], // conflicting extent
+            &[CONST_CF_SLOTS, 1, 0, 0, 2, b'a', 0],         // embedded NUL in CFString slot
         ] {
             reject(malformed);
         }

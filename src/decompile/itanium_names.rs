@@ -675,6 +675,10 @@ impl LiteralSource for ItaniumNames<'_> {
         self.inner.constant_literals()?.import_pointer(slot)
     }
 
+    fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+        self.inner.constant_literals()?.const_cf_string_slot(slot)
+    }
+
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
         self.inner
             .constant_literals()?

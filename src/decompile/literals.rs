@@ -159,6 +159,12 @@ pub trait LiteralSource {
     fn import_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
         None
     }
+    /// Target `__cfstring` address and 8-bit characters for an 8-byte
+    /// read-only `__DATA_CONST,__const` slot bound by an unauthenticated
+    /// rebase fixup (`PassSet::OBJC_STUB_ARGS`).
+    fn const_cf_string_slot(&self, _slot: u64) -> Option<(u64, &[u8])> {
+        None
+    }
     /// The `bits` (8, 16, 32 or 64) the image holds at `address`, little
     /// endian, when no run can find anything else there: the bytes are
     /// file bytes of a segment that is mapped without write access and no
@@ -456,6 +462,85 @@ impl Constants {
         }
     }
 
+    /// `PassSet::OBJC_STUB_ARGS`: finds 64-bit loads of read-only
+    /// `__DATA_CONST,__const` slots whose unauthenticated rebase targets a
+    /// verified `__cfstring` and prints them as `CFSTR("...")`.
+    fn name_const_cf_string_slots(
+        &mut self,
+        function: &Function,
+        source: &dyn LiteralSource,
+        users: &ByValue<User>,
+    ) {
+        let mut loads: Vec<(ValueId, u64, &[u8])> = Vec::new();
+        for block in &function.blocks {
+            for &id in &block.body {
+                if self.slot_values.contains_key(&id) {
+                    continue;
+                }
+                let value = function.value(id);
+                let Op::Load { addr, .. } = value.op else {
+                    continue;
+                };
+                let address = function.value(addr);
+                let Op::Const(constant) = address.op else {
+                    continue;
+                };
+                if value.bits != 64 || value.class != Class::Int || address.bits != 64 {
+                    continue;
+                }
+                let Ok(slot) = u64::try_from(constant.get()) else {
+                    continue;
+                };
+                let Some((target, characters)) = source.const_cf_string_slot(slot) else {
+                    continue;
+                };
+                loads.push((id, target, characters));
+            }
+        }
+        for (id, target, characters) in loads {
+            let uses = classify(function, users, id);
+            if uses.other
+                || uses.address
+                || uses.offset
+                || !(uses.argument || uses.value || uses.compare)
+            {
+                continue;
+            }
+            let mut bytes = characters.to_vec();
+            bytes.push(0);
+            let Some(literal) = string_literal(
+                &StringWindow {
+                    bytes,
+                    previous: Some(0),
+                    pure: true,
+                    wide: false,
+                },
+                target,
+            ) else {
+                continue;
+            };
+            if literal.truncated.is_some() {
+                continue;
+            }
+            let as_value = uses.value || uses.compare;
+            let text = if as_value {
+                format!("(uint64_t)CFSTR({})", literal.text)
+            } else {
+                format!("CFSTR({})", literal.text)
+            };
+            self.stats.strings += 1;
+            self.slot_values.insert(
+                id,
+                Shown {
+                    text,
+                    shape: Shape::String,
+                    address: target,
+                    comment: format!(" /* {target:#x} */"),
+                },
+            );
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.shown.len()
     }
@@ -589,6 +674,7 @@ pub(crate) fn resolve_layered(
         return out;
     }
     let bounded_reads = profile.is_some_and(|p| p.has_ssa_provenance());
+    let const_cf_string_slots = profile.is_some_and(|p| p.has_objc_stub_args());
     let names = profile.filter(|p| p.has_names());
     let import_slots = names.is_some_and(|p| p.has_use_types());
     let code_addresses = names.is_some_and(|p| p.has_code_addresses());
@@ -729,6 +815,9 @@ pub(crate) fn resolve_layered(
     }
     if import_slots {
         out.name_import_slots(function, source, &users, &reserved);
+    }
+    if const_cf_string_slots {
+        out.name_const_cf_string_slots(function, source, &users);
     }
     out
 }

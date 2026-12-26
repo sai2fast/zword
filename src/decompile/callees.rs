@@ -158,6 +158,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let fixed = semantic.has_win64_declared_floats();
     // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
     let arm_stubs = semantic.names_arm32_import_stubs();
+    // Bit 88 asks `LiteralSource::const_cf_string_slot` on Mach-O images.
+    let objc_stub_args = semantic.has_objc_stub_args();
     if !coverage
         && !evidence
         && !code_addresses
@@ -177,10 +179,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !itanium
         && !fixed
         && !arm_stubs
+        && !objc_stub_args
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -211,6 +214,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 itanium,
                 fixed,
                 arm_stubs,
+                objc_stub_args,
             ],
         ))
         .or_insert_with(|| {
@@ -258,6 +262,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (itanium, "\0itanium-names/v6"),
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
+                (objc_stub_args, "\0objc-stub-args/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -1054,12 +1059,19 @@ pub struct CalleeNames {
     /// (`LiteralSource::import_pointer`). Only the use-types layer reads
     /// them; earlier rows keep the text they printed.
     import_pointers: InputMap<u64, super::literals::ImportPointer>,
+    /// Read-only `__DATA_CONST,__const` pointer slots whose unauthenticated
+    /// rebase fixup targets a verified `__cfstring` entry
+    /// (`LiteralSource::const_cf_string_slot`). Only `OBJC_STUB_ARGS` reads them.
+    const_cf_string_slots: InputMap<u64, (u64, Vec<u8>)>,
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
     /// The cartridge of a Game Boy Advance image.
     gba_rom: Option<crate::gba_rom::RomReader>,
 }
+
+/// Read-only `__DATA_CONST,__const` CFString pointer slots kept per image.
+const MAX_CONST_CF_STRING_SLOTS: usize = 1 << 16;
 
 /// Bytes of constant data kept per image.
 const MAX_CONSTANT_DATA_BYTES: usize = 4 * 1024 * 1024;
@@ -1122,18 +1134,24 @@ impl ConstantData {
 /// none), and an encrypted image's file bytes are not what runs.
 fn macho_layer_facts(
     image: &Image,
-) -> (InputMap<u64, super::literals::ImportPointer>, ConstantData) {
+    address_book: &super::names::AddressBook,
+) -> (
+    InputMap<u64, super::literals::ImportPointer>,
+    InputMap<u64, (u64, Vec<u8>)>,
+    ConstantData,
+) {
     use crate::macho_fixups::{FixupStatus, FixupTarget};
     let mut pointers = InputMap::default();
+    let mut cf_string_slots = InputMap::default();
     let mut data = ConstantData::default();
     if image.info.encryption.is_some() {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     }
     let Some(fixups) = image.macho_fixups() else {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     };
     if !matches!(fixups.status, FixupStatus::Complete | FixupStatus::Absent) {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     }
     let range = |section: &crate::macho_fixups::FixupSection| {
         Some(section.address..section.address.checked_add(section.size)?)
@@ -1184,6 +1202,31 @@ fn macho_layer_facts(
     }
     let mut kept = 0_usize;
     for section in &fixups.sections {
+        if section.segment == "__DATA_CONST"
+            && section.segment_read_only
+            && section.name == "__const"
+            && section.flags & 0xff == S_REGULAR
+            && let Some(range) = range(section)
+        {
+            for fixup in fixups.overlapping(range.clone()) {
+                let FixupTarget::Rebase { target, high8: 0 } = fixup.target else {
+                    continue;
+                };
+                if fixup.width != 8
+                    || fixup.auth.is_some()
+                    || !range.contains(&fixup.location)
+                    || !(fixup.location - range.start).is_multiple_of(8)
+                {
+                    continue;
+                }
+                if cf_string_slots.len() >= MAX_CONST_CF_STRING_SLOTS {
+                    break;
+                }
+                if let Some(characters) = address_book.cf_string(target) {
+                    cf_string_slots.insert(fixup.location, (target, characters.to_vec()));
+                }
+            }
+        }
         if section.segment != "__TEXT"
             || !(section.name == "__const" || section.name.starts_with("__literal"))
             || !matches!(
@@ -1243,7 +1286,7 @@ fn macho_layer_facts(
             .collect();
         data.image.sort_unstable();
     }
-    (pointers, data)
+    (pointers, cf_string_slots, data)
 }
 
 /// Rows of the image's runtime function tables read for
@@ -3418,7 +3461,11 @@ impl CalleeNames {
         };
         names.address_book = super::names::AddressBook::build(image, &cf_strings, &data_sections);
         if image.info.format == "macho" && tables.is_some() {
-            (names.import_pointers, names.constant_data) = macho_layer_facts(image);
+            (
+                names.import_pointers,
+                names.const_cf_string_slots,
+                names.constant_data,
+            ) = macho_layer_facts(image, &names.address_book);
         }
         names.gba_rom = crate::gba_rom::RomReader::new(image);
         names.forwarded_entry = names
@@ -4659,6 +4706,15 @@ impl CalleeSource for CalleeNames {
         self.objc_selectors
             .get(&slot)
             .map(|selector| selector.to_string())
+            .or_else(|| {
+                if self.format != "macho" {
+                    return None;
+                }
+                let entry = self.functions.get(&slot)?;
+                let selector =
+                    table_name(entry.raw(), &self.format).strip_prefix("objc_msgSend$")?;
+                (!selector.is_empty()).then(|| selector.to_owned())
+            })
     }
 
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
@@ -5257,6 +5313,12 @@ impl super::literals::LiteralSource for CalleeNames {
 
     fn import_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
         self.import_pointers.get(&slot)
+    }
+
+    fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+        self.const_cf_string_slots
+            .get(&slot)
+            .map(|(target, chars)| (*target, chars.as_slice()))
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -7896,6 +7958,7 @@ impl Builder {
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
             import_pointers: InputMap::default(),
+            const_cf_string_slots: InputMap::default(),
             constant_data: ConstantData::default(),
             gba_rom: None,
         }
