@@ -1,6 +1,6 @@
 # Fixtures for explicit returns (semantic profile bit 99)
 
-Small ELF files and two Mach-O files for analysis only. Those of `returns.c` import `note`, `free`, `strlen` and `strchr` from a
+Small ELF files and three Mach-O files for analysis only. Those of `returns.c` import `note`, `free`, `strlen` and `strchr` from a
 stub (`libc_stub.c`); `ignored.c` imports nothing. None is ever run; no C library or start-up code is
 linked into them.
 
@@ -12,6 +12,7 @@ linked into them.
 | `ignored-clang-O2.a64` | `ignored.c` | Clang 18.1.3 `--target=aarch64-linux-gnu -O2`, LLD 18.1.3 |
 | `concealed-clang-O1.macho` | `concealed.c` | Apple clang version 21.0.0 (clang-2100.5.3.3) `-O1 -arch arm64 -mmacosx-version-min=13.0 -Wl,-no_uuid` |
 | `empty-path-clang-O1.macho` | `empty_path.c` | the same |
+| `arc-clang-O1.macho` | `arc.m` | the same, `-fobjc-arc -framework Foundation` |
 
 `*.objdump.txt` are the reference disassemblies.
 
@@ -74,3 +75,6 @@ result, the second stays `void`.
 `empty_path.c` (Mach-O arm64) holds functions that call `free` last on one
 path. `drop_box` has no result, `close_box` and `try_close` write one for their
 returns, and the caller of `read_all_the_same` uses X0.
+
+`arc.m` (Mach-O arm64) holds a method that ends in a jump to `objc_release` and
+one that writes its result behind the last release.

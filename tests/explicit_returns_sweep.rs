@@ -198,3 +198,16 @@ fn a_macho_arm64_function_with_an_empty_path_returns_nothing() {
         assert!(!text.contains(NOTE), "{text}");
     }
 }
+
+/// `objc_release` returns nothing, so neither does a method that ends in it.
+#[test]
+fn a_method_that_ends_in_a_release_returns_nothing() {
+    let file = "arc-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("explicit-returns-arc");
+    let rows = swept(&scratch, file);
+    let touch = agreed(&scratch, &rows, file, "-[Box touch]");
+    assert!(header(&touch).starts_with("void "), "{touch}");
+    assert!(!touch.contains("return objc_release"), "{touch}");
+    let known = agreed(&scratch, &rows, file, "-[Box known]");
+    assert!(!header(&known).starts_with("void "), "{known}");
+}

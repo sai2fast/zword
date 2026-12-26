@@ -5853,6 +5853,29 @@ pub fn aarch64_stub_entries(base: u64, bytes: &[u8]) -> Vec<(u64, u64)> {
     found
 }
 
+/// The pointer slot of the arm64 stub Apple's linker writes to `__stubs`:
+/// `adrp x16, page; ldr x16, [x16, #offset]; br x16`. The form of a PLT entry
+/// ([`aarch64_stub_entries`]) loads X17.
+fn macho_stub_slot(address: u64, bytes: &[u8]) -> Option<u64> {
+    let word = |index: usize| {
+        let bytes = bytes.get(index * 4..index * 4 + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let (adrp, load) = (word(0)?, word(1)?);
+    if !address.is_multiple_of(4)
+        || adrp & 0x9f00_001f != 0x9000_0010
+        || load & 0xffc0_03ff != 0xf940_0210
+        || word(2)? != 0xd61f_0200
+    {
+        return None;
+    }
+    let immediate = (((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+    let pages = i64::from(((immediate << 11) as i32) >> 11);
+    (address & !0xfff)
+        .checked_add_signed(pages << 12)?
+        .checked_add(u64::from((load >> 10) & 0xfff) * 8)
+}
+
 /// The exact arm64e __auth_stubs form using the fixup slot as the modifier.
 fn objc_arc_auth_stub_slot(address: u64, bytes: &[u8]) -> Option<u64> {
     let bytes: &[u8; 16] = bytes.try_into().ok()?;
@@ -7511,8 +7534,9 @@ impl Builder {
     /// stubs) binds names to the wrong stubs. An arm64 stub that decodes as
     /// `adrp x16; ldr x17, [x16, #off]; br x17` through a pointer slot the
     /// table binds is named by that slot instead: the decoded jump is the
-    /// stronger evidence. An authenticated stub keeps its historical table
-    /// name, and takes the slot's library only when the two names agree.
+    /// stronger evidence. An authenticated stub, and one that loads X16 as
+    /// Apple's linker writes it, keeps its historical table name, and takes
+    /// the slot's library only when the two names agree.
     /// Any other stub keeps the table's name.
     fn macho_stubs(
         &mut self,
@@ -7558,7 +7582,8 @@ impl Builder {
                         .map(|(_, slot)| slot)
                         .and_then(|slot| named.get(&slot).cloned());
                     ordinary.or_else(|| {
-                        let slot = objc_arc_auth_stub_slot(address, &bytes)?;
+                        let slot = objc_arc_auth_stub_slot(address, &bytes)
+                            .or_else(|| macho_stub_slot(address, &bytes))?;
                         authenticated_stub_contract(&name, slot, &named)
                     })
                 });

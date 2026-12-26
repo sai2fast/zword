@@ -51,6 +51,7 @@ const MAX_WORDS: usize = 512;
 /// Such a copy says nothing here.
 pub(crate) fn is_declared(family: Option<Family>, library: Option<&str>, symbol: &str) -> bool {
     is_operator_delete(symbol)
+        || is_arc_runtime_void(library, symbol)
         || family
             .and_then(|family| protos::lookup(family, library, symbol))
             // The byte count of `name@N` can contradict the row.
@@ -60,6 +61,23 @@ pub(crate) fn is_declared(family: Option<Family>, library: Option<&str>, symbol:
                 row.family() != Family::Windows || row.source() != protos::RowSource::HeaderAlias
             })
             .is_some_and(|row| !row.is_unprototyped() && row.return_type().is_void())
+}
+
+/// Whether `symbol`, without the underscore of Mach-O, is one of the functions
+/// of libobjc that ARC code calls and that return nothing: those that Clang's
+/// ARC specification ("Runtime support") declares `void`. The prototype tables
+/// have no rows for them. Another library can have a function of such a name.
+fn is_arc_runtime_void(library: Option<&str>, symbol: &str) -> bool {
+    library == Some("/usr/lib/libobjc.A.dylib")
+        && matches!(
+            symbol,
+            "objc_autoreleasePoolPop"
+                | "objc_copyWeak"
+                | "objc_destroyWeak"
+                | "objc_moveWeak"
+                | "objc_release"
+                | "objc_storeStrong"
+        )
 }
 
 /// Whether `symbol` is a global `operator delete` or `operator delete[]`. C++
@@ -1712,6 +1730,30 @@ mod tests {
             "",
         ] {
             assert!(!is_declared(None, None, symbol), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn the_arc_runtime_says_which_of_its_functions_return_nothing() {
+        let objc = Some("/usr/lib/libobjc.A.dylib");
+        for (library, symbol, nothing) in [
+            (objc, "objc_release", true),
+            (objc, "objc_storeStrong", true),
+            (objc, "objc_autoreleasePoolPop", true),
+            // These return their argument, or what they load.
+            (objc, "objc_retain", false),
+            (objc, "objc_autoreleaseReturnValue", false),
+            (objc, "objc_storeWeak", false),
+            (objc, "objc_loadWeakRetained", false),
+            // Not from the library that says so.
+            (None, "objc_release", false),
+            (Some("@rpath/libobjc.A.dylib"), "objc_release", false),
+        ] {
+            assert_eq!(
+                is_declared(Some(Family::Posix), library, symbol),
+                nothing,
+                "{symbol}"
+            );
         }
     }
 
