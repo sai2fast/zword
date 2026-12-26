@@ -6718,6 +6718,28 @@ pub fn decompile_pe_export(
     Ok(value)
 }
 
+/// Weakest provenance basis recorded on the function header's type and
+/// parameter tokens, read from the stored lines without changing saved text.
+fn prototype_basis(
+    lines: &[crate::decompile::SourceLine],
+) -> Option<crate::decompile::origin::Basis> {
+    use crate::decompile::origin::Basis;
+    use crate::decompile::tokens::TokenKind;
+    let header = lines.iter().find(|line| {
+        !line.text.trim_start().starts_with("//")
+            && line
+                .tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::Function)
+    })?;
+    header
+        .tokens
+        .iter()
+        .filter(|token| matches!(token.kind, TokenKind::Type | TokenKind::Param))
+        .map(|token| token.basis)
+        .reduce(Basis::weakest)
+}
+
 /// Decompile the whole function a name or address denotes.
 pub fn decompile(
     session: &Session<'_>,
@@ -7392,6 +7414,12 @@ fn decompile_function(
     } else {
         Default::default()
     };
+    // Read-time prototype provenance from the header line's existing tokens.
+    let prototype_basis = if options.offset == 0 {
+        prototype_basis(&returned)
+    } else {
+        None
+    };
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
         artifact_id: artifact.artifact_id.clone(),
@@ -7460,6 +7488,9 @@ fn decompile_function(
                 "This status describes pseudocode coverage. Some calls use an inferred calling convention or argument count."
             );
         }
+    }
+    if let Some(basis) = prototype_basis {
+        result["decompilation"]["prototype_basis"] = json!(basis);
     }
     // Paths that end at the function's end without proof that the call
     // there does not return (issue #24): the reply names the reason the
@@ -8025,6 +8056,7 @@ mod brief {
                         "line_count",
                         "ir_status",
                         "confidence",
+                        "prototype_basis",
                         "note",
                         "returns",
                         "function_end",
@@ -9864,9 +9896,22 @@ mod tests {
         let brief = shaped(Tool::Decompile, Detail::Brief, full.clone(), false);
         assert_eq!(brief["status"], "complete");
         assert_eq!(brief["analysis_status"], "partial");
-        for field in ["ir_status", "confidence", "note"] {
+        assert_eq!(metadata["prototype_basis"], "assumed");
+        for field in ["ir_status", "confidence", "prototype_basis", "note"] {
             assert_eq!(brief["decompilation"][field], metadata[field]);
         }
+
+        let paged = answered(&session, |session| {
+            decompile(
+                session,
+                &Subject::Name("main".to_owned()),
+                DecompileOptions {
+                    offset: 1,
+                    ..DecompileOptions::default()
+                },
+            )
+        });
+        assert!(paged["decompilation"].get("prototype_basis").is_none());
 
         let helper = answered(&session, |session| {
             decompile(
@@ -9879,6 +9924,7 @@ mod tests {
             helper["decompilation"]["confidence"]["abi_assumed_calls"],
             0
         );
+        assert_eq!(helper["decompilation"]["prototype_basis"], "assumed");
         assert!(helper["decompilation"].get("note").is_none());
     }
 
