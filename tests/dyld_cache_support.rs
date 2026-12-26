@@ -1171,8 +1171,24 @@ fn agent_queries_find_callers_callees_strings_and_objc() {
         assert_eq!(total, 1);
         assert_eq!(refs[0].selector.as_deref(), Some("doThing"));
         assert_eq!(refs[0].in_shared_table, Some(true));
-        let classes = dyld_objc::class_names(&files, &layout, 8).unwrap();
+        let (classes, classes_total) = dyld_objc::class_names(&files, &layout, 0, 8).unwrap();
+        assert_eq!(classes_total, 1);
         assert_eq!(classes, [(CLASS, Some("FooClass".to_owned()))]);
+        let (after, after_total) = dyld_objc::class_names(&files, &layout, 1, 8).unwrap();
+        assert_eq!(after_total, 1);
+        assert!(after.is_empty());
+        let objc_page0 = dyld_query::objc(&files, "libfoo", 0, 1).unwrap();
+        assert_eq!(objc_page0["classes_total"], 1);
+        assert_eq!(objc_page0["classes_next_offset"], Value::Null);
+        assert_eq!(objc_page0["classes"].as_array().unwrap().len(), 1);
+        let objc_page1 = dyld_query::objc(&files, "libfoo", 1, 1).unwrap();
+        assert_eq!(objc_page1["classes_total"], 1);
+        assert!(objc_page1["classes"].as_array().unwrap().is_empty());
+        let exp_hit = dyld_query::exports(&files, "libfoo", Some("foo"), 0, 8).unwrap();
+        assert_eq!(exp_hit["total"], 1);
+        let exp_miss = dyld_query::exports(&files, "libfoo", Some("no_such_export"), 0, 8).unwrap();
+        assert_eq!(exp_miss["total"], 0);
+        assert!(exp_miss["exports"].as_array().unwrap().is_empty());
     }
 }
 

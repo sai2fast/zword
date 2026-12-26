@@ -12,7 +12,7 @@ use crate::{
     dyld_code::{self, CodeFact},
     dyld_macho::{ImageLayout, S_CSTRING_LITERALS},
     dyld_reader::DyldFiles,
-    dyld_symbols::{ExportKind, NameSource},
+    dyld_symbols::{Export, ExportKind, NameSource},
 };
 
 pub const MAX_PAGE: usize = 512;
@@ -315,14 +315,30 @@ pub fn symbols(
 }
 
 /// Exports of an image, including re-exports and resolvers.
-pub fn exports(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> Result<Value> {
+pub fn exports(
+    files: &DyldFiles,
+    selector: &str,
+    query: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
     check_page(limit)?;
     let image = files.select_image(selector)?;
     let layout = files.layout(image.index)?;
     let symbols = files.image_symbols(image.index)?;
-    let rows: Vec<_> = symbols
+    let needle = query.map(str::to_ascii_lowercase);
+    let matches: Vec<_> = symbols
         .exports
         .iter()
+        .filter(|export| export_matches(export, needle.as_deref()))
+        .collect();
+    let total = matches.len();
+    let reexports = matches
+        .iter()
+        .filter(|e| matches!(e.kind, ExportKind::Reexport { .. }))
+        .count();
+    let rows: Vec<_> = matches
+        .into_iter()
         .skip(offset)
         .take(limit)
         .map(|export| {
@@ -335,15 +351,27 @@ pub fn exports(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -
             row
         })
         .collect();
-    let total = symbols.exports.len();
+    let next_offset = offset.saturating_add(limit);
     Ok(json!({
         "status": status_of(symbols.complete),
         "image": image_brief(&layout),
         "total": total,
         "exports": rows,
-        "reexports": symbols.exports.iter().filter(|e| matches!(e.kind, ExportKind::Reexport { .. })).count(),
-        "next_offset": (offset + limit < total).then_some(offset + limit),
+        "reexports": reexports,
+        "next_offset": (next_offset < total).then_some(next_offset),
     }))
+}
+
+fn export_matches(export: &Export, needle: Option<&str>) -> bool {
+    let Some(needle) = needle else {
+        return true;
+    };
+    export.name.to_ascii_lowercase().contains(needle)
+        || matches!(
+            &export.kind,
+            ExportKind::Reexport { imported_name, .. }
+                if imported_name.to_ascii_lowercase().contains(needle)
+        )
 }
 
 /// What an address is: its pointer value through slide info, and where a
@@ -744,15 +772,24 @@ pub fn objc(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> R
     });
     let (selrefs, selref_total) =
         crate::dyld_objc::selector_references(files, &layout, offset, limit)?;
-    let classes = crate::dyld_objc::class_names(files, &layout, limit)?;
+    let (classes, classes_total) = crate::dyld_objc::class_names(files, &layout, offset, limit)?;
     let symbols = files.image_symbols(image.index)?;
     let methods = symbols
         .names
         .iter()
         .filter(|name| name.source == NameSource::ObjcMethod)
         .count();
+    let status = if optimization.is_ok() && symbols.complete {
+        "complete"
+    } else {
+        "partial"
+    };
+    let next = offset.saturating_add(limit);
+    let selref_next_offset = (next < selref_total).then_some(next);
+    let classes_next_offset = (next < classes_total).then_some(next);
+    let next_offset = selref_next_offset.or(classes_next_offset);
     Ok(json!({
-        "status": "complete",
+        "status": status,
         "image": image_brief(&layout),
         "optimization": match optimization {
             Ok(value) => serde_json::to_value(value)?,
@@ -761,7 +798,11 @@ pub fn objc(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -> R
         "header_info_index": header_index,
         "selector_references": selrefs,
         "selector_reference_total": selref_total,
+        "selector_reference_next_offset": selref_next_offset,
         "classes": classes.iter().map(|(address, name)| json!({"address": hex(*address), "name": name})).collect::<Vec<_>>(),
+        "classes_total": classes_total,
+        "classes_next_offset": classes_next_offset,
+        "next_offset": next_offset,
         "method_names": methods,
     }))
 }
@@ -795,5 +836,34 @@ mod tests {
         let cycle = reexport_closure(Some("/a"), &libraries);
         assert_eq!(cycle.len(), 2);
         assert!(reexport_closure(None, &libraries).is_empty());
+    }
+
+    #[test]
+    fn export_query_matches_name_and_reexport_target_case_insensitively() {
+        let regular = Export {
+            name: "_CGSWindowSetAlpha".to_owned(),
+            flags: 0,
+            kind: ExportKind::Regular { address: 0x1000 },
+            node: 0,
+        };
+        let reexport = Export {
+            name: "_CGDisplayBounds".to_owned(),
+            flags: 0,
+            kind: ExportKind::Reexport {
+                library_ordinal: 1,
+                library: Some(
+                    "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"
+                        .to_owned(),
+                ),
+                imported_name: "_SLDisplayBounds".to_owned(),
+            },
+            node: 0,
+        };
+        assert!(export_matches(&regular, None));
+        assert!(export_matches(&regular, Some("windowsetalpha")));
+        assert!(!export_matches(&regular, Some("sldisplaybounds")));
+        assert!(export_matches(&reexport, Some("cgdisplay")));
+        assert!(export_matches(&reexport, Some("sldisplaybounds")));
+        assert!(!export_matches(&reexport, Some("missing")));
     }
 }
