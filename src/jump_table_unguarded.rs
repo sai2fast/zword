@@ -339,6 +339,21 @@ pub(super) mod tests {
         profile: AnalysisProfile,
         name: &str,
     ) -> anyhow::Result<(FunctionGraph, Option<JumpTableEvidence>)> {
+        let limits = Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        analyzed_within(bytes, jump, profile, name, limits)
+    }
+
+    /// [`analyzed`] within `limits`.
+    fn analyzed_within(
+        bytes: &[u8],
+        jump: u64,
+        profile: AnalysisProfile,
+        name: &str,
+        limits: Limits,
+    ) -> anyhow::Result<(FunctionGraph, Option<JumpTableEvidence>)> {
         let path = std::env::temp_dir().join(format!(
             "zword-unguarded-{name}-{:?}-{}",
             std::thread::current().id(),
@@ -347,10 +362,6 @@ pub(super) mod tests {
         std::fs::write(&path, bytes)?;
         let image = Image::open(&path);
         std::fs::remove_file(&path)?;
-        let limits = Limits {
-            max_instructions: 256,
-            max_blocks: 64,
-        };
         let graph = analyze_function_with_profile(&image?, TEXT, limits, profile, None)?;
         let table = graph
             .blocks
@@ -686,6 +697,87 @@ pub(super) mod tests {
         ] {
             let image = build_elf(&code, code.len() as u64, rows);
             let (_, table) = analyzed(&image, jump, AnalysisProfile::Current, name)?;
+            assert!(table.is_none(), "{name}: {table:?}");
+        }
+        Ok(())
+    }
+
+    /// `switch` on `edi` over [`GUARDED_CASES`], whose default makes `calls`
+    /// calls through a register and then runs `end`.
+    fn guarded_code(calls: usize, end: &[u8]) -> Vec<u8> {
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x83, 0xff, 0x03, 0x77, 0x2a,             // 0x401000 cmp edi, 3; ja 0x40102f
+            0x89, 0xf8,                               // 0x401005 mov eax, edi
+            0x48, 0x8d, 0x0d, 0xf2, 0x0f, 0x00, 0x00, // 0x401007 lea rcx, [rip + 0xff2]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100e movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca, 0xff, 0xe2,             // 0x401012 add rdx, rcx; jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401017 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101d
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401023
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x401029
+        ];
+        code.extend([0xff, 0xd6].repeat(calls)); // 0x40102f call rsi
+        code.extend(end);
+        code
+    }
+
+    const GUARDED_CASES: [u64; 4] = [0x40_1017, 0x40_101d, 0x40_1023, 0x40_1029];
+
+    /// The table of [`guarded_code`], and whether the graph omits warnings.
+    fn guarded(
+        calls: usize,
+        end: &[u8],
+        profile: AnalysisProfile,
+        name: &str,
+    ) -> anyhow::Result<(Option<JumpTableEvidence>, bool)> {
+        let code = guarded_code(calls, end);
+        let image = build_elf(&code, code.len() as u64, &rows_to(&GUARDED_CASES));
+        let limits = Limits {
+            max_instructions: 1024,
+            max_blocks: 256,
+        };
+        let (graph, table) = analyzed_within(&image, 0x40_1015, profile, name, limits)?;
+        let omitted = graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("additional warnings omitted"));
+        Ok((table, omitted))
+    }
+
+    /// More unresolved indirect calls than the graph lists warnings leave the
+    /// table alone, as a few do. Earlier sweeps keep the graphs without it.
+    #[test]
+    fn a_table_is_kept_in_a_function_of_many_indirect_calls() -> anyhow::Result<()> {
+        const RET: [u8; 1] = [0xc3];
+        let current = AnalysisProfile::Current;
+        let earlier = AnalysisProfile::PreUnguardedTables;
+        for (calls, profile, kept, name) in [
+            (20, current, true, "few-calls"),
+            (20, earlier, true, "few-calls-earlier"),
+            (200, current, true, "many-calls"),
+            (200, earlier, false, "many-calls-earlier"),
+            (200, AnalysisProfile::PreOutputs025, false, "many-calls-025"),
+            (200, AnalysisProfile::PreOutputs026, false, "many-calls-026"),
+        ] {
+            let (table, omitted) = guarded(calls, &RET, profile, name)?;
+            assert_eq!(omitted, calls == 200, "{name}");
+            assert_eq!(
+                table.as_ref().map(targets),
+                kept.then(|| GUARDED_CASES.to_vec()),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A reason to refuse the table still counts when it comes after the
+    /// last warning the graph has room for.
+    #[test]
+    fn a_reason_past_the_warning_limit_still_refuses_the_table() -> anyhow::Result<()> {
+        // 0x06 is no instruction in 64-bit code.
+        for (calls, name) in [(20, "few-calls-invalid"), (200, "many-calls-invalid")] {
+            let (table, _) = guarded(calls, &[0x06], AnalysisProfile::Current, name)?;
             assert!(table.is_none(), "{name}: {table:?}");
         }
         Ok(())

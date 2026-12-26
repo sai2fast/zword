@@ -2690,6 +2690,8 @@ pub(crate) enum AnalysisProfile {
     ///   uses one stays an unresolved jump (`reads_intel_macho_tables`).
     /// - In PE i386 images a path goes on behind the call of an import that
     ///   does not return (`pe_import_calls::pe32_ends`).
+    /// - In ELF x86-64 images no jump table is kept in a graph with more
+    ///   warnings than it lists (`refusals_kept`).
     ///
     /// Identical to `Current` for every other format and architecture;
     /// these keep the analyzer names they had.
@@ -2698,6 +2700,8 @@ pub(crate) enum AnalysisProfile {
     /// whose semantic key has bit 60 and lacks bit 89 arrive here. In the
     /// images of [`takes_outputs_026`] calls that do not return are proven at
     /// most two calls deep and only where nothing continues behind the call.
+    /// In ELF x86-64 images no jump table is kept in a graph with more warnings
+    /// than it lists (`refusals_kept`).
     ///
     /// Identical to `Current` for every other format and architecture; the
     /// graphs keep the analyzer names they had.
@@ -3488,6 +3492,12 @@ fn analyze_whole_function(
     // bit 89 arrive as `PreOutputs026` or an earlier profile.
     let outputs_026 = profile == AnalysisProfile::Current
         && takes_outputs_026(&image.info.format, &image.info.architecture);
+    // Only `Current` itself keeps a table whose graph has more warnings than
+    // it lists. Every plan of 0.2.5 or earlier arrives under another profile
+    // and keeps the graphs it was made with.
+    let past_warning_limit = profile == AnalysisProfile::Current
+        && image.info.format == "elf"
+        && image.info.architecture == "x86_64";
     let profile = match profile {
         AnalysisProfile::PreOutputs026 => AnalysisProfile::Current,
         profile => profile,
@@ -3765,6 +3775,7 @@ fn analyze_whole_function(
                 && image.info.format == "elf"
                 && image.info.architecture == "x86_64"),
         macho: intel_macho_tables,
+        past_warning_limit,
         ..dispatch_forms(image, profile, intel_macho_tables)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
@@ -3929,6 +3940,8 @@ pub(crate) fn dispatch_forms(
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
         macho: false,
+        // Decided there as well.
+        past_warning_limit: false,
     }
 }
 
@@ -5579,6 +5592,7 @@ fn refine(
     pe_unwind: PeUnwindRule,
     unoptimized_dispatch: crate::jump_table::DispatchForms,
 ) -> Result<FunctionGraph> {
+    let _refusals = refusals_kept::enter(unoptimized_dispatch.past_warning_limit);
     let profile = analysis_profile.decoding();
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
         traverse_for_refinement(
@@ -8082,6 +8096,17 @@ impl FunctionGraph {
     }
 }
 
+/// Whether a graph warning says nothing against a jump table of the graph:
+/// a transfer that stays unresolved, or a path that ends.
+fn leaves_tables_alone(warning: &str) -> bool {
+    warning.starts_with(NORETURN_WARNING_PREFIX)
+        || warning.starts_with(FUNCTION_END_WARNING_PREFIX)
+        || warning.starts_with("unresolved indirect call at")
+        || warning.starts_with(crate::gba_flow::REGISTER_CALL_PREFIX)
+        || warning.starts_with("unresolved indirect branch at")
+        || warning.starts_with("interrupt or exception at")
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
 /// that is partial only because other indirect transfers stay unresolved.
@@ -8094,12 +8119,8 @@ fn verified_dispatch(
     let acceptable = graph.status == AnalysisStatus::Complete
         || (relaxed
             && graph.warnings.iter().all(|warning| {
-                warning.starts_with(NORETURN_WARNING_PREFIX)
-                    || warning.starts_with(FUNCTION_END_WARNING_PREFIX)
-                    || warning.starts_with("unresolved indirect call at")
-                    || warning.starts_with(crate::gba_flow::REGISTER_CALL_PREFIX)
-                    || warning.starts_with("unresolved indirect branch at")
-                    || warning.starts_with("interrupt or exception at")
+                leaves_tables_alone(warning)
+                    || (warning == WARNINGS_OMITTED && refusals_kept::active())
             }));
     if !acceptable {
         return None;
@@ -10293,7 +10314,7 @@ fn push_reason(warnings: &mut Vec<String>, message: String) {
     }
     warnings.truncate(MAX_WARNINGS);
     warnings[MAX_WARNINGS - 1] = message;
-    warnings.push("additional warnings omitted after limit".to_owned());
+    warnings.push(WARNINGS_OMITTED.to_owned());
 }
 
 /// A warning the decompiler reads, kept whatever else the graph warns of:
@@ -10315,11 +10336,91 @@ fn push_kept(warnings: &mut Vec<String>, message: String) {
     warnings[place] = message;
 }
 
+/// Whether a full warning list keeps every reason to refuse a jump table
+/// ([`push_warning`]), so that omitted warnings are none
+/// ([`verified_dispatch`]). Only [`refine`] does, for ELF x86-64 images under
+/// `AnalysisProfile::Current` itself (`jump_table::DispatchForms::past_warning_limit`):
+/// other graphs keep the warnings and the tables they were made with.
+mod refusals_kept {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Restores the previous setting when dropped.
+    pub(super) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0);
+        }
+    }
+
+    pub(super) fn enter(active: bool) -> Guard {
+        Guard(ACTIVE.replace(active))
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.get()
+    }
+}
+
+/// Add a warning, up to [`MAX_WARNINGS`]. Past that, under
+/// [`refusals_kept`], one that counts against a jump table takes the place
+/// of one that does not.
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
-    } else if warnings.len() == MAX_WARNINGS {
+        return;
+    }
+    if warnings.len() == MAX_WARNINGS {
         warnings.push(WARNINGS_OMITTED.to_owned());
+    }
+    if !refusals_kept::active() || leaves_tables_alone(&message) {
+        return;
+    }
+    // Without a call to replace, another harmless warning goes. With none of
+    // those either, the list is all reasons to refuse, and one more adds
+    // nothing.
+    let place = warnings
+        .iter()
+        .rposition(|warning| warning.starts_with("unresolved indirect call at"))
+        .or_else(|| {
+            warnings
+                .iter()
+                .rposition(|warning| leaves_tables_alone(warning))
+        });
+    if let Some(place) = place {
+        warnings[place] = message;
+    }
+}
+
+#[cfg(test)]
+mod warning_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_past_the_limit_never_hides_a_reason_to_refuse_a_table() {
+        let _kept = refusals_kept::enter(true);
+        let mut warnings = Vec::new();
+        push_warning(
+            &mut warnings,
+            "unresolved indirect branch at 0x1".to_owned(),
+        );
+        for call in 0..2 * MAX_WARNINGS {
+            push_warning(
+                &mut warnings,
+                format!("unresolved indirect call at 0x{call:x}"),
+            );
+        }
+        assert_eq!(warnings.len(), MAX_WARNINGS + 1);
+        assert_eq!(warnings.last().map(String::as_str), Some(WARNINGS_OMITTED));
+        push_warning(&mut warnings, "decoder stopped at 0x2".to_owned());
+        assert_eq!(warnings.len(), MAX_WARNINGS + 1);
+        assert!(warnings.contains(&"decoder stopped at 0x2".to_owned()));
+        assert!(warnings.contains(&"unresolved indirect branch at 0x1".to_owned()));
+        assert_eq!(warnings.last().map(String::as_str), Some(WARNINGS_OMITTED));
     }
 }
 

@@ -362,6 +362,10 @@ pub(crate) struct DispatchForms {
     /// read in: from 0.2.5 on (`analysis::reads_intel_macho_tables`). No
     /// earlier plan reads one.
     pub macho: bool,
+    /// Tables are kept in a graph with more unresolved calls than it lists
+    /// warnings (`analysis::refusals_kept`): ELF x86-64 under
+    /// `AnalysisProfile::Current` itself.
+    pub past_warning_limit: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
