@@ -1767,3 +1767,53 @@ fn a_remembered_dyld_view_is_verified_again_when_a_pinned_file_changes() {
         "unexpected error: {error:#}"
     );
 }
+
+#[test]
+fn emulate_reads_cross_subcache_data_outside_selected_image() {
+    let mut family = build(&Spec::new(Arch::Arm64e, Slide::V5).split());
+    let slot = D0 + 0x10;
+    let magic = 0x1122_3344_5566_7788_u64;
+    let sub1 = &mut family.files.iter_mut().find(|(n, _)| n == ".01").unwrap().1;
+    let off = (slot - ISLAND_REGION) as usize;
+    sub1[off..off + 8].copy_from_slice(&magic.to_le_bytes());
+
+    let main_bytes = &mut family.files[0].1;
+    for (i, word) in [
+        adrp(FOO, slot, 8),
+        ldr_x(0, 8, slot & 4095),
+        0xd65f_03c0, // ret
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = (FOO - B) as usize + i * 4;
+        main_bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    let dir = scratch("emulate-cross-subcache");
+    let main = family.write(&dir, "dyld_shared_cache_arm64e");
+    let store = dir.join("store");
+    let selected = zword(
+        &store,
+        &[
+            "dyld-cache",
+            main.to_str().unwrap(),
+            "select",
+            "--image",
+            "libfoo",
+        ],
+    );
+    let answer = zword(
+        &store,
+        &[
+            "emulate",
+            selected["binary_id"].as_str().unwrap(),
+            "_foo",
+            "--detail",
+            "full",
+        ],
+    );
+    assert_eq!(answer["stop"]["reason"], "returned", "{answer}");
+    assert_eq!(answer["return"]["x0"], "0x1122334455667788", "{answer}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
