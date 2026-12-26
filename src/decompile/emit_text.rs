@@ -9140,6 +9140,12 @@ impl Printer<'_> {
                 ),
             });
         }
+        if self.function.result_beside_empty_path {
+            parts.push(
+                "the return value is not shown: on one path x0 holds only what a function without a result left there, and no instruction writes it for a return alone"
+                    .to_owned(),
+            );
+        }
         // The shared-results layer: nothing in the body says whether what
         // a call left in the return register, or a value the code also
         // uses, is this function's result.

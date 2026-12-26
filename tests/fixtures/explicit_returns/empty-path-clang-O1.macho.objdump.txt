@@ -1,0 +1,95 @@
+
+empty-path-clang-O1.macho:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+00000001000003f8 <_measure>:
+1000003f8:     	ldr	w8, [x0, #0x8]
+1000003fc:     	add	w8, w8, #0x1
+100000400:     	str	w8, [x0, #0x8]
+100000404:     	add	w0, w8, w8, lsl #1
+100000408:     	ret
+
+000000010000040c <_drop_box>:
+10000040c:     	stp	x20, x19, [sp, #-0x20]!
+100000410:     	stp	x29, x30, [sp, #0x10]
+100000414:     	add	x29, sp, #0x10
+100000418:     	mov	x19, x0
+10000041c:     	bl	0x1000003f8 <_measure>
+100000420:     	ldr	x0, [x19]
+100000424:     	cbz	x0, 0x100000434 <_drop_box+0x28>
+100000428:     	ldp	x29, x30, [sp, #0x10]
+10000042c:     	ldp	x20, x19, [sp], #0x20
+100000430:     	b	0x100000518 <_free+0x100000518>
+100000434:     	ldp	x29, x30, [sp, #0x10]
+100000438:     	ldp	x20, x19, [sp], #0x20
+10000043c:     	ret
+
+0000000100000440 <_close_box>:
+100000440:     	stp	x20, x19, [sp, #-0x20]!
+100000444:     	stp	x29, x30, [sp, #0x10]
+100000448:     	add	x29, sp, #0x10
+10000044c:     	mov	x19, x0
+100000450:     	bl	0x1000003f8 <_measure>
+100000454:     	ldr	x8, [x19]
+100000458:     	cbz	x8, 0x10000046c <_close_box+0x2c>
+10000045c:     	mov	x19, x0
+100000460:     	mov	x0, x8
+100000464:     	bl	0x100000518 <_free+0x100000518>
+100000468:     	mov	x0, x19
+10000046c:     	ldp	x29, x30, [sp, #0x10]
+100000470:     	ldp	x20, x19, [sp], #0x20
+100000474:     	ret
+
+0000000100000478 <_try_close>:
+100000478:     	ldr	x0, [x0]
+10000047c:     	cbz	x0, 0x100000494 <_try_close+0x1c>
+100000480:     	stp	x29, x30, [sp, #-0x10]!
+100000484:     	mov	x29, sp
+100000488:     	bl	0x100000518 <_free+0x100000518>
+10000048c:     	mov	w0, #0x1                ; =1
+100000490:     	ldp	x29, x30, [sp], #0x10
+100000494:     	ret
+
+0000000100000498 <_read_all_the_same>:
+100000498:     	stp	x20, x19, [sp, #-0x20]!
+10000049c:     	stp	x29, x30, [sp, #0x10]
+1000004a0:     	mov	x19, x0
+1000004a4:     	bl	0x1000003f8 <_measure>
+1000004a8:     	ldr	x8, [x19]
+1000004ac:     	ldp	x29, x30, [sp, #0x10]
+1000004b0:     	ldp	x20, x19, [sp], #0x20
+1000004b4:     	cbz	x8, 0x1000004c0 <_read_all_the_same+0x28>
+1000004b8:     	mov	x0, x8
+1000004bc:     	b	0x100000518 <_free+0x100000518>
+1000004c0:     	ret
+
+00000001000004c4 <_main>:
+1000004c4:     	sub	sp, sp, #0x30
+1000004c8:     	stp	x20, x19, [sp, #0x10]
+1000004cc:     	stp	x29, x30, [sp, #0x20]
+1000004d0:     	add	x29, sp, #0x20
+1000004d4:     	str	xzr, [sp]
+1000004d8:     	stp	w0, wzr, [sp, #0x8]
+1000004dc:     	mov	x0, sp
+1000004e0:     	bl	0x10000040c <_drop_box>
+1000004e4:     	mov	x0, sp
+1000004e8:     	bl	0x100000440 <_close_box>
+1000004ec:     	mov	x19, x0
+1000004f0:     	mov	x0, sp
+1000004f4:     	bl	0x100000478 <_try_close>
+1000004f8:     	add	w19, w0, w19
+1000004fc:     	mov	x0, sp
+100000500:     	bl	0x100000498 <_read_all_the_same>
+100000504:     	add	w0, w19, w0
+100000508:     	ldp	x29, x30, [sp, #0x20]
+10000050c:     	ldp	x20, x19, [sp, #0x10]
+100000510:     	add	sp, sp, #0x30
+100000514:     	ret
+
+Disassembly of section __TEXT,__stubs:
+
+0000000100000518 <__stubs>:
+100000518:     	adrp	x16, 0x100004000 <_free+0x100004000>
+10000051c:     	ldr	x16, [x16]
+100000520:     	br	x16

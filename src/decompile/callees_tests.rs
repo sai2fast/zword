@@ -1713,3 +1713,24 @@ fn a_function_that_calls_free_last_leaves_nothing_on_each_cpu() {
         assert_eq!(left("stores_own"), Some(NoResult::Kept), "{file}");
     }
 }
+
+/// The stub of Apple's linker loads and branches through X16. The library of
+/// its import is known only where its slot has the name of the table's row.
+#[test]
+fn an_arm64_macho_stub_takes_the_library_of_its_slot() {
+    let stub =
+        |words: [u32; 3]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
+    // adrp x16, 0x100004000; ldr x16, [x16, #0x88]; br x16
+    let words = [0xb000_0010, 0xf940_4610, 0xd61f_0200];
+    assert_eq!(
+        macho_stub_slot(0x1_0000_3e34, &stub(words)),
+        Some(0x1_0000_4088)
+    );
+    assert!(aarch64_stub_entries(0x1_0000_3e34, &stub(words)).is_empty());
+    for (at, word) in [(0, 0xb000_0011), (1, 0xf940_4611), (2, 0xd61f_0220)] {
+        let mut other = words;
+        other[at] = word;
+        assert_eq!(macho_stub_slot(0x1_0000_3e34, &stub(other)), None);
+    }
+    assert_eq!(macho_stub_slot(0x1_0000_3e34, &stub(words)[..8]), None);
+}

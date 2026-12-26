@@ -128,3 +128,86 @@ fn decompile_and_sweep_agree_on_both_byte_orders() {
         assert!(entry >= 3, "{file}: {entry}");
     }
 }
+
+/// The text of `name` in the Mach-O image `file`. `decompile` and the sweep
+/// print the same one, and so does a second read of the stored answer.
+fn agreed(
+    scratch: &fixtures::Scratch,
+    rows: &[(String, String, String)],
+    file: &str,
+    name: &str,
+) -> String {
+    let answer = one(scratch, file, name);
+    let text = answer["pseudocode"].as_str().unwrap();
+    let address = answer["address"].as_str().unwrap();
+    let (_, status, row) = rows.iter().find(|row| row.0 == address).unwrap();
+    assert_eq!(row.trim_end(), text.trim_end(), "{name}");
+    assert_eq!(answer["status"].as_str().unwrap(), status, "{name}");
+    assert_eq!(one(scratch, file, name)["pseudocode"], text, "{name}");
+    text.to_owned()
+}
+
+/// The first line of a definition.
+fn header(text: &str) -> &str {
+    text.lines()
+        .find(|line| line.ends_with(" {") && line.contains('('))
+        .unwrap()
+}
+
+/// A Mach-O arm64 function whose only return hides its result is declared with
+/// one where a caller reads X0 after a call, and stays `void` where none does,
+/// although the body leaves the same join.
+#[test]
+fn a_macho_arm64_result_a_caller_reads_is_stated() {
+    let file = "concealed-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("explicit-returns-concealed");
+    let rows = swept(&scratch, file);
+    let gcd = agreed(&scratch, &rows, file, "_gcd");
+    assert!(!header(&gcd).starts_with("void "), "{gcd}");
+    assert!(
+        gcd.contains("return x0;") && !gcd.contains("return;"),
+        "{gcd}"
+    );
+    let mark = agreed(&scratch, &rows, file, "_mark");
+    assert!(header(&mark).starts_with("void "), "{mark}");
+}
+
+/// A path that ends in `free` leaves no result. What another path leaves in X0
+/// is none either, unless the function writes it for the return or a caller
+/// uses it.
+#[test]
+fn a_macho_arm64_function_with_an_empty_path_returns_nothing() {
+    const NOTE: &str = "the return value is not shown: on one path x0 holds only";
+    let file = "empty-path-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("explicit-returns-empty-path");
+    let rows = swept(&scratch, file);
+    let drop = agreed(&scratch, &rows, file, "_drop_box");
+    assert!(header(&drop).starts_with("void "), "{drop}");
+    assert!(drop.contains(NOTE), "{drop}");
+    // The call stays, and no return names what it left.
+    assert!(
+        drop.contains("measure(x0)") && drop.contains("free("),
+        "{drop}"
+    );
+    assert!(!drop.contains("return measure"), "{drop}");
+    let shows = |line: &str| line.contains("return ") && !line.trim_start().starts_with("//");
+    assert!(!drop.lines().any(shows), "{drop}");
+    for name in ["_close_box", "_try_close", "_read_all_the_same"] {
+        let text = agreed(&scratch, &rows, file, name);
+        assert!(!header(&text).starts_with("void "), "{text}");
+        assert!(!text.contains(NOTE), "{text}");
+    }
+}
+
+/// `objc_release` returns nothing, so neither does a method that ends in it.
+#[test]
+fn a_method_that_ends_in_a_release_returns_nothing() {
+    let file = "arc-clang-O1.macho";
+    let scratch = fixtures::Scratch::new("explicit-returns-arc");
+    let rows = swept(&scratch, file);
+    let touch = agreed(&scratch, &rows, file, "-[Box touch]");
+    assert!(header(&touch).starts_with("void "), "{touch}");
+    assert!(!touch.contains("return objc_release"), "{touch}");
+    let known = agreed(&scratch, &rows, file, "-[Box known]");
+    assert!(!header(&known).starts_with("void "), "{known}");
+}

@@ -251,6 +251,83 @@ pub(crate) fn settle(
     }
 }
 
+/// Takes the result out of a function of a Mach-O arm64 image that has none
+/// although its text would show one: a path leaves in X0 only what a function
+/// without a result left there, and no instruction writes X0 for a return alone.
+///
+/// `void drop(T *p) { f(p); if (p->owned) free(p->owned); }` ends in a jump to
+/// `free` on one path and in a return with what `f` left on the other. The
+/// second alone reads like `return f(p);`. The first says that it is not: a
+/// function with a result has one on each path that returns, and `free` leaves
+/// none. A function that has a result there as well writes it for the return
+/// (`mov x0, x19`), which [`written_unread`] sees.
+///
+/// Nothing is said where more is known of the result than the function's own
+/// code shows: its prototype, a caller that uses X0, a value it makes in X1 or
+/// V0. Run before the returns are read, for the printed text alone: callers ask
+/// as before, and `Function::empty_path` keeps the answer.
+pub(crate) fn forget_beside_empty_path(
+    function: &mut Function,
+    ir: &FunctionIr,
+    convention: Option<CallConvention>,
+    format: &str,
+    callees: &dyn CalleeSource,
+) {
+    let shown = (convention == Some(CallConvention::Aapcs64))
+        .then(|| beside_empty_path(function, ir, format, callees))
+        .flatten();
+    function.empty_path = shown.is_some();
+    function.result_beside_empty_path = shown == Some(true);
+    if shown.is_none() {
+        return;
+    }
+    for block in &mut function.blocks {
+        if let Terminator::Return { values, .. } = &mut block.term {
+            values.clear();
+        }
+    }
+    function.recount();
+}
+
+/// Whether the text would show a result beside a path that leaves none; `None`
+/// where no path is known to, or the function may have a result.
+fn beside_empty_path(
+    function: &Function,
+    ir: &FunctionIr,
+    format: &str,
+    callees: &dyn CalleeSource,
+) -> Option<bool> {
+    if format != "macho" || function.leftovers.is_none() {
+        return None;
+    }
+    let (mut empty, mut shown) = (false, false);
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                shown |= emit::returned_at(function, values).is_some();
+                empty |= super::void_callees::left_at_return(function, values, true).is_some();
+            }
+            Terminator::TailCall { .. } => {
+                let nothing = super::void_callees::nothing_at_jump(function, block);
+                shown |= !nothing && !super::void_callees::keeps_at_jump(function, block);
+                empty |= nothing;
+            }
+            // What such an exit leaves is not known.
+            Terminator::Unrecovered { .. } => return None,
+            Terminator::IndirectJump { targets, .. } if targets.is_empty() => return None,
+            _ => {}
+        }
+    }
+    let entry = function.entry;
+    let made = |register| written_unread(ir, register, true) != Some(false);
+    let nothing = empty
+        && !["x0", "x1", "v0"].into_iter().any(made)
+        && callees.prototype(&Callee::Address(entry)).is_none()
+        && super::library_types::own_symbol_result(callees, format, true, entry).is_none()
+        && callees.result_read(entry).is_none();
+    nothing.then_some(shown)
+}
+
 /// What an ARM32 function leaves in R0 where no instruction writes a value there
 /// for a return alone ([`written_unread`]). `void f(p) { p->next = g(p); }` leaves
 /// what the call left, and `int f(p) { return p->next = g(p); }` is the same code.
