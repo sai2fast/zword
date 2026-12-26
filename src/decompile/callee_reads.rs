@@ -2393,6 +2393,8 @@ pub struct StoredReads {
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention and the PE x64 zeroing rule used by the querying plan.
     closed: Mutex<HashMap<(u64, Discriminant<CallConvention>, bool), KeptClosed>>,
+    /// AAPCS64 entry-liveness masks (`aarch64_dead_args::probe`), by entry.
+    dead_entry_args: Mutex<HashMap<u64, u16>>,
     /// What each body does with the second integer result register
     /// (`second_registers`), by entry and analyzer
     /// ([`question_analysis_profile`]).
@@ -2626,6 +2628,7 @@ impl StoredReads {
             looks: Default::default(),
             first_reads: Default::default(),
             closed: Mutex::new(HashMap::new()),
+            dead_entry_args: Mutex::new(HashMap::new()),
             second_registers: Mutex::new(HashMap::new()),
             second_answers: Mutex::new(HashMap::new()),
             unread_handed_on: Mutex::new(HashMap::new()),
@@ -3130,6 +3133,35 @@ impl StoredReads {
         }
         let reads = self.body(entry, convention)?;
         (image.capture_failure().is_none()).then_some(reads.floats)
+    }
+
+    /// Cached AAPCS64 entry-liveness dead-argument mask (`aarch64_dead_args::probe`).
+    pub fn aarch64_dead_entry_args(&self, entry: u64) -> u16 {
+        let Some(image) = self.image() else {
+            return 0;
+        };
+        let entry = crate::analysis::plt_export_definition(image, entry).unwrap_or(entry);
+        if let Some(&cached) = self
+            .dead_entry_args
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&entry)
+        {
+            return cached;
+        }
+        let mask = super::aarch64_dead_args::probe(image, entry);
+        if super::cancel::requested() || image.capture_failure().is_some() {
+            return 0;
+        }
+        let mut cache = self
+            .dead_entry_args
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED {
+            cache.clear();
+        }
+        cache.insert(entry, mask);
+        mask
     }
 
     fn vector_key(entry: u64, convention: CallConvention) -> VectorKey {

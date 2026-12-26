@@ -15,6 +15,7 @@ use crate::ssa::{
     DefinitionOrigin, EffectBindings, FunctionSsa, SSA_SCHEMA_VERSION, SsaBlock, SsaStatus,
     Variable,
 };
+pub(crate) mod aarch64_dead_args;
 pub mod abi;
 #[cfg(test)]
 mod argument_slots_tests;
