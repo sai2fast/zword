@@ -466,6 +466,16 @@ impl Pe {
         })
     }
 
+    /// Reads a PE name, treating an overlong or unterminated string as
+    /// unreadable instead of aborting the whole import/export table.
+    fn string_if_readable(&mut self, rva: u32, maximum: u64) -> Result<Option<PeString>> {
+        match self.string(rva, maximum) {
+            Ok(s) => Ok(Some(s)),
+            Err(err) if err.to_string() == "invalid or overlong PE string" => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn thunk(&mut self, offset: u64) -> Result<u64> {
         if self.thunk_size == 4 {
             Ok(u64::from(dword(&self.read::<4>(offset)?, 0)))
@@ -651,7 +661,10 @@ fn scan_delay_import_rows(
         );
         let image_base = if legacy { pe.image_base } else { 0 };
         let rva = |field| delay_rva(u64::from(dword(&entry, field)), image_base);
-        let library = pe.string(rva(4)?, u64::MAX)?;
+        let Some(library) = pe.string_if_readable(rva(4)?, u64::MAX)? else {
+            page.partial("PE delay import library name exceeds the readable name limit");
+            continue;
+        };
         let module_handle_rva = rva(8)?;
         let handle = u64::from(module_handle_rva);
         ensure!(
@@ -725,12 +738,11 @@ fn scan_delay_import_rows(
                 let name_rva = delay_rva(lookup_value, image_base)?;
                 let hint_file_offset = pe.map(name_rva, 3)?;
                 let hint = word(&pe.read::<2>(hint_file_offset)?, 0);
-                (
-                    None,
-                    Some(hint),
-                    Some(hint_file_offset),
-                    Some(pe.string(name_rva + 2, u64::MAX)?),
-                )
+                let name = pe.string_if_readable(name_rva + 2, u64::MAX)?;
+                if name.is_none() {
+                    page.partial("PE delay import name exceeds the readable name limit");
+                }
+                (None, Some(hint), Some(hint_file_offset), name)
             };
             page.records.push(PeDelayImport {
                 library: library.clone(),
@@ -907,6 +919,36 @@ mod delay_tests {
             assert_eq!(page.status, "malformed");
             assert!(page.records.is_empty());
             assert!(page.diagnostic.unwrap().contains("reserved"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn keeps_delay_import_rows_when_a_name_exceeds_the_readable_limit() -> Result<()> {
+        // One overlong MSVC decorated name must mark the page partial, not
+        // discard the descriptor and every row after it.
+        let mut bytes = fixture(true, false);
+        bytes.resize(0xc00, 0);
+        put32(&mut bytes, 0x98 + 112 + 16 * 8 + 8, 0x1000);
+        put32(&mut bytes, 0x98 + 112 + 16 * 8 + 16, 0xa00);
+        let long_name = "A".repeat(1341);
+        bytes[0x600..0x602].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[0x602..0x602 + long_name.len()].copy_from_slice(long_name.as_bytes());
+        bytes[0x602 + long_name.len()] = 0;
+        put32(&mut bytes, 0x2c0, 0x1400);
+
+        pages(&bytes, "long-import-name", |path| {
+            let page = delay_imports(path, 0, 1)?;
+            assert_eq!(page.status, "partial");
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(page.records[0].library.text, "demo.dll");
+            assert!(page.records[0].name.is_none());
+            assert_eq!(page.records[0].hint, Some(3));
+            assert!(
+                page.diagnostic
+                    .unwrap()
+                    .contains("exceeds the readable name limit")
+            );
             Ok(())
         })
     }
@@ -1473,8 +1515,9 @@ fn scan_ordinary_import_rows(
         let lookup_start = pe.map(lookup, step)?;
         let (_, lookup_available) = pe.mapped(lookup).unwrap();
         let mut library = verify_iat_end
-            .then(|| pe.string(library_rva, u64::MAX))
-            .transpose()?;
+            .then(|| pe.string_if_readable(library_rva, u64::MAX))
+            .transpose()?
+            .flatten();
         for index in 0_u32.. {
             work += 1;
             if work > max_work {
@@ -1518,9 +1561,13 @@ fn scan_ordinary_import_rows(
             );
             let iat_file_offset = iat_start + u64::from(delta);
             if library.is_none() {
-                library = Some(pe.string(library_rva, u64::MAX)?);
+                library = pe.string_if_readable(library_rva, u64::MAX)?;
             }
-            let library = library.as_ref().unwrap();
+            let Some(library) = library.as_ref() else {
+                page.partial("PE import library name exceeds the readable name limit");
+                cursor += 1;
+                continue;
+            };
             let (ordinal, hint, name) = if lookup_value & ordinal_flag != 0 {
                 ensure!(
                     lookup_value & !(ordinal_flag | 0xffff) == 0,
@@ -1532,7 +1579,11 @@ fn scan_ordinary_import_rows(
                 let name_rva = lookup_value as u32;
                 let hint_offset = pe.map(name_rva, 3)?;
                 let hint = word(&pe.read::<2>(hint_offset)?, 0);
-                (None, Some(hint), Some(pe.string(name_rva + 2, u64::MAX)?))
+                let name = pe.string_if_readable(name_rva + 2, u64::MAX)?;
+                if name.is_none() {
+                    page.partial("PE import name exceeds the readable name limit");
+                }
+                (None, Some(hint), name)
             };
             page.records.push(PeImport {
                 library: library.clone(),
@@ -1650,12 +1701,20 @@ fn scan_exports(pe: &mut Pe, page: &mut PeExportPage) -> Result<()> {
         let name_ordinal_file_offset = name_index.map(|index| ordinals + index as u64 * 2);
         let name = if let Some(offset) = name_pointer_file_offset {
             let name_rva = dword(&pe.read::<4>(offset)?, 0);
-            Some(pe.string(name_rva, u64::MAX)?)
+            let name = pe.string_if_readable(name_rva, u64::MAX)?;
+            if name.is_none() {
+                page.partial("PE export name exceeds the readable name limit");
+            }
+            name
         } else {
             None
         };
         let forwarder = if target_rva >= dir.rva && u64::from(target_rva) < dir_end {
-            Some(pe.string(target_rva, dir_end - u64::from(target_rva))?)
+            let forwarder = pe.string_if_readable(target_rva, dir_end - u64::from(target_rva))?;
+            if forwarder.is_none() {
+                page.partial("PE export forwarder exceeds the readable name limit");
+            }
+            forwarder
         } else {
             None
         };
