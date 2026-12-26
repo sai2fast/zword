@@ -6588,6 +6588,18 @@ impl Image {
             .as_ref()
     }
 
+    /// The range the ELF unwind index declares for the x86-64 function that
+    /// starts at exactly `address`. As with
+    /// [`Self::pe_x64_unwind_owner_extent`], a row that could not be read or
+    /// that another row overlaps gives no extent.
+    pub(crate) fn elf_x64_unwind_extent(&self, address: u64) -> Option<Range<u64>> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let (start, end) = self.unwind_cover()?.range(address)?;
+        (start == address).then_some(start..end)
+    }
+
     /// What the exception directory of a PE32+ x64 image says about the
     /// handlers that cover its code: each row's range, and whether its
     /// `UNWIND_INFO` declares a handler or a chain (see

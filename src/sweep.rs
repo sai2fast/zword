@@ -5335,8 +5335,9 @@ pub struct SweepProgress {
     pub discovery_scope: Option<DiscoveryScope>,
     pub discovery_limits: DiscoveryLimits,
     pub function_limits: Limits,
-    /// Budget for an exact PE x64 unwind owner whose extent exceeds the base
-    /// instruction count in bytes. Each graph records the budget it used.
+    /// Budget for an exact PE x64 unwind owner, or an ELF x86-64 function with
+    /// its own unwind range, whose extent exceeds the base instruction count
+    /// in bytes. Each graph records the budget it used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub large_pe_x64_function_limits: Option<Limits>,
     pub decoded_bytes: usize,
@@ -9715,6 +9716,13 @@ fn analyze_candidate(
         let large_limits = context.large_pe_x64_function_limits.filter(|_| {
             image
                 .pe_x64_unwind_owner_extent_under(address, profile.pe_unwind_rule(image))
+                .or_else(|| {
+                    // The plans of earlier ELF x86-64 profiles keep the
+                    // graphs they were made with.
+                    matches!(profile, AnalysisProfile::Current)
+                        .then(|| image.elf_x64_unwind_extent(address))
+                        .flatten()
+                })
                 .is_some_and(|extent| {
                     // Each x64 instruction consumes at least one byte.
                     extent.end - extent.start > context.function_limits.max_instructions as u64
@@ -18643,6 +18651,136 @@ user-definitions
         assert_eq!(rows[0].graph_status, Some(AnalysisStatus::Complete));
         assert_eq!(rows[0].status, SweepResultStatus::Complete);
         assert_eq!(rows[1].graph_status, Some(AnalysisStatus::Partial));
+        Ok(())
+    }
+
+    /// An x86-64 ELF whose one function, at 0x1000, switches over a table
+    /// of four rows; the last case is a run of `filler` one-byte
+    /// instructions. An FDE declares the function's range.
+    fn elf_with_large_switch(filler: usize) -> Vec<u8> {
+        const CODE: u64 = 0x1000;
+        const DATA: u64 = 0x20_0000;
+        const CASE: usize = 0x1b;
+        let mut code = vec![0x83, 0xff, 0x03]; // cmp edi, 3
+        let default = CASE + 3 * 6 + filler + 1;
+        code.extend([0x0f, 0x87]); // ja default
+        code.extend((default as i32 - 9).to_le_bytes());
+        code.extend([0x89, 0xf8]); // mov eax, edi
+        code.extend([0x48, 0x8d, 0x15]); // lea rdx, [rip + table]
+        code.extend(((DATA - CODE) as i32 - 0x12).to_le_bytes());
+        code.extend([0x48, 0x63, 0x04, 0x82]); // movsxd rax, [rdx + rax*4]
+        code.extend([0x48, 0x01, 0xd0]); // add rax, rdx
+        code.extend([0xff, 0xe0]); // jmp rax
+        assert_eq!(code.len(), CASE);
+        for value in 1..=3 {
+            code.extend([0xb8, value, 0, 0, 0, 0xc3]); // mov eax, value; ret
+        }
+        code.resize(code.len() + filler, 0x90);
+        code.push(0xc3);
+        assert_eq!(code.len(), default);
+        code.extend([0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+
+        let mut data = Vec::new();
+        for case in 0..4 {
+            let target = CODE + (CASE + case * 6) as u64;
+            data.extend((target as i64 - DATA as i64).to_le_bytes()[..4].iter());
+        }
+        // The unwind index at DATA + 0x10, its CIE at + 0x30, its FDE at + 0x48.
+        let (index, cie, fde) = (0x10_i64, 0x30_i64, 0x48_i64);
+        data.extend([1, 0x1b, 0x03, 0x3b]);
+        data.extend(((cie - (index + 4)) as i32).to_le_bytes());
+        data.extend(1_u32.to_le_bytes());
+        data.extend((CODE as i64 - (DATA as i64 + index)).to_le_bytes()[..4].iter());
+        data.extend(((fde - index) as i32).to_le_bytes());
+        data.resize(cie as usize, 0);
+        data.extend(20_u32.to_le_bytes());
+        data.extend(0_u32.to_le_bytes());
+        // Version 1, "zR", code and data alignment, return register, pcrel sdata4.
+        data.extend([
+            1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0,
+        ]);
+        assert_eq!(data.len(), fde as usize);
+        data.extend(16_u32.to_le_bytes());
+        data.extend(((fde + 4 - cie) as u32).to_le_bytes());
+        data.extend((CODE as i64 - (DATA as i64 + fde + 8)).to_le_bytes()[..4].iter());
+        data.extend((code.len() as u32).to_le_bytes());
+        data.extend([0; 4]);
+        data.extend(0_u32.to_le_bytes());
+
+        let data_offset = (0x1000 + code.len()).next_multiple_of(0x1000);
+        let mut bytes = vec![0_u8; data_offset + data.len()];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62_u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&CODE.to_le_bytes());
+        bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&3_u16.to_le_bytes());
+        let mut header = 64;
+        for (kind, flags, offset, address, size) in [
+            (1_u32, 5_u32, 0x1000_u64, CODE, code.len() as u64),
+            (1, 4, data_offset as u64, DATA, data.len() as u64),
+            (0x6474_e550, 4, data_offset as u64 + 0x10, DATA + 0x10, 20),
+        ] {
+            bytes[header..header + 4].copy_from_slice(&kind.to_le_bytes());
+            bytes[header + 4..header + 8].copy_from_slice(&flags.to_le_bytes());
+            for (field, value) in [
+                (8, offset),
+                (16, address),
+                (24, address),
+                (32, size),
+                (40, size),
+            ] {
+                bytes[header + field..header + field + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            header += 56;
+        }
+        bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        bytes[data_offset..].copy_from_slice(&data);
+        bytes
+    }
+
+    /// An ELF x86-64 function whose unwind range is longer than the ordinary
+    /// instruction limit is analyzed under the larger one, as a PE x64
+    /// function is. Under the ordinary limit the graph with the switch in it
+    /// was partial, its table was refused, and the sweep published the few
+    /// instructions before the jump as the function.
+    #[test]
+    fn a_large_elf_x64_function_keeps_its_jump_table() -> Result<()> {
+        let small = FUNCTION_LIMITS.max_instructions / 2;
+        let large = FUNCTION_LIMITS.max_instructions + 100;
+        for (filler, earlier, status) in [
+            (small, false, AnalysisStatus::Complete),
+            (large, false, AnalysisStatus::Complete),
+            (small, true, AnalysisStatus::Complete),
+            // An earlier plan keeps the graph it was made with.
+            (large, true, AnalysisStatus::Partial),
+        ] {
+            let bytes = elf_with_large_switch(filler);
+            let fixture = Fixture::build_with_bytes(&bytes);
+            let plan = if earlier {
+                fixture.prepare_profile(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE)
+            } else {
+                fixture.prepare()
+            };
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, &plan.sweep_id, 32)?.pending,
+                0
+            );
+            let row = read_sweep_page(&fixture.root, &fixture.binary_id, &plan.sweep_id, 0, 32)?
+                .entries
+                .into_iter()
+                .find(|row| row.candidate.address == 0x1000)
+                .and_then(|row| row.result)
+                .context("missing stored entry")?;
+            assert_eq!(
+                row.graph_status,
+                Some(status),
+                "{filler} filler instructions, earlier plan: {earlier}"
+            );
+        }
         Ok(())
     }
 
