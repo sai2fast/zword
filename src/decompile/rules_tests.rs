@@ -83,6 +83,8 @@ impl Sketch {
                 void_leftovers: Vec::new(),
                 device_memory: false,
                 leftovers: None,
+                empty_path: false,
+                result_beside_empty_path: false,
                 made_room: Vec::new(),
             },
             block: 0,

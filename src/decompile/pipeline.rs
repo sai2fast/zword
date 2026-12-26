@@ -3383,6 +3383,21 @@ fn typed_text(
             )
         })
         .flatten();
+    // The shared-results layer: a path that leaves nothing in the result
+    // register says that what the others leave there is no result.
+    if profile.has_shared_results()
+        && purpose == Purpose::Output
+        && unread.is_none()
+        && let Some(side) = side
+    {
+        super::shared_results::forget_beside_empty_path(
+            function,
+            ir,
+            calls::function_convention(ir, Some(side), profile),
+            &side.format,
+            callees,
+        );
+    }
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -3430,7 +3445,10 @@ fn typed_text(
         summary
     };
     let mut summary = summarized(function);
-    let explicit = profile.has_explicit_returns() && unread.is_none() && purpose == Purpose::Output;
+    let explicit = profile.has_explicit_returns()
+        && unread.is_none()
+        && !function.empty_path
+        && purpose == Purpose::Output;
     super::explicit_returns::settle(
         function,
         explicit,
@@ -3457,6 +3475,7 @@ fn typed_text(
                 super::shared_results::has_layer(&side.format, &side.architecture, side.arm_mode)
             })
             && unread.is_none()
+            && !function.empty_path
             && purpose == Purpose::Output,
         returned_under,
         side.map_or("", |side| side.format.as_str()),
@@ -3479,7 +3498,7 @@ fn typed_text(
         function.undecided_result = false;
         function.integer_left = None;
     }
-    if unread.is_some() || by_address {
+    if unread.is_some() || by_address || function.empty_path {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     } else if function.upper_part_dropped {

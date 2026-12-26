@@ -924,6 +924,14 @@ pub(super) fn keeps_at_jump(function: &Function, block: &Block) -> bool {
     kept_jumps(function).any(|jump| Some(jump) == last)
 }
 
+/// Whether the tail call that ends `block` leads to a function without a
+/// result that leaves something else in the result register.
+pub(super) fn nothing_at_jump(function: &Function, block: &Block) -> bool {
+    let last = (block.first_insn + block.insn_count).checked_sub(1);
+    let mut jumps = function.leftovers.iter().flat_map(|found| &found.jumps);
+    jumps.any(|jump| !jump.keeps && Some(jump.instruction) == last)
+}
+
 /// Whether a tail call of `function` does.
 pub(super) fn a_jump_keeps(function: &Function) -> bool {
     kept_jumps(function).next().is_some()

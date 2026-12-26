@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Mach-O arm64: a function that ends in `free` on one path returns nothing.** Where another path returned behind a call, or left a value there that the function also uses, the text took what was in `x0` for a result: `uint64_t drop(T *x0) { uint64_t v1 = sub_1000(x0); if (x0->p == 0) return v1; return free(x0->p); }`, in functions marked `complete`. A path that leaves only what a function without a result left there shows that there is none. The function is `void` now, its returns name no value, and the `// assumes:` line says so. It keeps its result where an instruction writes `x0`, `x1` or `v0` for a return alone, where its prototype is known, and where the code after a direct call uses `x0`. Where 0.2.5 said of such a function that its result is not decided, the text says so no more. Functions of other formats keep their text.
+
 ## 0.2.6 · 2026-12-26
 
 ### Fixed

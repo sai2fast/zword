@@ -1446,6 +1446,15 @@ pub struct Function {
     /// the jumps to functions that return nothing. Kept as those.
     #[serde(skip)]
     pub(crate) leftovers: Option<Box<super::void_callees::Leftovers>>,
+    /// The function has no result: a path leaves in the result register only
+    /// what a function without one left (`shared_results::forget_beside_empty_path`).
+    /// Kept while the text is printed, never stored.
+    #[serde(skip)]
+    pub empty_path: bool,
+    /// With `empty_path`: the text showed a result all the same, and says why it
+    /// does not any more.
+    #[serde(skip)]
+    pub result_beside_empty_path: bool,
     /// The pushes that only make room on the stack, and what the pops that
     /// drop their slots left in registers (`made_room`, semantic profile
     /// bit 60): no argument, no result and no parameter. Kept while the
