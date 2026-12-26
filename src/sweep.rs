@@ -50,10 +50,12 @@ use crate::ir::{
 };
 use crate::native_view::ImageSource;
 use crate::store::{
-    CapturedDraftSnapshot, Published, cached_graph_with_exact_limits, cached_graph_with_profile,
-    function_dir, open_snapshot, stage_function_in_batch, stage_function_unflushed, sync_directory,
+    CapturedDraftSnapshot, Published, cached_graph_with_evidence, function_dir, open_snapshot,
+    stage_function_in_batch_with_evidence, stage_function_unflushed, sync_directory,
     sync_function_files, sync_function_names, sync_store_path, sync_store_root_parent,
 };
+#[cfg(test)]
+use crate::store::{cached_graph_with_profile, stage_function_in_batch};
 use crate::sweep_results;
 
 pub use crate::sweep_results::{
@@ -7327,6 +7329,7 @@ pub struct SweepRunner {
 struct CandidateContext {
     root: PathBuf,
     binary_id: String,
+    dyld_family: OnceLock<Option<String>>,
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
     /// The import slots and guard check slot of a PE i386 binary, for the
@@ -8435,6 +8438,7 @@ impl SweepRunner {
             context: Arc::new(CandidateContext {
                 root: root.to_owned(),
                 binary_id: manifest.binary_id.clone(),
+                dyld_family: OnceLock::new(),
                 go_calls: OnceLock::new(),
                 pe_imports: OnceLock::new(),
                 pe32: Arc::default(),
@@ -9622,12 +9626,16 @@ fn analyze_candidate(
             && crate::store::function_dir_missing(root, binary_id, address)?;
         let saved = if !check_published || no_function_files {
             None
-        } else if large_limits.is_some() {
-            // Reuse the same graph ID whether the store is fresh or contains
-            // a complete graph pinned to some other instruction limit.
-            cached_graph_with_exact_limits(root, binary_id, address, limits, profile)?
         } else {
-            cached_graph_with_profile(root, binary_id, address, limits, profile)?
+            cached_graph_with_evidence(
+                root,
+                binary_id,
+                address,
+                limits,
+                profile,
+                large_limits.is_some(),
+                &context.dyld_family,
+            )?
         };
         // What the limit checks of a fresh analysis read.
         let mut limit_use = None;
@@ -9656,8 +9664,14 @@ fn analyze_candidate(
                     } else {
                         Published::Files
                     };
-                    let (artifact_id, staged) =
-                        stage_function_in_batch(root, binary_id, &graph, profile, published)?;
+                    let (artifact_id, staged) = stage_function_in_batch_with_evidence(
+                        root,
+                        binary_id,
+                        &graph,
+                        profile,
+                        published,
+                        &context.dyld_family,
+                    )?;
                     reused |= staged.is_none();
                     packs.extend(staged);
                     // The graph commits with its batch even when the

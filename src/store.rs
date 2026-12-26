@@ -3385,6 +3385,12 @@ struct Manifest {
     /// names, and no path of it ends at an import that does not return.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     large_pe_imports: bool,
+    /// Verified supplemental dyld shared-cache companion family key active
+    /// when this Mach-O graph was built (`dyld_inplace::live_evidence`).
+    /// Keeps graphs produced with full companions separate from graphs built
+    /// without them or with a partial companion set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dyld_evidence: Option<String>,
     entry: u64,
     status: serde_json::Value,
     boundary_confidence: serde_json::Value,
@@ -4185,7 +4191,18 @@ fn graph_stage(manifest: &Manifest) -> bool {
 }
 
 #[derive(Clone, Copy, Default)]
-struct GraphFilter {
+enum DyldEvidenceFilter<'a> {
+    /// Offline pin reads accept any recorded supplemental evidence key.
+    #[default]
+    Any,
+    /// Fresh lookups require a Mach-O graph's `dyld_evidence` to match the
+    /// live supplemental family key (`None` when no supplemental evidence is
+    /// recorded).
+    Exact(Option<&'a str>),
+}
+
+#[derive(Clone, Copy, Default)]
+struct GraphFilter<'a> {
     exact_limits: bool,
     arm_mode: Option<crate::arm32::ArmMode>,
     /// Also accept a graph whose mode the function index alone gave
@@ -4196,12 +4213,22 @@ struct GraphFilter {
     /// then a graph of either kind is accepted, and one made with the import
     /// names of a large image is preferred ([`GraphFilter::rank`]).
     large_pe_imports: Option<bool>,
+    dyld_evidence: DyldEvidenceFilter<'a>,
 }
 
-impl GraphFilter {
+impl GraphFilter<'_> {
     fn accepts_imports(self, manifest: &Manifest) -> bool {
         self.large_pe_imports
             .is_none_or(|large| large == manifest.large_pe_imports)
+    }
+
+    fn accepts_dyld_evidence(self, manifest: &Manifest) -> bool {
+        match self.dyld_evidence {
+            DyldEvidenceFilter::Any => true,
+            DyldEvidenceFilter::Exact(expected) => {
+                manifest.format != "macho" || manifest.dyld_evidence.as_deref() == expected
+            }
+        }
     }
 
     /// Where the store cannot tell whether the image is a large one, a graph
@@ -4221,6 +4248,7 @@ impl GraphFilter {
             .is_none_or(|mode| manifest.arm_mode == Some(mode))
             && (self.uniform_index_mode || !manifest.uniform_index_mode)
             && self.accepts_imports(manifest)
+            && self.accepts_dyld_evidence(manifest)
             && requested.is_none_or(|limits| {
                 graph_stage(manifest)
                     && manifest.instruction_count <= limits.max_instructions
@@ -4639,6 +4667,7 @@ fn best_function_dir_manifest(
         if graph_stage(manifest)
             && !manifest.uniform_index_mode
             && filter.accepts_imports(manifest)
+            && filter.accepts_dyld_evidence(manifest)
             && preferred_graph.as_ref().is_none_or(|(old, _)| rank > *old)
         {
             preferred_graph = Some((rank, artifact_id));
@@ -4653,10 +4682,11 @@ fn best_function_dir_manifest(
     }
     // With a single current manifest, an index still has to open and verify
     // that same manifest. Skip the durable hint writes for this common case.
-    // Hint keys do not include the mode. Never publish a mode-specific
-    // winner as the best graph for an unconstrained lookup.
+    // Hint keys do not include the mode or supplemental dyld evidence. Never
+    // publish a mode- or family-specific winner as the unconstrained hint.
     if current_manifests > 1
         && filter.arm_mode.is_none()
+        && !matches!(filter.dyld_evidence, DyldEvidenceFilter::Exact(Some(_)))
         && verified
         && let Some((lookup_dir, stamp)) = lookup_dir.zip(stamp)
         && lookup_stamp(dir, lookup_dir).is_ok_and(|end| end == stamp)
@@ -4715,6 +4745,7 @@ pub(crate) fn cached_function_in_mode(
         arm_mode,
         uniform_index_mode,
         large_pe_imports: None, // `cached_graph` asks the binary.
+        dyld_evidence: DyldEvidenceFilter::Any, // `cached_graph` asks the binary.
     };
     cached_graph(
         root,
@@ -4723,11 +4754,13 @@ pub(crate) fn cached_function_in_mode(
         limits,
         AnalysisProfile::Current,
         filter,
+        None,
     )?
     .map(|saved| saved_from_manifest(&saved.manifest, &saved.artifact_id, &saved.path))
     .transpose()
 }
 
+#[cfg(test)]
 pub(crate) fn cached_graph_with_profile(
     root: &Path,
     binary_id: &str,
@@ -4742,6 +4775,30 @@ pub(crate) fn cached_graph_with_profile(
         limits,
         profile,
         GraphFilter::default(),
+        None,
+    )
+}
+
+pub(crate) fn cached_graph_with_evidence(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    exact_limits: bool,
+    family: &std::sync::OnceLock<Option<String>>,
+) -> Result<Option<StoredGraph>> {
+    cached_graph(
+        root,
+        binary_id,
+        address,
+        limits,
+        profile,
+        GraphFilter {
+            exact_limits,
+            ..GraphFilter::default()
+        },
+        Some(family),
     )
 }
 
@@ -4751,11 +4808,28 @@ fn cached_graph(
     address: u64,
     limits: Limits,
     profile: AnalysisProfile,
-    filter: GraphFilter,
+    filter: GraphFilter<'_>,
+    family: Option<&std::sync::OnceLock<Option<String>>>,
 ) -> Result<Option<StoredGraph>> {
     let profile = resolved_profile(root, binary_id, profile);
+    let live_key;
+    let dyld_evidence = if matches!(profile, AnalysisProfile::Current) {
+        let key = match family {
+            Some(cached) => cached
+                .get_or_init(|| live_dyld_evidence(root, binary_id))
+                .as_deref(),
+            None => {
+                live_key = live_dyld_evidence(root, binary_id);
+                live_key.as_deref()
+            }
+        };
+        DyldEvidenceFilter::Exact(key)
+    } else {
+        DyldEvidenceFilter::Any
+    };
     let filter = GraphFilter {
         large_pe_imports: known_large_pe_imports(root, binary_id),
+        dyld_evidence,
         ..filter
     };
     let dir = function_dir(root, binary_id, address)?;
@@ -4791,6 +4865,7 @@ fn directory_alike(root: &Path, binary_id: &str, profile: AnalysisProfile) -> bo
 
 /// Look up a graph whose persisted provenance includes the exact requested
 /// limits, even if a complete graph from a different budget also fits.
+#[cfg(test)]
 pub(crate) fn cached_graph_with_exact_limits(
     root: &Path,
     binary_id: &str,
@@ -4798,27 +4873,18 @@ pub(crate) fn cached_graph_with_exact_limits(
     limits: Limits,
     profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
-    let profile = resolved_profile(root, binary_id, profile);
-    let dir = function_dir(root, binary_id, address)?;
-    let alike = directory_alike(root, binary_id, profile);
-    // Under the recompute policy a graph of a store this installation did
-    // not produce is a miss unless this process computed it: the caller
-    // analyses the input bytes again (see `trust`).
-    Ok(best_manifest_with_limits(
-        &dir,
+    cached_graph(
+        root,
         binary_id,
         address,
-        Some(limits),
-        Some(profile),
+        limits,
+        profile,
         GraphFilter {
             exact_limits: true,
-            arm_mode: None,
-            uniform_index_mode: false,
-            large_pe_imports: known_large_pe_imports(root, binary_id),
+            ..GraphFilter::default()
         },
-        alike,
-    )?
-    .filter(|found| trust::admits(root, &found.artifact_id)))
+        None,
+    )
 }
 
 fn saved_from_manifest(
@@ -5053,9 +5119,11 @@ pub(crate) fn stage_function_unflushed_with(
     mac_private_created_file(&file)?;
 
     let mut writer = BufWriter::new(file);
+    let dyld_evidence = graph_evidence(root, binary_id, &graph.format, profile);
     let origin = GraphOrigin {
         uniform_index_mode,
         large_pe_imports: large_pe_imports(root, binary_id),
+        dyld_evidence: dyld_evidence.as_deref(),
     };
     let encoded = encode_graph_with(&mut writer, binary_id, graph, profile, origin)?;
     // This process computed the graph, so its ID authenticates the pack.
@@ -5104,6 +5172,7 @@ pub(crate) enum Published {
     Batches,
 }
 
+#[cfg(test)]
 pub(crate) fn stage_function_in_batch(
     root: &Path,
     binary_id: &str,
@@ -5111,18 +5180,48 @@ pub(crate) fn stage_function_in_batch(
     profile: AnalysisProfile,
     published: Published,
 ) -> Result<(String, Option<batch_pack::Staged>)> {
+    stage_function_in_batch_with_evidence(
+        root,
+        binary_id,
+        graph,
+        profile,
+        published,
+        &std::sync::OnceLock::new(),
+    )
+}
+
+pub(crate) fn stage_function_in_batch_with_evidence(
+    root: &Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+    published: Published,
+    family: &std::sync::OnceLock<Option<String>>,
+) -> Result<(String, Option<batch_pack::Staged>)> {
     let profile = resolved_profile(root, binary_id, profile);
     validate_analysis_metadata(graph)?;
+    // Each worker in a sweep reads the same verified family. Do not recheck
+    // every supplemental file for every function being published.
+    let dyld_evidence = if graph.format == "macho" && matches!(profile, AnalysisProfile::Current) {
+        family
+            .get_or_init(|| live_dyld_evidence(root, binary_id))
+            .as_deref()
+    } else {
+        None
+    };
     // Graphs of the function-bounds profile (sweeps v46 and later) are
     // stored in the compact encoding of `graph_codec`, from which a reader
     // rebuilds the pack without the input.
     // Compact rebuilds use the original graph metadata. When the manifest
-    // must truncate targets, store the bounded pack itself in the batch.
-    let compact =
-        profile.recovers_function_bounds() && graph.call_targets.len() <= MAX_GRAPH_CALL_TARGETS;
+    // must truncate targets or carries external dyld evidence, store the
+    // regular pack in the batch.
+    let compact = dyld_evidence.is_none()
+        && profile.recovers_function_bounds()
+        && graph.call_targets.len() <= MAX_GRAPH_CALL_TARGETS;
     let origin = GraphOrigin {
         uniform_index_mode: false,
         large_pe_imports: large_pe_imports(root, binary_id),
+        dyld_evidence,
     };
     let mut encoder = batch_pack::EntryEncoder::new();
     let encoded = if compact {
@@ -5285,9 +5384,26 @@ impl EncodedGraph {
 /// What a graph's manifest records of how it was made and its analysis
 /// result does not say.
 #[derive(Clone, Copy, Default)]
-struct GraphOrigin {
+struct GraphOrigin<'a> {
     uniform_index_mode: bool,
     large_pe_imports: bool,
+    dyld_evidence: Option<&'a str>,
+}
+
+fn live_dyld_evidence(root: &Path, binary_id: &str) -> Option<String> {
+    crate::dyld_inplace::live_evidence(root, binary_id).map(|(key, _)| key)
+}
+
+fn graph_evidence(
+    root: &Path,
+    binary_id: &str,
+    format: &str,
+    profile: AnalysisProfile,
+) -> Option<String> {
+    if format != "macho" || !matches!(profile, AnalysisProfile::Current) {
+        return None;
+    }
+    live_dyld_evidence(root, binary_id)
 }
 
 /// Write the block payload to `writer` and build the manifest that indexes it.
@@ -5360,6 +5476,7 @@ fn encode_graph_with(
         arm_mode: graph.arm_mode,
         uniform_index_mode: origin.uniform_index_mode,
         large_pe_imports: origin.large_pe_imports && graph.format == "pe",
+        dyld_evidence: origin.dyld_evidence.map(str::to_owned),
         entry: graph.entry,
         status: serde_json::to_value(status)?,
         boundary_confidence: serde_json::to_value(&graph.boundary_confidence)?,

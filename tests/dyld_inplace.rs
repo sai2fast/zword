@@ -595,3 +595,193 @@ fn copy_and_sparse_are_exclusive() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verified_supplemental_executable_is_present_in_worker_and_store_views() {
+    use zword::native_view::ImageSource;
+
+    let dir = scratch("worker-evidence");
+    let mut family = build(&Spec::new(Arch::Arm64e, Slide::V5).unused_subcache());
+    // Turn the otherwise unused third mapping into a nearby shared code
+    // island. Both mapping tables must report read and execute protection.
+    let extra = &mut family.files.iter_mut().find(|(n, _)| n == ".03").unwrap().1;
+    for (offset, field) in [(16, 24), (312, 48)] {
+        let base = u32::from_le_bytes(extra[offset..offset + 4].try_into().unwrap()) as usize;
+        for at in [base + field, base + field + 4] {
+            extra[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        }
+    }
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let main = family.write(&cache, "dyld_shared_cache_test");
+    for file in std::fs::read_dir(&cache).unwrap() {
+        age(&file.unwrap().path());
+    }
+    let root = dir.join("store");
+    let selection = zword(
+        &root,
+        &[
+            "dyld-cache",
+            main.to_str().unwrap(),
+            "select",
+            "--image",
+            "libfoo",
+        ],
+    );
+    let id = selection["binary_id"].as_str().unwrap();
+    assert_eq!(selection["supplemental_files"], 1);
+    assert!(selection["supplemental_bytes"].as_u64().unwrap() > 0);
+    let descriptor = zword::store::open_snapshot(&root, id).unwrap();
+    let members = |source| match source {
+        ImageSource::Dyld { companions, .. } => companions,
+        _ => panic!("expected a selected cache image"),
+    };
+    let worker = || {
+        members(
+            ImageSource::resolve_with_limits(
+                &descriptor,
+                |member, limit| zword::store::open_snapshot_with_max_bytes(&root, member, limit),
+                true,
+            )
+            .unwrap(),
+        )
+    };
+    let stored = || members(ImageSource::resolve_in_store(&root, &descriptor).unwrap());
+    let island = cache
+        .join("dyld_shared_cache_test.03")
+        .canonicalize()
+        .unwrap();
+    assert!(stored().contains(&island), "{:?}", stored());
+    assert_eq!(worker(), stored());
+
+    // Descriptor-only verification keeps only descriptor members (no supplemental).
+    let (_, verified_sources, _) = ImageSource::open_verified(&descriptor, id, |member| {
+        zword::store::open_snapshot(&root, member)
+    })
+    .unwrap();
+    assert_eq!(
+        verified_sources.len(),
+        1 + selection["subcache_ids"].as_array().unwrap().len()
+    );
+
+    let open = || {
+        ImageSource::resolve_in_store(&root, &descriptor)
+            .unwrap()
+            .open()
+            .unwrap()
+    };
+    let image = open();
+    let metadata = |image| zword::macho_meta_query::for_binary(id, image);
+    let original_metadata = metadata(&image);
+    assert!(std::sync::Arc::ptr_eq(
+        &original_metadata,
+        &metadata(&image)
+    ));
+    let query = || zword(&root, &["decompile", id, "_foo", "--detail", "full"]);
+    let before = query();
+    let graph = &before["graph"]["artifact_id"];
+    assert!(graph.is_string());
+    let pin = before["decompilation"]["artifact_id"].as_str().unwrap();
+    let pinned = || zword(&root, &["read-decompilation", id, &hex(FOO), pin]);
+    let original = pinned();
+
+    // Detaching the supplemental subcache invalidates cached metadata, view
+    // resolution, and fresh graph reuse while leaving pinned artifacts readable.
+    let detached = dir.join("detached");
+    std::fs::rename(&island, &detached).unwrap();
+    assert!(!worker().contains(&island));
+    assert!(!stored().contains(&island));
+    let without_island = open();
+    assert!(!std::sync::Arc::ptr_eq(
+        &original_metadata,
+        &metadata(&without_island)
+    ));
+    let partial = query();
+    assert!(partial["graph"]["artifact_id"].is_string());
+    assert_ne!(&partial["graph"]["artifact_id"], graph);
+    let missing = &partial["cache_evidence"];
+    assert_eq!(missing["status"], "partial");
+    assert_eq!(missing["unavailable"], 1);
+    assert_eq!(
+        missing["unavailable_sources"][0]["file"],
+        "dyld_shared_cache_test.03"
+    );
+    assert_eq!(
+        missing["unavailable_sources"][0]["reason"],
+        "source_missing"
+    );
+    assert_eq!(pinned(), original);
+
+    // Restoring the supplemental subcache invalidates the partial in-process
+    // view cache and restores the original full-companion graph identity.
+    std::fs::rename(&detached, &island).unwrap();
+    assert!(stored().contains(&island));
+    assert_eq!(worker(), stored());
+    let restored = open();
+    assert!(!std::sync::Arc::ptr_eq(
+        &metadata(&without_island),
+        &metadata(&restored)
+    ));
+    assert_eq!(&query()["graph"]["artifact_id"], graph);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_supplemental_evidence_survives_stored_main_cache_file() {
+    use zword::native_view::ImageSource;
+
+    let dir = scratch("stored-main-evidence");
+    let mut family = build(&Spec::new(Arch::Arm64e, Slide::V5).unused_subcache());
+    let extra = &mut family.files.iter_mut().find(|(n, _)| n == ".03").unwrap().1;
+    for (offset, field) in [(16, 24), (312, 48)] {
+        let base = u32::from_le_bytes(extra[offset..offset + 4].try_into().unwrap()) as usize;
+        for at in [base + field, base + field + 4] {
+            extra[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        }
+    }
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let main = family.write(&cache, "dyld_shared_cache_test");
+    for file in std::fs::read_dir(&cache).unwrap() {
+        age(&file.unwrap().path());
+    }
+    let root = dir.join("store");
+    // Store the main cache file as a regular object (as V3 sparse selection does).
+    let stored_main = zword::store::snapshot_input(&main, &root, 64 << 20).unwrap();
+    let selection = zword(
+        &root,
+        &[
+            "dyld-cache",
+            main.to_str().unwrap(),
+            "select",
+            "--image",
+            "libfoo",
+        ],
+    );
+    assert_eq!(selection["supplemental_files"], 1);
+    let id = selection["binary_id"].as_str().unwrap();
+    let descriptor = zword::store::open_snapshot(&root, id).unwrap();
+    let members = |source| match source {
+        ImageSource::Dyld {
+            parent, companions, ..
+        } => (parent, companions),
+        _ => panic!("expected a selected cache image"),
+    };
+    let (parent, companions) = members(
+        ImageSource::resolve_with_limits(
+            &descriptor,
+            |member, limit| zword::store::open_snapshot_with_max_bytes(&root, member, limit),
+            true,
+        )
+        .unwrap(),
+    );
+    // Parent resolves to the store object copy, yet the verified in-place
+    // supplemental file beside the original main cache file must still open.
+    assert_eq!(parent, stored_main.path);
+    let island = cache
+        .join("dyld_shared_cache_test.03")
+        .canonicalize()
+        .unwrap();
+    assert!(companions.contains(&island), "{companions:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
