@@ -9,6 +9,7 @@ The server's own text is authoritative: `discover_tools {"name":"<tool>"}` retur
 - `budget_ms`: how long the call may spend building indexes (default 2000, at most 600000). When it runs out the answer is `status: "preparing"`.
 - `detail`: `brief` (default) or `full`, on `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees` and `find_string`. Other tools always answer in full.
 - `annotations: false`, `classes: false`, `types: false`: the answer without saved names, C++ class facts or applied types.
+- `readable_floats: true`, on `decompile`: x86 scalar float arithmetic as C operators with constant values, not SSE intrinsics.
 
 ## Find code
 

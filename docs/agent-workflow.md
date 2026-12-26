@@ -454,7 +454,7 @@ When: Pseudocode by name, address, PE export or entry. Add `instruction_limit` f
 
 Detail: Decompile a native function by name or address from path or binary_id. Use export for an exact local executable PE export or entry true for the executable header entry. Both skip whole-image discovery. Pseudocode and boundaries are inferred. Unknown call operands use (?) and heuristic operands carry a call-local inference marker. Check graph.status and decompilation statuses. `instruction_limit` adds `instruction_evidence`. Add `instruction_address` for a sequential window around a known site and `instruction_before` for earlier setup within the same row limit. Use rows with `observed: true` as original-file evidence. `compact_evidence` adds pseudocode line sources. Save `binary_id`, `address` and `decompilation.artifact_id` for `read_decompilation`. An import-only name returns `not_found` with the next tool. Supports x86-64, i386, AArch64 and ARM32 ELF/PE/thin Mach-O, Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32 and PS2 R5900 ELF32 EABI64.
 
-Arguments: `address`, `annotations`, `assume_entry`, `binary_id`, `budget_ms`, `classes`, `compact_evidence`, `detail`, `entry`, `export`, `image`, `immediates`, `instruction_address`, `instruction_before`, `instruction_limit`, `max_bytes`, `max_reply_bytes`, `name`, `offset`, `path`, `pdb`, `types`, `with_evidence`.
+Arguments: `address`, `annotations`, `assume_entry`, `binary_id`, `budget_ms`, `classes`, `compact_evidence`, `detail`, `entry`, `export`, `image`, `immediates`, `instruction_address`, `instruction_before`, `instruction_limit`, `max_bytes`, `max_reply_bytes`, `name`, `offset`, `path`, `pdb`, `readable_floats`, `types`, `with_evidence`.
 
 #### `read_decompilation`
 

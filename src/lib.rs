@@ -222,6 +222,7 @@ pub mod quick_refs;
 mod r5900;
 pub mod raw_firmware;
 pub mod raw_firmware_cli;
+pub mod readable_floats;
 #[cfg(test)]
 mod recursion_probe;
 pub mod references;

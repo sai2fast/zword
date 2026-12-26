@@ -419,6 +419,9 @@ struct OneCallTarget {
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
+    /// Decompile's `--readable-floats`.
+    #[arg(skip)]
+    readable_floats: bool,
 }
 
 impl OneCallTarget {
@@ -613,6 +616,9 @@ impl OneCallTarget {
                         shape,
                     )
                 };
+                if self.readable_floats {
+                    zword::readable_floats::apply(session, &mut result);
+                }
                 let brief = detail == onecall::Detail::Brief;
                 if let Some(pdb) = &pdb {
                     result["pdb"] = zword::types::symbols::shown(pdb.clone(), brief);
@@ -2043,6 +2049,11 @@ enum Command {
         /// one page (--max-bytes defaults to 1048576). Errors go to stderr.
         #[arg(long, conflicts_with_all = ["text", "evidence"])]
         emit_c: bool,
+        /// Print x86 scalar floating-point arithmetic as C operators with
+        /// the values of constants, not as the SSE intrinsics that keep the
+        /// whole register and MXCSR. The stored pseudocode does not change.
+        #[arg(long, conflicts_with_all = ["emit_c", "evidence"])]
+        readable_floats: bool,
     },
     /// List references to a function, import, or address. One call from a path.
     Xrefs {
@@ -4831,6 +4842,7 @@ fn run(command: Command) -> Result<()> {
             export,
             text,
             emit_c,
+            readable_floats,
         } => {
             if emit_c {
                 anyhow::ensure!(
@@ -4871,6 +4883,7 @@ fn run(command: Command) -> Result<()> {
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);
+            target.readable_floats = readable_floats;
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
                 if entry {

@@ -746,6 +746,18 @@ When the completed function has an unambiguous scalar parameter, `library_types.
 
 The helpers in `include/zword.h` apply the instruction under the supplied MXCSR, including rounding and subnormal handling. Replay stops for unmasked exceptions. Integer memory keeps its bit pattern through `zw_as_float` or `zw_as_double` on input and `zw_bits32` or `zw_bits64` on output. These operations copy the representation, preserving signed zeros and NaN payloads.
 
+## Readable floating-point arithmetic
+
+`decompile` with `readable_floats: true` (CLI `--readable-floats`) rewrites the text of one answer. The stored pseudocode, its lines and its artifact IDs do not change, and the option is off by default (`src/readable_floats.rs`).
+
+- A scalar SSE addition, subtraction, multiplication, division, square root, minimum, maximum or conversion from a signed integer prints as C: `v1 * 0.45f /* 0x140002000 */`, `sqrtf(v2)`, `v1 < v2 ? v1 : v2`, `(float)(int32_t)rcx`. The text is the value of the low lane. The register keeps its other lanes, and rounding follows MXCSR.
+- A constant is read from a segment that is not mapped writable. Its address stays in a comment. A NaN or an infinity has no literal and stays a load.
+- `zw_as_float(x)` and `zw_as_double(x)` read the bits of an integer or a field as a number, as in the scalar form above.
+- A flag condition gets the comparison that set the flags as a comment: `__x86_cond_be(v4) /* !(v3 > 1.0f) */`. The comment includes the unordered case. A flags variable that is set more than once gets no comment.
+- An operation with another MXCSR value or a visible exception flag, a packed operation and a conversion to an integer keep their intrinsic.
+
+The answer's `readable_floats` gives the number of changes (`rewritten`). An answer of line records (`with_evidence`, `compact_evidence`) keeps the stored text.
+
 ## Floating-point arguments and results (Microsoft x64)
 
 Semantic profile 74 (sweep profile v115, PE32+ x64). The Microsoft x64 convention passes the argument of position N (0 to 3) in the Nth integer register (`rcx`, `rdx`, `r8`, `r9`) or in `xmm<N>`, and returns a floating-point result in `xmm0`. Values are bit patterns here as everywhere else in the text: an XMM register is a `uint128_t`, and a `float` or a `double` is the 32 or 64 low bits of one. Nothing converts numerically.

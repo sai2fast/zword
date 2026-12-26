@@ -771,6 +771,44 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_pe() {
     );
 }
 
+/// Hand-assembled SSE code of three blocks, which the scalar form of a
+/// single block does not cover:
+///
+/// | address     | bytes                   | instruction                      |
+/// |-------------|-------------------------|----------------------------------|
+/// | 0x140001000 | f3 0f 59 05 f8 0f 00 00 | mulss xmm0, dword [0x140002000]  |
+/// | 0x140001008 | 85 c9                   | test ecx, ecx                    |
+/// | 0x14000100a | 74 01                   | je 0x14000100d                   |
+/// | 0x14000100c | 90                      | nop                              |
+/// | 0x14000100d | c3                      | ret                              |
+#[test]
+fn readable_floats_change_the_printed_text_and_nothing_else() {
+    let mut code = vec![0xf3, 0x0f, 0x59, 0x05, 0xf8, 0x0f, 0, 0];
+    code.extend([0x85, 0xc9, 0x74, 0x01, 0x90, 0xc3]);
+    let image = fixtures::pe64_sections(&code, &0.45_f32.to_le_bytes());
+    let cold = Cold::new("onecall-floats", &image);
+    let plain = cold.cold("decompile", &["0x140001000"]);
+    let shown = cold.cold("decompile", &["0x140001000", "--readable-floats"]);
+    let text = |answer: &Value| answer["pseudocode"].as_str().unwrap().to_owned();
+    let (exact, readable) = (text(&plain), text(&shown));
+    assert!(
+        exact.contains("__x86_float_bits32_multiply__xmm0(mxcsr=mxcsr, "),
+        "{exact}"
+    );
+    assert!(plain.get("readable_floats").is_none());
+    assert!(
+        readable.contains(" * 0.45f /* 0x140002000 */"),
+        "{readable}"
+    );
+    assert!(!readable.contains("__x86_float"), "{readable}");
+    assert_eq!(readable.lines().count(), exact.lines().count());
+    assert_eq!(shown["readable_floats"]["rewritten"], 1);
+    // The answer pins the same stored artifact.
+    assert_eq!(shown["decompilation"], plain["decompilation"]);
+    let evidence = cold.cold("decompile", &["0x140001000", "--evidence"]);
+    assert_eq!(evidence["decompilation"], plain["decompilation"]);
+}
+
 /// `fixtures::pe64()` with split-out blocks described by chained unwind
 /// records (x64 exception handling: an `UNWIND_INFO` with
 /// `UNW_FLAG_CHAININFO`, 4, in bits 3..8 of its first byte, is followed by
