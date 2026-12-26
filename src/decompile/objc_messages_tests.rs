@@ -553,3 +553,36 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         assert_eq!(row.id, id);
     }
 }
+
+#[test]
+fn objc_stub_recovers_x2_x3_skips_x1_and_caps_by_colon_count() {
+    // Caller sets x0=receiver, x2=0x11, x3=0x22, x4=0x33 (extra beyond 2 colons),
+    // leaving x1 unwritten (loaded by the `objc_msgSend$doThing:with:` stub).
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_BAR))),
+        write("x2", constant(0x11)),
+        write("x3", constant(0x22)),
+        write("x4", constant(0x33)),
+        call(STUB, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let before = profile::before_objc_stub_args();
+    let after = profile::current();
+    let image = Image {
+        method: Some("-[Foo run]"),
+    };
+    let old_text = text(&emit(ir.clone(), "aarch64", &image, before));
+    let new_text = text(&emit(ir, "aarch64", &image, after));
+    assert!(
+        old_text.contains("objc_msgSend_doThing_with(") && !old_text.contains("args: "),
+        "old profile should not emit recovered stub args:\n{old_text}"
+    );
+    assert!(
+        new_text.contains("/* args: x2=0x11, x3=0x22, ... argument count unknown */"),
+        "expected x2 and x3 recovered and x4 capped by 2 colons:\n{new_text}"
+    );
+    assert!(
+        !new_text.contains("x4=0x33") && !new_text.contains("x1="),
+        "must not leak x1 or registers past colon count:\n{new_text}"
+    );
+}

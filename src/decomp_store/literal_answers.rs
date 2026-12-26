@@ -86,6 +86,9 @@ pub(super) struct LiteralAnswers {
     /// Address, layered lookup, requested size. A successful read that
     /// parses as no string still charges its whole length to the budget.
     pub(super) windows: BTreeMap<(u64, bool, u16), WindowAnswer>,
+    /// Read-only `__DATA_CONST,__const` pointer slots whose unauthenticated
+    /// rebase targets a verified `__cfstring` (`PassSet::OBJC_STUB_ARGS`).
+    pub(super) const_cf_slots: BTreeMap<u64, (u64, Vec<u8>)>,
 }
 
 impl LiteralAnswers {
@@ -158,6 +161,12 @@ impl LiteralSource for LiteralAnswers {
 
     fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
         self.imports.get(&slot)
+    }
+
+    fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+        self.const_cf_slots
+            .get(&slot)
+            .map(|(target, bytes)| (*target, bytes.as_slice()))
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -309,6 +318,21 @@ impl LiteralSource for LiteralRecorder<'_> {
             .saturating_add(answer.library.as_deref().map_or(0, text_bytes));
         self.keep(|a| &mut a.imports, slot, answer, size);
         Some(answer)
+    }
+
+    fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+        let (target, bytes) = self.inner.const_cf_string_slot(slot)?;
+        if bytes.len() > MAX_CF_BYTES || bytes.contains(&0) {
+            self.pending.borrow_mut().error = Some(TOO_LARGE);
+        } else {
+            self.keep(
+                |a| &mut a.const_cf_slots,
+                slot,
+                &(target, bytes.to_vec()),
+                bytes.len(),
+            );
+        }
+        Some((target, bytes))
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
@@ -467,7 +491,9 @@ mod tests {
         assert!(selected.has_scalar_floats() && selected.renders_constant_literals());
         assert_eq!(
             selected.id ^ old.id,
-            SSA_PROVENANCE_PROFILE_OFFSET | profile::OUTPUTS_025_PROFILE_OFFSET
+            SSA_PROVENANCE_PROFILE_OFFSET
+                | profile::OUTPUTS_025_PROFILE_OFFSET
+                | profile::OBJC_STUB_ARGS_PROFILE_OFFSET
         );
 
         let ask = |source: &dyn CalleeSource| {
@@ -547,5 +573,61 @@ mod tests {
         recorder.address_name(0x1000, &AddressName::Landing);
         recorder.address_name(0x1000, &AddressName::Data);
         assert!(recorder.finish().1.is_some());
+    }
+
+    #[test]
+    fn const_cf_string_slots_record_and_replay_on_macho() -> anyhow::Result<()> {
+        struct CfSlotImage;
+        impl CalleeSource for CfSlotImage {
+            fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+                Some(self)
+            }
+        }
+        impl LiteralSource for CfSlotImage {
+            fn function_value(&self, _: u64) -> FunctionValue {
+                FunctionValue::Exact
+            }
+            fn string_window(&self, _: u64, _: usize) -> Option<StringWindow> {
+                None
+            }
+            fn data_symbol(&self, _: u64) -> Option<(u64, String)> {
+                None
+            }
+            fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+                (slot == 0x5000).then_some((0x5200, b"ConstCFString"))
+            }
+        }
+
+        let graph = crate::ir::arm64e_x1_tests::graph(0xd503_201f, 0x1000, "next");
+        let selected = profile::for_graph_with_callees(profile::current(), &graph, &CfSlotImage);
+        assert!(selected.has_objc_stub_args());
+        let recording = Recording::for_graph(&CfSlotImage, selected, &graph);
+        assert_eq!(
+            recording
+                .constant_literals()
+                .unwrap()
+                .const_cf_string_slot(0x5000),
+            Some((0x5200, &b"ConstCFString"[..]))
+        );
+        let log = recording.into_log();
+        let bytes = log.encode(graph.entry)?;
+        let replay =
+            CalleeLog::decode_for_profile(&bytes, graph.entry, selected.id, "aarch64", "macho")?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            replay
+                .constant_literals()
+                .unwrap()
+                .const_cf_string_slot(0x5000),
+            Some((0x5200, &b"ConstCFString"[..]))
+        );
+        assert_eq!(
+            replay
+                .constant_literals()
+                .unwrap()
+                .const_cf_string_slot(0x5008),
+            None
+        );
+        Ok(())
     }
 }

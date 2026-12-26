@@ -14567,8 +14567,12 @@ mod tests {
             profile::before_explicit_returns().id | (1 << 99)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_objc_stub_args().id,
             profile::before_outputs_025().id | (1 << 60)
+        );
+        assert_eq!(
+            profile::current().id,
+            profile::before_objc_stub_args().id | (1 << 89)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
