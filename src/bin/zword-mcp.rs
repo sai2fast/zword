@@ -16036,6 +16036,8 @@ fn select_in_place_dyld_image(
             "family_files": result["family_files"],
             "family_bytes": result["family_bytes"],
             "omitted_files": result["omitted_files"],
+            "supplemental_files": result["supplemental_files"],
+            "supplemental_bytes": result["supplemental_bytes"],
             "read_in_place": {
                 "files": result["cache_files"],
                 "bytes": result["cache_bytes"],

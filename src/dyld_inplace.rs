@@ -104,6 +104,9 @@ pub struct OpenedInPlaceImage {
     pub sources: Vec<InPlaceSource>,
     pub cache_files: usize,
     pub cache_bytes: u64,
+    /// Supplemental evidence companions recorded outside the V2 descriptor.
+    pub supplemental_files: usize,
+    pub supplemental_bytes: u64,
     /// Bytes this call hashed (zero when every record still vouched).
     pub hashed_bytes: u64,
     /// Bytes this call wrote to the store: the descriptor and the records.
@@ -593,9 +596,29 @@ pub(crate) fn open_cache_image_in_place(
         symbols,
     )?;
     stored_bytes += snapshot.size;
+    let (extra_hashed, extra_stored, supplemental_files, supplemental_bytes) =
+        record_evidence_sources(
+            root,
+            files,
+            &snapshot,
+            image.index,
+            &sources,
+            max_input_bytes,
+            &mut warnings,
+        )?;
+    hashed_bytes += extra_hashed;
+    stored_bytes += extra_stored;
     // Return the binary_id only once the stored descriptor reopens through
     // the in-place records, as analysis will open it.
-    native_view::ImageSource::resolve_in_store(root, &snapshot.path)?.open()?;
+    let reopened = native_view::ImageSource::resolve_in_store(root, &snapshot.path)?.open()?;
+    // The first open examined descriptor members alone. Replace warnings
+    // from that preliminary read with the verified view's actual coverage.
+    warnings.retain(|warning| !warning.starts_with("Objective-C method lists were read partially"));
+    for warning in reopened.dyld_warnings() {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone());
+        }
+    }
     // The view must still name the bytes that were hashed.
     for (source_index, _, path, file) in &handles {
         regular_file_metadata(path)?;
@@ -620,6 +643,8 @@ pub(crate) fn open_cache_image_in_place(
         symbols_id: view.symbols_id,
         cache_files: sources.len(),
         cache_bytes,
+        supplemental_files,
+        supplemental_bytes,
         sources,
         hashed_bytes,
         stored_bytes,
@@ -633,6 +658,286 @@ pub(crate) fn open_cache_image_in_place(
 
 #[cfg(test)]
 mod tests;
+
+/// Maximum number of linked framework install names walked while selecting
+/// supplemental companion subcaches.
+const MAX_SUPPLEMENTAL_PROVIDERS: usize = 512;
+
+/// Maximum number of supplemental subcaches recorded for one selected image.
+const MAX_SUPPLEMENTAL_SOURCES: usize = crate::dyld_cache::MAX_IMAGE_COMPANIONS;
+
+/// Supplemental files are evidence for a selected image. They do not
+/// participate in the V2 descriptor. Only files admitted by the original
+/// family opener may be recorded here. Reopens accept digests, never paths.
+fn family_record(root: &Path, id: &str, create: bool) -> Result<PathBuf> {
+    store::validate_binary_id(id)?;
+    Ok(records_directory(root, create)?.join(format!("evidence-{id}.json")))
+}
+
+/// Verified supplemental companion subcaches recorded for `descriptor`.
+pub(crate) fn evidence_sources(descriptor: &Path, primary: &str) -> Vec<PathBuf> {
+    let Some(root) = store_root_of(descriptor) else {
+        return Vec::new();
+    };
+    let Some(id) = descriptor
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+    else {
+        return Vec::new();
+    };
+    let Some(bytes) = family_record(root, id, false)
+        .ok()
+        .and_then(|path| read_bounded(&path))
+    else {
+        return Vec::new();
+    };
+    let Ok((main, ids)) = serde_json::from_slice::<(String, Vec<String>)>(&bytes) else {
+        return Vec::new();
+    };
+    if main != primary || ids.len() > MAX_SUPPLEMENTAL_SOURCES {
+        return Vec::new();
+    }
+    ids.iter()
+        .filter_map(|digest| resolve_member(descriptor, digest).ok().flatten())
+        .collect()
+}
+
+/// Record verified digests of linked framework subcaches and nearby shared
+/// executable stub islands for an in-place V2 selection without altering the
+/// V2 descriptor bytes or `binary_id`.
+fn record_evidence_sources(
+    root: &Path,
+    files: &DyldFiles,
+    selection: &store::Snapshot,
+    image: u64,
+    sources: &[InPlaceSource],
+    limit: u64,
+    warnings: &mut Vec<String>,
+) -> Result<(u64, u64, usize, u64)> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut needed = BTreeSet::new();
+    let mut add = |address| {
+        if let Some((_, mapping)) = files.mapping(address) {
+            needed.insert(files.files[mapping.file].source_index);
+        }
+    };
+    if let Ok(Some(opts)) = files.objc_optimization() {
+        add(opts.address);
+        if let Some(base) = opts.relative_method_selector_base {
+            add(base);
+        }
+    }
+    // Select mapping metadata and linked providers without enumerating
+    // function bodies. Shared stubs can reside outside every image.
+    let layout = files.layout(image)?;
+    if let Ok(inventory) = files.inventory() {
+        // Traverse by install name. Cache inventory order is unrelated to
+        // dependency order. Select every matching mapping and let the
+        // resolver reject duplicate names before assigning a provider.
+        let mut images = BTreeMap::<_, Vec<_>>::new();
+        for item in inventory.iter() {
+            if let Some(name) = item.path.as_deref() {
+                images.entry(name).or_default().push(item);
+            }
+        }
+        let mut links: BTreeSet<_> = layout.dylibs.iter().map(|lib| lib.name.clone()).collect();
+        let mut visited = BTreeSet::new();
+        while let Some(link) = links.pop_first() {
+            if !visited.insert(link.clone()) {
+                continue;
+            }
+            if visited.len() > MAX_SUPPLEMENTAL_PROVIDERS {
+                warnings.push("supplemental provider traversal limit reached".to_owned());
+                break;
+            }
+            let Some(matches) = images.get(link.as_str()) else {
+                continue;
+            };
+            for item in matches {
+                add(item.address);
+            }
+            if let [item] = matches.as_slice()
+                && let Ok(lib) = files.layout(item.index)
+                && lib.install_name.as_ref() == Some(&link)
+            {
+                if let Some((offset, size)) = lib.exports_trie
+                    && let Ok(trie_addr) = lib.linkedit_address(u64::from(offset), u64::from(size))
+                {
+                    add(trie_addr);
+                }
+                for dep in &lib.dylibs {
+                    if dep.command == "reexport" {
+                        links.insert(dep.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    // ARM64 direct branch range is +/-128 MiB; pin nearby executable shared
+    // islands outside every image (such as __objc_stubs and branch pools).
+    for mapping in &files.mappings {
+        if mapping.executable()
+            && files.image_for_address(mapping.address).ok() == Some(None)
+            && layout.address.abs_diff(mapping.address) < (1 << 28)
+        {
+            add(mapping.address);
+        }
+    }
+    let mut ids = Vec::new();
+    let mut supplemental_bytes = 0_u64;
+    let mut hashed = 0_u64;
+    let mut stored = 0_u64;
+    let path = family_record(root, &selection.binary_id, true)?;
+    let directory = records_directory(root, true)?;
+    let previous =
+        read_bounded(&path).and_then(|b| serde_json::from_slice::<(String, Vec<String>)>(&b).ok());
+    let todo: Vec<_> = files
+        .files
+        .iter()
+        .filter(|source| {
+            source.role == FileRole::Subcache
+                && needed.contains(&source.source_index)
+                && !sources
+                    .iter()
+                    .any(|pinned| pinned.source_index == source.source_index)
+        })
+        .collect();
+    let remaining = MAX_SUPPLEMENTAL_SOURCES.saturating_sub(sources.len());
+    if todo.len() > remaining {
+        warnings.push("supplemental family source limit reached".to_owned());
+    }
+    // As for descriptor members, bound hashing parallelism and retain
+    // family order irrespective of worker completion order.
+    let parallelism = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    for batch in todo[..remaining.min(todo.len())].chunks(parallelism) {
+        let results = std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|source| {
+                    let handle = files.clone_source_file(source.source_index);
+                    scope.spawn(move || {
+                        digest_source(
+                            root,
+                            source.source_index,
+                            source.role,
+                            &source.path,
+                            &handle?,
+                            limit,
+                        )
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|_| bail!("dyld evidence worker panicked"))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (source, result) in batch.iter().zip(results) {
+            match result {
+                Ok((extra, read, written)) => {
+                    hashed += read;
+                    stored += written;
+                    if let Some((_, prior)) = &previous
+                        && prior.iter().any(|old| {
+                            store::validate_binary_id(old).is_ok()
+                                && *old != extra.sha256
+                                && read_source_record(&source_record_file(&directory, old))
+                                    .is_some_and(|record| record.path == extra.path)
+                        })
+                    {
+                        bail!("changed dyld evidence file {}", extra.path);
+                    }
+                    supplemental_bytes = supplemental_bytes.saturating_add(extra.size);
+                    ids.push(extra.sha256);
+                }
+                Err(error) => warnings.push(format!(
+                    "supplemental source {} unavailable: {error:#}",
+                    source.path.display()
+                )),
+            }
+        }
+    }
+    let count = ids.len();
+    if !ids.is_empty() || previous.is_some() {
+        let data = serde_json::to_vec(&(&sources[0].sha256, ids))?;
+        // The live pointer may be replaced on a later selection. Preserve
+        // the exact digest list that the graph key refers to independently.
+        let snapshot = directory.join(format!("family-{}.json", manifest_key(&data)));
+        match read_bounded(&snapshot) {
+            Some(old) => ensure!(old == data, "stored dyld evidence manifest differs"),
+            None => stored += write_atomic(&snapshot, &data)?,
+        }
+        if read_bounded(&path).as_deref() != Some(&data) {
+            stored += write_atomic(&path, &data)?;
+        }
+    }
+    Ok((hashed, stored, count, supplemental_bytes))
+}
+
+fn manifest_key(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"zword/dyld-family-binding/v4");
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
+}
+
+/// Present the last recorded basename only. Live verification already
+/// failed, so this is diagnostic information, never a source to open.
+pub(crate) fn unavailable_source(root: &Path, digest: &str) -> Value {
+    let record = store::validate_binary_id(digest)
+        .ok()
+        .and_then(|_| records_directory(root, false).ok())
+        .and_then(|dir| read_source_record(&source_record_file(&dir, digest)))
+        .filter(|record| record.sha256 == digest);
+    let Some(record) = record else {
+        return json!({"digest": digest, "reason": "source_record_unavailable"});
+    };
+    let path = Path::new(&record.path);
+    let name = path.file_name().and_then(|s| s.to_str());
+    let reason = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "source_missing",
+        _ => "source_not_verified",
+    };
+    json!({"digest": digest, "file": name, "reason": reason})
+}
+
+/// Only fresh requests consult the current backing. Distinguish a partial
+/// family from its complete counterpart, in both directions. A missing
+/// source cannot authenticate an answer produced with that source.
+pub(crate) fn live_evidence(root: &Path, id: &str) -> Option<(String, Vec<String>)> {
+    let bytes = read_bounded(&family_record(root, id, false).ok()?)?;
+    let (main, ids) = serde_json::from_slice::<(String, Vec<String>)>(&bytes).ok()?;
+    if ids.len() > MAX_SUPPLEMENTAL_SOURCES || store::validate_binary_id(&main).is_err() {
+        return None;
+    }
+    let descriptor = store::object_directory(root, id, false)
+        .ok()?
+        .join("input.bin");
+    let mut missing = Vec::new();
+    let mut key = manifest_key(&bytes);
+    for digest in ids {
+        if !matches!(resolve_member(&descriptor, &digest), Ok(Some(_))) {
+            missing.push(digest);
+        }
+    }
+    if !missing.is_empty() {
+        let mut hash = Sha256::new();
+        hash.update(b"zword/dyld-partial-family/v1");
+        hash.update(key.as_bytes());
+        for digest in &missing {
+            hash.update((digest.len() as u64).to_le_bytes());
+            hash.update(digest.as_bytes());
+        }
+        key = format!("{:x}", hash.finalize());
+    }
+    Some((key, missing))
+}
 
 #[cfg(all(test, windows))]
 mod windows_acl_tests {

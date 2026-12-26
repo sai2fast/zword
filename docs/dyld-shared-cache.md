@@ -281,6 +281,21 @@ every image, symbol or function was recovered. Cross-image callers scan a
 bounded set of dependent images on demand. They are not a persisted
 whole-cache call index.
 
+When an image is selected in place (`ZWDYV002`), Zword pins the image's own
+segments and Objective-C class-name subcaches in the descriptor so the
+`binary_id` stays identical to a `--copy` selection. Alongside the descriptor,
+in-place selection records verified SHA-256 digests of supplemental companion
+subcaches — linked `LC_LOAD_DYLIB` / transitive `LC_REEXPORT_DYLIB` providers
+and nearby shared executable stub islands (such as `__objc_stubs`) — under
+`<store>/dyld-inplace/evidence-<binary_id>.json` and reports their count and
+size as `supplemental_files` and `supplemental_bytes`. Analysis opens those
+verified companions in both CLI and MCP workers while descriptor-only
+verification keeps the descriptor's own source list. Function graph manifests
+record the live supplemental family key (`dyld_evidence`) so removing or
+replacing a supplemental subcache never reuses stale graphs, and `decompile`
+and `metadata` replies include a `cache_evidence` block summarizing live
+companion availability.
+
 Private real-cache diagnostics informed these readers, but their source
 artifacts and matched receipts are not part of this public source proposal.
 No current whole-cache completeness, latency or peer ranking follows from
