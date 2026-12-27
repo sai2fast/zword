@@ -346,28 +346,52 @@ pub(crate) fn only_lane_preserved(
     merged: bool,
 ) -> bool {
     let mut seen = false;
-    let mut lane = true;
-    for block in &function.blocks {
-        if block.body.contains(&live) {
+    let mut visited = vec![live];
+    let mut head = 0usize;
+    while head < visited.len() {
+        let current = visited[head];
+        head += 1;
+        if visited.len() > 64 {
             return false;
         }
-        block.term.for_each_operand(|operand| {
-            if operand == live {
-                lane = false;
+        for block in &function.blocks {
+            if block.body.contains(&current) {
+                return false;
             }
-        });
-    }
-    for value in &function.values {
-        value.op.for_each_operand(|operand| {
-            if operand == live {
-                seen = true;
-                if !lane_preserving_use(function, live, &value.op, root, merged) {
-                    lane = false;
+            let mut escaped = false;
+            block.term.for_each_operand(|operand| {
+                if operand == current {
+                    escaped = true;
                 }
+            });
+            if escaped {
+                return false;
             }
-        });
+        }
+        for (id, value) in function.values.iter().enumerate() {
+            let mut uses_current = false;
+            value.op.for_each_operand(|operand| {
+                if operand == current {
+                    uses_current = true;
+                }
+            });
+            if !uses_current {
+                continue;
+            }
+            if matches!(value.op, Op::Phi { .. }) {
+                let phi_id = id as ValueId;
+                if !visited.contains(&phi_id) {
+                    visited.push(phi_id);
+                }
+                continue;
+            }
+            seen = true;
+            if !lane_preserving_use(function, current, &value.op, root, merged) {
+                return false;
+            }
+        }
     }
-    seen && lane
+    seen
 }
 
 /// Mark every value the function really reads: everything reached from
@@ -1172,4 +1196,51 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod lane_preserved_tests {
+    use super::super::{pipeline, profile, system_float_values_tests::graph};
+
+    #[test]
+    fn only_lane_preserved_follows_loop_phi_without_fabricating_v0_param() {
+        // Loop writing `fabs s2, s1` from a memory load `ldr s1, [x0], #4`
+        // (zero live-in v2: `merge_from: v2` is carried through a loop phi):
+        //   0x1000: ldr s1, [x0], #4      (0xbc404401)
+        //   0x1004: fabs s2, s1           (0x1e20c022)
+        //   0x1008: subs x1, x1, #1       (0xf1000421)
+        //   0x100c: b.ne 0x1000           (0x54ffffa1)
+        //   0x1010: mov x0, #0            (0xd2800000)
+        //   0x1014: ret                   (0xd65f03c0)
+        let loop_words = [
+            0xbc40_4401_u32.to_le_bytes(),
+            0x1e20_c022_u32.to_le_bytes(),
+            0xf100_0421_u32.to_le_bytes(),
+            0x54ff_ffa1_u32.to_le_bytes(),
+        ];
+        let exit_words = [0xd280_0000_u32.to_le_bytes(), 0xd65f_03c0_u32.to_le_bytes()];
+        let loop_slice: Vec<&[u8]> = loop_words.iter().map(|w| w.as_slice()).collect();
+        let exit_slice: Vec<&[u8]> = exit_words.iter().map(|w| w.as_slice()).collect();
+        let g = graph(
+            "macho",
+            "aarch64",
+            0x1000,
+            &[(&loop_slice, &[0, 1]), (&exit_slice, &[])],
+        );
+        let out = pipeline::run(&g, &pipeline::Context::for_profile(profile::current()));
+        let params: Vec<&str> = out
+            .emitted
+            .as_ref()
+            .unwrap()
+            .summary
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(
+            !params.contains(&"v2") && !params.contains(&"v1"),
+            "loop merge_from must not fabricate phantom SIMD parameters: {params:?}\n{}",
+            out.decompilation.text()
+        );
+    }
 }

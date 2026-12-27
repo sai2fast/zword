@@ -158,6 +158,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let fixed = semantic.has_win64_declared_floats();
     // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
     let arm_stubs = semantic.names_arm32_import_stubs();
+    // Bit 89 asks `CalleeSource::aarch64_dead_entry_args` on AArch64 graphs.
+    let dead_args = semantic.has_aapcs64_dead_args();
     if !coverage
         && !evidence
         && !code_addresses
@@ -177,10 +179,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !itanium
         && !fixed
         && !arm_stubs
+        && !dead_args
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -211,6 +214,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 itanium,
                 fixed,
                 arm_stubs,
+                dead_args,
             ],
         ))
         .or_insert_with(|| {
@@ -258,6 +262,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (itanium, "\0itanium-names/v6"),
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
+                (dead_args, "\0aapcs64-dead-args/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -4390,6 +4395,12 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .float_argument_reads(address, convention)
+    }
+
+    fn aarch64_dead_entry_args(&self, address: u64) -> u16 {
+        self.reads
+            .as_ref()
+            .map_or(0, |reads| reads.aarch64_dead_entry_args(address))
     }
 
     fn vector_argument_reads(

@@ -666,6 +666,13 @@ pub trait CalleeSource {
         None
     }
 
+    /// AAPCS64 argument registers (`x0..x7` in bits `0..8`, `v0..v7` in bits
+    /// `8..16`) the callee at `address` demonstrably writes before any read on
+    /// every path from entry (`aarch64_dead_args::probe`). `0` when unknown.
+    fn aarch64_dead_entry_args(&self, _address: u64) -> u16 {
+        0
+    }
+
     /// The vector argument registers the function at `address` reads under
     /// AAPCS64, the hard-float AAPCS32 or System V AMD64, those it may read
     /// and what it leaves in the first (`arm_vectors::Reads`), following
@@ -2440,6 +2447,16 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
         && let Some(lane) = FloatLane::of_bits(function.value(*v).bits)
     {
         return Some((*v, lane));
+    }
+    // An AAPCS64 callee-saved vector register (d8-d15) preserved across a call
+    // rebuilds as `Op::Insert { lo: 0, into: Op::Unknown, v: low64 }`; expose
+    // the preserved low 64 bits directly rather than leaking `unknown_vN_...`.
+    if let Op::Insert { lo: 0, into, v } = &function.value(value).op
+        && matches!(function.value(*into).op, Op::Unknown { .. })
+        && function.value(*v).class == Class::Int
+        && function.value(*v).bits == 64
+    {
+        return Some((*v, FloatLane::Register));
     }
     Some((value, written_lane(function, value, 0)?))
 }
@@ -5048,11 +5065,16 @@ fn read_registers(
 /// its own entry values. Only for the C conventions whose callees are
 /// asked. (A floating-point argument the caller set makes the count
 /// non-zero before this is asked.)
-fn clobbered_arguments(
+/// Like [`clobbered_arguments`], except any AAPCS64 integer register whose bit
+/// is set in `dead_mask` is already proven overwritten before read in the
+/// callee, so it does not require an earlier call clobber to establish zero
+/// register arguments.
+fn clobbered_or_dead_arguments(
     function: &Function,
     site: &CallSite,
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
+    dead_mask: u16,
 ) -> bool {
     if !reads_are_asked(convention) || is_go_register_convention(convention) {
         return false;
@@ -5065,6 +5087,9 @@ fn clobbered_arguments(
         .iter()
         .any(|issue| issue.kind == super::hir::IssueKind::UnmodeledInstruction);
     argument_registers(convention).iter().all(|root| {
+        if super::aarch64_dead_args::arg_bit(root).is_some_and(|bit| dead_mask & bit != 0) {
+            return true;
+        }
         let Some(var) = register(function, root) else {
             // A register the function never names holds its entry value.
             return false;
@@ -5097,6 +5122,15 @@ fn clobbered_arguments(
         }
         true
     })
+}
+
+fn clobbered_arguments(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+) -> bool {
+    clobbered_or_dead_arguments(function, site, convention, calls_at, 0)
 }
 
 /// The arguments the callee's closed body reads (the valid-C layer): up to
@@ -6913,6 +6947,7 @@ fn describe(
     win64_declared_floats: bool,
     framework_imports: bool,
     riscv_slots: bool,
+    aapcs64_dead_args: bool,
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
     closed: &ClosedReads,
@@ -7411,6 +7446,56 @@ fn describe(
         }
         (args, arity)
     };
+    // AAPCS64 callee-dead-argument veto (modeled on Kuna's `calleedeadarg`):
+    // drop trailing leftover call results passed in registers that the direct
+    // callee demonstrably writes before reading on every path from entry.
+    // Never drops a caller-placed value or punches a hole before a real arg.
+    if aapcs64_dead_args
+        && arity == Source::Heuristic
+        && prototype.is_none()
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && site.convention == Some(CallConvention::Aapcs64)
+        && let Target::Direct { address } = site.target
+        && !args.is_empty()
+    {
+        let dead = callees.aarch64_dead_entry_args(address);
+        if dead != 0 {
+            let mut popped_mask: u16 = 0;
+            while let Some(last) = args.last() {
+                let ArgPlace::Register(var) = last.place else {
+                    break;
+                };
+                let Some(Variable::Register { root }) =
+                    function.vars.get(usize::from(var)).map(|v| &v.variable)
+                else {
+                    break;
+                };
+                let Some(bit) = super::aarch64_dead_args::arg_bit(root) else {
+                    break;
+                };
+                if dead & bit == 0
+                    || !super::aarch64_dead_args::is_leftover_call_result(function, last.value)
+                {
+                    break;
+                }
+                popped_mask |= bit;
+                args.pop();
+            }
+            if popped_mask != 0
+                && args.is_empty()
+                && clobbered_or_dead_arguments(
+                    function,
+                    site,
+                    CallConvention::Aapcs64,
+                    calls_at,
+                    dead,
+                )
+            {
+                arity = Source::Summary;
+            }
+        }
+    }
     // The valid-C layer: a call no prototype counts, for which the caller
     // set no argument register and found each one clobbered by an earlier
     // call, passes no register argument: a C compiler computes an argument
@@ -8585,6 +8670,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
         None,
         None,
         &BTreeSet::new(),
@@ -8618,6 +8704,7 @@ pub(super) fn recover_with_objc_arc(
     win64_declared_floats: bool,
     framework_imports: bool,
     riscv_slots: bool,
+    aapcs64_dead_args: bool,
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
     uncounted: &BTreeSet<u64>,
@@ -8703,6 +8790,7 @@ pub(super) fn recover_with_objc_arc(
             win64_declared_floats,
             framework_imports,
             riscv_slots,
+            aapcs64_dead_args,
             read_since,
             arm_floats,
             &closed,

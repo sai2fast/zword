@@ -351,6 +351,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.float_argument_reads(address, convention)
     }
 
+    fn aarch64_dead_entry_args(&self, address: u64) -> u16 {
+        self.inner.aarch64_dead_entry_args(address)
+    }
+
     fn vector_argument_reads(
         &self,
         address: u64,

@@ -2842,6 +2842,7 @@ fn native_forked(
                     profile.has_win64_declared_floats(),
                     profile.has_framework_imports(),
                     profile.has_outputs_025_later(),
+                    profile.has_aapcs64_dead_args(),
                     profile.has_outputs_025_later().then_some(&read_since),
                     arm_floats.as_ref(),
                     side.as_ref()

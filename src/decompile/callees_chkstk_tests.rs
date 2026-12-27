@@ -406,9 +406,11 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let prior = pipeline::Context::for_profile(profile::before_ssa_provenance());
     let verified = pipeline::run_with(&saved_x12, &prior, &Imports);
     assert!(!verified.profile.has_ssa_provenance());
-    // Bit 60 stands over the graph's profile whichever layers lie below it.
+    // Bit 60 stands over the graph's profile whichever layers lie below it,
+    // and bit 89 stands over bit 60 on AArch64 graphs.
+    assert!(current_output.profile.has_aapcs64_dead_args());
     assert_eq!(
-        *current_output.profile,
+        *profile::without_aapcs64_dead_args(current_output.profile),
         profile::with_outputs_025(verified.profile)
     );
     let earlier = pipeline::run_with(&saved_x12, &prior, &NoCallees);
@@ -434,8 +436,9 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         &pipeline::Context::for_profile(profile::before_outputs_025()),
         &NoCallees,
     );
+    assert!(unverified.profile.has_aapcs64_dead_args());
     assert_eq!(
-        *unverified.profile,
+        *profile::without_aapcs64_dead_args(unverified.profile),
         profile::with_outputs_025(before.profile)
     );
     profile::assert_status_layer(earlier.profile, before.profile);
