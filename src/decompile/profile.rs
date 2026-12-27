@@ -628,6 +628,10 @@ impl PassSet {
     /// the release (`analysis::takes_outputs_026`), which a sweep makes only
     /// for a plan that has it.
     pub const OUTPUTS_026: Self = Self(1 << 91);
+    /// Bit 88. Surface decoded Objective-C method signatures, unambiguous
+    /// selector send signatures, and stripped Swift concrete-type helper
+    /// annotations in Mach-O pseudocode.
+    pub const OBJC_SWIFT_SIGS: Self = Self(1 << 88);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1410,6 +1414,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_026)
     }
 
+    pub(crate) const fn has_objc_swift_sigs(&self) -> bool {
+        self.passes.contains(PassSet::OBJC_SWIFT_SIGS)
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -1909,6 +1917,10 @@ pub(crate) const EXPLICIT_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 99;
 /// ([`with_later_outputs`]). No released plan or saved text carries it, and
 /// once 0.2.5 is released its passes are frozen.
 pub(crate) const OUTPUTS_025_PROFILE_OFFSET: ProfileId = 1 << 60;
+/// Bit 88: Objective-C method/selector signatures and stripped Swift
+/// concrete-type helper annotations, selected for Mach-O aarch64 and x86_64
+/// graphs over bit 89.
+pub(crate) const OBJC_SWIFT_SIGS_PROFILE_OFFSET: ProfileId = 1 << 88;
 /// The passes bit 60 stands for.
 const OUTPUTS_025_PASSES: PassSet = PassSet::ARM32_PREDICATED_EFFECTS
     .union(PassSet::SHARED_RESULTS)
@@ -2058,6 +2070,7 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | X64_CALL_EVIDENCE_PROFILE_OFFSET
     | OUTPUTS_025_PROFILE_OFFSET
     | OUTPUTS_026_PROFILE_OFFSET
+    | OBJC_SWIFT_SIGS_PROFILE_OFFSET
     | RENDERING_OFFSETS;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
@@ -2774,6 +2787,9 @@ fn lazy_twin_shared(
         if lazy & OUTPUTS_026_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(OUTPUTS_026_PASSES);
         }
+        if lazy & OBJC_SWIFT_SIGS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::OBJC_SWIFT_SIGS);
+        }
         if lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SCALAR_FLOATS);
         }
@@ -3067,7 +3083,9 @@ pub(crate) fn callee_reader(base: &'static SemanticProfile) -> &'static Semantic
     with_offsets(
         base,
         0,
-        CALLEE_TYPES_PROFILE_OFFSET | EXPLICIT_RETURNS_PROFILE_OFFSET,
+        CALLEE_TYPES_PROFILE_OFFSET
+            | EXPLICIT_RETURNS_PROFILE_OFFSET
+            | OBJC_SWIFT_SIGS_PROFILE_OFFSET,
     )
 }
 
@@ -4089,15 +4107,38 @@ pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
     // Only v200 fileset sweep keys request bit 109. Targeted requests keep
     // their text and profile IDs.
-    CURRENT.get_or_init(|| {
-        with_offsets(
-            before_code_addresses(),
-            (RENDERING_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET)
-                | OUTPUTS_025_PROFILE_OFFSET
-                | OUTPUTS_026_PROFILE_OFFSET,
-            0,
-        )
-    })
+    CURRENT.get_or_init(|| with_objc_swift_sigs(before_objc_swift_sigs()))
+}
+
+pub(crate) fn before_objc_swift_sigs() -> &'static SemanticProfile {
+    with_offsets(
+        before_code_addresses(),
+        (RENDERING_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET)
+            | OUTPUTS_025_PROFILE_OFFSET
+            | OUTPUTS_026_PROFILE_OFFSET,
+        0,
+    )
+}
+
+pub(crate) fn with_objc_swift_sigs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, OBJC_SWIFT_SIGS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_objc_swift_sigs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, OBJC_SWIFT_SIGS_PROFILE_OFFSET)
+}
+
+fn with_objc_swift_sigs_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph.format == "macho"
+        && (crate::aarch64::is_aarch64(&graph.architecture) || graph.architecture == "x86_64")
+    {
+        with_objc_swift_sigs(base)
+    } else {
+        base
+    }
 }
 
 pub(crate) fn before_code_addresses() -> &'static SemanticProfile {
@@ -4651,7 +4692,7 @@ pub(crate) fn before_outputs_025() -> &'static SemanticProfile {
 /// The dispatcher before bit 89, the one 0.2.5 served.
 #[cfg(test)]
 pub(crate) fn before_outputs_026() -> &'static SemanticProfile {
-    without_outputs_026(current())
+    without_outputs_026(before_objc_swift_sigs())
 }
 
 /// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other
@@ -5940,6 +5981,10 @@ fn select_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_objc_swift_sigs() {
+        let base = for_graph_with_callees(without_objc_swift_sigs(requested), graph, callees);
+        return with_objc_swift_sigs_for_graph(base, graph);
+    }
     if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
         let base = for_graph_with_callees(without_outputs_026(requested), graph, callees);
         return with_outputs_026_for_graph(base, graph);
@@ -6340,6 +6385,10 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_objc_swift_sigs() {
+        let base = for_graph(without_objc_swift_sigs(requested), graph);
+        return with_objc_swift_sigs_for_graph(base, graph);
+    }
     if requested.id & OUTPUTS_026_PROFILE_OFFSET != 0 {
         let base = for_graph(without_outputs_026(requested), graph);
         return with_outputs_026_for_graph(base, graph);
@@ -7018,7 +7067,7 @@ mod tests {
         assert!(!callee_reader(before_outputs_025()).has_explicit_returns());
         assert!(!callee_reader(before_outputs_025()).has_callee_types());
         assert_eq!(profile(prior.id), Some(prior));
-        assert_eq!(profile(prior.id | 1 << 88), None);
+        assert_eq!(profile(prior.id | 0x800), None);
         // Bit 98 stands below it.
         assert_eq!(
             prior.id,
@@ -7199,16 +7248,17 @@ mod tests {
         assert_eq!(OUTPUTS_026_PROFILE_OFFSET, 1 << 89);
         assert_eq!(PassSet::OUTPUTS_026, PassSet(1 << 91));
         let prior = before_outputs_026();
-        assert_outputs_026_layer(prior, current());
+        let latest = before_objc_swift_sigs();
+        assert_outputs_026_layer(prior, latest);
         assert_eq!(profile(prior.id), Some(prior));
-        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(profile(latest.id), Some(latest));
         // The layer asks the callee source nothing it did not answer before,
         // and a callee is read with the layer, as the run that prints it is.
         assert_eq!(
-            super::super::callees::source_digest_for_profile(current().id),
+            super::super::callees::source_digest_for_profile(latest.id),
             super::super::callees::source_digest_for_profile(prior.id)
         );
-        assert!(callee_reader(current()).has_outputs_026());
+        assert!(callee_reader(latest).has_outputs_026());
         for (format, architecture, taken) in [
             ("pe", "i386", false),
             ("elf", "i386", false),
@@ -7224,7 +7274,7 @@ mod tests {
             let body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
             let at = format!("{format} {architecture}");
             let old = for_graph(prior, &body);
-            let chosen = for_graph(current(), &body);
+            let chosen = for_graph(latest, &body);
             if taken {
                 assert_outputs_026_layer(old, chosen);
             } else {
@@ -7236,10 +7286,10 @@ mod tests {
             assert_eq!(for_graph(chosen, &body), chosen, "{at}");
             assert_eq!(for_graph(old, &body), old, "{at}");
             let with_callees = |request| for_graph_with_callees(request, &body, &NoCallees);
-            assert_eq!(with_callees(current()), chosen, "{at}");
+            assert_eq!(with_callees(latest), chosen, "{at}");
             assert_eq!(with_callees(prior), old, "{at}");
             // It stands on the 0.2.5 outputs only.
-            let without = with_offsets(current(), 0, OUTPUTS_025_PROFILE_OFFSET);
+            let without = with_offsets(latest, 0, OUTPUTS_025_PROFILE_OFFSET);
             assert!(!for_graph(without, &body).has_outputs_026(), "{at}");
         }
     }
@@ -7270,7 +7320,7 @@ mod tests {
         assert_eq!(before_itanium_names().id, prior.id | bit);
         assert_apcs_frame_layer(prior, before_itanium_names(), true);
         assert_eq!(profile(prior.id), Some(prior));
-        assert_eq!(profile(prior.id | 1 << 88), None);
+        assert_eq!(profile(prior.id | 0x800), None);
         assert_eq!(
             before_forwarded_pointers().id | FORWARDED_POINTERS_PROFILE_OFFSET,
             prior.id
@@ -7423,7 +7473,7 @@ mod tests {
             );
         }
         assert_eq!(profile(bit | 35), None);
-        assert_eq!(profile(before_itanium_names().id | 1 << 88), None);
+        assert_eq!(profile(before_itanium_names().id | 0x800), None);
     }
 
     #[test]
@@ -7465,7 +7515,7 @@ mod tests {
             }
         }
         assert_eq!(profile(bit | 35), None);
-        assert_eq!(profile(before_wrapper_struct_pointers().id | 1 << 88), None);
+        assert_eq!(profile(before_wrapper_struct_pointers().id | 0x800), None);
     }
 
     fn assert_loop_counter_layer(prior: &SemanticProfile, fresh: &SemanticProfile) {
@@ -7701,7 +7751,7 @@ mod tests {
         assert_eq!(before_arm32_apcs_frames().id, prior.id | bit);
         assert_forwarded_pointer_layer(prior, before_arm32_apcs_frames(), true);
         assert_eq!(profile(prior.id), Some(prior));
-        assert_eq!(profile(prior.id | 1 << 88), None);
+        assert_eq!(profile(prior.id | 0x800), None);
         assert_ne!(
             super::super::callees::source_digest_for_profile(before_itanium_names().id),
             super::super::callees::source_digest_for_profile(prior.id)
@@ -8239,14 +8289,15 @@ mod tests {
         let outputs = before_outputs_025().id;
         assert_eq!(outputs, returned | (1 << 99));
         assert_eq!(before_outputs_026().id, outputs | (1 << 60));
-        assert_eq!(current().id, outputs | (1 << 60) | (1 << 89));
+        assert_eq!(before_objc_swift_sigs().id, outputs | (1 << 60) | (1 << 89));
+        assert_eq!(current().id, outputs | (1 << 60) | (1 << 89) | (1 << 88));
         assert_eq!(profile(outputs), Some(before_outputs_025()));
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
-        assert_eq!(profile(forwarded | 1 << 88), None);
+        assert_eq!(profile(forwarded | 0x800), None);
         assert_eq!(id_json(forwarded), format!("\"{forwarded}\""));
         assert!(serde_json::from_str::<u64>(&id_json(forwarded)).is_err());
         assert_eq!(profile(extended), Some(before_arm32_caller_widths()));
-        assert_eq!(profile(extended | 1 << 88), None);
+        assert_eq!(profile(extended | 0x800), None);
         assert_eq!(id_json(extended), format!("\"{extended}\""));
         assert!(serde_json::from_str::<u64>(&id_json(extended)).is_err());
         assert_eq!(id_json(evidenced), format!("\"{evidenced}\""));
@@ -8349,23 +8400,23 @@ mod tests {
         // after the structure known prototypes take.
         // Bit 118 renders scalar floats and bit 119 excludes self-zeroed PE arguments.
         assert_eq!(profile(prior), Some(before_ssa_provenance()));
-        assert_eq!(profile(prior | 1 << 88), None);
+        assert_eq!(profile(prior | 0x800), None);
         assert_eq!(
             profile(status),
             Some(before_individual_frame_declarations())
         );
-        assert_eq!(profile(status | 1 << 88), None);
+        assert_eq!(profile(status | 0x800), None);
         assert_eq!(profile(frames), Some(before_wrapper_struct_pointers()));
         assert_eq!(profile(wrapped), Some(before_caller_structs()));
-        assert_eq!(profile(wrapped | 1 << 88), None);
-        assert_eq!(profile(frames | 1 << 88), None);
+        assert_eq!(profile(wrapped | 0x800), None);
+        assert_eq!(profile(frames | 0x800), None);
         assert_eq!(profile(counted), Some(before_loop_counter_names()));
-        assert_eq!(profile(counted | 1 << 88), None);
+        assert_eq!(profile(counted | 0x800), None);
         assert_eq!(profile(evidenced), Some(before_pointer_evidence()));
-        assert_eq!(profile(evidenced | 1 << 88), None);
+        assert_eq!(profile(evidenced | 0x800), None);
         assert_eq!(profile(wide), Some(before_itanium_names()));
-        assert_eq!(profile(wide | 1 << 88), None);
-        assert_eq!(profile(1 << 88 | NATIVE_HIR_PROFILE), None);
+        assert_eq!(profile(wide | 0x800), None);
+        assert_eq!(profile(0x800 | NATIVE_HIR_PROFILE), None);
     }
 
     /// Bit 64, the first above the former `u64` id, is the Darwin `exit`
@@ -9191,7 +9242,7 @@ mod tests {
         );
         assert_explicit_return_layer(before_explicit_returns(), before_outputs_025(), true);
         assert_outputs_025_layer(before_outputs_025(), before_outputs_026());
-        assert_outputs_026_layer(before_outputs_026(), current());
+        assert_outputs_026_layer(before_outputs_026(), before_objc_swift_sigs());
         assert!(before_itanium_names().has_qualified_abi_header());
         assert!(before_itanium_names().has_objc_arc_contracts());
         assert!(before_itanium_names().has_terminal_noreturn_abi());
@@ -10131,6 +10182,7 @@ mod tests {
             EXPLICIT_RETURNS_PROFILE_OFFSET,
             OUTPUTS_025_PROFILE_OFFSET,
             OUTPUTS_026_PROFILE_OFFSET,
+            OBJC_SWIFT_SIGS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -10513,15 +10565,24 @@ mod tests {
         for i in rendering_start..combinations.len() {
             combinations[i] &= !(AARCH64_LDG_PROFILE_OFFSET
                 | OUTPUTS_025_PROFILE_OFFSET
-                | OUTPUTS_026_PROFILE_OFFSET);
+                | OUTPUTS_026_PROFILE_OFFSET
+                | OBJC_SWIFT_SIGS_PROFILE_OFFSET);
         }
         combinations.extend([
             OUTPUTS_025_PROFILE_OFFSET,
             OUTPUTS_025_PROFILE_OFFSET | ARM32_APCS_FRAMES_PROFILE_OFFSET,
-            LAZY_OFFSETS & !OUTPUTS_025_PROFILE_OFFSET & !OUTPUTS_026_PROFILE_OFFSET,
+            LAZY_OFFSETS
+                & !OUTPUTS_025_PROFILE_OFFSET
+                & !OUTPUTS_026_PROFILE_OFFSET
+                & !OBJC_SWIFT_SIGS_PROFILE_OFFSET,
             OUTPUTS_026_PROFILE_OFFSET,
             OUTPUTS_025_PROFILE_OFFSET | OUTPUTS_026_PROFILE_OFFSET,
-            LAZY_OFFSETS & !OUTPUTS_026_PROFILE_OFFSET,
+            OBJC_SWIFT_SIGS_PROFILE_OFFSET,
+            OUTPUTS_025_PROFILE_OFFSET
+                | OUTPUTS_026_PROFILE_OFFSET
+                | OBJC_SWIFT_SIGS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !OUTPUTS_026_PROFILE_OFFSET & !OBJC_SWIFT_SIGS_PROFILE_OFFSET,
+            LAZY_OFFSETS & !OBJC_SWIFT_SIGS_PROFILE_OFFSET,
             LAZY_OFFSETS & !AARCH64_LDG_PROFILE_OFFSET,
             AARCH64_LDG_PROFILE_OFFSET,
             ARM64E_X1_PROFILE_OFFSET | AARCH64_LDG_PROFILE_OFFSET,
@@ -11744,7 +11805,14 @@ mod tests {
         let latest = before_outputs_026();
         assert_eq!(latest.id, outputs.id | OUTPUTS_025_PROFILE_OFFSET);
         assert_eq!(profile(latest.id), Some(latest));
-        assert_eq!(current().id, latest.id | OUTPUTS_026_PROFILE_OFFSET);
+        assert_eq!(
+            before_objc_swift_sigs().id,
+            latest.id | OUTPUTS_026_PROFILE_OFFSET
+        );
+        assert_eq!(
+            current().id,
+            before_objc_swift_sigs().id | OBJC_SWIFT_SIGS_PROFILE_OFFSET
+        );
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -11999,7 +12067,13 @@ mod tests {
         let latest = before_outputs_026();
         assert_outputs_025_layer(outputs, latest);
         assert_eq!(latest.passes, outputs.passes.union(OUTPUTS_025_PASSES));
-        assert_outputs_026_layer(latest, current());
+        assert_outputs_026_layer(latest, before_objc_swift_sigs());
+        assert_eq!(
+            current().passes,
+            before_objc_swift_sigs()
+                .passes
+                .union(PassSet::OBJC_SWIFT_SIGS)
+        );
         let only = with_string_slots(before_code_addresses());
         assert!(
             only.has_string_slots()

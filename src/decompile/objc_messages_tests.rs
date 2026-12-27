@@ -553,3 +553,73 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         assert_eq!(row.id, id);
     }
 }
+
+#[test]
+fn metadata_sig_annotations_work_without_call_site_evidence() {
+    struct AppleImage;
+    impl CalleeSource for AppleImage {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                SEND => Some("objc_msgSend".to_owned()),
+                0x9500 => Some("sub_9500".to_owned()),
+                _ => None,
+            }
+        }
+        fn objc_selector(&self, slot: u64) -> Option<String> {
+            (slot == SEL_CREATE).then(|| "create".to_owned())
+        }
+        fn objc_class_ref(&self, slot: u64) -> Option<String> {
+            match slot {
+                CLASS_BAR => Some("Bar".to_owned()),
+                0 => Some("-[Foo run]".to_owned()),
+                _ => None,
+            }
+        }
+        fn objc_method_signature(&self, entry: u64) -> Option<String> {
+            (entry == 0).then(|| "- (void)run".to_owned())
+        }
+        fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+            (selector == "+create").then(|| "+ (id)create".to_owned())
+        }
+        fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+            (helper == 0x9500 && ref_addr == 0x7008).then(|| "Swift.Array<Bar>".to_owned())
+        }
+    }
+
+    let ir = line(vec![
+        write("x0", load(absolute(CLASS_BAR))),
+        write("x1", load(absolute(SEL_CREATE))),
+        call(SEND, CallConvention::Aapcs64),
+        write("x0", constant(0x7000)),
+        write("x1", constant(0x7008)),
+        call(0x9500, CallConvention::Aapcs64),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    // No `with_call_site_evidence`: mirrors sweep profiles where `line.call_sites` is empty.
+    let sweep_like = profile::with_objc_swift_sigs(profile::with_objc_messages(profile::native()));
+    assert!(!sweep_like.has_call_site_evidence());
+    let options = super::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let output = super::pipeline::native(
+        ir,
+        Some(side("macho", "aarch64")),
+        sweep_like,
+        &options,
+        &AppleImage,
+    );
+    let printed = text(&output);
+    assert!(
+        printed.contains("// Objective-C signature: - (void)run"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("/* objc: [Bar create] */ /* sig: + (id)create */"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("/* swift type: Swift.Array<Bar> */"),
+        "{printed}"
+    );
+}

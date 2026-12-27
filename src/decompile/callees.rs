@@ -158,6 +158,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let fixed = semantic.has_win64_declared_floats();
     // Bit 60 asks `CalleeSource::pe32_import_thunk` of ARM32 images.
     let arm_stubs = semantic.names_arm32_import_stubs();
+    // Bit 89 asks ObjC method/selector signatures and Swift concrete-type helpers.
+    let objc_swift_sigs = semantic.has_objc_swift_sigs();
     if !coverage
         && !evidence
         && !code_addresses
@@ -177,10 +179,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !itanium
         && !fixed
         && !arm_stubs
+        && !objc_swift_sigs
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 21]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -211,6 +214,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 itanium,
                 fixed,
                 arm_stubs,
+                objc_swift_sigs,
             ],
         ))
         .or_insert_with(|| {
@@ -258,6 +262,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (itanium, "\0itanium-names/v6"),
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
+                (objc_swift_sigs, "\0objc-swift-sigs/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -920,6 +925,11 @@ pub struct CalleeNames {
     objc_selectors: InputMap<u64, Box<str>>,
     /// Objective-C class- and super-reference slots and the class named.
     objc_classes: InputMap<u64, Box<str>>,
+    /// Decoded Objective-C method signatures (`- (ret)sel:(T1)arg1`), by IMP.
+    objc_method_sigs: InputMap<u64, Box<str>>,
+    /// Unambiguous decoded Objective-C signatures by selector (`+sel`, `-sel`,
+    /// or bare `sel`).
+    objc_selector_sigs: InputMap<Box<str>, Box<str>>,
     /// A table was unreadable or a bound was reached: a missing name is
     /// then not evidence that the target has none.
     pub partial: bool,
@@ -3377,7 +3387,7 @@ impl CalleeNames {
         }
         // Objective-C metadata names method IMPs and msgSend stubs that a
         // symbol table does not, and maps selector references.
-        let (selectors, classes) = builder.objc(image);
+        let (selectors, classes, method_sigs, selector_sigs) = builder.objc(image);
         let strings = match tables {
             Some(tables) if image.go_call_index().is_none() => {
                 // The sections stay in the verified capture the handle
@@ -3404,6 +3414,8 @@ impl CalleeNames {
         names.power_local_entries(image);
         names.objc_selectors = selectors;
         names.objc_classes = classes;
+        names.objc_method_sigs = method_sigs;
+        names.objc_selector_sigs = selector_sigs;
         names.strings = strings;
         names.log_strings = log_strings;
         names.dyld = image.dyld_cache_view().cloned().map(DyldView);
@@ -4663,6 +4675,31 @@ impl CalleeSource for CalleeNames {
 
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
         self.objc_classes.get(&slot).map(|class| class.to_string())
+    }
+
+    fn objc_method_signature(&self, entry: u64) -> Option<String> {
+        self.objc_method_sigs.get(&entry).map(|sig| sig.to_string())
+    }
+
+    fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+        self.objc_selector_sigs
+            .get(selector)
+            .map(|sig| sig.to_string())
+    }
+
+    fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+        self.reads
+            .as_ref()?
+            .swift_mangled_type_at(helper, ref_addr, |target| {
+                self.functions.get(&target).is_some_and(|entry| {
+                    let raw = entry.raw().trim_start_matches('_');
+                    matches!(
+                        raw,
+                        "swift_getTypeByMangledNameInContext"
+                            | "swift_getTypeByMangledNameInContext2"
+                    )
+                })
+            })
     }
 
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
@@ -6288,7 +6325,16 @@ impl Builder {
     /// Function names and selector references from Objective-C metadata.
     /// Symbol-table names keep precedence over these.
     #[allow(clippy::type_complexity)]
-    fn objc(&mut self, image: &Image) -> (InputMap<u64, Box<str>>, InputMap<u64, Box<str>>) {
+    #[allow(clippy::type_complexity)]
+    fn objc(
+        &mut self,
+        image: &Image,
+    ) -> (
+        InputMap<u64, Box<str>>,
+        InputMap<u64, Box<str>>,
+        InputMap<u64, Box<str>>,
+        InputMap<Box<str>, Box<str>>,
+    ) {
         if self.format != "macho" {
             return Default::default();
         }
@@ -6314,6 +6360,7 @@ impl Builder {
                 for (address, name) in objc_method_names(&md.objc) {
                     classes.entry(address).or_insert(name.into_boxed_str());
                 }
+                let (method_sigs, selector_sigs) = objc_method_signatures(&md.objc);
                 let mut selectors: InputMap<u64, Box<str>> = md
                     .objc
                     .selrefs
@@ -6327,7 +6374,7 @@ impl Builder {
                             .or_insert(selector.clone().into_boxed_str());
                     }
                 }
-                (selectors, classes)
+                (selectors, classes, method_sigs, selector_sigs)
             }
             Ok(None) => Default::default(),
             Err(error) => {
@@ -6336,6 +6383,87 @@ impl Builder {
             }
         }
     }
+}
+
+/// Decoded per-IMP Objective-C method signatures and unambiguous per-selector
+/// signatures (included only when every observed implementation in the image
+/// agrees on its decoded types).
+///
+/// Selector keys use three namespaces so callers never mix class and instance
+/// dispatch on an unknown receiver:
+/// - `"-<sel>"`: every observed instance implementation of `<sel>` agrees;
+/// - `"+<sel>"`: every observed class implementation of `<sel>` agrees;
+/// - `"<sel>"`: every observed implementation (both instance and class) agrees.
+fn objc_method_signatures(
+    objc: &crate::objc::ObjcMetadata,
+) -> (InputMap<u64, Box<str>>, InputMap<Box<str>, Box<str>>) {
+    type SigEntry = Option<(String, Vec<String>)>;
+    let mut by_imp: HashMap<u64, SigEntry> = HashMap::new();
+    let mut by_sel: HashMap<String, SigEntry> = HashMap::new();
+    let record =
+        |map: &mut HashMap<String, SigEntry>, key: String, sig: &str, types: &[String]| match map
+            .get(&key)
+        {
+            None => {
+                map.insert(key, Some((sig.to_owned(), types.to_vec())));
+            }
+            Some(Some((_, prev))) if prev.as_slice() == types => {}
+            Some(Some(_)) => {
+                map.insert(key, None);
+            }
+            Some(None) => {}
+        };
+    let mut push = |group: &crate::objc::MethodGroup| {
+        for (class_method, list) in [(false, &group.instance), (true, &group.class)] {
+            for method in list {
+                let Some(sig) = method.signature.as_deref() else {
+                    continue;
+                };
+                let decoded = method
+                    .types
+                    .as_deref()
+                    .and_then(crate::objc_types::method_types)
+                    .or_else(|| Some(vec![sig.to_owned()]));
+                let Some(types) = decoded else {
+                    continue;
+                };
+                if let Some(imp) = method.imp {
+                    match by_imp.get(&imp) {
+                        None => {
+                            by_imp.insert(imp, Some((sig.to_owned(), types.clone())));
+                        }
+                        Some(Some((_, prev))) if *prev == types => {}
+                        Some(Some(_)) => {
+                            by_imp.insert(imp, None);
+                        }
+                        Some(None) => {}
+                    }
+                }
+                let kind_key = if class_method {
+                    format!("+{}", method.selector)
+                } else {
+                    format!("-{}", method.selector)
+                };
+                record(&mut by_sel, kind_key, sig, &types);
+                record(&mut by_sel, method.selector.clone(), sig, &types);
+            }
+        }
+    };
+    for class in &objc.classes {
+        push(&class.methods);
+    }
+    for category in &objc.categories {
+        push(&category.methods);
+    }
+    let agreed_imp: InputMap<u64, Box<str>> = by_imp
+        .into_iter()
+        .filter_map(|(imp, entry)| Some((imp, entry?.0.into_boxed_str())))
+        .collect();
+    let agreed_sel: InputMap<Box<str>, Box<str>> = by_sel
+        .into_iter()
+        .filter_map(|(sel, entry)| Some((sel.into_boxed_str(), entry?.0.into_boxed_str())))
+        .collect();
+    (agreed_imp, agreed_sel)
 }
 
 /// The IMP of every method of the image's classes and categories, with the
@@ -7854,6 +7982,8 @@ impl Builder {
             darwin_stack_checks: self.darwin_stack_checks,
             objc_selectors: InputMap::default(),
             objc_classes: InputMap::default(),
+            objc_method_sigs: InputMap::default(),
+            objc_selector_sigs: InputMap::default(),
             partial: self.partial,
             warnings: self.warnings,
             reads: None,

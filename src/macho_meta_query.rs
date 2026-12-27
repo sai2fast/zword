@@ -118,6 +118,57 @@ pub fn read_image(image: &Image) -> Result<Option<ImageMetadata>, String> {
     Ok(Some(ImageMetadata { meta, objc, swift }))
 }
 
+/// Parse just the `MachoMeta` header and sections of a Mach-O image (including
+/// cache-aware dyld shared-cache views) once so callers can reuse it across
+/// multiple Swift type-reference lookups.
+pub(crate) fn parse_meta_for_image(image: &Image) -> Option<MachoMeta> {
+    if let Some(view) = image.dyld_cache_view() {
+        return crate::dyld_meta::sections(&view.files, &view.layout).ok();
+    }
+    if image.info.format != "macho" {
+        return None;
+    }
+    let header_segment = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.file_size > 0)
+        .min_by_key(|segment| segment.file_offset)?;
+    let base = header_segment.address;
+    let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+        image
+            .read_mapped_bytes(address, length)
+            .ok()
+            .map(|mapped| mapped.bytes)
+    };
+    let first = read(base, 32)?;
+    let commands = u32::from_le_bytes(first[20..24].try_into().ok()?) as usize;
+    ensure_size(32 + commands).ok()?;
+    let mut header = Vec::with_capacity(32 + commands);
+    while header.len() < 32 + commands {
+        let length = (32 + commands - header.len()).min(4096);
+        header.extend_from_slice(&read(base + header.len() as u64, length)?);
+    }
+    let mut reader = |address: u64, length: usize| read(address, length);
+    MachoMeta::parse(&header, &mut reader).ok()
+}
+
+/// Demangle a Swift concrete-type reference pair `(rel_i32, len_u32)` at
+/// `ref_addr` inside `image` using a pre-parsed [`MachoMeta`] (handling both
+/// standalone Mach-O fixups and dyld shared-cache slide info).
+pub(crate) fn demangle_type_ref_with_meta(
+    image: &Image,
+    meta: &MachoMeta,
+    ref_addr: u64,
+) -> Option<String> {
+    if let Some(view) = image.dyld_cache_view() {
+        return crate::dyld_meta::demangle_type_ref(&view.files, meta, ref_addr);
+    }
+    let fixups = image.macho_fixups();
+    let pointers = pointer_source(meta, fixups.as_deref());
+    swift::demangle_type_ref(meta, pointers.as_ref(), ref_addr)
+}
+
 fn ensure_size(size: usize) -> Result<(), String> {
     if size > MAX_HEADER_BYTES {
         return Err("Mach-O load commands exceed the metadata limit".into());

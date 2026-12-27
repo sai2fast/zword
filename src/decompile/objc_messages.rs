@@ -517,6 +517,36 @@ pub fn comment(send: &MessageSend) -> String {
     format!("/* objc: {text} */")
 }
 
+/// Locate the pseudocode line for a call instruction: first by recorded
+/// `call_sites` (when call-site evidence is enabled), else by a function/import
+/// token whose origin includes `call_insn` (used by sweep profiles without
+/// call-site evidence).
+fn find_call_line(
+    decompilation: &crate::decompile::Decompilation,
+    function: &Function,
+    call_addr: u64,
+    call_insn: InsnIx,
+) -> Option<usize> {
+    decompilation
+        .lines
+        .iter()
+        .position(|line| {
+            line.call_sites
+                .iter()
+                .any(|site| site.source.address == call_addr)
+        })
+        .or_else(|| {
+            decompilation.lines.iter().position(|line| {
+                line.tokens.iter().any(|token| {
+                    matches!(
+                        token.kind,
+                        super::tokens::TokenKind::Function | super::tokens::TokenKind::Import
+                    ) && function.origins.members(token.origin).contains(&call_insn)
+                })
+            })
+        })
+}
+
 /// Print every send of the function as a comment at the end of the line
 /// that holds its call (lines that cite the call instruction), and name the
 /// Objective-C method the function implements above its definition.
@@ -529,32 +559,10 @@ pub fn annotate(
 ) -> usize {
     let (found, _) = sends(function, calls, callees);
     let mut annotated = 0;
-    // The line of each send: the first that cites its call instruction's
-    // bytes (profiles with call-site evidence), else the first whose callee
-    // name token was derived from the call instruction.
-    let names_call = |line: &crate::decompile::SourceLine, send: &MessageSend| {
-        line.tokens.iter().any(|token| {
-            matches!(
-                token.kind,
-                super::tokens::TokenKind::Function | super::tokens::TokenKind::Import
-            ) && function
-                .origins
-                .members(token.origin)
-                .contains(&send.instruction)
-        })
-    };
     let mut at: Vec<(usize, usize)> = Vec::new();
     for (index, send) in found.iter().enumerate() {
-        let lines = &decompilation.lines;
-        let line = lines
-            .iter()
-            .position(|line| {
-                line.call_sites
-                    .iter()
-                    .any(|site| site.source.address == send.address)
-            })
-            .or_else(|| lines.iter().position(|line| names_call(line, send)));
-        if let Some(line) = line {
+        if let Some(line) = find_call_line(decompilation, function, send.address, send.instruction)
+        {
             at.push((line, index));
         }
     }
@@ -594,4 +602,119 @@ pub fn annotate(
         );
     }
     annotated
+}
+
+/// Add Objective-C method declaration signatures, unambiguous selector type
+/// propagation on message sends, and Swift concrete-type instantiation helper
+/// comments (`PassSet::OBJC_SWIFT_SIGS`).
+pub fn annotate_metadata_signatures(
+    function: &Function,
+    calls: &CallTable,
+    callees: &dyn CalleeSource,
+    decompilation: &mut crate::decompile::Decompilation,
+) {
+    // 1. Objective-C method declaration signature above the function definition.
+    if let Some(sig) = callees.objc_method_signature(function.entry) {
+        let sig_line = format!("// Objective-C signature: {}", comment_safe_sig(&sig));
+        let insert_at = decompilation
+            .lines
+            .iter()
+            .position(|line| line.text.starts_with("// Objective-C method: "))
+            .map_or(0, |index| index + 1);
+        decompilation.lines.insert(
+            insert_at,
+            crate::decompile::SourceLine {
+                text: sig_line,
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens: Vec::new(),
+            },
+        );
+    }
+
+    // 2. Unambiguous selector signature propagation beside existing
+    // `/* objc: ... */` comments (kept as a separate comment so the existing
+    // `/* objc: [...] ... */` contract stays intact).
+    let (found, _) = sends(function, calls, callees);
+    for send in &found {
+        let key = match &send.receiver {
+            Receiver::ClassObject { .. }
+            | Receiver::SelfOf {
+                class_method: true, ..
+            }
+            | Receiver::Super {
+                class_method: true, ..
+            } => format!("+{}", send.selector),
+            Receiver::Allocated { .. }
+            | Receiver::SelfOf {
+                class_method: false,
+                ..
+            }
+            | Receiver::Super {
+                class_method: false,
+                ..
+            } => format!("-{}", send.selector),
+            Receiver::Unknown => send.selector.clone(),
+        };
+        let Some(sig) = callees.objc_selector_signature(&key) else {
+            continue;
+        };
+        let safe_sig = comment_safe_sig(&sig);
+        if let Some(index) = find_call_line(decompilation, function, send.address, send.instruction)
+        {
+            let line = &mut decompilation.lines[index];
+            if line.text.contains("/* objc:") && !line.text.contains("/* sig:") {
+                line.text.push_str(&format!(" /* sig: {safe_sig} */"));
+            }
+        }
+    }
+
+    // 3. Stripped Swift concrete-type-from-mangled-name helper call annotations.
+    for call in &calls.calls {
+        let (Some(helper), Some(second)) = (call.target, call.args.get(1)) else {
+            continue;
+        };
+        let Op::Const(constant) = function.value(second.value).op else {
+            continue;
+        };
+        let Ok(ref_addr) = u64::try_from(constant.get()) else {
+            continue;
+        };
+        let Some(ty) = callees.swift_mangled_type_at(helper, ref_addr) else {
+            continue;
+        };
+        let Some(call_addr) = function
+            .insns
+            .get(call.instruction as usize)
+            .map(|i| i.address)
+        else {
+            continue;
+        };
+        let note = format!(" /* swift type: {} */", comment_safe_sig(&ty));
+        if let Some(index) = find_call_line(decompilation, function, call_addr, call.instruction) {
+            let line = &mut decompilation.lines[index];
+            if !line.text.contains("/* swift type:") {
+                line.text.push_str(&note);
+            }
+        }
+    }
+}
+
+/// Sanitize a decoded ObjC signature or Swift type for embedding inside a C
+/// comment while preserving readable punctuation (`(`, `)`, `*`, `<`, `>`, spaces).
+fn comment_safe_sig(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_PRINTED_NAME));
+    for c in text.chars() {
+        if out.len() >= MAX_PRINTED_NAME {
+            out.push_str("...");
+            break;
+        }
+        if c.is_ascii_graphic() || c == ' ' {
+            out.push(c);
+        } else {
+            out.push('?');
+        }
+    }
+    out.replace("*/", "* /").replace("/*", "/ *")
 }

@@ -390,6 +390,18 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.objc_selector(slot)
     }
 
+    fn objc_method_signature(&self, entry: u64) -> Option<String> {
+        self.inner.objc_method_signature(entry)
+    }
+
+    fn objc_selector_signature(&self, selector: &str) -> Option<String> {
+        self.inner.objc_selector_signature(selector)
+    }
+
+    fn swift_mangled_type_at(&self, helper: u64, ref_addr: u64) -> Option<String> {
+        self.inner.swift_mangled_type_at(helper, ref_addr)
+    }
+
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
         self.inner.objc_class_ref(slot)
     }

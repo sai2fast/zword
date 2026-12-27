@@ -1713,3 +1713,91 @@ fn a_function_that_calls_free_last_leaves_nothing_on_each_cpu() {
         assert_eq!(left("stores_own"), Some(NoResult::Kept), "{file}");
     }
 }
+
+#[test]
+fn objc_method_signatures_separates_class_and_instance_and_drops_conflicts() {
+    use crate::macho_meta::MetaStatus;
+    use crate::objc::{ClassTarget, MethodGroup, ObjcClass, ObjcMetadata, ObjcMethod};
+
+    let method = |selector: &str, types: &str, sig: &str, imp: u64| ObjcMethod {
+        selector: selector.to_owned(),
+        types: Some(types.to_owned()),
+        extended_types: None,
+        signature: Some(sig.to_owned()),
+        imp: Some(imp),
+    };
+    let class =
+        |addr: u64, name: &str, instance: Vec<ObjcMethod>, class_m: Vec<ObjcMethod>| ObjcClass {
+            address: addr,
+            name: Some(name.to_owned()),
+            superclass: ClassTarget::Null,
+            metaclass: None,
+            ro: None,
+            ro_flags: 0,
+            instance_start: 0,
+            instance_size: 0,
+            swift: false,
+            root: false,
+            methods: MethodGroup {
+                instance,
+                class: class_m,
+            },
+            ivars: Vec::new(),
+            properties: Vec::new(),
+            class_properties: Vec::new(),
+            protocols: Vec::new(),
+            relative_methods: false,
+            method_lists_of_other_images: 0,
+            status: MetaStatus::Complete,
+            problems: Vec::new(),
+        };
+
+    let md = ObjcMetadata {
+        status: Some(MetaStatus::Complete),
+        architecture: "arm64e".to_owned(),
+        pointers: "test".to_owned(),
+        image_info: None,
+        classes: vec![
+            class(
+                0x1000,
+                "Alpha",
+                vec![
+                    method("value", "i16@0:8", "- (int)value", 0x2000),
+                    method("sharedImp", "v16@0:8", "- (void)sharedImp", 0x2100),
+                    method("agree", "@16@0:8", "- (id)agree", 0x2200),
+                ],
+                vec![
+                    method("create", "@16@0:8", "+ (id)create", 0x2300),
+                    method("value", "@16@0:8", "+ (id)value", 0x2400),
+                ],
+            ),
+            class(
+                0x1100,
+                "Beta",
+                vec![method("sharedImp2", "i16@0:8", "- (int)sharedImp2", 0x2100)],
+                vec![method("agree", "@16@0:8", "+ (id)agree", 0x2500)],
+            ),
+        ],
+        categories: Vec::new(),
+        protocols: Vec::new(),
+        selrefs: Default::default(),
+        classrefs: Vec::new(),
+        superrefs: Vec::new(),
+        stubs: Vec::new(),
+        declared: Default::default(),
+        warnings: Vec::new(),
+    };
+
+    let (by_imp, by_sel) = objc_method_signatures(&md);
+    assert_eq!(by_imp.get(&0x2000).map(|s| &**s), Some("- (int)value"));
+    assert_eq!(by_imp.get(&0x2300).map(|s| &**s), Some("+ (id)create"));
+    assert!(!by_imp.contains_key(&0x2100));
+    assert_eq!(by_sel.get("+create").map(|s| &**s), Some("+ (id)create"));
+    assert_eq!(by_sel.get("create").map(|s| &**s), Some("+ (id)create"));
+    assert_eq!(by_sel.get("-value").map(|s| &**s), Some("- (int)value"));
+    assert_eq!(by_sel.get("+value").map(|s| &**s), Some("+ (id)value"));
+    assert!(!by_sel.contains_key("value"));
+    assert!(by_sel.contains_key("agree"));
+    assert!(by_sel.contains_key("-agree"));
+    assert!(by_sel.contains_key("+agree"));
+}

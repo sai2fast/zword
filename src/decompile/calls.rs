@@ -730,6 +730,25 @@ pub trait CalleeSource {
         None
     }
 
+    /// Decoded Objective-C method signature (`- (ret)sel:(T1)arg1`) for the
+    /// implementation at `entry`, when metadata provides an unambiguous decode.
+    fn objc_method_signature(&self, _entry: u64) -> Option<String> {
+        None
+    }
+
+    /// Unambiguous Objective-C method signature for `selector` (`+sel`, `-sel`,
+    /// or bare `sel`) when every observed implementation in the image agrees on
+    /// decoded types.
+    fn objc_selector_signature(&self, _selector: &str) -> Option<String> {
+        None
+    }
+
+    /// Demangled Swift concrete type at `ref_addr` when `helper` is a small
+    /// wrapper calling `swift_getTypeByMangledNameInContext(2)`.
+    fn swift_mangled_type_at(&self, _helper: u64, _ref_addr: u64) -> Option<String> {
+        None
+    }
+
     /// The Objective-C class a class-reference slot names (objc-swift
     /// track), shown beside a runtime call's argument loaded from it.
     fn objc_class_ref(&self, _slot: u64) -> Option<String> {
