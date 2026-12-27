@@ -81,14 +81,15 @@ fn text(root: &Path, id: &str, row: &SweepResult) -> Result<String> {
         .join("\n"))
 }
 
-// Check the new status key before the System V dispatcher, scalar
-// spelling and the last key before scalar spelling.
+// Check the status key, below the bit 60 keys, before the System V
+// dispatcher, scalar spelling and the last key before scalar spelling.
 fn scalar_keys(name: &str) -> [ProfileKey; 4] {
-    let mut keys = expression_keys(&profile(name));
+    let keys = expression_keys(&profile(name)).collect::<Vec<_>>();
+    let mut keys = check_outputs_025_prefix(&keys).iter().cloned();
     let plans: [_; 4] = std::array::from_fn(|_| keys.next().expect("missing x64 plan"));
     let prior = check_status_prefix(&plans);
     let base = SnapshotCpu::X64.newest_key(name);
-    assert_eq!(plans[0], current_rendering(base.clone()));
+    assert_eq!(plans[0], before_outputs_025(base.clone()));
     // No Mach-O key takes bit 98 or bit 99.
     assert_eq!(plans[0], before_itanium_names(base.clone()));
     assert_eq!(plans[0], before_explicit_returns(base.clone()));
@@ -113,7 +114,7 @@ fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &
         fresh.sweep_id,
         profile_id_for(
             DiscoveryLimits::default(),
-            &current_rendering(SnapshotCpu::X64.newest_key(name))
+            &SnapshotCpu::X64.rendering_key(name)
         )?
     );
     let after = read_rows(root, id, &fresh.sweep_id)?;
@@ -122,8 +123,10 @@ fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &
     for (earlier, later) in before.iter().zip(&after) {
         assert_eq!(earlier.address, later.address);
         assert_eq!(earlier.status, later.status);
+        // New plans analyze as 0.2.6 does: their graphs, and the texts that
+        // name them, are their own.
         assert!(earlier.graph_artifact_id.is_some());
-        assert_eq!(earlier.graph_artifact_id, later.graph_artifact_id);
+        assert_ne!(earlier.graph_artifact_id, later.graph_artifact_id);
         if later.address == address {
             assert_eq!(later.status, SweepResultStatus::Complete);
             assert_ne!(
@@ -142,17 +145,21 @@ fn assert_old_first(root: &Path, id: &str, name: &str, address: u64, expected: &
                 )?;
             }
         } else {
-            assert_eq!(
+            // Bit 60 gives the row a key of its own, and the text stays.
+            assert_ne!(
                 earlier.decompilation_artifact_id,
                 later.decompilation_artifact_id
             );
+            // `every_kind` compares what new plans show with one function
+            // alone.
+            assert!(!text(root, id, later)?.is_empty());
         }
     }
     Ok(())
 }
 
 #[test]
-fn dyld_v194_reuses_a_saved_graph_but_recovers_the_scalar_return() -> Result<()> {
+fn dyld_v194_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<()> {
     use dyld_builder::{Arch, B, FOO, Slide, Spec};
     let mut cache = dyld_builder::build(&Spec::new(Arch::X86_64, Slide::V2));
     let bytes = &mut cache.files[0].1;
@@ -174,7 +181,7 @@ fn dyld_v194_reuses_a_saved_graph_but_recovers_the_scalar_return() -> Result<()>
 }
 
 #[test]
-fn verified_v88_reuses_a_saved_graph_but_recovers_the_scalar_return() -> Result<()> {
+fn verified_v88_recovers_the_scalar_return_beside_the_earlier_plan() -> Result<()> {
     let mut bytes = include_bytes!("../../../tests/fixtures/macho_scalar/stack.macho").to_vec();
     // The only chained word is a plain bind. Its representation is the
     // same in formats 2 and 6. The early verifier requires format 6.
@@ -236,7 +243,7 @@ fn whole_register_store_stays_wide_and_reports_uncertain_parameter_order() -> Re
     assert_eq!(before.status, SweepResultStatus::Complete);
     let after = read_rows(root, id, &input.prepare().sweep_id)?.remove(0);
     assert_eq!(after.address, ADD_ONE);
-    assert_eq!(before.graph_artifact_id, after.graph_artifact_id);
+    assert_ne!(before.graph_artifact_id, after.graph_artifact_id);
     assert_eq!(after.status, SweepResultStatus::Partial);
     let diagnostics = crate::decomp_store::read_decompilation_diagnostics(
         root,
@@ -298,6 +305,7 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         // are checked here, and the v206 plan beside them at the end.
         let name = if view { name } else { SWEEP_PROFILE };
         let [current, system, first, old] = &scalar_keys(name);
+        let current = &with_outputs_026(with_outputs_025(current.clone()));
         assert_eq!(*current, current_rendering(cpu.newest_key(name)));
         assert_eq!(*first, with_scalar_floats(old.clone()));
         assert_eq!(first.semantic_profile ^ old.semantic_profile, 1 << 118);
@@ -345,11 +353,8 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         let dispatched = plan(root, id, system.clone())?;
         assert_eq!(dispatched.sweep_id, profile_id_for(limits, system)?);
         assert_eq!(detached()?.sweep_id, dispatched.sweep_id);
-        let fresh = if view {
-            prepare_sweep(root, id, limits)?
-        } else {
-            plan(root, id, current.clone())?
-        };
+        // The key of the newest v195 plans without the common rules.
+        let fresh = plan(root, id, current.clone())?;
         assert_eq!(fresh.sweep_id, profile_id_for(limits, current)?);
         assert_eq!(detached()?.sweep_id, fresh.sweep_id);
         assert_ne!(fresh.sweep_id, prior.sweep_id);
@@ -389,15 +394,39 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         // Older plans must still be writable after the new text was cached.
         let new = read(&fresh.sweep_id)?;
         let prior_dispatch = read(&dispatched.sweep_id)?;
-        assert_eq!(new[0].0, prior_dispatch[0].0);
+        // The v195 plan with bit 60 reads jump tables: its graphs are its
+        // own. A v70 plan keeps the analysis it had.
+        assert_eq!(new[0].0 == prior_dispatch[0].0, !view);
         assert_ne!(new[0].1, prior_dispatch[0].1);
         assert_eq!(new[0].2, prior_dispatch[0].2);
-        assert_eq!(new[1..], prior_dispatch[1..]);
+        // The two callers take bit 60 in artifacts of their own. `add_one` reads XMM0 and XMM1, which `twice` hands on as it
+        // received them, and so does `main`: they stand at the calls and in
+        // the headers. No code that is called reads `counter`.
+        for (now, before) in new[1..].iter().zip(&prior_dispatch[1..]) {
+            assert_eq!(now.0 == before.0, !view);
+            assert_ne!(now.1, before.1);
+        }
+        const HEADER: &str = "(uint128_t xmm0, uint128_t xmm1) {";
+        const HANDED: &str = "/*double*/ (uint64_t)xmm0, /*double*/ (uint64_t)xmm1)";
+        for (index, header, call) in [
+            (1, "uint64_t twice", "add_one("),
+            (2, "uint64_t main", "twice(/*?*/ counter, "),
+        ] {
+            let text = &new[index].2;
+            assert!(text.contains(&format!("{header}{HEADER}")), "{text}");
+            assert!(text.contains(&format!("{call}{HANDED}")), "{text}");
+        }
+        assert!(prior_dispatch[1].2.contains("uint64_t twice() {"));
+        assert!(prior_dispatch[1].2.contains("add_one();"));
+        assert!(prior_dispatch[2].2.contains("uint64_t main() {"));
+        assert!(prior_dispatch[2].2.contains("twice(counter)"));
         let initial = read(&prior.sweep_id)?;
         let previous = read(&archived.sweep_id)?;
-        assert_eq!(new[0].0, initial[0].0);
+        assert_eq!(prior_dispatch[0].0, initial[0].0);
+        assert_eq!(prior_dispatch[1..], initial[1..]);
         if !view {
-            assert_eq!(new[0].0, previous[0].0);
+            assert_eq!(initial[0].0, previous[0].0);
+            assert_eq!(initial[1..], previous[1..]);
         }
         assert_ne!(new[0].1, initial[0].1);
         assert_ne!(new[0].1, previous[0].1);
@@ -407,10 +436,6 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
             new[0].2,
             "double add_one(double xmm0, double xmm1) {\n    return zw_mulsd(mxcsr, xmm0, xmm1);\n}"
         );
-        assert_eq!(new[1..], initial[1..]);
-        if !view {
-            assert_eq!(new[1..], previous[1..]);
-        }
         let direct = lookup::decompile_at(root, id, ADD_ONE, 128, || {
             lookup::open_image_in_store(root, id)
         })?;
@@ -432,20 +457,22 @@ fn macho_x64_scalar_dispatch_preserves_old_text_and_neighbor_pins() -> Result<()
         assert_eq!(read(&dispatched.sweep_id)?, prior_dispatch);
         assert_eq!(read(&fresh.sweep_id)?, new);
         let newest = prepare_sweep(root, id, limits)?;
-        if view {
-            assert_eq!(newest.sweep_id, fresh.sweep_id);
+        // A new plan of a slice shares the rules of one-function commands, and
+        // that of a thin image is v206. A detached store then resumes it; the
+        // plans beside it keep their rows.
+        let name = if view {
+            name
         } else {
-            // A new plan is v206, which a detached store then resumes;
-            // the v70 plans beside it keep their rows.
-            assert_eq!(
-                newest.sweep_id,
-                profile_id_for(limits, &cpu.rendering_key(MACHO_X64_DISPATCH_SWEEP_PROFILE))?
-            );
-            assert_ne!(newest.sweep_id, fresh.sweep_id);
-            assert_eq!(detached()?.sweep_id, newest.sweep_id);
-            assert_eq!(read(&fresh.sweep_id)?, new);
-            assert_eq!(read(&archived.sweep_id)?, previous);
-        }
+            MACHO_X64_DISPATCH_SWEEP_PROFILE
+        };
+        assert_eq!(
+            newest.sweep_id,
+            profile_id_for(limits, &cpu.rendering_key(name))?
+        );
+        assert_ne!(newest.sweep_id, fresh.sweep_id);
+        assert_eq!(detached()?.sweep_id, newest.sweep_id);
+        assert_eq!(read(&fresh.sweep_id)?, new);
+        assert_eq!(read(&archived.sweep_id)?, previous);
         if !view {
             // v88 still requires the loader's stack failure slots.
             let v88 = plan(

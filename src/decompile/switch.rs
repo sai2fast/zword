@@ -20,7 +20,9 @@
 //! unoptimized-switches layer (`PassSet::UNOPTIMIZED_SWITCHES`) a load of
 //! the guard's selector, at the same width, from an address computed the
 //! same way and in the same memory state (no store or call in between), is
-//! the selector too: both loads read the same bytes. A load whose memory
+//! the selector too: both loads read the same bytes. A fence between the two
+//! (`memory_order`) says that another thread may have written them: the
+//! loads are then two values, as behind a store. A load whose memory
 //! state is a store of its width to an address computed the same way reads
 //! the stored value (Clang keeps the selector in a frame slot it stores in
 //! the guard's block). The dispatch's own read of the selector is then the
@@ -47,8 +49,9 @@ use std::collections::{BTreeMap, HashMap};
 use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
-use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
+use super::hir::{BlockId, Function, IntrinsicDef, Op, Pred, Terminator, ValueId};
 use super::id_hash::IdMap;
+use super::memory_order::Fence;
 
 /// Most selector values one recovered switch covers.
 pub const MAX_CASES: u64 = 1024;
@@ -70,6 +73,11 @@ pub struct Switch {
     pub image: Vec<(u64, u8)>,
     /// The evidence takes something beyond its bytes for granted.
     pub assumed: bool,
+    /// The selector is read at the jump, so nothing defined in front of it
+    /// may take over its variable (`emit::coalesce`, semantic profile bit
+    /// 89). The jump itself reads only the address, which is often computed in
+    /// the selector's register.
+    pub read_at_jump: bool,
 }
 
 /// The switches of a function, by dispatch block.
@@ -222,15 +230,32 @@ struct Evaluate<'a> {
     /// For a table read through `cs` ([`crate::jump_table_x86_16`]) only: the
     /// address of offset 0 in the code segment.
     code_base: Option<u64>,
+    /// The table is addressed from the value the selector was made from
+    /// (`x`, where the selector is `x - 97`), as a byte table right after
+    /// its jump is: that value and the constant added to it.
+    unbiased: Option<(ValueId, u128)>,
+}
+
+/// The value and constant whose sum `sel` is.
+fn unbiased(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    match function.value(sel).op {
+        Op::Bin(BinaryOp::Add, a, b) => Some((a, constant(b)?)),
+        Op::Bin(BinaryOp::Subtract, a, b) => Some((a, constant(b)?.wrapping_neg())),
+        _ => None,
+    }
 }
 
 /// Most operations compared when two address expressions are matched.
-const MAX_SAME_NODES: usize = 16;
+pub(super) const MAX_SAME_NODES: usize = 16;
 
 /// Whether `a` and `b` compute the same value: the same value, or the same
 /// pure operation on operands that are the same, within `budget`
 /// operations.
-fn same_value(function: &Function, a: ValueId, b: ValueId, budget: &mut usize) -> bool {
+pub(super) fn same_value(function: &Function, a: ValueId, b: ValueId, budget: &mut usize) -> bool {
     if a == b {
         return true;
     }
@@ -333,6 +358,11 @@ impl Evaluate<'_> {
     fn eval(&mut self, id: ValueId) -> Option<u128> {
         if id == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
+        }
+        if let Some((base, bias)) = self.unbiased
+            && id == base
+        {
+            return Some(self.value.wrapping_sub(bias) & mask(self.function.value(id).bits));
         }
         if self.reloads(id) {
             self.reloaded.get_or_insert(id);
@@ -446,6 +476,56 @@ impl Evaluate<'_> {
     }
 }
 
+/// Whether a fence that no load passes stands between the selector `sel` and
+/// the end of `dispatch`. The text keeps the order of the two loads there,
+/// so the second may read another value. A selector from a block before
+/// `guard` counts every such fence of the function.
+fn fenced(function: &Function, guard: BlockId, dispatch: BlockId, sel: ValueId) -> bool {
+    let holds = |fence: Fence| fence.holds_reads();
+    let guard = &function.blocks[guard as usize].body;
+    let Some(compared) = guard.iter().position(|&id| id == sel) else {
+        return function
+            .intrinsics
+            .iter()
+            .any(|known| matches!(known, IntrinsicDef::Fence { fence } if holds(*fence)));
+    };
+    let dispatch = &function.blocks[dispatch as usize].body;
+    guard[compared..]
+        .iter()
+        .chain(dispatch)
+        .any(|&id| function.fence(id).is_some_and(holds))
+}
+
+/// The selector of a dispatch that several guards lead to, and the largest
+/// value they admit, the same for each: the one value they all compare, or
+/// the join of the values that each of them compares.
+fn admitted_on_every_way(function: &Function, dispatch: BlockId) -> Option<(ValueId, u64)> {
+    let block = function.blocks.get(dispatch as usize)?;
+    let mut ways = Vec::with_capacity(block.preds.len());
+    for &guard in &block.preds {
+        if guard == dispatch {
+            return None;
+        }
+        ways.push(admitted(function, guard, dispatch)?);
+    }
+    let (sel, high) = *ways.first()?;
+    if ways.iter().any(|&(_, other)| other != high) {
+        return None;
+    }
+    if ways.iter().all(|&(other, _)| other == sel) {
+        return Some((sel, high));
+    }
+    let joins = |phi: &ValueId| match &function.value(*phi).op {
+        Op::Phi { inputs, .. } => {
+            let inputs = inputs.iter().map(|&(_, value)| value);
+            inputs.eq(ways.iter().map(|&(sel, _)| sel))
+        }
+        _ => false,
+    };
+    let phi = block.phis.iter().copied().find(joins)?;
+    Some((phi, high))
+}
+
 /// The switch of one dispatch block, if it is shown as described above.
 /// With `reloads`, a load of the guard's selector from the same address in
 /// the same memory state is the selector too: unoptimized code compares a
@@ -475,16 +555,21 @@ fn recover_one(
     else {
         return None;
     };
-    let &[guard] = block.preds.as_slice() else {
-        return None;
+    let (guard, (sel, high)) = match block.preds.as_slice() {
+        &[guard] if guard != dispatch => (guard, admitted(function, guard, dispatch)?),
+        // The recovery has read a bound on each way. No arm of one guard is
+        // the switch then, so the dispatch block stands in as for a mask.
+        [_, _, ..]
+            if !evidence.reentry_guards.is_empty() && evidence.encoding.starts_with("x86_32_") =>
+        {
+            (dispatch, admitted_on_every_way(function, dispatch)?)
+        }
+        _ => return None,
     };
-    if guard == dispatch {
-        return None;
-    }
-    let (sel, high) = admitted(function, guard, dispatch)?;
     if high >= MAX_CASES {
         return None;
     }
+    let reloads = reloads && !fenced(function, guard, dispatch, sel);
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {
             input_upper_bound,
@@ -538,6 +623,8 @@ fn recover_one(
             memo: Default::default(),
             selects: clamped || clamps,
             code_base,
+            unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
+                .and_then(|_| unbiased(function, sel)),
         };
         // A 16-bit jump holds the offset in its segment.
         let address = evaluate.eval(*target)? + u128::from(code_base.unwrap_or(0));
@@ -561,10 +648,11 @@ fn recover_one(
         cases,
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
     })
 }
 
-/// The switch of an x86-64 dispatch whose selector the code masks to its
+/// The switch of an x86 dispatch whose selector the code masks to its
 /// low bits instead of guarding it (`jump_table::DispatchForms::masked`,
 /// issue #16): `x & (2^k - 1)` takes each of `0 ..= 2^k - 1` and no other
 /// value, whatever `x` is, and the table has a row for each, so the case
@@ -576,14 +664,15 @@ fn recover_one(
 /// the target expression, evaluated with the selector set to it and loads
 /// served from the table's bytes, is the destination of its row. Only the
 /// masked readers (`general::infer_masked` and, on ELF, `unguarded::infer`
-/// in `jump_table`) make x86-64 evidence without a default, and only in
-/// graphs of analyzers that have them, so no earlier graph changes its text.
+/// in `jump_table`, and `i386_jump_table`) make x86 evidence without a
+/// default, and only in graphs of analyzers that have them, so no earlier
+/// graph changes its text.
 fn recover_masked(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
 ) -> Option<Switch> {
-    if !evidence.encoding.starts_with("x86_64_")
+    if !evidence.encoding.starts_with("x86_")
         || evidence.index_remap.is_some()
         || evidence.selector_proof.is_some()
     {
@@ -624,6 +713,7 @@ fn recover_masked(
             memo: Default::default(),
             selects: false,
             code_base: None,
+            unbiased: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -643,6 +733,7 @@ fn recover_masked(
         cases,
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
     })
 }
 
