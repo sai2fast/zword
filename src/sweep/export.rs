@@ -287,8 +287,27 @@ pub fn export_pseudocode(
     sweep_id: &str,
     output: &Path,
 ) -> Result<usize> {
+    export_pseudocode_with_progress(root, binary_id, sweep_id, output, &mut |_| {})
+}
+
+/// How far an export from the store is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportProgress {
+    /// Rows written, of `candidate_count`.
+    pub written: usize,
+    pub candidate_count: usize,
+}
+
+/// [`export_pseudocode`], which reports after every page of rows.
+pub fn export_pseudocode_with_progress(
+    root: &Path,
+    binary_id: &str,
+    sweep_id: &str,
+    output: &Path,
+    on_progress: &mut dyn FnMut(ExportProgress),
+) -> Result<usize> {
     let mut archive = ExportFile::open(output)?;
-    let rows = write_sweep(archive.writer(), root, binary_id, sweep_id)?;
+    let rows = write_sweep(archive.writer(), root, binary_id, sweep_id, on_progress)?;
     archive.publish(|| true)?;
     Ok(rows)
 }
@@ -432,7 +451,7 @@ impl ExportFile {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            fs::hard_link(temporary, &self.output)
+            crate::store::publish_new(temporary, &self.output)
                 .with_context(|| format!("publishing export {}", self.output.display()))?;
             let _ = fs::remove_file(temporary);
         }
@@ -650,7 +669,7 @@ impl PendingSpool {
     }
 
     fn append(&mut self, encoded: &[u8]) -> Result<SpilledRow> {
-        const MAX_SPOOL_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_SPOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
         let bytes = encoded.len() as u64;
         let end = self
             .bytes
@@ -786,9 +805,13 @@ impl StagedPseudocodeExport {
             // Other workers can finish later candidates before the row the
             // writer needs. Keep the existing memory budget for encoded rows.
             // Only a private file export can spill additional bodies.
+            // A sweep that analyzes callees before their callers can keep most
+            // rows of a large image back until an early one is done: about 60
+            // bytes of memory for each, and its row in the scratch file.
             const MAX_PENDING_ROWS: usize = 256;
             const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
-            const MAX_SPOOLED_ROWS: usize = 65_536;
+            const MAX_SPOOLED_ROWS: usize = if cfg!(test) { 400 } else { 1 << 20 };
+            const MAX_CHECKED_ROWS: usize = 1 << 14;
             let spill = committed.is_some() && matches!(&self.sink, ExportSink::File(_));
             let row_limit = if spill {
                 MAX_SPOOLED_ROWS
@@ -821,7 +844,12 @@ impl StagedPseudocodeExport {
                 // The committed pack owns the text. Bound these heap-backed
                 // descriptors separately from the offset-only spool index.
                 ensure!(
-                    self.checked_pending < MAX_PENDING_ROWS,
+                    self.checked_pending
+                        < if spill {
+                            MAX_CHECKED_ROWS
+                        } else {
+                            MAX_PENDING_ROWS
+                        },
                     "fresh export checked row limit reached"
                 );
                 self.checked_pending += 1;
@@ -867,8 +895,10 @@ impl StagedPseudocodeExport {
         archive: &mut Option<Self>,
         rows: &[(usize, SweepResult)],
         fresh: &mut [Option<FreshText>],
-    ) -> Option<ExportSeal> {
-        let staged = archive.as_mut()?;
+    ) -> Result<Option<ExportSeal>> {
+        let Some(staged) = archive.as_mut() else {
+            return Ok(None);
+        };
         if !matches!(&staged.sink, ExportSink::File(_))
             || !staged.pending.is_empty()
             || rows.len() != fresh.len()
@@ -883,29 +913,20 @@ impl StagedPseudocodeExport {
                         && text.as_ref().is_some_and(FreshText::is_buffered)
                 })
         {
-            return None;
+            return Ok(None);
         }
-        let buffered = (|| -> Result<ExportSeal> {
-            for ((index, row), text) in rows.iter().zip(fresh) {
-                staged.push(
-                    *index,
-                    row,
-                    text.take().context("missing final export row")?,
-                    None,
-                )?;
-            }
-            let ExportSink::File(file) = &mut staged.sink else {
-                unreachable!("early sync requires a private file")
-            };
-            file.detach_for_sync()
-        })();
-        match buffered {
-            Ok(seal) => Some(seal),
-            Err(_) => {
-                *archive = None;
-                None
-            }
+        for ((index, row), text) in rows.iter().zip(fresh) {
+            staged.push(
+                *index,
+                row,
+                text.take().context("missing final export row")?,
+                None,
+            )?;
         }
+        let ExportSink::File(file) = &mut staged.sink else {
+            unreachable!("early sync requires a private file")
+        };
+        file.detach_for_sync().map(Some)
     }
 
     pub(super) fn finish_early_sync(&mut self, mut seal: ExportSeal) {
@@ -948,7 +969,7 @@ impl StagedPseudocodeExport {
     }
 
     pub(super) fn record_pack(&mut self, pack: ExportPackDigest) -> Result<()> {
-        const MAX_FRESH_PACKS: usize = 4_096;
+        const MAX_FRESH_PACKS: usize = 1 << 16;
         ensure!(
             self.evidence.packs.len() < MAX_FRESH_PACKS,
             "fresh export pack limit reached"
@@ -957,15 +978,19 @@ impl StagedPseudocodeExport {
         Ok(())
     }
 
-    pub(super) fn record_batch(archive: &mut Option<Self>, batch: &sweep_results::StagedBatch) {
-        const MAX_FRESH_BATCHES: usize = 4_096;
+    pub(super) fn record_batch(
+        archive: &mut Option<Self>,
+        batch: &sweep_results::StagedBatch,
+    ) -> Result<()> {
+        const MAX_FRESH_BATCHES: usize = 1 << 16;
         if let Some(staged) = archive {
-            if staged.evidence.results.len() < MAX_FRESH_BATCHES {
-                staged.evidence.results.push(batch.name().to_owned());
-            } else {
-                *archive = None;
-            }
+            ensure!(
+                staged.evidence.results.len() < MAX_FRESH_BATCHES,
+                "fresh export batch limit reached"
+            );
+            staged.evidence.results.push(batch.name().to_owned());
         }
+        Ok(())
     }
 
     /// Authenticate the sealed plan and the durable files that supply this
@@ -1090,7 +1115,10 @@ fn write_sweep(
     root: &Path,
     binary_id: &str,
     sweep_id: &str,
+    on_progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize> {
+    // Each row's text is read from a batch container.
+    let _containers = crate::batch_pack::HeldContainers::new(root, binary_id)?;
     let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
     ensure!(
         matches!(
@@ -1130,7 +1158,12 @@ fn write_sweep(
             write_row(writer, root, binary_id, &result)
                 .with_context(|| format!("exporting candidate {address:#x}"))?;
         }
+        on_progress(ExportProgress {
+            written: end,
+            candidate_count: count,
+        });
     }
+    crate::io_stats::flush("sweep_export", count);
     Ok(count)
 }
 
