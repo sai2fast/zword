@@ -180,3 +180,28 @@ fn a_size_limit_refuses_a_source_before_hashing() {
     assert!(!error.contains(&missing.display().to_string()), "{error}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_evidence_key_distinguishes_companion_sets_without_changing_descriptor() {
+    let base = scratch("evidence-key");
+    let root = base.join("store");
+    let id = "a".repeat(64);
+    let other = "b".repeat(64);
+    assert!(live_evidence(&root, &id).is_none());
+    let record = family_record(&root, &id, true).unwrap();
+    store::object_directory(&root, &id, true).unwrap();
+    let before = serde_json::to_vec(&(&id, vec![&other])).unwrap();
+    write_atomic(&record, &before).unwrap();
+    let (key, missing) = live_evidence(&root, &id).unwrap();
+    assert_eq!(missing, vec![other.clone()]);
+    assert!(live_evidence(&root, &other).is_none());
+    write_atomic(
+        &record,
+        &serde_json::to_vec(&(&id, vec!["c".repeat(64)])).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(live_evidence(&root, &id).unwrap().0, key);
+    write_atomic(&record, &before).unwrap();
+    assert_eq!(live_evidence(&root, &id).unwrap().0, key);
+    let _ = fs::remove_dir_all(&base);
+}

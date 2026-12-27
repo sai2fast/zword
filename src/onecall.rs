@@ -4260,6 +4260,9 @@ pub fn metadata(
         Ok(None) => query::absent(session.binary_id, request, None),
         Err(error) => query::absent(session.binary_id, request, Some(error)),
     };
+    if let Some(view) = image.dyld_cache_view() {
+        report_cache_evidence(session, view, &mut value);
+    }
     if request.kind == "senders" && value["status"] != json!("not_found") {
         let mut senders = Vec::new();
         let addresses: Vec<String> = ["selector_references", "msgsend_stubs"]
@@ -4286,6 +4289,41 @@ pub fn metadata(
         value["senders"] = json!(senders);
     }
     Ok(value)
+}
+
+/// Live supplemental companion availability for a dyld cache view, separate
+/// from what a pinned graph records. Limits diagnostic detail without losing
+/// the count of missing sources.
+fn report_cache_evidence(
+    session: &Session<'_>,
+    view: &crate::dyld_analysis::CacheAware,
+    value: &mut Value,
+) {
+    let files = &view.files;
+    let mut report = json!({
+        "opened_files": files.files.len(),
+        "reader_issue_count": files.issues.len(),
+        "reader_issues": &files.issues[..files.issues.len().min(8)],
+    });
+    if let Some((key, missing)) =
+        crate::dyld_inplace::live_evidence(session.root, session.binary_id)
+    {
+        let shown = &missing[..missing.len().min(32)];
+        report["key"] = json!(key);
+        report["unavailable"] = json!(missing.len());
+        report["missing_digests"] = json!(shown);
+        report["omitted"] = json!(missing.len() - shown.len());
+        if !shown.is_empty() {
+            report["unavailable_sources"] = Value::Array(
+                shown
+                    .iter()
+                    .map(|digest| crate::dyld_inplace::unavailable_source(session.root, digest))
+                    .collect(),
+            );
+            report["status"] = json!("partial");
+        }
+    }
+    value["cache_evidence"] = report;
 }
 
 /// List the references to a function, import, or address.
@@ -7022,7 +7060,7 @@ fn decompile_function(
     // its candidate's mode to the analysis.
     let mut index_arm_mode = None;
     // An image opened to find a declared start, handed to the analysis.
-    let mut declared = match (subject, options.assume_entry, options.tables_first) {
+    let declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
         _ => None,
     };
@@ -7185,8 +7223,9 @@ fn decompile_function(
         lookup::decompile_at_keeping_in_mode
     };
     let mut entry = entry;
+    let direct_image: Option<Arc<crate::image::Image>> = declared.map(Arc::from);
     let quick = loop {
-        let mut declared = declared.take();
+        let mut declared = direct_image.clone();
         let (outcome, _) = decompile_at(
             session.root,
             session.binary_id,
@@ -7199,7 +7238,7 @@ fn decompile_function(
             uniform_mode.is_some() || assumed_mode,
             move || {
                 if let Some(image) = declared.take() {
-                    return Ok(Ok(Arc::from(image)));
+                    return Ok(Ok(image));
                 }
                 Ok(match session.image()? {
                     Ok((_, image)) => Ok(Arc::clone(image)),
@@ -7437,6 +7476,21 @@ fn decompile_function(
         "next_offset": next_offset,
         "complete_text": next_offset.is_none() && options.offset == 0,
     });
+    // Presentation may consult a verified view already in hand. A pinned
+    // decompilation stays readable even when the input has disappeared.
+    let evidence_view = direct_image
+        .as_deref()
+        .or_else(|| {
+            session
+                .image()
+                .ok()
+                .and_then(|opened| opened.as_ref().ok())
+                .map(|(_, image)| image.as_ref())
+        })
+        .and_then(|image| image.dyld_cache_view());
+    if let Some(view) = evidence_view {
+        report_cache_evidence(session, view, &mut result);
+    }
     // Relocation sites of this function that the layout of a relocatable
     // object did not apply: the reply names the reason the graph is partial.
     if let Some(reason) = &quick.graph.unapplied_relocations {

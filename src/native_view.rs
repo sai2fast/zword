@@ -209,8 +209,20 @@ impl ImageSource {
     /// Set `layout` for analysis, or clear it for [`Self::resolve_observed`].
     pub fn resolve_with_limits(
         path: &Path,
+        resolve_dependency: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
+        layout: bool,
+    ) -> Result<Self> {
+        // Both the CLI and the MCP worker must see the same verified
+        // supplemental companions. Descriptor-only reads below retain
+        // their original identity list.
+        Self::resolve_descriptor(path, resolve_dependency, layout, true)
+    }
+
+    fn resolve_descriptor(
+        path: &Path,
         mut resolve_dependency: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
         layout: bool,
+        supplemental: bool,
     ) -> Result<Self> {
         let mut resolve = |id: &str| resolve_dependency(id, None);
         let mut file = File::open(path)?;
@@ -264,13 +276,33 @@ impl ImageSource {
                     Err(error) => crate::dyld_inplace::resolve_member(path, id)?.ok_or(error),
                 };
                 let parent = resolve(&view.parent_binary_id)?;
-                let companions = view
+                let mut companions: Vec<PathBuf> = view
                     .subcache_ids
                     .iter()
                     .map(|id| resolve(id))
                     .collect::<Result<_>>()?;
                 // Resolved after the companions so their input order holds.
                 let symbols = view.symbols_id.as_deref().map(&mut resolve).transpose()?;
+                // Anchor supplemental companion lookup on the verified in-place
+                // parent path rather than `parent`, which may resolve to a
+                // stored copy under `<store>/objects/` when the main cache was
+                // imported or captured by a sparse view.
+                if supplemental
+                    && view.cache_aware
+                    && let Some(in_place_parent) =
+                        crate::dyld_inplace::resolve_member(path, &view.parent_binary_id)?
+                {
+                    for candidate in
+                        crate::dyld_inplace::evidence_sources(path, &view.parent_binary_id)
+                    {
+                        if candidate.parent() == in_place_parent.parent()
+                            && candidate != in_place_parent
+                            && !companions.contains(&candidate)
+                        {
+                            companions.push(candidate);
+                        }
+                    }
+                }
                 return Ok(Self::Dyld {
                     parent,
                     image_index: view.image_index,
@@ -403,7 +435,7 @@ impl ImageSource {
         mut resolve: impl FnMut(&str, Option<u64>) -> Result<PathBuf>,
     ) -> Result<(Image, Vec<SourceIdentity>, Option<ViewSelection>)> {
         let mut resolved_ids = Vec::new();
-        let source = Self::resolve_with_limits(
+        let source = Self::resolve_descriptor(
             path,
             |id, limit| {
                 // Sparse sources carry their own identities. Only stored packs
@@ -419,6 +451,7 @@ impl ImageSource {
                 Ok(found)
             },
             true,
+            false,
         )?;
         if let Self::DyldSparse {
             image_index,

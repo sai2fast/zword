@@ -125,17 +125,31 @@ fn ensure_size(size: usize) -> Result<(), String> {
     Ok(())
 }
 
-type Cached = (String, Arc<Result<Option<ImageMetadata>, String>>);
+type Cached = (
+    String,
+    Option<std::sync::Weak<crate::dyld_analysis::CacheAware>>,
+    Arc<Result<Option<ImageMetadata>, String>>,
+);
 
 /// The metadata of a stored binary, parsed once per process.
 pub fn for_binary(binary_id: &str, image: &Image) -> Arc<Result<Option<ImageMetadata>, String>> {
     static CACHE: OnceLock<Mutex<Vec<Cached>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some((_, hit)) = cache
+    // The same V2 binary_id can be reopened with different verified companions.
+    // Tie parsed metadata to that open view without keeping its files alive.
+    let view_key = image.dyld_cache_view().map(Arc::downgrade);
+    if let Some((_, _, hit)) = cache
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
-        .find(|(id, _)| id == binary_id)
+        .find(|(id, key, _)| {
+            id == binary_id
+                && match (key, &view_key) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => old.ptr_eq(new),
+                    _ => false,
+                }
+        })
     {
         return hit.clone();
     }
@@ -144,7 +158,7 @@ pub fn for_binary(binary_id: &str, image: &Image) -> Arc<Result<Option<ImageMeta
     if cache.len() >= MAX_CACHED {
         cache.remove(0);
     }
-    cache.push((binary_id.to_owned(), parsed.clone()));
+    cache.push((binary_id.to_owned(), view_key, parsed.clone()));
     parsed
 }
 

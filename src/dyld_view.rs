@@ -466,6 +466,7 @@ struct ResolvedView {
     root: PathBuf,
     descriptor: PathBuf,
     descriptor_stamp: snapshot_verify::Stamp,
+    evidence: Option<String>,
     parent: PathBuf,
     image_index: u64,
     companions: Vec<PathBuf>,
@@ -531,7 +532,9 @@ pub(crate) fn resolved(root: &Path, descriptor: &Path) -> Option<native_view::Im
         .iter()
         .find(|view| view.root == root && view.descriptor == descriptor)
         .cloned()?;
-    if file_stamp(descriptor)? != view.descriptor_stamp {
+    if file_stamp(descriptor)? != view.descriptor_stamp
+        || view.evidence != descriptor_evidence(root, descriptor)
+    {
         return None;
     }
     let current = source_stamps(
@@ -545,6 +548,14 @@ pub(crate) fn resolved(root: &Path, descriptor: &Path) -> Option<native_view::Im
         companions: view.companions.clone(),
         options: view.options.clone(),
     })
+}
+
+/// Reselecting the same descriptor or restoring/removing a supplemental
+/// companion changes the live family key without replacing the descriptor
+/// itself. Invalidate the in-process view cache whenever it changes.
+fn descriptor_evidence(root: &Path, descriptor: &Path) -> Option<String> {
+    let id = descriptor.parent()?.file_name()?.to_str()?;
+    crate::dyld_inplace::live_evidence(root, id).map(|(key, _)| key)
 }
 
 /// Remember a verified dyld view resolution for this process.
@@ -564,6 +575,7 @@ pub(crate) fn remember_resolved(root: &Path, descriptor: &Path, source: &native_
     let Some(stamps) = source_stamps(parent, companions, options.symbols.as_deref()) else {
         return;
     };
+    let evidence = descriptor_evidence(root, descriptor);
     if let Ok(mut views) = resolved_views().lock() {
         views.retain(|view| view.root != root || view.descriptor != descriptor);
         if views.len() >= 16 {
@@ -573,6 +585,7 @@ pub(crate) fn remember_resolved(root: &Path, descriptor: &Path, source: &native_
             root: root.to_owned(),
             descriptor: descriptor.to_owned(),
             descriptor_stamp,
+            evidence,
             parent: parent.clone(),
             image_index: *image_index,
             companions: companions.clone(),

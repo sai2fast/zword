@@ -341,6 +341,7 @@ pub fn exports(files: &DyldFiles, selector: &str, offset: usize, limit: usize) -
         "image": image_brief(&layout),
         "total": total,
         "exports": rows,
+        "issues": symbols.issues,
         "reexports": symbols.exports.iter().filter(|e| matches!(e.kind, ExportKind::Reexport { .. })).count(),
         "next_offset": (offset + limit < total).then_some(offset + limit),
     }))
