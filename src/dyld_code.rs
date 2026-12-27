@@ -258,7 +258,7 @@ pub struct ResolvedTarget {
     pub issues: Vec<String>,
 }
 
-fn is_stub_section(layout: &ImageLayout, address: u64) -> bool {
+pub(crate) fn is_stub_section(layout: &ImageLayout, address: u64) -> bool {
     layout
         .section_at(address)
         .is_some_and(|section| section.kind() == S_SYMBOL_STUBS || section.name.contains("stub"))
@@ -362,6 +362,11 @@ fn resolve_chain(files: &DyldFiles, address: u64) -> Result<ResolvedTarget> {
                                     anyhow::bail!(
                                         "sparse stub slot at 0x{slot:x} is partial: {issue}"
                                     );
+                                }
+                                if let Some(issue) = &read.issue {
+                                    result.issues.push(format!(
+                                        "incomplete stub slide info at 0x{slot:x}: {issue}"
+                                    ));
                                 }
                                 let target = read.target.unwrap_or(read.raw);
                                 (Some(target & 0x00ff_ffff_ffff_ffff), Some(read.provenance))

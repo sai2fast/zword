@@ -86,6 +86,10 @@ pub struct GraphSideInfo {
     /// Source-verified return contract by call instruction and import slot.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) darwin_stack_checks: std::collections::BTreeMap<u64, u64>,
+    /// Call instructions that end a path at a verified shared-cache
+    /// `/usr/lib/libSystem.B.dylib!__stack_chk_fail` export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cache_failures: Vec<u64>,
     /// Call instruction and direct stub target certified by the graph's
     /// import-binding/no-return witness and the callee's fixed zero-argument
     /// prototype. This is a post-call effect certificate, not an arity guess.
@@ -281,6 +285,19 @@ impl GraphSideInfo {
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             darwin_stack_checks: Default::default(),
+            cache_failures: graph
+                .warnings
+                .iter()
+                .filter_map(|warning| {
+                    let text = warning.strip_prefix("noreturn: call at 0x")?;
+                    let (pc, target) = text.split_once(" to 0x")?;
+                    let dst = target.strip_suffix(
+                        ": /usr/lib/libSystem.B.dylib!__stack_chk_fail does not return",
+                    )?;
+                    u64::from_str_radix(dst, 16).ok()?;
+                    u64::from_str_radix(pc, 16).ok()
+                })
+                .collect(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
                 .warnings
@@ -2684,7 +2701,12 @@ fn native_forked(
                                 })
                             },
                         ),
-                        super::condense_canary::run_darwin(&mut function, source),
+                        super::condense_canary::run_darwin_with_failures(
+                            &mut function,
+                            source,
+                            side.as_ref()
+                                .map_or(&[][..], |side| side.cache_failures.as_slice()),
+                        ),
                     ),
                     _ => (0, false),
                 };

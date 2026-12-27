@@ -136,29 +136,30 @@ pub fn is_guard_load(function: &Function, id: ValueId) -> bool {
 /// address a 64-bit load of a constant slot gives, the slot a `__got` entry
 /// the loader binds to `___stack_chk_guard` of libSystem.
 pub fn darwin_guard_load(function: &Function, source: &dyn LiteralSource, id: ValueId) -> bool {
-    let Some(value) = function.values.get(id as usize) else {
-        return false;
-    };
-    let Op::Load { addr, .. } = value.op else {
-        return false;
-    };
-    let pointer = function.value(addr);
-    let Op::Load { addr: slot, .. } = pointer.op else {
-        return false;
-    };
-    if value.bits != 64 || pointer.bits != 64 {
-        return false;
-    }
-    let Op::Const(slot) = function.value(slot).op else {
-        return false;
-    };
-    u64::try_from(slot.get())
-        .ok()
+    guard_slot(function, id)
         .and_then(|slot| source.import_pointer(slot))
         .is_some_and(|import| {
             import.raw == super::literals::DARWIN_STACK_GUARD
                 && import.library.as_deref() == Some(super::darwin_stack_check::LIBSYSTEM)
         })
+}
+
+fn guard_slot(function: &Function, id: ValueId) -> Option<u64> {
+    let value = function.values.get(id as usize)?;
+    let Op::Load { addr, .. } = value.op else {
+        return None;
+    };
+    let pointer = function.value(addr);
+    let Op::Load { addr: slot, .. } = pointer.op else {
+        return None;
+    };
+    if value.bits != 64 || pointer.bits != 64 {
+        return None;
+    }
+    let Op::Const(slot) = function.value(slot).op else {
+        return None;
+    };
+    u64::try_from(slot.get()).ok()
 }
 
 fn guard_load(function: &Function, fs: VarId, id: ValueId) -> bool {
@@ -240,14 +241,31 @@ pub fn run(function: &mut Function) -> bool {
 /// The use-types layer: fold the checks of Darwin's canary only, where the
 /// function's guard is not the one at `fs:0x28` (see `run_from`).
 pub fn run_darwin(function: &mut Function, source: &dyn LiteralSource) -> bool {
+    run_darwin_with_failures(function, source, &[])
+}
+
+pub(super) fn run_darwin_with_failures(
+    function: &mut Function,
+    source: &dyn LiteralSource,
+    failures: &[u64],
+) -> bool {
     // A function that reads `fs` on x86-64 has the other guard, which
     // `run` folds where it always has.
-    !(fs_base(function).is_some() && rsp(function).is_some()) && run_from(function, Some(source))
+    !(fs_base(function).is_some() && rsp(function).is_some())
+        && run_checked(function, Some(source), failures)
 }
 
 /// As `run`; with `source` (the use-types layer) the checks of Darwin's
 /// guard are folded too.
 pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> bool {
+    run_checked(function, source, &[])
+}
+
+fn run_checked(
+    function: &mut Function,
+    source: Option<&dyn LiteralSource>,
+    failures: &[u64],
+) -> bool {
     let Some((guard, sp)) = guard_of(function, source) else {
         return false;
     };
@@ -342,6 +360,39 @@ pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> 
         Guard::Fs(_) => vec![true; function.blocks.len()],
         Guard::Darwin(_) => blocks_that_run(function, &folded),
     };
+    // A shared-cache data export establishes the guard slot, not the semantics
+    // of the failure arm. Require each removed edge to lead directly to a
+    // proven terminal `__stack_chk_fail` call.
+    if let Guard::Darwin(literals) = guard
+        && slots.iter().any(|&(store, _)| {
+            let Op::Store { v, .. } = function.value(store).op else {
+                return false;
+            };
+            guard_slot(function, v).is_some_and(|slot| literals.cache_guard(slot))
+        })
+    {
+        let mut checked = false;
+        for (index, block) in function.blocks.iter().enumerate() {
+            if !runs[index] {
+                continue;
+            }
+            for &next in &block.succs {
+                if runs.get(next as usize) != Some(&false) {
+                    continue;
+                }
+                let failure = &function.blocks[next as usize];
+                if !matches!(failure.term, Terminator::NoReturn)
+                    || !failures.contains(&failure.start)
+                {
+                    return false;
+                }
+                checked = true;
+            }
+        }
+        if !checked {
+            return false;
+        }
+    }
     for (index, block) in function.blocks.iter().enumerate() {
         if !runs[index] {
             continue;

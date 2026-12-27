@@ -57,7 +57,20 @@ fn validate(answers: &LiteralAnswers, compact: bool) -> Result<u64> {
         }
         prior = Some((address, bits, value));
     }
-    for import in answers.imports.values() {
+    ensure!(
+        answers
+            .cache_guards
+            .iter()
+            .all(|slot| answers.imports.contains_key(slot)),
+        "missing cache guard import"
+    );
+    for (slot, import) in &answers.imports {
+        ensure!(
+            !answers.cache_guards.contains(slot)
+                || (import.raw == crate::decompile::literals::DARWIN_STACK_GUARD
+                    && import.library.as_deref() == Some("/usr/lib/libSystem.B.dylib")),
+            "invalid cache guard"
+        );
         ensure!(
             !import.name.is_empty() && !import.raw.is_empty(),
             "missing literal import name"
@@ -212,7 +225,12 @@ pub(super) fn encode(
         w.key(address)?;
         w.bytes(import.name.as_bytes())?;
         w.bytes(import.raw.as_bytes())?;
-        w.byte(u8::from(import.library.is_some()))?;
+        // Existing missing (0) and present (1) tags remain byte-identical.
+        w.byte(if answers.cache_guards.contains(&address) {
+            2
+        } else {
+            u8::from(import.library.is_some())
+        })?;
         if let Some(library) = &import.library {
             w.bytes(library.as_bytes())?;
         }
@@ -342,12 +360,26 @@ pub(super) fn decode(
     let reads = tables.read(input, READS, |input, address| {
         Ok(((address, u16::from(input.byte()?)), input.varint()?))
     })?;
+    let mut cache_guards = std::collections::BTreeSet::new();
     let imports = tables.read(input, IMPORTS, |input, address| {
-        let import = ImportPointer {
-            name: input.string()?,
-            raw: input.string()?,
-            library: input.option(Reader::string)?,
+        let name = input.string()?;
+        let raw = input.string()?;
+        let tag = input.byte()?;
+        let library = match tag {
+            0 => None,
+            1 | 2 => Some(input.string()?),
+            _ => bail!("invalid import library tag"),
         };
+        ensure!(
+            tag != 2
+                || (raw == crate::decompile::literals::DARWIN_STACK_GUARD
+                    && library.as_deref() == Some("/usr/lib/libSystem.B.dylib")),
+            "invalid cache guard"
+        );
+        if tag == 2 {
+            cache_guards.insert(address);
+        }
+        let import = ImportPointer { name, raw, library };
         Ok((address, import))
     })?;
     let symbols = tables.read(input, SYMBOLS, |input, address| {
@@ -408,6 +440,7 @@ pub(super) fn decode(
     let answers = LiteralAnswers {
         reads,
         imports,
+        cache_guards,
         symbols,
         functions,
         kinds,
@@ -480,6 +513,15 @@ mod tests {
                 },
             );
         }
+        answers.imports.insert(
+            48,
+            ImportPointer {
+                name: "__stack_chk_guard".to_owned(),
+                raw: crate::decompile::literals::DARWIN_STACK_GUARD.to_owned(),
+                library: Some("/usr/lib/libSystem.B.dylib".to_owned()),
+            },
+        );
+        answers.cache_guards.insert(48);
         answers.symbols.insert(100, (91, "interior".to_owned()));
         answers.functions.insert(200, ("alias".to_owned(), false));
         answers.functions.insert(210, ("sub_d2".to_owned(), true));

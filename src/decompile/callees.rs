@@ -3580,18 +3580,22 @@ impl CalleeNames {
     /// integer registers). In a PE image the import table has to bind the
     /// name to a library that exports it.
     fn declaration(&self, callee: &Callee<'_>) -> Option<protos::Prototype> {
+        let bound_dyld;
         let (library, symbol) = match *callee {
             Callee::Import { library, name, .. } => (Some(library), name?),
             Callee::Address(_) | Callee::Slot(_) => {
-                let entry = match callee {
-                    Callee::Address(address) => self.functions.get(address)?,
-                    Callee::Slot(slot) => self.slots.get(slot)?,
-                    Callee::Import { .. } => return None,
-                };
-                if !self.library_call(entry) {
-                    return None;
+                let local = match callee {
+                    Callee::Address(address) => self.functions.get(address),
+                    Callee::Slot(slot) => self.slots.get(slot),
+                    Callee::Import { .. } => None,
                 }
-                (entry.library.as_deref(), entry.raw())
+                .filter(|entry| self.library_call(entry));
+                if let Some(entry) = local {
+                    (entry.library.as_deref(), entry.raw())
+                } else {
+                    bound_dyld = self.dyld_binding(callee)?;
+                    (Some(bound_dyld.provider.as_str()), bound_dyld.raw.as_str())
+                }
             }
         };
         let symbol = match self.format.as_str() {
@@ -4088,6 +4092,61 @@ fn placed(
 }
 
 impl CalleeNames {
+    /// Resolve a verified dyld shared-cache binding for a direct call target
+    /// or pointer slot, rejecting slots without a verified slide fixup.
+    fn dyld_binding(&self, callee: &Callee<'_>) -> Option<crate::dyld_analysis::binding::Binding> {
+        let view = &self.dyld.as_ref()?.0;
+        let address = match *callee {
+            Callee::Address(address) => address,
+            Callee::Slot(slot) => dyld_slot_target(&view.files, slot)?,
+            Callee::Import { .. } => return None,
+        };
+        view.binding(address)
+    }
+
+    fn dyld_prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+        let binding = self.dyld_binding(callee)?;
+        let library = Some(binding.provider.as_str());
+        objc_arc_runtime_prototype(library, &binding.raw)
+            .or_else(|| darwin_runtime_prototype(library, &binding.raw))
+            .or_else(|| self.prototype_for(library, &binding.raw))
+    }
+
+    fn dyld_declared_void(&self, callee: &Callee<'_>) -> bool {
+        let Some(binding) = self.dyld_binding(callee) else {
+            return false;
+        };
+        let library = Some(binding.provider.as_str());
+        if objc_arc_runtime_returns_void(library, &binding.raw) {
+            return true;
+        }
+        let bare = binding.raw.strip_prefix('_').unwrap_or(&binding.raw);
+        super::void_callees::is_declared(Family::for_format(&self.format), library, bare)
+    }
+
+    /// Canonical runtime identifier for verified `/usr/lib/libobjc.A.dylib`
+    /// messaging, allocator, and ARC entry points so `objc_messages` and ARC
+    /// rules recognize cross-image calls the same way as local Mach-O stubs.
+    /// Other cross-image calls keep Zword's `image__symbol` display spelling
+    /// while still receiving verified prototypes and void/noreturn contracts.
+    fn cache_call_name(&self, address: u64) -> Option<String> {
+        const LIBOBJC: &str = "/usr/lib/libobjc.A.dylib";
+        let binding = self.dyld.as_ref()?.0.binding(address)?;
+        if binding.provider != LIBOBJC {
+            return None;
+        }
+        let name = binding.raw.strip_prefix('_')?;
+        let is_objc_runtime = name.starts_with("objc_msgSend")
+            || matches!(
+                name,
+                "objc_alloc" | "objc_allocWithZone" | "objc_alloc_init" | "objc_opt_new"
+            )
+            || objc_arc_runtime_prototype(Some(LIBOBJC), &binding.raw).is_some()
+            || objc_arc_runtime_returns_void(Some(LIBOBJC), &binding.raw)
+            || ObjcArcRegister::from_symbol(&binding.raw).is_some();
+        is_objc_runtime.then(|| c_identifier(name))
+    }
+
     /// The name of a target outside a dyld cache image's own code that no
     /// table of the view lists (the view names at most a bounded number of
     /// cross-image branch targets): an Objective-C selector stub of the
@@ -4117,6 +4176,15 @@ impl CalleeNames {
         }
         name
     }
+}
+
+/// Decode a shared-cache pointer slot only when slide info verifies the fixup.
+fn dyld_slot_target(files: &crate::dyld_reader::DyldFiles, slot: u64) -> Option<u64> {
+    let read = files.pointer_at(slot).ok()?;
+    if read.issue.is_some() || matches!(read.provenance.as_str(), "not_a_fixup" | "no_slide_info") {
+        return None;
+    }
+    Some(read.target? & 0x00ff_ffff_ffff_ffff)
 }
 
 /// Targets outside a dyld image resolved on demand and remembered.
@@ -4175,6 +4243,9 @@ impl CalleeSource for CalleeNames {
     }
 
     fn name(&self, address: u64) -> Option<String> {
+        if let Some(name) = self.cache_call_name(address) {
+            return Some(name);
+        }
         self.functions
             .get(&address)
             .filter(|entry| !entry.source.inferred())
@@ -4194,6 +4265,12 @@ impl CalleeSource for CalleeNames {
     }
 
     fn slot_name(&self, slot: u64) -> Option<String> {
+        if let Some(view) = &self.dyld
+            && let Some(address) = dyld_slot_target(&view.0.files, slot)
+            && let Some(name) = self.cache_call_name(address)
+        {
+            return Some(name);
+        }
         self.slots.get(&slot).map(|entry| entry.name().to_string())
     }
 
@@ -4221,12 +4298,17 @@ impl CalleeSource for CalleeNames {
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
-        let entry = self.functions.get(&address)?;
-        if entry.source != NameSource::ImportStub {
-            return None;
+        if let Some(entry) = self.functions.get(&address)
+            && entry.source == NameSource::ImportStub
+            && let Some(contract) = self.objc_arc_registers.get(&address).copied()
+            && ObjcArcRegister::from_symbol(entry.raw()) == Some(contract)
+        {
+            return Some(contract);
         }
-        let contract = self.objc_arc_registers.get(&address).copied()?;
-        (ObjcArcRegister::from_symbol(entry.raw()) == Some(contract)).then_some(contract)
+        let binding = self.dyld.as_ref()?.0.binding(address)?;
+        (binding.provider == "/usr/lib/libobjc.A.dylib")
+            .then(|| ObjcArcRegister::from_symbol(&binding.raw))
+            .flatten()
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
@@ -4534,23 +4616,26 @@ impl CalleeSource for CalleeNames {
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
             Callee::Address(address) => {
-                let entry = self.functions.get(&address)?;
-                if entry.source != NameSource::Identified {
-                    return self.library_prototype(entry);
-                }
-                self.identified
-                    .get(&address)
-                    .and_then(|rule| crate::libid::parameters(rule))
-                    .map(|parameters| Prototype {
-                        parameters,
-                        variadic: false,
-                        row: u32::MAX,
-                    })
+                let local = self.functions.get(&address).and_then(|entry| {
+                    if entry.source != NameSource::Identified {
+                        return self.library_prototype(entry);
+                    }
+                    self.identified
+                        .get(&address)
+                        .and_then(|rule| crate::libid::parameters(rule))
+                        .map(|parameters| Prototype {
+                            parameters,
+                            variadic: false,
+                            row: u32::MAX,
+                        })
+                });
+                local.or_else(|| self.dyld_prototype(callee))
             }
             Callee::Slot(slot) => self
                 .slots
                 .get(&slot)
-                .and_then(|entry| self.library_prototype(entry)),
+                .and_then(|entry| self.library_prototype(entry))
+                .or_else(|| self.dyld_prototype(callee)),
         }
     }
 
@@ -4626,18 +4711,21 @@ impl CalleeSource for CalleeNames {
                 entry.source,
                 NameSource::ImportStub | NameSource::ImportSlot
             ) && objc_arc_runtime_returns_void(entry.library.as_deref(), entry.raw())
+        }) || self.dyld_binding(callee).is_some_and(|binding| {
+            objc_arc_runtime_returns_void(Some(&binding.provider), &binding.raw)
         })
     }
 
     fn declared_void(&self, callee: &Callee<'_>) -> bool {
         let names = self.void_names();
-        match *callee {
+        let local = match *callee {
             Callee::Address(address) => {
                 names.functions.binary_search(&address).is_ok() || self.stub_declared_void(address)
             }
             Callee::Slot(slot) => names.slots.binary_search(&slot).is_ok(),
             Callee::Import { .. } => false,
-        }
+        };
+        local || self.dyld_declared_void(callee)
     }
 
     fn no_result(&self, address: u64) -> Option<NoResult> {
@@ -4659,6 +4747,17 @@ impl CalleeSource for CalleeNames {
         self.objc_selectors
             .get(&slot)
             .map(|selector| selector.to_string())
+            .or_else(|| {
+                let view = &self.dyld.as_ref()?.0;
+                if let Some(selector) = view.binding(slot).and_then(|binding| binding.selector) {
+                    return Some(selector);
+                }
+                let table = view.files.selector_table().ok()??;
+                if !table.contains(slot) {
+                    return None;
+                }
+                view.files.read_cstring(slot).ok().flatten()
+            })
     }
 
     fn objc_class_ref(&self, slot: u64) -> Option<String> {
@@ -5255,8 +5354,26 @@ impl super::literals::LiteralSource for CalleeNames {
             .map(|name| (start, name.to_string()))
     }
 
+    fn cache_guard(&self, slot: u64) -> bool {
+        self.dyld.is_some()
+            && !self.import_pointers.contains_key(&slot)
+            && self.import_pointer(slot).is_some()
+    }
+
     fn import_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
-        self.import_pointers.get(&slot)
+        self.import_pointers.get(&slot).or_else(|| {
+            static GUARD: OnceLock<super::literals::ImportPointer> = OnceLock::new();
+            let view = &self.dyld.as_ref()?.0;
+            let target = dyld_slot_target(&view.files, slot)?;
+            if !view.is_guard(target) {
+                return None;
+            }
+            Some(GUARD.get_or_init(|| super::literals::ImportPointer {
+                name: "__stack_chk_guard".to_owned(),
+                raw: super::literals::DARWIN_STACK_GUARD.to_owned(),
+                library: Some(darwin_stack_check::LIBSYSTEM.to_owned()),
+            }))
+        })
     }
 
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {

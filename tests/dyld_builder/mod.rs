@@ -136,6 +136,17 @@ pub struct Spec {
     pub legacy_header: bool,
     /// Extra zero bytes appended to the main file (memory scaling runs).
     pub padding: u64,
+    /// The install name of image 0 (`IMAGE0` unless a test names a library
+    /// of its own).
+    pub image0: &'static str,
+    /// The name image 0 exports `READ` under and image 1 imports (`_read`).
+    pub read_symbol: &'static str,
+    /// A second export of image 0 at `READ`.
+    pub read_alias: Option<&'static str>,
+    /// Two unexported selector stubs dispatch through the same GOT slot.
+    pub paired_sends: bool,
+    /// `(has_guard_export, has_stack_chk_fail_export)` for stack-canary tests.
+    pub guard_test: Option<(bool, bool)>,
 }
 
 impl Spec {
@@ -149,7 +160,23 @@ impl Spec {
             symbols_file: false,
             legacy_header: slide == Slide::V1Legacy,
             padding: 0,
+            image0: IMAGE0,
+            read_symbol: "_read",
+            read_alias: None,
+            paired_sends: false,
+            guard_test: None,
         }
+    }
+    /// Image 0 under the install name `install`, exporting `READ` as `symbol`.
+    pub fn exporting(mut self, install: &'static str, symbol: &'static str) -> Self {
+        self.image0 = install;
+        self.read_symbol = symbol;
+        self
+    }
+    /// Add a second export of image 0 at `READ`.
+    pub fn read_alias(mut self, alias: &'static str) -> Self {
+        self.read_alias = Some(alias);
+        self
     }
     pub fn split(mut self) -> Self {
         self.split = true;
@@ -219,7 +246,10 @@ pub fn pointers(spec: &Spec) -> Vec<(u64, Pointer)> {
     };
     let mut list = vec![
         (GOT, got0),
-        (GOT + 8, Pointer::Plain(WRITE)),
+        (
+            GOT + 8,
+            Pointer::Plain(if spec.guard_test.is_some() { D0 } else { WRITE }),
+        ),
         (CLASSLIST, Pointer::Plain(CLASS)),
         (SELREFS, Pointer::Plain(spec.selectors().0)),
         (CONST, Pointer::Plain(BAR)),
@@ -232,6 +262,9 @@ pub fn pointers(spec: &Spec) -> Vec<(u64, Pointer)> {
         (META_RO + 32, Pointer::Plain(META_METHOD_LIST)),
         (D0, Pointer::Plain(WRITE)),
     ];
+    if spec.paired_sends {
+        list.push((SELREFS + 16, Pointer::Plain(spec.selectors().1)));
+    }
     if spec.shared_names {
         list.extend([
             (CLASS + 8, Pointer::Plain(SUPERCLASS)),
@@ -451,7 +484,21 @@ fn code(spec: &Spec) -> Vec<(u64, Vec<u8>)> {
         LDP_FP_LR,
         RET,
     ];
-    out.push((FOO, words(&foo)));
+    if spec.paired_sends {
+        out.push((
+            FOO,
+            words(&[
+                STP_FP_LR,
+                MOV_FP_SP,
+                bl(FOO + 8, OBJC_STUB),
+                bl(FOO + 12, OBJC_STUB + 32),
+                LDP_FP_LR,
+                RET,
+            ]),
+        ));
+    } else {
+        out.push((FOO, words(&foo)));
+    }
     out.push((BAR, words(&[movz_x0(7), RET])));
     out.push((METHOD, words(&[movz_x0(1), RET])));
     out.push((META_METHOD, words(&[movz_x0(2), RET])));
@@ -495,6 +542,12 @@ fn code(spec: &Spec) -> Vec<(u64, Vec<u8>)> {
         ]);
     }
     out.push((OBJC_STUB, words(&objc)));
+    if spec.paired_sends {
+        // Both instructions and both selector slots remain in their
+        // original pages; only the second LDR displacement changes.
+        objc[1] = ldr_x(1, 1, (SELREFS + 16) & 0xfff);
+        out.push((OBJC_STUB + 32, words(&objc)));
+    }
     out
 }
 
@@ -1071,13 +1124,13 @@ pub fn build(spec: &Spec) -> Built {
 
     // Linkedit: symbol tables, strings, export tries, function starts.
     let (table0, strings0) = symtab(&[
-        ("_read", N_SECT_EXT, 1, READ),
+        (spec.read_symbol, N_SECT_EXT, 1, READ),
         ("_write", N_SECT_EXT, 1, WRITE),
         ("<redacted>", N_SECT_LOCAL, 1, HELPER),
     ]);
     let (table1, strings1) = symtab(&[
         ("_foo", N_SECT_EXT, 1, FOO),
-        ("_read", N_UNDF_EXT, 0, 0),
+        (spec.read_symbol, N_UNDF_EXT, 0, 0),
         ("_write", N_UNDF_EXT, 0, 0),
     ]);
     let mut stub_resolver = vec![0x10];
@@ -1085,12 +1138,29 @@ pub fn build(spec: &Spec) -> Built {
     uleb(RESOLVER - T0, &mut stub_resolver);
     let mut reexport = vec![0x08, 1];
     reexport.extend(b"_bar_real\0");
-    let trie0 = export_trie(&[
-        ("_read", regular_export(READ - T0)),
+    let mut exports0 = vec![
+        (spec.read_symbol, regular_export(READ - T0)),
         ("_reexported", reexport),
         ("_resolved", stub_resolver),
         ("_write", regular_export(WRITE - T0)),
-    ]);
+    ];
+    if let Some((guard, fail)) = spec.guard_test {
+        if fail {
+            exports0.last_mut().unwrap().0 = "___stack_chk_fail";
+        }
+        exports0.push((
+            if guard {
+                "___stack_chk_guard"
+            } else {
+                "_unrelated"
+            },
+            regular_export(D0 - T0),
+        ));
+    }
+    if let Some(alias) = spec.read_alias {
+        exports0.push((alias, regular_export(READ - T0)));
+    }
+    let trie0 = export_trie(&exports0);
     let trie1 = export_trie(&[("_foo", regular_export(FOO - T1))]);
     let starts0 = starts(T0, &TEXT0_FUNCTIONS);
     let starts1 = starts(T1, &[FOO, BAR, METHOD, META_METHOD]);
@@ -1313,8 +1383,16 @@ pub fn build(spec: &Spec) -> Built {
             sections: Vec::new(),
         },
     ];
-    let header0 = mach_header(&files, spec, IMAGE0, &[REEXPORT_LIB], &image0, &plan0, 0x10);
-    let header1 = mach_header(&files, spec, IMAGE1, &[IMAGE0], &image1, &plan1, 0x11);
+    let header0 = mach_header(
+        &files,
+        spec,
+        spec.image0,
+        &[REEXPORT_LIB],
+        &image0,
+        &plan0,
+        0x10,
+    );
+    let header1 = mach_header(&files, spec, IMAGE1, &[spec.image0], &image1, &plan1, 0x11);
     files.vm(T0, &header0);
     files.vm(T1, &header1);
     files.vm(T0 + 0x1fff, &[0]);
@@ -1439,7 +1517,7 @@ pub fn build(spec: &Spec) -> Built {
     put64(&mut main, 136, text_table);
     put64(&mut main, 144, 2);
     let mut path = paths;
-    for (index, (address, name, size)) in [(T0, IMAGE0, 0x2000_u32), (T1, IMAGE1, 0x3000)]
+    for (index, (address, name, size)) in [(T0, spec.image0, 0x2000_u32), (T1, IMAGE1, 0x3000)]
         .into_iter()
         .enumerate()
     {
@@ -1561,4 +1639,157 @@ pub fn build(spec: &Spec) -> Built {
         out.push((".symbols".to_owned(), file));
     }
     Built { files: out }
+}
+
+/// A caller linked only to libSystem, with the target code in a separate image.
+/// Each extra re-export image occupies an otherwise unused gap before OBJC_OPT.
+pub fn linked_cache(hops: usize, rename: bool, cycle: bool) -> Built {
+    linked_cache_with_guard(hops, rename, cycle, None)
+}
+
+pub fn linked_cache_with_guard(
+    hops: usize,
+    rename: bool,
+    cycle: bool,
+    check: Option<(bool, bool)>,
+) -> Built {
+    const PUBLIC: &str = "/usr/lib/libSystem.B.dylib";
+    const PRIVATE: &str = "/usr/lib/system/libsystem_trace.dylib";
+    const NAME: &str = "_os_log_type_enabled";
+    let raw = if rename { "_privateEnabled" } else { NAME };
+    let mut spec = Spec::new(Arch::Arm64e, Slide::V5).exporting(PRIVATE, raw);
+    spec.guard_test = check;
+    let mut built = build(&spec);
+    let bytes = &mut built.files[0].1;
+    let caller = &mut bytes[(T1 - B) as usize..(FOO - B) as usize];
+    let off = caller
+        .windows(PRIVATE.len())
+        .position(|s| s == PRIVATE.as_bytes())
+        .unwrap();
+    caller[off..off + PRIVATE.len()].fill(0);
+    caller[off..off + PUBLIC.len()].copy_from_slice(PUBLIC.as_bytes());
+    put(
+        bytes,
+        FOO - B,
+        &words(&[STP_FP_LR, MOV_FP_SP, bl(FOO + 8, READ), LDP_FP_LR, RET]),
+    );
+    if check.is_some() {
+        let slot = GOT + 8;
+        // Save *guard, call the logger, compare the copy and branch to
+        // the failure call. A distinct return follows that call.
+        put(
+            bytes,
+            FOO - B,
+            &words(&[
+                0xa9be7bfd,
+                adrp(FOO + 4, slot, 8),
+                ldr_x(8, 8, slot & 4095),
+                ldr_x(8, 8, 0),
+                0xf9000be8,
+                bl(FOO + 20, READ),
+                adrp(FOO + 24, slot, 9),
+                ldr_x(9, 9, slot & 4095),
+                ldr_x(9, 9, 0),
+                0xf9400be8,
+                0xeb08013f,
+                0x54000061,
+                0xa8c27bfd,
+                RET,
+                bl(FOO + 56, WRITE),
+                RET,
+            ]),
+        );
+    }
+    assert!((1..=13).contains(&hops));
+    let filenames = (0..hops)
+        .map(|i| match i {
+            0 => PUBLIC.to_owned(),
+            _ => format!("/test/{i}/libsystem_trace.dylib"),
+        })
+        .collect::<Vec<_>>();
+    let files = Files {
+        placement: Placement { split: false },
+        main: Vec::new(),
+        sub1: Vec::new(),
+        sub2: Vec::new(),
+        sub3: Vec::new(),
+        sub4: Vec::new(),
+    };
+    let mut table = vec![(T0, PRIVATE, 0x2000), (T1, IMAGE1, 0x3000)];
+    for (i, name) in filenames.iter().enumerate() {
+        let address = B + 0x7000 + (i as u64) * 0x500;
+        let target = filenames
+            .get(i + 1)
+            .map(String::as_str)
+            .unwrap_or(if cycle { PUBLIC } else { PRIVATE });
+        let renamed = rename && i + 1 == hops;
+        let mut record = vec![8, 1];
+        record.extend_from_slice(raw.as_bytes());
+        record.push(0);
+        let trie = if renamed {
+            export_trie(&[(NAME, record)])
+        } else {
+            vec![0, 0]
+        };
+        let start = LINKEDIT + 0x5000 + (i as u64) * 0x80;
+        let link = LinkeditPlan {
+            symoff: start,
+            nsyms: 0,
+            stroff: start,
+            strsize: 1,
+            exports: start,
+            exports_size: trie.len() as u32,
+            starts: start + 0x70,
+            starts_size: 1,
+        };
+        put(bytes, start - B, &trie);
+        let segments = [
+            Segment {
+                name: "__TEXT",
+                address,
+                size: 0x500,
+                protection: RX,
+                sections: Vec::new(),
+            },
+            Segment {
+                name: "__LINKEDIT",
+                address: LINKEDIT,
+                size: LINKEDIT_SIZE,
+                protection: R,
+                sections: Vec::new(),
+            },
+        ];
+        let mut header = mach_header(
+            &files,
+            &spec,
+            name,
+            &[target],
+            &segments,
+            &link,
+            0x12 + i as u8,
+        );
+        if !renamed {
+            let at = header.len() - lc_dylib(LC_LOAD_DYLIB, target).len();
+            header[at..at + 4].copy_from_slice(&0x8000_001f_u32.to_le_bytes()); // LC_REEXPORT_DYLIB
+        }
+        put(bytes, address - B, &header);
+        table.push((address, name, 0x500));
+    }
+    put32(bytes, 448, 0xb800);
+    put32(bytes, 452, table.len() as u32);
+    put64(bytes, 136, 0xba00);
+    put64(bytes, 144, table.len() as u64);
+    for (i, (address, name, size)) in table.into_iter().enumerate() {
+        let path = 0xbc00 + i as u64 * 128;
+        let row = 0xb800 + i as u64 * 32;
+        let text = 0xba00 + i as u64 * 32;
+        put64(bytes, row, address);
+        put32(bytes, row + 24, path as u32);
+        put(bytes, text, &[0x10 + i as u8; 16]);
+        put64(bytes, text + 16, address);
+        put32(bytes, text + 24, size);
+        put32(bytes, text + 28, path as u32);
+        put(bytes, path, format!("{name}\0").as_bytes());
+    }
+    built
 }

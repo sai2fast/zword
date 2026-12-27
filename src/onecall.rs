@@ -4816,6 +4816,19 @@ pub fn call_graph(
             objc = Some(found);
         }
     }
+    // Keep the reference index byte-backed. Resolve only direct cross-image
+    // targets on the requested page, preserving transfer addresses for navigation.
+    let cache = if callees && refs.header.profile == quick_refs::CACHE_BRANCH_PROFILE {
+        session
+            .image()
+            .ok()
+            .and_then(|opened| opened.as_ref().ok())
+            .and_then(|(_, image)| image.dyld_cache_view())
+    } else {
+        None
+    };
+    let mut foreign = 0_usize;
+    let mut unresolved_foreign = 0_usize;
     groups.sort_by_key(|group| group.key);
     let total = groups.len();
     let end = page_bounds(offset, limit, total, MAX_PAGE)?;
@@ -4842,6 +4855,39 @@ pub fn call_graph(
                 row["objc_message_sends"] = json!(sends);
             }
             if callees {
+                if let Some(view) = cache
+                    && !view.layout.contains(group.key)
+                    && matches!(
+                        row["via"].as_str(),
+                        Some("call" | "tail_jump" | "conditional_branch")
+                    )
+                {
+                    foreign += 1;
+                    match crate::dyld_code::resolve_target(&view.files, group.key) {
+                        Ok(target) => {
+                            if target.symbol.is_some()
+                                && target.evidence == "observed"
+                                && target.offset == 0
+                                && target.issues.is_empty()
+                            {
+                                row["name"] = json!(target.display);
+                                row["named_by"] = json!(["dyld_cache"]);
+                                if let Some(binding) = view.binding(group.key) {
+                                    row["binding"] = json!(binding);
+                                } else {
+                                    row["withheld"] = view.withheld(&target);
+                                }
+                            } else {
+                                unresolved_foreign += 1;
+                            }
+                            row["resolution"] = json!(target);
+                        }
+                        Err(error) => {
+                            unresolved_foreign += 1;
+                            row["unresolved"] = json!(format!("{error:#}"));
+                        }
+                    }
+                }
                 mark_pe_delay_load(session, &index, &mut row);
             }
             row
@@ -4850,6 +4896,15 @@ pub fn call_graph(
     result["offset"] = json!(offset);
     result["total"] = json!(total);
     result["next_offset"] = json!((end < total).then_some(end));
+    if foreign > 0 {
+        result["cross_image"] = json!({
+            "targets_on_page": foreign,
+            "unidentified": unresolved_foreign,
+        });
+        if unresolved_foreign > 0 {
+            result["status"] = json!("partial");
+        }
+    }
     result[direction] = json!(rows);
     if !through_plt.is_empty() {
         result["plt"] = plt_json(&through_plt);
@@ -7022,7 +7077,7 @@ fn decompile_function(
     // its candidate's mode to the analysis.
     let mut index_arm_mode = None;
     // An image opened to find a declared start, handed to the analysis.
-    let mut declared = match (subject, options.assume_entry, options.tables_first) {
+    let declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
         _ => None,
     };
@@ -7185,8 +7240,9 @@ fn decompile_function(
         lookup::decompile_at_keeping_in_mode
     };
     let mut entry = entry;
+    let direct_image: Option<Arc<crate::image::Image>> = declared.map(Arc::from);
     let quick = loop {
-        let mut declared = declared.take();
+        let mut declared = direct_image.clone();
         let (outcome, _) = decompile_at(
             session.root,
             session.binary_id,
@@ -7199,7 +7255,7 @@ fn decompile_function(
             uniform_mode.is_some() || assumed_mode,
             move || {
                 if let Some(image) = declared.take() {
-                    return Ok(Ok(Arc::from(image)));
+                    return Ok(Ok(image));
                 }
                 Ok(match session.image()? {
                     Ok((_, image)) => Ok(Arc::clone(image)),
@@ -7392,6 +7448,19 @@ fn decompile_function(
     } else {
         Default::default()
     };
+    // Presentation may consult a verified view already in hand. A pinned
+    // decompilation stays readable even when the input has disappeared.
+    let cross_image_facts = direct_image
+        .as_deref()
+        .or_else(|| {
+            session
+                .image()
+                .ok()
+                .and_then(|opened| opened.as_ref().ok())
+                .map(|(_, image)| image.as_ref())
+        })
+        .and_then(|image| image.dyld_cache_view())
+        .and_then(|view| view.page_evidence(&returned));
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
         artifact_id: artifact.artifact_id.clone(),
@@ -7437,6 +7506,9 @@ fn decompile_function(
         "next_offset": next_offset,
         "complete_text": next_offset.is_none() && options.offset == 0,
     });
+    if let Some(facts) = cross_image_facts {
+        result["cross_image"] = facts;
+    }
     // Relocation sites of this function that the layout of a relocatable
     // object did not apply: the reply names the reason the graph is partial.
     if let Some(reason) = &quick.graph.unapplied_relocations {

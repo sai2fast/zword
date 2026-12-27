@@ -63,6 +63,10 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 /// 0.2.5 on.
 /// The rows belong to one function index, so none made before is read.
 pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+/// An ARM64 shared-cache direct branch can leave the selected image without
+/// leaving the shared region. Keep the encoded target and resolve names on
+/// demand when paging `callees`.
+pub(crate) const CACHE_BRANCH_PROFILE: &str = "quick-references-v4-dyld-branches-v1";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
 pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
@@ -813,7 +817,11 @@ fn open(loaded: Loaded, binary_id: &str, function_index_id: &str) -> Result<Quic
     let header: QuickRefsHeader =
         serde_json::from_slice(loaded.section(0)).context("quick reference header")?;
     ensure!(
-        header.schema_version == QUICK_REFS_SCHEMA_VERSION && header.profile == QUICK_REFS_PROFILE,
+        header.schema_version == QUICK_REFS_SCHEMA_VERSION
+            && matches!(
+                header.profile.as_str(),
+                QUICK_REFS_PROFILE | CACHE_BRANCH_PROFILE
+            ),
         "quick reference index has another schema or profile"
     );
     ensure!(
@@ -889,6 +897,19 @@ pub fn load(root: &Path, binary_id: &str, function_index_id: &str) -> Result<Sto
         ReadOutcome::Absent => Stored::Absent,
         ReadOutcome::Damaged(reason) => Stored::Damaged(reason),
         ReadOutcome::Loaded(loaded) => match open(loaded, binary_id, function_index_id) {
+            // A pre-upgrade ARM64 dyld cache index dropped branches leaving the
+            // selected image. Rebuild it once for cache-aware dyld views.
+            Ok(index)
+                if index.header.profile == QUICK_REFS_PROFILE
+                    && index.header.coverage.unmapped_targets > 0
+                    && index.header.data_reference_model.starts_with("AArch64:")
+                    && crate::dyld_view::read(&directory.join("input.bin"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|view| view.cache_aware) =>
+            {
+                Stored::Absent
+            }
             Ok(index) => Stored::Ready(index),
             Err(error) => Stored::Damaged(format!("{error:#}")),
         },
@@ -959,6 +980,7 @@ struct Layout {
     /// Immediates are tested only when no mapping starts below 64 KiB:
     /// with a low base every small constant would look like an address.
     immediates: bool,
+    cache_branches: bool,
 }
 
 impl Layout {
@@ -982,7 +1004,13 @@ impl Layout {
             .collect();
         mapped.sort_unstable();
         let immediates = mapped.first().is_some_and(|first| first.0 >= 0x1_0000);
-        Self { mapped, immediates }
+        Self {
+            mapped,
+            immediates,
+            cache_branches: image
+                .dyld_cache_view()
+                .is_some_and(|view| view.files.is_arm64()),
+        }
     }
 
     fn is_mapped(&self, address: u64) -> bool {
@@ -1083,7 +1111,11 @@ impl Scan<'_> {
         }
         if !self.layout.is_mapped(target) {
             self.coverage.unmapped_targets += 1;
-            return;
+            // The branch bytes establish this transfer even without a
+            // companion. They do not establish its implementation.
+            if !self.layout.cache_branches {
+                return;
+            }
         }
         self.push(kind, source, target, size);
     }
@@ -2661,6 +2693,7 @@ fn load_partial(
     directory: &Path,
     binary_id: &str,
     function_index_id: &str,
+    profile: &str,
 ) -> Option<(PartialHeader, Vec<u8>, Vec<u8>)> {
     let path = directory.join(PARTIAL_NAME);
     let ReadOutcome::Loaded(loaded) =
@@ -2674,7 +2707,7 @@ fn load_partial(
     let header: PartialHeader = serde_json::from_slice(loaded.section(0)).ok()?;
     (header.binary_id == binary_id
         && header.function_index_id == function_index_id
-        && header.profile == QUICK_REFS_PROFILE
+        && header.profile == profile
         && loaded.section(1).len() % ROW_BYTES == 0
         && loaded.section(2).len() % LENGTH_BYTES == 0
         && header.next_function <= header.coverage.function_count)
@@ -2704,8 +2737,14 @@ pub fn build(
     let directory = directory(root, binary_id, true)?;
     let function_count = index.len();
     let isa = InstructionSet::for_image(image);
+    let layout = Layout::new(image);
+    let profile = if layout.cache_branches {
+        CACHE_BRANCH_PROFILE
+    } else {
+        QUICK_REFS_PROFILE
+    };
     let (mut next, mut rows, mut lengths, mut coverage) =
-        match load_partial(root, &directory, binary_id, index.index_id()) {
+        match load_partial(root, &directory, binary_id, index.index_id(), profile) {
             Some((header, rows, lengths)) if header.coverage.function_count == function_count => {
                 (header.next_function, rows, lengths, header.coverage)
             }
@@ -2719,7 +2758,6 @@ pub fn build(
                 },
             ),
         };
-    let layout = Layout::new(image);
     let mut window = CodeWindow::new(image);
     let mut info = InstructionInfoFactory::new();
     let fraction = |next: usize| {
@@ -2754,7 +2792,7 @@ pub fn build(
             let header = PartialHeader {
                 binary_id: binary_id.to_owned(),
                 function_index_id: index.index_id().to_owned(),
-                profile: QUICK_REFS_PROFILE.to_owned(),
+                profile: profile.to_owned(),
                 next_function: next,
                 coverage: coverage.clone(),
             };
@@ -2919,7 +2957,7 @@ pub fn build(
     };
     let header = QuickRefsHeader {
         schema_version: QUICK_REFS_SCHEMA_VERSION,
-        profile: QUICK_REFS_PROFILE.to_owned(),
+        profile: profile.to_owned(),
         binary_id: binary_id.to_owned(),
         function_index_id: index.index_id().to_owned(),
         status,
@@ -3546,6 +3584,7 @@ pub(crate) mod tests {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
             immediates: true,
+            cache_branches: false,
         };
         fn words(words: &[u32]) -> Vec<u8> {
             words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -3606,6 +3645,7 @@ pub(crate) mod tests {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
             immediates: true,
+            cache_branches: false,
         };
         let code: Vec<u8> = [
             0xd503_201f_u32,               // 0x10000 nop
@@ -3657,6 +3697,7 @@ pub(crate) mod tests {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
             immediates: true,
+            cache_branches: false,
         };
         let run = |words: &[u32]| {
             let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -3956,6 +3997,7 @@ pub(crate) mod tests {
         let layout = Layout {
             mapped: vec![(0x1_0000, 0x3_0000, true)],
             immediates: true,
+            cache_branches: false,
         };
         let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
         let mut rows = Vec::new();
@@ -4297,6 +4339,7 @@ pub(crate) mod tests {
                 (0x1000 + 9 * stride - 4, 0x1000 + 9 * stride + 4, false),
             ],
             immediates: false,
+            cache_branches: false,
         };
         // Inside a mapping: the next stride point, as before.
         assert_eq!(

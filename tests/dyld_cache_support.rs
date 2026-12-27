@@ -1266,6 +1266,21 @@ fn a_selected_cache_image_decompiles_and_sweeps_with_cache_names() {
                 "{name}: {callee} missing from\n{text}\n{decompiled}"
             );
         }
+        if name == "cli-arm64e" {
+            let calls = zword(&store, &["callees", &id, "_foo", "--detail", "full"]);
+            let rows = calls["callees"].as_array().unwrap();
+            for (site, transfer, destination) in
+                [(FOO + 12, WRITE, WRITE), (FOO + 16, ISLAND, HELPER)]
+            {
+                let row = rows
+                    .iter()
+                    .find(|r| r["address"] == hex(transfer))
+                    .unwrap_or_else(|| panic!("missing {transfer:x} in {calls}"));
+                assert_eq!(row["via"], "call");
+                assert_eq!(row["call_sites"][0], hex(site));
+                assert_eq!(row["resolution"]["final_address"], destination);
+            }
+        }
         // One call from the cache path selects the image itself.
         let direct = zword(&store, &["decompile", cache, "--image", "libfoo", "_bar"]);
         assert_eq!(direct["dyld_image"]["binary_id"], id.as_str());
@@ -1766,4 +1781,378 @@ fn a_remembered_dyld_view_is_verified_again_when_a_pinned_file_changes() {
         error.to_string().contains("no verified input snapshot"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn shared_dispatcher_preserves_two_selectors_in_both_orders() {
+    for (arch, slide) in [(Arch::Arm64, Slide::V2), (Arch::Arm64e, Slide::V5)] {
+        let mut spec = Spec::new(arch, slide)
+            .split()
+            .exporting("/usr/lib/libobjc.A.dylib", "_objc_msgSend");
+        spec.paired_sends = true;
+        let path = write(&spec, &format!("paired-{arch:?}"));
+        let files = DyldFiles::open(&path).unwrap();
+        for off in [32, 0, 0, 32] {
+            let hit = dyld_code::resolve_target(&files, OBJC_STUB + off).unwrap();
+            assert_eq!(hit.final_address, READ);
+            assert_eq!(
+                hit.selector.as_deref(),
+                Some(if off == 0 { "doThing" } else { "init" })
+            );
+        }
+        let store = path.parent().unwrap().join("store");
+        let selected = zword(
+            &store,
+            &[
+                "dyld-cache",
+                path.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let id = selected["binary_id"].as_str().unwrap();
+        let got = zword(&store, &["decompile", id, "_foo", "--detail", "full"]);
+        let text = got["pseudocode"].as_str().unwrap();
+        assert!(text.contains("doThing") && text.contains("init"), "{text}");
+        assert_eq!(text.matches("objc_msgSend(").count(), 2, "{text}");
+        assert!(text.contains("return "), "{text}");
+        let calls = zword(&store, &["callees", id, "_foo", "--detail", "full"]);
+        for (i, sel) in ["doThing", "init"].iter().enumerate() {
+            let row = &calls["callees"][i];
+            assert_eq!(row["resolution"]["selector"], *sel, "{calls}");
+            assert_eq!(row["call_sites"][0], hex(FOO + 8 + 4 * i as u64));
+        }
+    }
+}
+
+#[test]
+fn direct_selector_and_super_send_keep_the_receiver_uncertain_and_the_result_live() {
+    for (name, symbol) in [
+        ("normal", "_objc_msgSend"),
+        ("super", "_objc_msgSendSuper2"),
+    ] {
+        let spec = Spec::new(Arch::Arm64e, Slide::V5)
+            .split()
+            .exporting("/usr/lib/libobjc.A.dylib", symbol);
+        let mut family = build(&spec);
+        // X1 addresses the selector directly in the shared string pool.
+        assert_eq!(SEL_INIT - (FOO & !0xfff), 0xa008);
+        let branch = 0x9400_0000 | (((READ as i64 - (FOO + 16) as i64) / 4) as u32 & 0x03ff_ffff);
+        let bytes = &mut family.files[0].1;
+        for (i, word) in [
+            0xa9bf7bfd_u32,
+            0x910003fd,
+            0xd0000041,
+            0x91002021,
+            branch,
+            0xa8c17bfd,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = (FOO - B) as usize + 4 * i;
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let dir = scratch(name);
+        let path = family.write(&dir, "dyld_shared_cache_arm64e");
+        let store = dir.join("store");
+        let selected = zword(
+            &store,
+            &[
+                "dyld-cache",
+                path.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let got = zword(
+            &store,
+            &[
+                "decompile",
+                selected["binary_id"].as_str().unwrap(),
+                "_foo",
+                "--detail",
+                "full",
+            ],
+        );
+        let body = got["pseudocode"].as_str().unwrap();
+        assert!(
+            body.contains(&format!("return {}(", &symbol[1..])),
+            "{body}"
+        );
+        assert!(body.contains("[? init] receiver class unknown"), "{body}");
+        assert_eq!(got["cross_image"]["evidence"][0]["site"], hex(FOO + 16));
+    }
+}
+
+#[test]
+fn provider_requires_a_bounded_path_from_the_callers_actual_link() {
+    const IMAGE_TRACE: &str = "/usr/lib/system/libsystem_trace.dylib";
+    for (label, hops, rename, cycle, accepted) in [
+        ("umbrella", 1, false, false, true),
+        ("rename", 1, true, false, true),
+        ("duplicate-basenames", 3, false, false, true),
+        ("cycle", 2, false, true, false),
+        ("too-deep", 13, false, false, false),
+    ] {
+        let dir = scratch(label);
+        let main = linked_cache(hops, rename, cycle).write(&dir, "dyld_shared_cache_arm64e");
+        let root = dir.join("store");
+        let selected = zword(
+            &root,
+            &[
+                "dyld-cache",
+                main.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let answer = zword(
+            &root,
+            &[
+                "decompile",
+                selected["binary_id"].as_str().unwrap(),
+                "_foo",
+                "--detail",
+                "full",
+            ],
+        );
+        let evidence = &answer["cross_image"]["evidence"][0];
+        assert_eq!(
+            evidence["resolution"]["final_address"], READ,
+            "{label}: {answer}"
+        );
+        let fact = &evidence["binding"];
+        assert_eq!(fact.is_object(), accepted, "{label}: {evidence}");
+        if accepted {
+            assert_eq!(fact["raw"], "_os_log_type_enabled");
+            assert_eq!(fact["provider"], "/usr/lib/libSystem.B.dylib");
+            assert_eq!(fact["path"].as_array().unwrap().len(), hops + 1);
+            assert_eq!(fact["path"][hops], IMAGE_TRACE);
+            assert_eq!(
+                answer["decompilation"]["confidence"]["prototype_calls"], 1,
+                "{label}: {answer}"
+            );
+            let expected_call = if rename {
+                "libsystem_trace_dylib__privateEnabled(x0, x1)"
+            } else {
+                "libsystem_trace_dylib__os_log_type_enabled(x0, x1)"
+            };
+            assert!(
+                answer["pseudocode"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected_call),
+                "{label}: expected {expected_call} in {answer}"
+            );
+        } else {
+            assert_eq!(answer["decompilation"]["confidence"]["prototype_calls"], 0);
+            assert!(evidence["reason"].is_string());
+        }
+    }
+}
+
+#[test]
+fn stack_check_requires_the_guard_and_a_proven_terminal_call() {
+    for (label, guard, fail) in [
+        ("folded", true, true),
+        ("other-data", false, true),
+        ("other-failure", true, false),
+    ] {
+        let dir = scratch(label);
+        let main = linked_cache_with_guard(1, false, false, Some((guard, fail)))
+            .write(&dir, "dyld_shared_cache_arm64e");
+        let store = dir.join("store");
+        let selected = zword(
+            &store,
+            &[
+                "dyld-cache",
+                main.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let got = zword(
+            &store,
+            &[
+                "decompile",
+                selected["binary_id"].as_str().unwrap(),
+                "_foo",
+                "--detail",
+                "full",
+            ],
+        );
+        let body = got["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            body.contains("stack canary __stack_chk_guard is intact"),
+            guard && fail,
+            "{label}: {body}"
+        );
+        assert!(
+            body.contains("libsystem_trace_dylib__os_log_type_enabled(x0, x1)"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn verified_foreign_termination_stops_before_the_next_call() {
+    for (key, provider, stop) in [
+        ("cache-stop", "/usr/lib/libSystem.B.dylib", true),
+        ("cache-continuation", "/tmp/other.dylib", false),
+    ] {
+        let dir = scratch(key);
+        let path =
+            build(&Spec::new(Arch::Arm64e, Slide::V5).exporting(provider, "___stack_chk_fail"))
+                .write(&dir, "dyld_shared_cache_arm64e");
+        let store = dir.join("store");
+        let selected = zword(
+            &store,
+            &[
+                "dyld-cache",
+                path.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let id = selected["binary_id"].as_str().unwrap();
+        let got = zword(&store, &["decompile", id, "_foo", "--detail", "full"]);
+        let body = got["pseudocode"].as_str().unwrap();
+        assert_eq!(
+            body.contains("_write("),
+            !stop,
+            "{key}: expected fallthrough={} in:\n{body}",
+            !stop
+        );
+        assert_eq!(
+            body.contains("_internal_helper("),
+            !stop,
+            "{key}: expected fallthrough={} in:\n{body}",
+            !stop
+        );
+    }
+}
+
+#[test]
+fn a_truncated_alias_set_never_proves_a_runtime_declaration() {
+    let mut cache = build(
+        &Spec::new(Arch::Arm64e, Slide::V5).exporting("/usr/lib/libobjc.A.dylib", "_objc_release"),
+    );
+    let aliases: Vec<_> = (0..65).map(|i| format!("_{i:02}")).collect();
+    let mut rows = vec![("_objc_release", regular_export(READ - T0))];
+    rows.extend(
+        aliases
+            .iter()
+            .map(|s| (s.as_str(), regular_export(READ - T0))),
+    );
+    let trie = export_trie(&rows);
+    assert!(trie.len() <= 0x400);
+    let bytes = &mut cache.files[0].1;
+    let offset = (L0 + 0x800 - B) as usize;
+    bytes[offset..offset + trie.len()].copy_from_slice(&trie);
+    let header = &mut bytes[(T0 - B) as usize..(READ - B) as usize];
+    let at = header
+        .windows(4)
+        .position(|w| w == 0x8000_0033u32.to_le_bytes())
+        .unwrap();
+    header[at + 12..at + 16].copy_from_slice(&(trie.len() as u32).to_le_bytes());
+    let pos = (FOO + 8 - B) as usize;
+    for (i, word) in [bl(FOO + 8, READ), 0xa8c17bfd, 0xd65f03c0]
+        .into_iter()
+        .enumerate()
+    {
+        let at = pos + i * 4;
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let dir = scratch("too-many-aliases");
+    let main = cache.write(&dir, "dyld_shared_cache_test");
+    let store = dir.join("store");
+    let selected = zword(
+        &store,
+        &[
+            "dyld-cache",
+            main.to_str().unwrap(),
+            "select",
+            "--image",
+            "libfoo",
+        ],
+    );
+    let answer = zword(
+        &store,
+        &[
+            "decompile",
+            selected["binary_id"].as_str().unwrap(),
+            "_foo",
+            "--detail",
+            "full",
+        ],
+    );
+    let site = &answer["cross_image"]["evidence"][0];
+    assert_eq!(site["site"], hex(FOO + 8));
+    assert!(site.get("binding").is_none(), "{site}");
+    assert_eq!(site["reason"], "ambiguous_or_truncated_entry", "{site}");
+    assert_eq!(
+        answer["cross_image"]["cause_counts"]["ambiguous_or_truncated_entry"],
+        1
+    );
+}
+
+#[test]
+fn a_raw_word_matching_an_export_is_not_a_slide_verified_binding() {
+    for (label, slot) in [("uncovered", DATA + 0x500), ("covered", GOT)] {
+        let mut family = linked_cache(1, false, false);
+        let bytes = &mut family.files[0].1;
+        let mut write = |addr: u64, word: u32| {
+            let at = (addr - B) as usize;
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        write(FOO + 8, bl(FOO + 8, ISLAND));
+        write(ISLAND, adrp(ISLAND, slot, 16));
+        write(ISLAND + 4, ldr_x(16, 16, slot & 4095));
+        if slot != GOT {
+            let at = (slot - B) as usize;
+            bytes[at..at + 8].copy_from_slice(&READ.to_le_bytes());
+        }
+        let dir = scratch(label);
+        let main = family.write(&dir, "dyld_shared_cache_arm64e");
+        let store = dir.join("store");
+        let selection = zword(
+            &store,
+            &[
+                "dyld-cache",
+                main.to_str().unwrap(),
+                "select",
+                "--image",
+                "libfoo",
+            ],
+        );
+        let answer = zword(
+            &store,
+            &[
+                "decompile",
+                selection["binary_id"].as_str().unwrap(),
+                "_foo",
+                "--detail",
+                "full",
+            ],
+        );
+        let facts = &answer["cross_image"];
+        let site = &facts["evidence"][0];
+        assert_eq!(site["resolution"]["final_address"], READ, "{facts}");
+        assert_eq!(site["binding"].is_object(), slot == GOT, "{facts}");
+        if slot != GOT {
+            assert_eq!(
+                facts["cause_counts"]["slot_without_slide_fixup"], 1,
+                "{facts}"
+            );
+            assert_eq!(answer["decompilation"]["confidence"]["prototype_calls"], 0);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
