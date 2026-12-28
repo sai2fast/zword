@@ -148,6 +148,9 @@ struct Proof {
     /// The stack-cookie routines a handler identified by its code reaches
     /// (`handler_kind::CookieRoutines`); `None` for every other proof.
     cookie_routines: Option<handler_kind::CookieRoutines>,
+    /// Why a reader without [`UnwindRule::cookie_loops`] does not identify
+    /// the handler.
+    earlier: Option<String>,
 }
 
 enum OwnerState {
@@ -690,17 +693,18 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             exports: &exports,
             module: module.as_ref(),
         };
-        let reason = match handler_kind::identify(rva, &lookup) {
-            Ok(found) => {
-                return Ok(Proof {
-                    kind: found.kind,
-                    cookie: found.cookie,
-                    slot: found.name.as_ref().and_then(|name| name.slot_address),
-                    provenance: found.provenance,
-                    witnesses: found.witnesses,
-                    cookie_routines: found.cookie_routines,
-                });
-            }
+        let proof = |found: handler_kind::Identified, earlier: Option<String>| Proof {
+            kind: found.kind,
+            cookie: found.cookie,
+            slot: found.name.as_ref().and_then(|name| name.slot_address),
+            provenance: found.provenance,
+            witnesses: found.witnesses,
+            // They name callees in saved pseudocode, which stays as it is.
+            cookie_routines: found.cookie_routines.filter(|_| earlier.is_none()),
+            earlier,
+        };
+        let reason = match handler_kind::identify(rva, &lookup, false) {
+            Ok(found) => return Ok(proof(found, None)),
             Err(reason) => reason,
         };
         // The earlier readers' template proofs, on the same immutable code.
@@ -727,6 +731,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: proof.slot,
                 witnesses: proof.witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(witnesses) = gs_check::prove_no_continuation(
@@ -745,6 +750,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(witnesses) = c_scope_dispatcher::prove_c_scope_handler(
@@ -778,6 +784,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
         if let Some(local) = fh4_handler::prove(
@@ -814,9 +821,14 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 slot: None,
                 witnesses: local.witnesses,
                 cookie_routines: None,
+                earlier: None,
             });
         }
-        Err(unidentified(&reason))
+        let reason = unidentified(&reason);
+        match handler_kind::identify(rva, &lookup, true) {
+            Ok(found) => Ok(proof(found, Some(reason))),
+            Err(_) => Err(reason),
+        }
     };
 
     let data_end_of = |unwind: u64| {
@@ -1007,6 +1019,7 @@ pub(super) fn owner_table(
     index: &KindIndex,
     entry: u64,
     prove_rethrows: bool,
+    cookie_loops: bool,
 ) -> Result<OwnerEvidence, String> {
     let Some(rva) = entry
         .checked_sub(index.base)
@@ -1051,7 +1064,7 @@ pub(super) fn owner_table(
     } else {
         covering
     };
-    let decoded = decode_owner(image, index, owner, prove_rethrows);
+    let decoded = decode_owner(image, index, owner, prove_rethrows, cookie_loops);
     if whole {
         return decoded;
     }
@@ -1272,13 +1285,18 @@ fn decode_owner(
     index: &KindIndex,
     owner: &Owner,
     prove_rethrows: bool,
+    cookie_loops: bool,
 ) -> Result<OwnerEvidence, String> {
     let (language_rva, proof) = match owner.state {
         OwnerState::Error(reason) => return Err(index.reasons[reason as usize].to_owned()),
         OwnerState::Fragment => return Ok(OwnerEvidence::Absent),
         OwnerState::Handler(slot) => {
             let (rva, proof) = &index.handlers[slot as usize];
-            (*rva, proof.as_ref().map_err(String::clone)?)
+            let proof = proof.as_ref().map_err(String::clone)?;
+            if let Some(reason) = proof.earlier.as_ref().filter(|_| !cookie_loops) {
+                return Err(reason.clone());
+            }
+            (*rva, proof)
         }
     };
     let provenance = format!("0x{:x} is {}", index.base + language_rva, proof.provenance);
@@ -1698,7 +1716,7 @@ mod measure {
                 continue;
             }
             let entry = index.base + u64::from(owner.start);
-            let answer = match owner_table(&image, &index, entry, prove_rethrows) {
+            let answer = match owner_table(&image, &index, entry, prove_rethrows, true) {
                 Ok(OwnerEvidence::Absent) => "absent".to_owned(),
                 Ok(OwnerEvidence::Note(_)) => "fragment: note, no continuation".to_owned(),
                 Ok(OwnerEvidence::Table { .. }) => "table".to_owned(),
@@ -1730,7 +1748,7 @@ mod measure {
                 continue;
             }
             let entry = index.base + u64::from(owner.start);
-            let mut row = match owner_table(&image, &index, entry, prove_rethrows) {
+            let mut row = match owner_table(&image, &index, entry, prove_rethrows, true) {
                 Ok(OwnerEvidence::Absent) => unreachable!("an owner with a handler"),
                 Ok(OwnerEvidence::Table { table, .. }) => {
                     let fh4 = table.fh4.as_ref();
