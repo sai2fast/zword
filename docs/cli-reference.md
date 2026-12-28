@@ -55,7 +55,7 @@ zword wasm-read <binary-id> <index> <artifact-id> [--store DIR] [--offset N] [--
 zword wasm-decompile <binary-id> <index> [--store DIR]
 zword wasm-read-decompilation <binary-id> <index> <artifact-id> [--store DIR] [--offset N] [--limit N]
 zword wasm-sweep-prepare <binary-id> [--store DIR]
-zword wasm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-functions N]
+zword wasm-sweep-run <binary-id> <sweep-id> [--store DIR] [--max-functions N | --all]
 zword wasm-sweep-progress <binary-id> <sweep-id> [--store DIR]
 zword wasm-sweep-page <binary-id> <sweep-id> [--store DIR] [--offset N] [--limit N]
 zword source-import <directory> [--store DIR]
@@ -138,7 +138,7 @@ Use `dex-sweep-prepare` to get a sweep ID for one standard DEX. Run `dex-sweep-r
 
 Use `source-import` to capture an immutable directory snapshot with file digests, literal UTF-8 search, and byte paging. Build a Rust syntax index with `source-build-symbols`, then use its `index_id` with `source-symbols` for exact-name lookup. Results give the declaration or reference kind, relative path, file digest, one-based line, and half-open byte range. Raw identifiers are searchable without `r#`. The index records Rust syntax, including macro invocation names. Name resolution, type inference, and macro expansions are outside its coverage.
 
-Use `wasm-sweep-prepare` and `wasm-sweep-run` to process all local function bodies in a core module. Multiple CLI or MCP processes sharing the store can run slices against one sweep ID. `wasm-sweep-page` identifies every function index and pins each saved pseudocode result. The imported function prefix is counted separately because those functions have no local body.
+Use `wasm-sweep-prepare` and `wasm-sweep-run` to process all local function bodies in a core module. Multiple CLI or MCP processes sharing the store can run slices against one sweep ID. `wasm-sweep-run --all` runs slices of 32 bodies until none is left unclaimed, and reads, verifies and scans the module once for all of them; it stores the same artifacts and result batches as those slices. `wasm-sweep-page` identifies every function index and pins each saved pseudocode result. The imported function prefix is counted separately because those functions have no local body.
 
 For managed PE, `inspect` reports the CLI directory, MethodDef tokens, and available CIL body ranges. Use `cil-decompile` for stack-slot pseudocode and `cil-read-decompilation` to reopen the result by artifact ID. Saved rows include IL offsets, file offsets, and source bytes. The v2 profile follows the stack effects of supported calls, constructors, and field and string instructions. Generic method instantiations, indirect calls, and exception handling can produce partial coverage. Use `cil-instructions` for encoded instructions and `cil-persist` with `cil-read` for saved transfer and exception boundary records.
 

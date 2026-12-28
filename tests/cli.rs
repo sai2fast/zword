@@ -154,3 +154,76 @@ fn i64_inspect_pages_the_database_without_modifying_it() {
     assert_eq!(std::fs::read(&path).unwrap(), data);
     std::fs::remove_file(path).unwrap();
 }
+
+/// `wasm-sweep-run --all` finishes a WebAssembly sweep in one process, and
+/// a later process reads the pseudocode it pinned.
+#[test]
+fn wasm_sweep_run_all_finishes_the_sweep_in_one_process() {
+    let directory = std::env::temp_dir().join(format!("zword-cli-wasm-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    // One import, then 40 local () -> () bodies of one `nop`.
+    let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0];
+    module.extend([2, 7, 1, 1, b'm', 1, b'f', 0, 0, 3, 41, 40]);
+    module.extend([0; 40]);
+    module.extend([10, 161, 1, 40]);
+    for _ in 0..40 {
+        module.extend([3, 0, 0x01, 0x0b]);
+    }
+    let source = directory.join("module.wasm");
+    std::fs::write(&source, &module).unwrap();
+    let store = directory.join("store");
+    let zword = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(args)
+            .arg("--store")
+            .arg(&store)
+            .output()
+            .unwrap()
+    };
+    let answer = |args: &[&str]| -> serde_json::Value {
+        let output = zword(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let imported = answer(&["import", source.to_str().unwrap()]);
+    let id = imported["binary_id"].as_str().unwrap();
+    let prepared = answer(&["wasm-sweep-prepare", id]);
+    let sweep = prepared["sweep_id"].as_str().unwrap();
+    assert_eq!(prepared["pending"], 40);
+    let refused = zword(&["wasm-sweep-run", id, sweep, "--all", "--max-functions", "4"]);
+    assert!(!refused.status.success());
+
+    let done = answer(&["wasm-sweep-run", id, sweep, "--all"]);
+    assert_eq!(
+        (
+            &done["processed_this_call"],
+            &done["complete"],
+            &done["pending"]
+        ),
+        (&40.into(), &40.into(), &0.into())
+    );
+    let page = answer(&[
+        "wasm-sweep-page",
+        id,
+        sweep,
+        "--offset",
+        "1",
+        "--limit",
+        "40",
+    ]);
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 40);
+    for entry in [&entries[0], &entries[39]] {
+        let index = entry["function_index"].to_string();
+        let artifact = entry["result"]["artifact_id"].as_str().unwrap();
+        let read = answer(&["wasm-read-decompilation", id, &index, artifact]);
+        assert_eq!(read["lines"].as_array().unwrap().len(), 2);
+    }
+    let again = answer(&["wasm-sweep-run", id, sweep, "--all"]);
+    assert_eq!(again["processed_this_call"], 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
