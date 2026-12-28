@@ -378,3 +378,179 @@ fn the_host_executes_the_instruction_the_bytes_decode_to() {
         u128::from(1.0_f64.to_bits()) | (u128::from((-2.0_f64).to_bits()) << 64)
     );
 }
+
+/// The 16 bytes the emulated routine leaves in its second argument when
+/// that argument starts as `destination`.
+fn emulated_pair(fixture: &Fixture, source: u128, destination: u128) -> u128 {
+    let arguments = [
+        format!("hex:{}", hex(source)),
+        format!("hex:{}", hex(destination)),
+    ];
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let (status, body) = go(fixture, &request(TEXT, &arguments));
+    assert_eq!(status, "complete", "{body:?}");
+    assert_eq!(reason(&body), "returned", "{body:?}");
+    let ranges = body["memory_written"]["ranges"].as_array().unwrap();
+    let row = ranges
+        .iter()
+        .find(|row| row["region"] == "buffer arg:2")
+        .unwrap_or_else(|| panic!("no write to the output buffer: {body:?}"));
+    let text = row["bytes"].as_str().unwrap();
+    let mut bytes = [0_u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    u128::from_le_bytes(bytes)
+}
+
+/// One packed operation `xmm1 <- xmm1 op xmm0` (register form) and
+/// `xmm1 <- xmm1 op [rcx]` (memory form), run on the host with XMM1 loaded
+/// from the destination first.
+struct Arithmetic {
+    name: &'static str,
+    register_bytes: &'static [u8],
+    memory_bytes: &'static [u8],
+    register_native: fn(u128, u128) -> u128,
+    memory_native: fn(u128, u128) -> u128,
+}
+
+macro_rules! arithmetic {
+    ($name:literal, [$($register:literal),+], [$($memory:literal),+]) => {{
+        fn register_native(source: u128, destination: u128) -> u128 {
+            let source = source.to_le_bytes();
+            let mut output = destination.to_le_bytes();
+            // SAFETY: SSE2 is part of the x86-64 baseline. The block reads
+            // 16 bytes of `source` and 16 of `output`, writes 16 bytes of
+            // `output`, and declares the two vector registers it changes.
+            unsafe {
+                asm!(
+                    "movdqu xmm0, xmmword ptr [{source}]",
+                    "movdqu xmm1, xmmword ptr [{output}]",
+                    concat!(".byte ", stringify!($($register),+)),
+                    "movdqu xmmword ptr [{output}], xmm1",
+                    source = in(reg) source.as_ptr(),
+                    output = in(reg) output.as_mut_ptr(),
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    options(nostack),
+                );
+            }
+            u128::from_le_bytes(output)
+        }
+        fn memory_native(source: u128, destination: u128) -> u128 {
+            let source = Operand(source.to_le_bytes());
+            let mut output = destination.to_le_bytes();
+            // SAFETY: as above; the instruction reads the 16 bytes RCX
+            // points to, which `Operand` aligns to 16.
+            unsafe {
+                asm!(
+                    "movdqu xmm1, xmmword ptr [{output}]",
+                    concat!(".byte ", stringify!($($memory),+)),
+                    "movdqu xmmword ptr [{output}], xmm1",
+                    in("rcx") source.0.as_ptr(),
+                    output = in(reg) output.as_mut_ptr(),
+                    out("xmm1") _,
+                    options(nostack),
+                );
+            }
+            u128::from_le_bytes(output)
+        }
+        Arithmetic {
+            name: $name,
+            register_bytes: &[$($register),+],
+            memory_bytes: &[$($memory),+],
+            register_native,
+            memory_native,
+        }
+    }};
+}
+
+fn arithmetic() -> Vec<Arithmetic> {
+    vec![
+        arithmetic!("addps", [0x0f, 0x58, 0xc8], [0x0f, 0x58, 0x09]),
+        arithmetic!("addpd", [0x66, 0x0f, 0x58, 0xc8], [0x66, 0x0f, 0x58, 0x09]),
+        arithmetic!("subps", [0x0f, 0x5c, 0xc8], [0x0f, 0x5c, 0x09]),
+        arithmetic!("subpd", [0x66, 0x0f, 0x5c, 0xc8], [0x66, 0x0f, 0x5c, 0x09]),
+        arithmetic!("mulps", [0x0f, 0x59, 0xc8], [0x0f, 0x59, 0x09]),
+        arithmetic!("mulpd", [0x66, 0x0f, 0x59, 0xc8], [0x66, 0x0f, 0x59, 0x09]),
+        arithmetic!("divps", [0x0f, 0x5e, 0xc8], [0x0f, 0x5e, 0x09]),
+        arithmetic!("divpd", [0x66, 0x0f, 0x5e, 0xc8], [0x66, 0x0f, 0x5e, 0x09]),
+        arithmetic!("minps", [0x0f, 0x5d, 0xc8], [0x0f, 0x5d, 0x09]),
+        arithmetic!("minpd", [0x66, 0x0f, 0x5d, 0xc8], [0x66, 0x0f, 0x5d, 0x09]),
+        arithmetic!("maxps", [0x0f, 0x5f, 0xc8], [0x0f, 0x5f, 0x09]),
+        arithmetic!("maxpd", [0x66, 0x0f, 0x5f, 0xc8], [0x66, 0x0f, 0x5f, 0x09]),
+        // The square roots read only the source; XMM1's lanes must all go.
+        arithmetic!("sqrtps", [0x0f, 0x51, 0xc8], [0x0f, 0x51, 0x09]),
+        arithmetic!("sqrtpd", [0x66, 0x0f, 0x51, 0xc8], [0x66, 0x0f, 0x51, 0x09]),
+    ]
+}
+
+/// Pairs of the conversion inputs: each with itself, with a rotated
+/// partner and with that partner's lanes swapped, so that NaNs, zeros of
+/// both signs, infinities and subnormals meet each other in both operand
+/// positions.
+fn pairs() -> Vec<(u128, u128)> {
+    let inputs = inputs();
+    let count = inputs.len();
+    let mut pairs = Vec::new();
+    for (index, &input) in inputs.iter().enumerate() {
+        let partner = inputs[(index * 7 + 3) % count];
+        pairs.push((input, input));
+        pairs.push((input, partner));
+        pairs.push((partner.rotate_left(64), input));
+        pairs.push((input, partner.rotate_left(32)));
+    }
+    pairs
+}
+
+#[test]
+fn packed_arithmetic_matches_the_host_processor() {
+    use iced_x86::{Decoder, DecoderOptions};
+    let pairs = pairs();
+    let mut compared = 0;
+    for operation in arithmetic() {
+        for bytes in [operation.register_bytes, operation.memory_bytes] {
+            let instruction = Decoder::with_ip(64, bytes, TEXT, DecoderOptions::NONE).decode();
+            assert_eq!(instruction.len(), bytes.len(), "{}", operation.name);
+            assert_eq!(
+                format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
+                operation.name
+            );
+        }
+        let register = open(
+            &format!("emu-native-{}-register", operation.name),
+            &pe(&register_form(operation.register_bytes)),
+        );
+        let memory = open(
+            &format!("emu-native-{}-memory", operation.name),
+            &pe(&memory_form(operation.memory_bytes)),
+        );
+        for &(source, destination) in &pairs {
+            let expected = (operation.register_native)(source, destination);
+            assert_eq!(
+                (operation.memory_native)(source, destination),
+                expected,
+                "{}: the host's two forms differ for {source:#034x}, {destination:#034x}",
+                operation.name
+            );
+            for (form, fixture) in [("register", &register), ("memory", &memory)] {
+                let actual = emulated_pair(fixture, source, destination);
+                assert_eq!(
+                    actual, expected,
+                    "{} ({form} form) of {destination:#034x} with {source:#034x}: emulator {actual:#034x}, host {expected:#034x}",
+                    operation.name
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert_eq!(compared, 14 * 2 * pairs.len());
+    // A hand-checked anchor, independent of the emulator: mulpd of
+    // (2, 3) by (5, -0.5) is (10, -1.5).
+    let lanes =
+        |low: f64, high: f64| u128::from(low.to_bits()) | (u128::from(high.to_bits()) << 64);
+    assert_eq!(
+        (arithmetic()[5].register_native)(lanes(5.0, -0.5), lanes(2.0, 3.0)),
+        lanes(10.0, -1.5)
+    );
+}
