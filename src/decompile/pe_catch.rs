@@ -42,7 +42,7 @@
 //!
 //! Anything else the handler data adds stays a reason the function is
 //! partial, as before: metadata that does not decode, a catch without a
-//! recorded continuation, an FH3 FuncInfo outside the narrow decoded shape,
+//! recorded continuation, an FH3 FuncInfo with a catch that is not decoded,
 //! a `__finally` or cleanup callback inside the owner, a callback that is
 //! not accounted for. A continuation this module cannot cut out of the
 //! graph, or whose routine is itself partial, is a reason too.
@@ -227,6 +227,16 @@ fn scope_filter(bytes: &str) -> Option<u32> {
             | u32::from(u8::from_str_radix(word.get(2 * index..2 * index + 2)?, 16).ok()?);
     }
     Some(value)
+}
+
+/// The address of the `lea rax, [rip+x]` in an FH3 catch funclet that loads
+/// the continuation `target`, from its recorded bytes.
+fn funclet_load(bytes: &str, target: u64) -> Option<u64> {
+    let displacement = bytes.strip_prefix("488d05").filter(|hex| hex.len() == 8)?;
+    let displacement = u32::from_str_radix(displacement, 16).ok()?.swap_bytes() as i32;
+    target
+        .checked_sub(7)?
+        .checked_add_signed(-i64::from(displacement))
 }
 
 /// A C `__except` body runs when its record's filter says so. A filter that
@@ -657,10 +667,17 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
             "// observed: {what} at 0x{:x} of the language handler 0x{:x} names this target for {}",
             scope.language_data_address,
             scope.language_handler_address,
-            listed(&rows, |row| format!(
-                "0x{:x}..0x{:x} (record at file offset 0x{:x}, bytes {})",
-                row.protected_start, row.protected_end, row.file_offset, row.bytes
-            ))
+            listed(&rows, |row| {
+                let load = (scope.kind == "fh3_catch")
+                    .then(|| funclet_load(&row.bytes, address))
+                    .flatten()
+                    .map(|load| format!("returned by the catch funclet at 0x{load:x}, "))
+                    .unwrap_or_default();
+                format!(
+                    "0x{:x}..0x{:x} ({load}record at file offset 0x{:x}, bytes {})",
+                    row.protected_start, row.protected_end, row.file_offset, row.bytes
+                )
+            })
         ));
     }
     if !catches.is_empty() {

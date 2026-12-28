@@ -3,9 +3,12 @@
 //! import. The table layout is the one emitted by LLVM's
 //! WinException::emitCXXFrameHandler3Table.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::{ScopeEvidence, ScopeTarget};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Mnemonic, Register};
+
+use super::{MAX_OWNER_TARGETS, ScopeEvidence, ScopeTarget};
 
 const FH3_MAGIC: u32 = 0x1993_0522;
 const STD_CATCH_ALL: u32 = 0x40;
@@ -277,16 +280,193 @@ pub(super) fn parse_scope<'a>(
     ))
 }
 
-/// The callbacks an FH3 FuncInfo names, without the narrow shape above.
+/// What a path through a catch funclet did last, for [`returned_addresses`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Path {
+    Other,
+    /// It called, and ran only NOPs since.
+    Called,
+    /// It loaded the address of the `lea` at this offset into RAX, and ran
+    /// only epilogue instructions since.
+    Loaded(usize),
+}
+
+/// The addresses a catch funclet returns to the runtime, by the offset of
+/// the `lea rax, [rip+x]` that loads each. MSVC loads one and runs the
+/// epilogue, which several paths can share. A path that runs off the end
+/// after a call ended in that call, which throws. `None` when a path returns
+/// anything else, leaves the funclet or does not decode.
+fn returned_addresses(code: &[u8], rva: u64) -> Option<BTreeMap<usize, u64>> {
+    let mut returned = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(0, Path::Other)];
+    while let Some((offset, path)) = pending.pop() {
+        if !seen.insert((offset, path)) {
+            continue;
+        }
+        if seen.len() > MAX_CATCH_STEPS {
+            return None;
+        }
+        if offset == code.len() {
+            if path != Path::Called {
+                return None;
+            }
+            continue;
+        }
+        let at = rva.checked_add(offset as u64)?;
+        let instruction = Decoder::with_ip(64, &code[offset..], at, DecoderOptions::NONE).decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        let next = offset + instruction.len();
+        let branch = || {
+            let target = instruction.near_branch_target().checked_sub(rva)?;
+            usize::try_from(target).ok().filter(|&at| at < code.len())
+        };
+        match instruction.flow_control() {
+            FlowControl::Next => {
+                let register = instruction.op0_register();
+                let kept = match instruction.code() {
+                    Code::Add_rm64_imm8 | Code::Add_rm64_imm32 => register == Register::RSP,
+                    Code::Pop_r64 => register != Register::RAX,
+                    _ => false,
+                };
+                let loads = instruction.code() == Code::Lea_r64_m
+                    && register == Register::RAX
+                    && instruction.is_ip_rel_memory_operand();
+                let path = match path {
+                    _ if loads && instruction.len() == LEA_SIZE => Path::Loaded(offset),
+                    Path::Loaded(_) if kept => path,
+                    _ if instruction.mnemonic() == Mnemonic::Nop => path,
+                    _ => Path::Other,
+                };
+                pending.push((next, path));
+            }
+            FlowControl::Call | FlowControl::IndirectCall => pending.push((next, Path::Called)),
+            FlowControl::UnconditionalBranch => pending.push((branch()?, path)),
+            FlowControl::ConditionalBranch => {
+                pending.push((branch()?, path));
+                pending.push((next, path));
+            }
+            FlowControl::Return => {
+                let (Path::Loaded(lea), Code::Retnq) = (path, instruction.code()) else {
+                    return None;
+                };
+                let displacement = word(&code[lea + 3..lea + LEA_SIZE]) as i32;
+                let target = rva
+                    .checked_add((lea + LEA_SIZE) as u64)?
+                    .checked_add_signed(displacement.into())?;
+                returned.insert(lea, target);
+            }
+            FlowControl::Interrupt if instruction.code() == Code::Int3 => {}
+            _ => return None,
+        }
+    }
+    Some(returned)
+}
+
+/// Read the catch continuations of a FuncInfo that [`parse_general`]
+/// accepted and [`parse_scope`] did not: any number of try blocks and
+/// catches, of any type, whose funclets return addresses of the owner
+/// ([`returned_addresses`]). A target's record is the `lea` that loads it,
+/// and it is named once for each guarded range the IP-to-state map gives
+/// the try block. `None` when one catch does not have this form: the
+/// FuncInfo stays undecoded as a whole.
+pub(super) fn parse_catches<'a>(
+    data_rva: u64,
+    base: u64,
+    owner: Range<u64>,
+    read_data: impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
+    read_code: impl Fn(u64, u64) -> Option<(u64, &'a [u8])>,
+    runtime_row: impl Fn(u64) -> Option<(u64, u64, [u8; 12])>,
+) -> Option<(Vec<ScopeTarget>, Vec<ScopeEvidence>)> {
+    let info_rva = word(read_data(data_rva, 4)?.1);
+    let [_, _, _, tries, try_rva, ips, ip_rva] = words(read_data(info_rva.into(), 28)?.1);
+    if !(1..=MAX_STATES).contains(&ips) || ip_rva % 4 != 0 {
+        return None;
+    }
+    let ip_size = 8 * u64::from(ips);
+    let mut witnesses = Vec::new();
+    table_evidence(&read_data, base, ip_rva.into(), ip_size, "", &mut witnesses).ok()?;
+    let states: Vec<[u32; 2]> = read_data(ip_rva.into(), ip_size)?
+        .1
+        .chunks_exact(8)
+        .map(words)
+        .collect();
+    if !states.is_sorted_by_key(|&[ip, _]| ip) {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for index in 0..u64::from(tries) {
+        let [low, high, _, catches, catches_rva] =
+            words(read_data(u64::from(try_rva) + 20 * index, 20)?.1);
+        // A state holds from its row to the next one. Rows past the owner
+        // are those of its funclets.
+        let mut guarded: Vec<Range<u64>> = Vec::new();
+        for (row, &[ip, state]) in states.iter().enumerate() {
+            let start = u64::from(ip).max(owner.start);
+            let end = states
+                .get(row + 1)
+                .map_or(owner.end, |&[next, _]| owner.end.min(next.into()));
+            if !(low..=high).contains(&state) || start >= end {
+                continue;
+            }
+            match guarded.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => guarded.push(start..end),
+            }
+        }
+        if guarded.is_empty() {
+            return None;
+        }
+        for catch in 0..u64::from(catches) {
+            let [_, _, _, catch_rva, _] =
+                words(read_data(u64::from(catches_rva) + 20 * catch, 20)?.1);
+            let catch_rva = u64::from(catch_rva);
+            let (row_rva, row_offset, row) = runtime_row(catch_rva)?;
+            let size = u64::from(word(&row[4..8])).checked_sub(catch_rva)?;
+            if !(1..=MAX_CATCH_BYTES).contains(&size) {
+                return None;
+            }
+            let (code_offset, code) = read_code(catch_rva, size)?;
+            witnesses.push(ScopeEvidence {
+                address: base.checked_add(row_rva)?,
+                file_offset: row_offset,
+                bytes: row.to_vec(),
+            });
+            for (lea, target) in returned_addresses(code, catch_rva)? {
+                if !owner.contains(&target)
+                    || read_code(target, 1).is_none()
+                    || targets.len() + guarded.len() > MAX_OWNER_TARGETS
+                {
+                    return None;
+                }
+                for range in &guarded {
+                    targets.push(ScopeTarget {
+                        protected_start: base.checked_add(range.start)?,
+                        protected_end: base.checked_add(range.end)?,
+                        target: base.checked_add(target)?,
+                        file_offset: code_offset.checked_add(lea as u64)?,
+                        bytes: code[lea..lea + LEA_SIZE].to_vec(),
+                    });
+                }
+            }
+        }
+    }
+    // Catches that only rethrow name nothing to decode.
+    (!targets.is_empty()).then_some((targets, witnesses))
+}
+
+/// The callbacks an FH3 FuncInfo names, without the shapes above.
 #[derive(Debug)]
 pub(crate) struct Fh3Data {
     /// Non-null unwind map actions: cleanup funclets the runtime calls.
     pub unwind_actions: Vec<u64>,
     /// `HandlerType.dispOfHandler` of every catch: catch funclets. Each
-    /// returns the address its parent continues at, which is not decoded.
+    /// returns the address its parent continues at.
     pub catch_functions: Vec<u64>,
-    /// The narrow shape of [`parse_scope`] matched: the owner's scope
-    /// targets are this FuncInfo's catch continuations.
+    /// [`parse_scope`] or [`parse_catches`] read the FuncInfo: the owner's
+    /// scope targets are its catch continuations.
     pub continuations_decoded: bool,
     /// The handler data, the FuncInfo, and the unwind map, try map and
     /// HandlerType arrays the callbacks were read from, in that order.
@@ -297,6 +477,9 @@ const MAX_STATES: u32 = 1024;
 const MAX_TRIES: u32 = 32;
 const MAX_CATCHES: u32 = 32;
 const MAX_CALLBACKS: usize = 120;
+const MAX_CATCH_BYTES: u64 = 4096;
+/// Instructions [`returned_addresses`] follows over all paths of a funclet.
+const MAX_CATCH_STEPS: usize = 16 * 1024;
 const WITNESS_CHUNK: u64 = 256;
 
 /// The original bytes of a table as witnesses of at most 256 bytes each.
@@ -566,6 +749,166 @@ mod tests {
                 parse(&data).is_err(),
                 "invalid byte at {offset:#x} was accepted"
             );
+        }
+    }
+
+    fn lea(at: u64, target: u64) -> Vec<u8> {
+        let mut bytes = vec![0x48, 0x8d, 0x05];
+        bytes.extend((target as i32 - (at as i32 + LEA_SIZE as i32)).to_le_bytes());
+        bytes
+    }
+
+    /// A funclet that returns `target`, as MSVC writes it.
+    fn funclet(at: u64, target: u64) -> Vec<u8> {
+        [&CATCH_PREFIX[..], &lea(at + 13, target), &CATCH_SUFFIX].concat()
+    }
+
+    /// `if (..) return first; return second;` with one epilogue.
+    fn two_way_funclet(at: u64, first: u64, second: u64) -> Vec<u8> {
+        [
+            &CATCH_PREFIX[..],
+            &[0x75, 9],
+            &lea(at + 15, first),
+            &[0xeb, 8, 0x90],
+            &lea(at + 25, second),
+            &CATCH_SUFFIX,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_funclet_returns_the_addresses_its_paths_load() {
+        const AT: u64 = 0x3000;
+        let read = |code: &[u8]| {
+            returned_addresses(code, AT).map(|found| found.into_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(read(&funclet(AT, 0x1010)), Some(vec![(13, 0x1010)]));
+        assert_eq!(
+            read(&two_way_funclet(AT, 0x1010, 0x1020)),
+            Some(vec![(15, 0x1010), (25, 0x1020)])
+        );
+        // xor edx, edx; xor ecx, ecx; call _CxxThrowException; nop
+        let rethrow = [0x33, 0xd2, 0x33, 0xc9, 0xe8, 0, 1, 0, 0, 0x90];
+        assert_eq!(read(&[&CATCH_PREFIX[..], &rethrow].concat()), Some(vec![]));
+
+        let ends_with = |tail: &[u8]| read(&[&CATCH_PREFIX[..], tail].concat());
+        let load = lea(AT + 13, 0x1010);
+        for tail in [
+            &[&[0xb8, 1, 0, 0, 0][..], &CATCH_SUFFIX].concat()[..], // mov eax, 1
+            &[&load[..], &[0x48, 0x8b, 0xc3], &CATCH_SUFFIX].concat(), // mov rax, rbx
+            &[&load[..], &[0x58], &CATCH_SUFFIX].concat(),          // pop rax
+            &[&load[..], &[0xe8, 0, 1, 0, 0], &CATCH_SUFFIX].concat(), // a call
+            &[&load[..], &[0xe9, 0, 1, 0, 0]].concat(),             // jmp out
+            &[&load[..], &[0xff, 0xe0]].concat(),                   // jmp rax
+            &load,                                                  // no return
+            &load[..5],                                             // truncated
+        ] {
+            assert_eq!(ends_with(tail), None, "{tail:02x?}");
+        }
+    }
+
+    #[test]
+    fn catches_of_nested_try_blocks_name_their_guarded_ranges() {
+        const POINTER: usize = 0x100;
+        const IP: usize = 0x240;
+        const ROWS: usize = 0x280;
+        const INNER: u64 = 0x400;
+        const OUTER: u64 = 0x440;
+        let mut valid = vec![0; 0x500];
+        let words = |data: &mut [u8], at: usize, words: &[u32]| {
+            for (index, word) in words.iter().enumerate() {
+                data[at + 4 * index..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        let inner = funclet(INNER, 0x312);
+        let outer = two_way_funclet(OUTER, 0x322, 0x330);
+        valid[INNER as usize..][..inner.len()].copy_from_slice(&inner);
+        valid[OUTER as usize..][..outer.len()].copy_from_slice(&outer);
+        words(&mut valid, POINTER, &[0x180]);
+        words(
+            &mut valid,
+            0x180,
+            &[FH3_MAGIC, 4, 0x1b0, 2, 0x1d0, 5, IP as u32],
+        );
+        words(&mut valid, 0x1d0, &[1, 1, 2, 1, 0x200]);
+        words(&mut valid, 0x1e4, &[0, 2, 3, 1, 0x214]);
+        words(&mut valid, 0x200, &[8, 0x4098, 0x20, INNER as u32, 0x38]);
+        words(&mut valid, 0x214, &[9, 0x40b0, 0x28, OUTER as u32, 0x38]);
+        for (row, (ip, state)) in [
+            (0x304, 1),
+            (0x310, 0),
+            (0x320, u32::MAX),
+            (INNER as u32, 2),
+            (OUTER as u32, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            words(&mut valid, IP + 8 * row, &[ip, state]);
+        }
+        for (row, (at, code)) in [(INNER, &inner), (OUTER, &outer)].into_iter().enumerate() {
+            let end = at as u32 + code.len() as u32;
+            words(&mut valid, ROWS + 12 * row, &[at as u32, end, 0]);
+        }
+        let parse = |data: &[u8]| {
+            let read = |rva: u64, size: u64| {
+                let end = rva.checked_add(size)?;
+                Some((0x480 + rva, data.get(rva as usize..end as usize)?))
+            };
+            let row = |rva: u64| {
+                let at = (0..2)
+                    .map(|row| ROWS + 12 * row)
+                    .find(|&at| u64::from(word(&data[at..at + 4])) == rva)?;
+                Some((
+                    at as u64,
+                    0x480 + at as u64,
+                    data[at..at + 12].try_into().ok()?,
+                ))
+            };
+            parse_catches(POINTER as u64, BASE, 0x300..0x340, read, read, row)
+        };
+
+        let (targets, witnesses) = parse(&valid).unwrap();
+        let found: Vec<_> = targets
+            .iter()
+            .map(|row| {
+                (
+                    row.protected_start - BASE,
+                    row.protected_end - BASE,
+                    row.target - BASE,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (0x304, 0x310, 0x312),
+                (0x304, 0x320, 0x322),
+                (0x304, 0x320, 0x330)
+            ]
+        );
+        for (file_offset, bytes) in targets
+            .iter()
+            .map(|row| (row.file_offset, &row.bytes))
+            .chain(witnesses.iter().map(|row| (row.file_offset, &row.bytes)))
+        {
+            let at = file_offset as usize - 0x480;
+            assert_eq!(&valid[at..at + bytes.len()], bytes);
+        }
+
+        for (at, value) in [
+            (0x180 + 20, 0),               // no IP-to-state rows
+            (0x180 + 20, MAX_STATES + 1),  // more than the limit
+            (IP + 8, 0x303),               // rows out of order
+            (IP + 4, 2),                   // no guarded code of the inner try
+            (0x200 + 12, 0x401),           // a funclet without an unwind row
+            (ROWS + 4, INNER as u32),      // an empty funclet
+            (ROWS + 4, INNER as u32 + 20), // a funclet cut before its return
+            (INNER as usize + 16, 0x100),  // a continuation outside the owner
+        ] {
+            let mut data = valid.clone();
+            words(&mut data, at, &[value]);
+            assert!(parse(&data).is_none(), "0x{value:x} at 0x{at:x}");
         }
     }
 

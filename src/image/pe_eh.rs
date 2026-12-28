@@ -66,6 +66,10 @@ pub(crate) struct UnwindRule {
     /// [`MAX_DIRECTORY_ROWS`] (sweep v129, and one-function commands on an
     /// image with more than [`LEGACY_DIRECTORY_ROWS`] rows).
     pub any_size: bool,
+    /// FH3 catches of every type are read for their continuations
+    /// (`fh3::parse_catches`; `AnalysisProfile::Current`), not only the one
+    /// catch-all shape of `fh3::parse_scope`.
+    pub fh3_catches: bool,
 }
 
 impl UnwindRule {
@@ -73,6 +77,7 @@ impl UnwindRule {
     pub(crate) const ANY_SIZE: Self = Self {
         in_code: true,
         any_size: true,
+        fh3_catches: false,
     };
 }
 
@@ -83,6 +88,7 @@ impl From<bool> for UnwindRule {
         Self {
             in_code,
             any_size: false,
+            fh3_catches: false,
         }
     }
 }
@@ -163,7 +169,7 @@ pub(crate) struct ScopeTable {
     /// Boxed, like `fh3`: the earlier reader keeps one table-sized slot per
     /// owner of the image, and most owners have neither.
     pub fh4: Option<Box<fh4::Fh4Data>>,
-    /// FH3 callbacks whose catch continuations are not decoded.
+    /// The callbacks an FH3 FuncInfo names.
     pub fh3: Option<Box<Fh3Data>>,
 }
 
@@ -181,7 +187,7 @@ pub(super) fn scope_table_by_kind_with_rethrows(
         return Ok(OwnerEvidence::Absent);
     }
     match kind_index(image, rule) {
-        Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows),
+        Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows, rule.fh3_catches),
         Err(reason) => Err(format!(
             "the exception directory is not indexed ({reason}), so this function's language handler, if it has one, is not read"
         )),
@@ -212,6 +218,7 @@ pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
     let rule = UnwindRule {
         in_code: true,
         any_size: image.pe_x64_large_exception_directory(),
+        fh3_catches: false,
     };
     kind_index(image, rule)
         .as_ref()
