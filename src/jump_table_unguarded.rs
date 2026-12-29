@@ -250,7 +250,7 @@ fn in_function_part(image: &Image, graph: &FunctionGraph, address: u64) -> bool 
 /// Whether `address` lies inside, not at the start of, an instruction of
 /// the graph. Blocks are sorted by start; the instruction holding the
 /// address starts in one of the last blocks that start at or below it.
-fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
+pub(super) fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
     let after = graph.blocks.partition_point(|block| block.start <= address);
     graph.blocks[..after].iter().rev().take(4).any(|block| {
         let at = block

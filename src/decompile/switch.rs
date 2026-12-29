@@ -233,6 +233,53 @@ struct Evaluate<'a> {
     unbiased: Option<(ValueId, u128)>,
 }
 
+/// The value `x` when `sel` is the low bits of its extension and is `x`
+/// itself for each of `0 ..= high`. MSVC extends the selector first
+/// (`movsxd rax, [m]` or `movsx rax, cl`; `cmp eax, 5`) and addresses the
+/// table with the whole register. A sign extension may be spelled
+/// `(zext(x) ^ s) - s`, `s` the sign bit of `x`.
+fn extended(function: &Function, sel: ValueId, high: u64) -> Option<ValueId> {
+    let Op::Extract { lo: 0, v: whole } = function.value(sel).op else {
+        return None;
+    };
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    let (inner, signed) = match function.value(whole).op {
+        Op::Ext { signed, v } => (v, signed),
+        Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), flipped, back) => {
+            let Op::Bin(BinaryOp::Xor, wide, sign) = function.value(flipped).op else {
+                return None;
+            };
+            let Op::Ext { signed: false, v } = function.value(wide).op else {
+                return None;
+            };
+            let bits = function.value(v).bits;
+            let back = match op {
+                BinaryOp::Add => constant(back)?.wrapping_neg() & mask(function.value(whole).bits),
+                _ => constant(back)?,
+            };
+            if !(1..=64).contains(&bits) || back != 1 << (bits - 1) || constant(sign)? != back {
+                return None;
+            }
+            (v, true)
+        }
+        _ => return None,
+    };
+    let (narrow, bits) = (function.value(inner).bits, function.value(sel).bits);
+    // Of a narrower value, the selector is also the bits the extension
+    // adds, which are zero as long as the value has no sign.
+    let same = match narrow.cmp(&bits) {
+        std::cmp::Ordering::Equal => true,
+        std::cmp::Ordering::Less => {
+            u128::from(high) <= mask(narrow.checked_sub(u16::from(signed))?)
+        }
+        std::cmp::Ordering::Greater => false,
+    };
+    same.then_some(inner)
+}
+
 /// The value and constant whose sum `sel` is.
 fn unbiased(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
     let constant = |id: ValueId| match function.value(id).op {
@@ -535,6 +582,9 @@ fn recover_one(
     // a switch only where a guard before it admits no row above the bound,
     // with the clamp evaluated for each admitted value.
     let clamped = evidence.encoding == crate::aarch64_jump_table::CLAMPED_ENCODING;
+    if let Some(SelectorProof::Tracked { upper_bound }) = evidence.selector_proof {
+        return recover_tracked(function, dispatch, evidence, u64::from(upper_bound));
+    }
     if evidence.default_address.is_none() && !clamped {
         return recover_masked(function, dispatch, evidence);
     }
@@ -713,6 +763,115 @@ fn recover_masked(
     Some(Switch {
         sel,
         // No guard: the dispatch block stands in, which no guard's arm is.
+        guard: dispatch,
+        cases,
+        image: read.into_iter().collect(),
+        assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
+    })
+}
+
+/// The switch of a table whose selector the graph bounds over every path to
+/// the jump (`jump_table::SelectorProof::Tracked`): one of `0 ..= high`, with
+/// a row for each, so the switch needs no default.
+///
+/// The selector is the first value on the way from the target expression to
+/// its operands that picks every row: the target, evaluated with it set to
+/// each number and loads served from the table's bytes, is the destination of
+/// that number's row. That is the register the table is read with. A value it
+/// is only the extension of is shown instead.
+fn recover_tracked(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    high: u64,
+) -> Option<Switch> {
+    if high >= MAX_CASES || evidence.entries.len() as u64 != high + 1 {
+        return None;
+    }
+    let block = function.blocks.get(dispatch as usize)?;
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let table = table_bytes(evidence)?;
+    let picks = |sel: ValueId| {
+        let mut read = BTreeMap::new();
+        for entry in &evidence.entries {
+            let mut evaluate = Evaluate {
+                function,
+                sel,
+                reload: None,
+                reloaded: None,
+                forward: false,
+                value: u128::from(entry.index),
+                table: &table,
+                read: std::mem::take(&mut read),
+                nodes: 0,
+                memo: Default::default(),
+                selects: false,
+                unbiased: None,
+            };
+            if evaluate.eval(*target) != Some(u128::from(entry.target_address)) {
+                return None;
+            }
+            read = evaluate.read;
+        }
+        Some(read)
+    };
+    let mut pending = std::collections::VecDeque::from([*target]);
+    let mut seen = Vec::new();
+    let (mut sel, mut read) = loop {
+        let id = pending.pop_front()?;
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_EXPRESSION_NODES {
+            return None;
+        }
+        seen.push(id);
+        let op = &function.values.get(id as usize)?.op;
+        if matches!(op, Op::Const(_)) {
+            continue;
+        }
+        if id != *target
+            && let Some(read) = picks(id)
+        {
+            break (id, read);
+        }
+        match op {
+            Op::Bin(_, a, b) => pending.extend([*a, *b]),
+            Op::Not(a) | Op::Neg(a) => pending.push_back(*a),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => pending.push_back(*v),
+            Op::Load { addr, .. } => pending.push_back(*addr),
+            _ => {}
+        }
+    };
+    // Below the sign bit of the narrower value both extensions keep it.
+    while let Op::Ext { v, .. } = function.value(sel).op
+        && u128::from(high) <= mask(function.value(v).bits.checked_sub(1)?)
+        && let Some(again) = picks(v)
+    {
+        (sel, read) = (v, again);
+    }
+    if let Some(inner) = extended(function, sel, high)
+        && let Some(again) = picks(inner)
+    {
+        (sel, read) = (inner, again);
+    }
+    let mut cases = Vec::with_capacity(evidence.entries.len());
+    for entry in &evidence.entries {
+        let next = targets
+            .iter()
+            .copied()
+            .find(|&next| function.blocks[next as usize].start == entry.target_address)?;
+        cases.push((u64::from(entry.index), next));
+    }
+    Some(Switch {
+        sel,
+        // No arm of one guard is the switch: the dispatch block stands in.
         guard: dispatch,
         cases,
         image: read.into_iter().collect(),

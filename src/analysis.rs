@@ -3950,6 +3950,7 @@ fn analyze_whole_function(
                 && image.info.format == "elf"
                 && image.info.architecture == "x86_64"),
         macho: intel_macho_tables,
+        ranges: outputs_027 && image.info.format == "pe" && image.info.architecture == "x86_64",
         ..dispatch_forms(image, profile, intel_macho_tables)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
@@ -4116,6 +4117,8 @@ pub(crate) fn dispatch_forms(
         // that are `Current` here are reduced to it (`analyze_whole_function`).
         unguarded: false,
         macho: false,
+        // Decided there as well.
+        ranges: false,
     }
 }
 
@@ -5986,6 +5989,8 @@ fn refine(
     };
     let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
     let mut proposals = TableProposals::default();
+    // Calls that end their path at the rows of a table, by the table.
+    let mut table_ends: BTreeMap<u64, u64> = BTreeMap::new();
     // Mach-O arm64 under `Current` itself follows a `BR` to the address an
     // ADRP and an ADD on its one path form (sweeps from v168).
     let register_branches = isa == InstructionSet::Aarch64
@@ -6056,13 +6061,40 @@ fn refine(
                 break;
             }
             tables.push(dispatch);
-            let proposed = analyze(&tables, &noreturn).ok().and_then(|candidate| {
+            let verified = |candidate: FunctionGraph| {
                 let guards = tables
                     .iter()
                     .map(|table| verified_dispatch(&candidate, table, true, reentry_image))
-                    .collect::<Option<Vec<_>>>()?;
-                Some((candidate, guards))
-            });
+                    .collect::<Option<Vec<_>>>();
+                match guards {
+                    Some(guards) => Ok((candidate, guards)),
+                    None => Err(candidate),
+                }
+            };
+            let proposed = match analyze(&tables, &noreturn).map(verified) {
+                Ok(Ok(proposed)) => Some(proposed),
+                Ok(Err(refused)) if unoptimized_dispatch.ranges => {
+                    // Its cases may end in a call right in front of the
+                    // table, behind which the graph read the rows as code.
+                    let ends = calls_before_tables(image, &refused, isa, &tables);
+                    let mut trial = noreturn.clone();
+                    let mut cut = Vec::new();
+                    for (address, table, evidence) in ends {
+                        if trial.insert(address, evidence).is_none() {
+                            cut.push((address, table));
+                        }
+                    }
+                    let proposed = (!cut.is_empty())
+                        .then(|| verified(analyze(&tables, &trial).ok()?).ok())
+                        .flatten();
+                    if proposed.is_some() {
+                        noreturn = trial;
+                        table_ends.extend(cut);
+                    }
+                    proposed
+                }
+                _ => None,
+            };
             if let Some((candidate, guards)) = proposed {
                 for (table, guards) in tables.iter_mut().zip(guards) {
                     table.evidence.reentry_guards = guards;
@@ -6146,11 +6178,27 @@ fn refine(
                 }
                 None => {
                     changed = true;
-                    false
+                    // A case found since may come back with a larger value:
+                    // the table then has the rows for it too. Or it comes
+                    // back past the check another reader relied on.
+                    let taken = current.iter().find(|again| {
+                        again.jump_address == table.jump_address && again.takes_over(table)
+                    });
+                    if let Some(again) = taken {
+                        *table = again.clone();
+                    }
+                    taken.is_some()
                 }
             }
         });
         if changed {
+            noreturn.retain(|address, _| {
+                table_ends.get(address).is_none_or(|end| {
+                    tables
+                        .iter()
+                        .any(|table| table.evidence.table_address == *end)
+                })
+            });
             graph = analyze(&tables, &noreturn)?;
         }
         settled = !changed || tables.is_empty();
@@ -6159,7 +6207,25 @@ fn refine(
         // Not settled within the bound: keep no table rather than one that
         // was not confirmed on the graph it completes.
         tables.clear();
+        noreturn.retain(|address, _| !table_ends.contains_key(address));
         graph = analyze(&tables, &noreturn)?;
+    }
+    if tables.iter().any(crate::jump_table::Dispatch::is_tracked) {
+        // Rows may have been added since the proposal was verified.
+        let refused = tables
+            .iter()
+            .any(|table| verified_dispatch(&graph, table, true, reentry_image).is_none());
+        if refused {
+            tables.retain(|table| !table.is_tracked());
+            noreturn.retain(|address, _| {
+                table_ends.get(address).is_none_or(|end| {
+                    tables
+                        .iter()
+                        .any(|table| table.evidence.table_address == *end)
+                })
+            });
+            graph = analyze(&tables, &noreturn)?;
+        }
     }
     let tail = tail_jumps(image, &graph, isa);
     if !tail.is_empty() {
@@ -6397,6 +6463,51 @@ fn function_end_calls(
         }
     }
     found
+}
+
+/// Calls of `graph` that still fall through into the rows of one of `tables`,
+/// or into alignment padding in front of them: with the table's address and
+/// the evidence as the text of the warning. MSVC places a table right behind
+/// the function's last call when that does not return (a failed range check).
+/// The jump reads the bytes as rows, so they are no code.
+fn calls_before_tables(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+) -> Vec<(u64, u64, String)> {
+    let spans: Vec<(std::ops::Range<u64>, u64)> = tables
+        .iter()
+        .flat_map(|table| {
+            let end = table.evidence.table_address;
+            table.data_ranges().map(move |span| (span, end))
+        })
+        .collect();
+    let holds = |address: u64| spans.iter().any(|(span, _)| span.contains(&address));
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| {
+            matches!(record.flow.as_str(), "call" | "indirect_call")
+                && !record.successors.is_empty()
+        })
+        .filter_map(|record| {
+            let next = record.address.checked_add(u64::from(record.size))?;
+            let Some(AfterCall::DeclaredStart(start)) = after_call(image, isa, next, &holds) else {
+                return None;
+            };
+            let (_, table) = spans.iter().find(|(span, _)| span.contains(&start))?;
+            Some((
+                record.address,
+                *table,
+                format!(
+                    "{FUNCTION_END_WARNING_PREFIX}call at 0x{:x}: the function's jump table follows it at 0x{start:x}; the call does not return here, or control continues outside this function",
+                    record.address
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// Prefix of the warning naming a jump by which a compiler-split part of a

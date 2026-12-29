@@ -71,6 +71,10 @@ pub enum SelectorProof {
         shift: u8,
         calculation_addresses: Vec<u64>,
     },
+    /// The most the selector holds at the jump over every path of the graph
+    /// (`ranges`). Such a table has no default: what the comparisons in front
+    /// of it send elsewhere does not come to the jump.
+    Tracked { upper_bound: u32 },
 }
 
 mod rounded_mask {
@@ -122,6 +126,54 @@ pub(crate) struct Dispatch {
     /// protected range, and from nowhere else outside that range.
     pub compare_address: u64,
     pub evidence: JumpTableEvidence,
+}
+
+impl Dispatch {
+    /// Whether the range reader (`ranges`) found it.
+    pub(crate) fn is_tracked(&self) -> bool {
+        matches!(
+            self.evidence.selector_proof,
+            Some(SelectorProof::Tracked { .. })
+        )
+    }
+
+    /// Whether the range reader reads the table of `other` with more rows, or
+    /// reads it where another reader no longer does.
+    pub(crate) fn takes_over(&self, other: &Self) -> bool {
+        let rows = |table: &Self| {
+            table
+                .evidence
+                .entries
+                .iter()
+                .map(|row| row.target_address)
+                .collect::<Vec<_>>()
+        };
+        let more = self.evidence.entries.len() > other.evidence.entries.len();
+        self.is_tracked()
+            && self.evidence.table_address == other.evidence.table_address
+            && (more || !other.is_tracked())
+            && rows(self).starts_with(&rows(other))
+    }
+
+    /// The addresses the dispatch reads: the rows, and the byte map.
+    pub(crate) fn data_ranges(&self) -> impl Iterator<Item = std::ops::Range<u64>> {
+        let evidence = &self.evidence;
+        let width = evidence
+            .entries
+            .first()
+            .map_or(0, |row| row.bytes.len() as u64 / 2);
+        let end = evidence
+            .entries
+            .iter()
+            .map(|row| row.entry_address.saturating_add(width))
+            .max()
+            .unwrap_or(evidence.table_address);
+        let map = evidence
+            .index_remap
+            .as_ref()
+            .map(|map| map.address..map.address.saturating_add(map.bytes.len() as u64 / 2));
+        std::iter::once(evidence.table_address..end).chain(map)
+    }
 }
 
 pub(crate) fn infer(image: &Image, graph: &FunctionGraph) -> Option<Dispatch> {
@@ -308,6 +360,11 @@ pub(crate) fn infer_all(
             }
         }
     }
+    if forms.ranges && !prospero {
+        // Behind the others, whose table is tried first where both read one.
+        let more = ranges::infer(image, graph, &found);
+        found.extend(more);
+    }
     found
 }
 
@@ -381,6 +438,9 @@ pub(crate) struct DispatchForms {
     /// read in: from 0.2.5 on (`analysis::reads_intel_macho_tables`). No
     /// earlier plan reads one.
     pub macho: bool,
+    /// Tables whose bound and base are followed over the whole function
+    /// (`ranges::infer`): PE x64 under `AnalysisProfile::Current` itself.
+    pub ranges: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -389,6 +449,8 @@ mod bounds;
 mod constant;
 #[path = "jump_table_general.rs"]
 mod general;
+#[path = "jump_table_ranges.rs"]
+mod ranges;
 #[path = "jump_table_reentry.rs"]
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]

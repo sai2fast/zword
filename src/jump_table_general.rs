@@ -214,7 +214,7 @@ impl EntryStates {
     }
 }
 
-fn gpr(register: Register) -> Option<usize> {
+pub(super) fn gpr(register: Register) -> Option<usize> {
     let full = register.full_register();
     (Register::RAX..=Register::R15)
         .contains(&full)
@@ -224,7 +224,7 @@ fn gpr(register: Register) -> Option<usize> {
 /// Registers a callee preserves: RBX, RBP, RSP and R12 to R15 under the
 /// System V AMD64 ABI, and RSI and RDI as well under the Microsoft x64
 /// convention.
-fn preserved(format: &str, index: usize) -> bool {
+pub(super) fn preserved(format: &str, index: usize) -> bool {
     matches!(index, 3 | 4 | 5 | 12..=15) || (format == "pe" && matches!(index, 6 | 7))
 }
 
@@ -1367,7 +1367,7 @@ fn evaluate_records(
     })
 }
 
-fn table_encoding(
+pub(super) fn table_encoding(
     row_bytes: u8,
     signed: bool,
     base: Option<u64>,
@@ -1462,12 +1462,12 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
         .then_some(())
 }
 
-const REGISTER_NAMES: [&str; 16] = [
+pub(super) const REGISTER_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
 ];
 
-fn register_is_high_byte(register: Register) -> bool {
+pub(super) fn register_is_high_byte(register: Register) -> bool {
     matches!(
         register,
         Register::AH | Register::BH | Register::CH | Register::DH
