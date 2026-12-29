@@ -268,6 +268,10 @@ A DOS `.EXE` file opens directly. A `.COM` file has no header: declare it with
 
 ## One-call questions
 
+On x86-64 ELF and PE, `callers` reports `return_use` when every indexed direct call to the function immediately sign-extends EAX into RAX or every one zero-extends it with `mov eax, eax`. The inferred type describes how callers interpret the low 32 bits, not a source declaration: an explicit cast can give the same instructions. Check `reference_index_complete` and the example addresses `first_call` and `first_use`. Mixed uses, other references or more than 64 sites give no hint.
+
+Run `callers` first to build the reference index. The first page of `decompile` for an indexed function can then include `decompilation.return_use` if the reference index is in memory or at most 2 MiB on disk. Stored pseudocode and `--text` do not change.
+
 These commands answer a question about a native binary from a file path or a binary ID alone. A path is imported on first use, and no sweep is needed:
 
 ```text
