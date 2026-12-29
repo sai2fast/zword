@@ -21,9 +21,10 @@ use crate::pe_header::{self, PeHeaderReport};
 use crate::pe_metadata;
 
 mod graphics;
+mod upx_check;
 
 /// Every criterion, in the order of the report.
-pub const CRITERIA: &[Criterion] = &[graphics::CRITERION];
+pub const CRITERIA: &[Criterion] = &[graphics::CRITERION, upx_check::CRITERION];
 
 /// Most file bytes one search reads.
 const MAX_SCAN: u64 = 1 << 30;
