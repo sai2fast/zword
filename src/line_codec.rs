@@ -428,6 +428,30 @@ impl<'a> Reader<'a> {
 
 /// Decode a chunk that [`encode`] wrote, whose bytes the caller has verified.
 pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> {
+    decode_rows::<true, _>(
+        bytes,
+        max_lines,
+        |text, source, stack_accesses, call_sites, tokens| SourceLine {
+            text: text.to_owned(),
+            source,
+            stack_accesses,
+            call_sites,
+            tokens,
+        },
+    )
+}
+
+/// A sequential export needs just the original spelling. Validate the entire
+/// chunk, including token and span evidence, before exposing any borrowed text.
+pub(crate) fn verified_text(bytes: &[u8], max_lines: usize) -> Result<Vec<&str>> {
+    decode_rows::<false, _>(bytes, max_lines, |text, _, _, _, _| text)
+}
+
+fn decode_rows<'a, const MATERIALIZE: bool, T>(
+    bytes: &'a [u8],
+    max_lines: usize,
+    row: impl Fn(&'a str, Option<SourceSpan>, Vec<StackAccess>, Vec<CallSiteEvidence>, Vec<Token>) -> T,
+) -> Result<Vec<T>> {
     let mut header = Reader(bytes);
     let version = header.byte()?;
     ensure!(
@@ -480,8 +504,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
             "line text exceeds its stream"
         );
         let text = std::str::from_utf8(streams[TEXT].take(text_len as usize)?)
-            .context("line text is not UTF-8")?
-            .to_owned();
+            .context("line text is not UTF-8")?;
         let flags = streams[STRUCTURE].byte()?;
         ensure!(
             flags & !allowed_flags == 0 && (flags & TEXT_BYTES == 0 || flags & HAS_SOURCE != 0),
@@ -499,17 +522,20 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
                 );
                 let count = count as usize;
                 let raw = streams[BYTES].take(count)?;
-                let mut hex = String::with_capacity(count * 2);
-                for byte in raw {
-                    use std::fmt::Write;
-                    let _ = write!(hex, "{byte:02x}");
+                if MATERIALIZE {
+                    crate::analysis::hex(raw)
+                } else {
+                    String::new()
                 }
-                hex
             } else {
                 let length = streams[EXTRA].length()?;
-                std::str::from_utf8(streams[EXTRA].take(length)?)
-                    .context("span bytes are not UTF-8")?
-                    .to_owned()
+                let span = std::str::from_utf8(streams[EXTRA].take(length)?)
+                    .context("span bytes are not UTF-8")?;
+                if MATERIALIZE {
+                    span.to_owned()
+                } else {
+                    String::new()
+                }
             };
             Some(SourceSpan {
                 address,
@@ -547,7 +573,9 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
                 count > 0 && count <= streams[STRUCTURE].0.len() as u64 / 3,
                 "token count exceeds its stream"
             );
-            tokens.reserve(count as usize);
+            if MATERIALIZE {
+                tokens.reserve(count as usize);
+            }
             let mut previous_token_end = 0_u64;
             for _ in 0..count {
                 let structure = &mut streams[STRUCTURE];
@@ -617,16 +645,13 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
                     serde::de::value::SeqDeserializer::<_, serde::de::value::Error>::new(
                         numbers.iter().copied(),
                     );
-                tokens.push(Token::deserialize(deserializer).context("decoding a token")?);
+                let token = Token::deserialize(deserializer).context("decoding a token")?;
+                if MATERIALIZE {
+                    tokens.push(token);
+                }
             }
         }
-        lines.push(SourceLine {
-            text,
-            source,
-            call_sites,
-            stack_accesses,
-            tokens,
-        });
+        lines.push(row(text, source, stack_accesses, call_sites, tokens));
     }
     ensure!(
         streams.iter().all(|stream| stream.0.is_empty()),
@@ -664,6 +689,31 @@ mod tests {
     }
 
     #[test]
+    fn text_only_checks_metadata_and_matches_the_full_decoder() {
+        let original = joined(&encode(&lines()).unwrap());
+        let compare = |chunk: &[u8]| {
+            let full = decode(chunk, 128);
+            let text = verified_text(chunk, 128);
+            assert_eq!(full.is_ok(), text.is_ok());
+            if let Ok(lines) = full {
+                assert_eq!(
+                    text.unwrap(),
+                    lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>()
+                );
+            }
+        };
+        assert!(verified_text(&original, 128).is_ok());
+        compare(&original);
+        for at in 0..original.len() {
+            compare(&original[..at]);
+            let mut changed = original.clone();
+            changed[at] ^= 0x80;
+            compare(&changed);
+        }
+        assert!(verified_text(&original, 1).is_err());
+    }
+
+    #[test]
     fn lines_round_trip_exactly() {
         let lines = lines();
         let encoded = joined(&encode(&lines).unwrap());
@@ -696,6 +746,7 @@ mod tests {
             serde_json::to_string(&decode(&first, 128).unwrap()).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
+        assert_eq!(verified_text(&first, 128).unwrap(), ["x"]);
         let second = [
             2, 1, 2, 1, 0, 0, 3, 2, 0, 1, 1, b'x', 0x20, 2, 0, 0xab, 0xcd,
         ];
@@ -707,6 +758,7 @@ mod tests {
         let mut unknown = second;
         unknown[0] = 3;
         assert!(decode(&unknown, 128).is_err());
+        assert!(verified_text(&unknown, 128).is_err());
     }
 
     #[test]

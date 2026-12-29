@@ -1985,6 +1985,21 @@ fn visit_verified_lines(
         "decompilation graph does not match the sweep result"
     );
     for chunk in &manifest.chunks {
+        if manifest.line_encoding == Some(line_codec::LINE_ENCODING) {
+            // An export walks each chunk once. Avoid filling the interactive
+            // page cache and allocating a SourceLine and token vector per line.
+            let bytes = storage.read_blob(&chunk.blob)?;
+            verify_chunk(&chunk.blob, &bytes)?;
+            let lines = line_codec::verified_text(&bytes, MAX_DECOMPILATION_PAGE_LINES)?;
+            ensure!(
+                lines.len() == chunk.line_count,
+                "pseudocode chunk has an unexpected line count"
+            );
+            for text in lines {
+                visit(text)?;
+            }
+            continue;
+        }
         let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
         ensure!(
             decoded.len() == chunk.line_count,
@@ -2070,6 +2085,15 @@ impl BlobStorage {
     }
 }
 
+fn verify_chunk(blob: &SemanticBlob, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        crate::analysis::hex(&FastSha256::digest(bytes)) == blob.sha256,
+        "SHA-256 verification failed for pseudocode chunk {}",
+        blob.sha256
+    );
+    Ok(())
+}
+
 /// Decode the verified bytes of one line chunk, through the shared cache.
 /// The cache key names the encoding as well as the digest: the same bytes
 /// read under another encoding are decoded under that one, never answered
@@ -2087,11 +2111,7 @@ fn decode_line_chunk(
         let lines: Vec<SourceLine> = match encoding {
             None => decode_hashed_json(bytes, &blob.sha256)?,
             Some(_) => {
-                ensure!(
-                    format!("{:x}", Sha256::digest(bytes)) == blob.sha256,
-                    "SHA-256 verification failed for pseudocode chunk {}",
-                    blob.sha256
-                );
+                verify_chunk(blob, bytes)?;
                 line_codec::decode(bytes, MAX_DECOMPILATION_PAGE_LINES)?
             }
         };
