@@ -5,6 +5,7 @@
 ### Added
 
 - **`zword traits` says what a program is made with.** One JSON answer names what was found and the bytes, import or neighbouring file each finding rests on. What does not apply and what could not be checked are listed apart from what was checked without a finding. The first criterion names the graphics interfaces (Direct3D, DirectDraw, OpenGL, Vulkan, Metal, Glide).
+- **`zword traits` shows which processor extensions a program's code holds.** `cpu-features` follows the code of x86 and ARM64 programs and lists AVX2, AVX-512, AES, SHA, NEON, SVE and others with their instructions and places, what is only met in bytes no path reaches, and whether the program asks the processor (`cpuid`, `xgetbv`, `mrs`, `getauxval` and the like).
 
 ## 0.2.7 · 2026-12-29
 

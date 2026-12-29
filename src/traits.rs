@@ -20,10 +20,11 @@ use serde::Serialize;
 use crate::pe_header::{self, PeHeaderReport};
 use crate::pe_metadata;
 
+mod cpu_features;
 mod graphics;
 
 /// Every criterion, in the order of the report.
-pub const CRITERIA: &[Criterion] = &[graphics::CRITERION];
+pub const CRITERIA: &[Criterion] = &[graphics::CRITERION, cpu_features::CRITERION];
 
 /// Most file bytes one search reads.
 const MAX_SCAN: u64 = 1 << 30;
