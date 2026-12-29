@@ -77,7 +77,17 @@ fn a_call_whose_result_only_the_next_test_reads_is_printed_in_the_test() {
         block(3, &[0x10], vec![store(absolute(0x2000), constant(1))]),
         block(0x10, &[], vec![write("rax", constant(7)), ret()]),
     ]);
-    let (_, printed) = checked("folded test", &ir, "pe");
+    let (output, printed) = checked("folded test", &ir, "pe");
+    let tokens: usize = output
+        .decompilation
+        .lines
+        .iter()
+        .map(|line| line.tokens.len())
+        .sum();
+    assert_eq!(
+        output.emitted.as_ref().unwrap().stats.tokens as usize,
+        tokens
+    );
     assert_eq!(
         body(&printed),
         [

@@ -11,9 +11,9 @@ ilp32be.elf | a64973619dfc | 71a43005453d
 a32.elf | f29204db5cd5
 m7.elf | e57dee931848
 rv64.elf | 4d20d5c91c00
-ppc32.elf | 92f7c9a82c47
-ppc64.elf | 46154f4b44fe
-ppc64le.elf | f310cbf0100a
+ppc32.elf | e064d45ca975
+ppc64.elf | b7752a57bb9a
+ppc64le.elf | 7bf98ec58128
 ppu.elf | ba149d078122
 spu.elf | ee02b85f5fac
 mips1.elf | e7a96d6ac4c7
@@ -38,7 +38,7 @@ mwatch.dylib | a966a82dfcad | cdb97966c0b8
 wiiu.elf | 0b983c61b99b
 wiiu.rpx | 29c4b13cc0e2
 vita.velf | 10182e4909b4
-mixed.gba | 730b4e211991
+mixed.gba | e93ee277a0bc
 r5900.elf | c9d9e47cd0f4
 a64.raw | f1a5fe75f1e6
 a32.raw | c63f64d6b234

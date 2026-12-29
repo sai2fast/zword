@@ -314,8 +314,9 @@ impl Line {
 /// two at a time.
 const MAX_SPARE_LINES: usize = 4;
 
-fn call_site_bytes(sites: &[CallSiteEvidence]) -> usize {
-    sites.iter().map(CallSiteEvidence::encoded_size_hint).sum()
+fn line_bytes(text: &str, tokens: &[Token], sites: &[CallSiteEvidence]) -> usize {
+    let site_bytes: usize = sites.iter().map(CallSiteEvidence::encoded_size_hint).sum();
+    text.len() + 1 + tokens.len() * 16 + site_bytes
 }
 
 /// Text short enough to format on the stack: a literal, a variable name or
@@ -1169,8 +1170,7 @@ impl Printer<'_> {
             self.recycle(line);
             return;
         }
-        self.bytes +=
-            line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites);
+        self.bytes += line_bytes(&line.text, &line.tokens, &line.call_sites);
         if self.bytes > MAX_TEXT_BYTES - 64 || self.lines.len() >= MAX_LINES - 1 {
             self.limited = true;
             self.recycle(line);
@@ -1205,6 +1205,18 @@ impl Printer<'_> {
             tokens: line.tokens.as_slice().to_vec(),
         });
         self.recycle(line);
+    }
+
+    /// Undo the token and byte charges of a line removed from the output.
+    /// If it joins another line, `push` counts the tokens that survive there.
+    /// The caller handles the recorded pieces.
+    fn pop_line(&mut self) -> SourceLine {
+        let line = self.lines.pop().expect("a previously pushed line");
+        self.stats.tokens = self.stats.tokens.saturating_sub(line.tokens.len() as u32);
+        self.bytes =
+            self.bytes
+                .saturating_sub(line_bytes(&line.text, &line.tokens, &line.call_sites));
+        line
     }
 
     /// A new line at `indent`, in the buffers of a line already pushed.
@@ -4021,7 +4033,7 @@ impl Printer<'_> {
             self.hidden.extend(after);
             return false;
         }
-        let body = self.lines.pop().expect("the statement line");
+        let body = self.pop_line();
         if self.record {
             let run = self.runs.pop().unwrap_or_default();
             line.pieces.extend(run);
@@ -7187,7 +7199,7 @@ impl Printer<'_> {
             self.open_blocks.pop();
             self.block_open[number as usize] = false;
             if self.lines.len() == mark + 1 {
-                let body = self.lines.pop().expect("the statement line");
+                let body = self.pop_line();
                 if self.record {
                     // The arm's statements in their order: those that print
                     // nothing, and the one on the line.
@@ -7606,7 +7618,7 @@ impl Printer<'_> {
             self.record_arm(line, nodes, Some(statement), None);
             return;
         }
-        let body = self.lines.pop().expect("the statement line");
+        let body = self.pop_line();
         let run = if self.record {
             self.runs.pop().map(|mut run| {
                 run.extend(after);
@@ -7615,11 +7627,6 @@ impl Printer<'_> {
         } else {
             None
         };
-        // The line prints again as part of this one.
-        self.stats.tokens = self.stats.tokens.saturating_sub(body.tokens.len() as u32);
-        self.bytes = self.bytes.saturating_sub(
-            body.text.len() + 1 + body.tokens.len() * 16 + call_site_bytes(&body.call_sites),
-        );
         let text = body.text.as_str();
         let from = text.find(" = ").map_or(text.len(), |at| at + 3);
         let to = text
@@ -10190,7 +10197,7 @@ impl Printer<'_> {
             }
             let wanted: usize = lines
                 .iter()
-                .map(|line| line.text.len() + 1 + line.tokens.len() * 16)
+                .map(|line| line_bytes(&line.text, &line.tokens, &line.call_sites))
                 .sum();
             if widths == 0 || self.frame_layout_fits(lines.len(), wanted) {
                 break (lines, wanted);
@@ -10199,15 +10206,10 @@ impl Printer<'_> {
         };
         // The body gives way to the declarations at the output limits.
         let room = (MAX_LINES - 1).saturating_sub(lines.len());
-        let size = |line: &SourceLine| {
-            line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites)
-        };
         while self.lines.len() > self.header_end
             && (self.lines.len() > room || self.bytes + wanted > MAX_TEXT_BYTES - 64)
         {
-            if let Some(line) = self.lines.pop() {
-                self.bytes = self.bytes.saturating_sub(size(&line));
-            }
+            self.pop_line();
             self.limited = true;
         }
         if self.record {
