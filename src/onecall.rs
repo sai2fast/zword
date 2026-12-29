@@ -1706,7 +1706,11 @@ impl<'a> Session<'a> {
 
     /// The reference index of `index` when this process or the store has
     /// one. It is never built here.
-    fn stored_references(&self, index: &FunctionIndex) -> Result<Option<Arc<QuickRefs>>> {
+    fn stored_references(
+        &self,
+        index: &FunctionIndex,
+        max_bytes: u64,
+    ) -> Result<Option<Arc<QuickRefs>>> {
         if let Some(cache) = self.cache
             && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
             && refs.header.function_index_id == index.index_id()
@@ -1714,7 +1718,7 @@ impl<'a> Session<'a> {
             return Ok(Some(refs));
         }
         Ok(
-            match quick_refs::load(self.root, self.binary_id, index.index_id())? {
+            match quick_refs::load_within(self.root, self.binary_id, index.index_id(), max_bytes)? {
                 quick_refs::Stored::Ready(refs) => Some(Arc::new(refs)),
                 quick_refs::Stored::Absent | quick_refs::Stored::Damaged(_) => None,
             },
@@ -4776,6 +4780,13 @@ pub fn call_graph(
             (Subject::Address(_), Some(function)) => vec![(function.address, NameKind::Function)],
             _ => resolved.targets.clone(),
         };
+        if !unresolved
+            && through_plt.is_empty()
+            && let [(entry, NameKind::Function)] = targets.as_slice()
+            && let Some(usage) = return_use::indexed(session, &index, &refs, *entry)
+        {
+            result["return_use"] = usage;
+        }
         // Calls to the PLT stub of the subject's symbol are calls of the
         // subject through the PLT (issue #25).
         for stub in &through_plt {
@@ -6850,7 +6861,7 @@ fn assumed_entry_warning(
         if index.at_entry(entry).is_some() {
             return Ok(None);
         }
-        if let Some(refs) = session.stored_references(index)? {
+        if let Some(refs) = session.stored_references(index, u64::MAX)? {
             if refs
                 .range(entry, entry.saturating_add(1))
                 .any(|ordinal| refs.row(ordinal).kind.is_transfer())
@@ -7075,6 +7086,7 @@ fn decompile_function(
     // direct call's encoding from code of a known mode), as a sweep passes
     // its candidate's mode to the analysis.
     let mut index_arm_mode = None;
+    let mut return_use_index = None;
     // An image opened to find a declared start, handed to the analysis.
     let mut declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
@@ -7199,6 +7211,9 @@ fn decompile_function(
                     }
                     function_row = function_json(&index, &function);
                     index_arm_mode = function.arm_mode();
+                    if options.offset == 0 && index.header.architecture == "x86_64" {
+                        return_use_index = Some(Arc::clone(&index));
+                    }
                     if let Subject::Address(address) = subject
                         && *address != function.address
                     {
@@ -7561,6 +7576,14 @@ fn decompile_function(
             "part_of": owner.map(hex),
             "note": "The unwind tables describe this code as a part of another function, split from it (a .cold part, or an x64 chained unwind part), which runs in that function's frame. Decompiled alone from its own start, registers and stack slots it reads before writing hold that function's values, not arguments. The function is partial and its confidence is low; the header lines give the observed unwind evidence. Decompile part_of for the function it belongs to.",
         });
+    }
+    const MAX_RETURN_USE_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+    if let Some(index) = return_use_index
+        && !session.out_of_budget()
+        && let Ok(Some(refs)) = session.stored_references(&index, MAX_RETURN_USE_INDEX_BYTES)
+        && let Some(usage) = return_use::indexed(session, &index, &refs, entry)
+    {
+        result["decompilation"]["return_use"] = usage;
     }
     // The return-types layer dropped the function's result because every
     // caller in the image overwrites it: the reply says so, rather than
@@ -8081,6 +8104,7 @@ mod brief {
                         "confidence",
                         "note",
                         "returns",
+                        "return_use",
                         "function_end",
                         "landing_pads",
                         "unwind_part",
@@ -8583,7 +8607,7 @@ mod brief {
                     out.extend(pick(&full, &["message", "next"]));
                 }
                 out.insert(key.into(), rows(&full, key, graph_row));
-                out.extend(pick(&full, &["plt"]));
+                out.extend(pick(&full, &["plt", "return_use"]));
                 if out[key].as_array().is_some_and(|rows| {
                     rows.iter()
                         .any(|row| row.get("call_sites_truncated").is_some())
@@ -8678,6 +8702,8 @@ pub mod dataflow;
 
 /// Objective-C message sends as `callers` / `xrefs` edges of a method IMP.
 mod objc_callers;
+
+mod return_use;
 
 /// The emulator tools: run a function, or run until an address.
 pub mod emulate;
@@ -9879,6 +9905,64 @@ mod tests {
             index.index_id().to_owned(),
         );
         assert!(!reference_scans().lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn indexed_return_use_is_separate_from_the_saved_prototype() {
+        let scratch = fixtures::Scratch::new("onecall-return-use");
+        let root = &scratch.0;
+        let mut bytes = fixtures::elf64();
+        bytes[0x100..0x108].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0x48, 0x98, 0xc3]);
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let session = decompile_session(root, &binary_id, &open);
+        let subject = Subject::Name("helper".to_owned());
+        let ask = |session: &Session<'_>| decompile(session, &subject, DecompileOptions::default());
+        let cold = answered(&session, ask);
+        assert!(cold["decompilation"].get("return_use").is_none());
+        let callers = answered(&session, |session| {
+            call_graph(session, &subject, false, 0, 1)
+        });
+        let usage = &callers["return_use"];
+        assert_eq!(usage["inferred_type"], "int32_t");
+        assert_eq!(usage["first_call"], "0x400100");
+        assert_eq!(usage["first_use"], "0x400105");
+        assert_eq!(
+            shaped(Tool::Callers, Detail::Brief, callers.clone(), false)["return_use"],
+            *usage
+        );
+        let warm = answered(&decompile_session(root, &binary_id, &open), ask);
+        assert_eq!(
+            warm["decompilation"]["artifact_id"],
+            cold["decompilation"]["artifact_id"]
+        );
+        assert_eq!(warm["pseudocode"], cold["pseudocode"]);
+        assert_eq!(warm["decompilation"]["return_use"], *usage);
+        assert_eq!(
+            shaped(Tool::Decompile, Detail::Brief, warm, false)["decompilation"]["return_use"],
+            *usage
+        );
+    }
+
+    #[test]
+    fn return_use_requires_agreement_beyond_the_callers_page() {
+        let scratch = fixtures::Scratch::new("onecall-return-use-mixed");
+        let root = &scratch.0;
+        let mut bytes = fixtures::elf64();
+        bytes[0x100..0x108].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0x48, 0x98, 0xc3]);
+        bytes[0x120..0x128].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff, 0x89, 0xc0, 0xc3]);
+        let second_symbol = 0x300 + 72;
+        bytes[second_symbol + 8..second_symbol + 16].copy_from_slice(&0x400120_u64.to_le_bytes());
+        bytes[second_symbol + 16..second_symbol + 24].copy_from_slice(&8_u64.to_le_bytes());
+        let binary_id = import_fixture(root, &bytes);
+        let open = opener(root, &binary_id);
+        let session = decompile_session(root, &binary_id, &open);
+        let subject = Subject::Address(0x400110);
+        let callers = answered(&session, |session| {
+            call_graph(session, &subject, false, 0, 1)
+        });
+        assert_eq!(callers["total"], 2);
+        assert!(callers.get("return_use").is_none());
     }
 
     #[test]

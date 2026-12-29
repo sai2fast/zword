@@ -904,11 +904,21 @@ thread_local! {
 /// Load the published index if it exists, verifies, and was built for this
 /// function index.
 pub fn load(root: &Path, binary_id: &str, function_index_id: &str) -> Result<Stored> {
+    load_within(root, binary_id, function_index_id, MAX_INDEX_BYTES)
+}
+
+pub(crate) fn load_within(
+    root: &Path,
+    binary_id: &str,
+    function_index_id: &str,
+    max_bytes: u64,
+) -> Result<Stored> {
     let Ok(directory) = directory(root, binary_id, false) else {
         return Ok(Stored::Absent);
     };
     let path = directory.join(FILE_NAME);
-    let read = nav_file::read_with_admission(&path, MAGIC, MAX_INDEX_BYTES, |opened| {
+    let limit = max_bytes.min(MAX_INDEX_BYTES);
+    let read = nav_file::read_with_admission(&path, MAGIC, limit, |opened| {
         #[cfg(all(test, windows))]
         BEFORE_ADMISSION.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
