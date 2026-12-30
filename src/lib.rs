@@ -158,6 +158,7 @@ pub mod ir;
 pub mod iso9660;
 pub mod isolation;
 pub mod jump_table;
+mod jump_table_x86_16;
 pub mod jvm;
 mod jvm_archive;
 mod jvm_dynamic;
@@ -314,6 +315,7 @@ pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
 pub mod ne;
 // Plain DOS programs (MZ) without a newer format after the stub.
+pub mod dos_unpack;
 pub(crate) mod dos_view;
 pub mod mz;
 pub(crate) mod mz_frame;

@@ -33,7 +33,7 @@ fn put16(bytes: &mut [u8], at: usize, value: u16) {
 impl Dos {
     /// One segment that starts with `code` and also holds the stack. Each of
     /// `words` is the place of a segment word a relocation patches.
-    fn new(code: &[u8], words: &[u16]) -> Self {
+    pub(crate) fn new(code: &[u8], words: &[u16]) -> Self {
         let mut image = code.to_vec();
         image.resize(code.len().next_multiple_of(16), 0);
         Self {
@@ -81,7 +81,7 @@ impl Dos {
         file
     }
 
-    fn open(&self) -> Image {
+    pub(crate) fn open(&self) -> Image {
         open(&self.file()).unwrap()
     }
 }
@@ -617,6 +617,83 @@ fn a_call_into_another_segment_makes_code_and_a_stored_pointer_does_not() {
     assert_eq!(starts, [CODE, 0x1001_0000]);
     let source = CandidateEvidence::DirectCall { source: CODE };
     assert!(found.candidates[1].evidence.contains(&source));
+}
+
+/// Three segments. Code at 0 loads the paragraph of the third with `load`, and
+/// calls far to its start, which holds `target`, and to the second.
+fn calls_into_its_data(load: [u8; 5], target: &[u8]) -> Dos {
+    // call far 4:0; call far 2:0; ret
+    let calls = [0x9a, 0, 0, 4, 0, 0x9a, 0, 0, 2, 0, 0xc3];
+    let mut program = Dos::new(&[&load[..], &calls, &[0; 16]].concat(), &[1, 8, 13]);
+    assert_eq!(program.segment(&[0xcb; 32]), 2);
+    assert_eq!(program.segment(target), 4);
+    program
+}
+
+fn starts(image: &Image) -> Vec<u64> {
+    let found = discover(image, DiscoveryLimits::default());
+    found.candidates.iter().map(|c| c.address).collect()
+}
+
+#[test]
+fn far_calls_to_jump_slots_do_not_make_the_data_segment_code() {
+    const LOAD_DS: [u8; 5] = [0xbf, 4, 0, 0x8e, 0xdf]; // mov di, 4; mov ds, di
+    const LOAD_SS: [u8; 5] = [0xbf, 4, 0, 0x8e, 0xd7]; // mov di, 4; mov ss, di
+    const LOAD_ES: [u8; 5] = [0xbf, 4, 0, 0x8e, 0xc7]; // mov di, 4; mov es, di
+    const JUMP: &[u8] = &[0xea, 0, 0, 0, 0]; // jmp far 0:0, not relocated
+
+    // Zeros that a return follows are no function either.
+    let room = &[0, 0, 0, 0, 0xcb][..];
+    for (load, slot) in [(LOAD_DS, JUMP), (LOAD_SS, JUMP), (LOAD_SS, room)] {
+        let image = calls_into_its_data(load, slot).open();
+        assert!(!image.is_executable_address(0x1004_0000));
+        assert_eq!(starts(&image), [CODE, 0x1002_0000]);
+        let program = image.mz().unwrap();
+        // The call still names the slot; how it returns is not known.
+        assert_eq!(program.transfer_target(CODE + 5), Some(0x1004_0000));
+        assert_eq!(program.call_change(CODE + 5, false), None);
+        assert_eq!(program.call_change(CODE + 10, false), Some((0, false)));
+    }
+
+    // A function in the data segment (push bp; retf), or a jump elsewhere.
+    for (load, target) in [(LOAD_SS, &[0x55, 0xcb][..]), (LOAD_ES, JUMP)] {
+        let image = calls_into_its_data(load, target).open();
+        assert!(image.is_executable_address(0x1004_0000));
+    }
+}
+
+#[test]
+fn a_filled_jump_slot_leads_to_its_function() {
+    // mov di, 4; mov ss, di; call far 4:0; ret
+    let code = [0xbf, 4, 0, 0x8e, 0xd7, 0x9a, 0, 0, 4, 0, 0xc3];
+    let mut program = Dos::new(&[&code[..], &[0; 16]].concat(), &[1, 8]);
+    assert_eq!(program.segment(&[&[0, 0, 0xcb][..], &[0; 16]].concat()), 2);
+    // jmp far 2:2, called; jmp far 5:0, not called
+    let slots = [0xea, 2, 0, 2, 0, 0xea, 0, 0, 5, 0];
+    assert_eq!(program.segment(&slots), 4);
+    assert_eq!(program.segment(&[0xcb]), 5);
+    program.relocations.extend([(4, 3), (4, 8)]);
+    let image = program.open();
+
+    // Only the slot leads to the second function.
+    assert_eq!(starts(&image), [CODE, 0x1002_0002]);
+    assert!(!image.is_executable_address(0x1004_0000));
+    assert!(!image.is_executable_address(0x1005_0000));
+    let change = image.mz().unwrap().call_change(CODE + 5, false);
+    assert_eq!(change, Some((0, false)));
+}
+
+#[test]
+fn a_far_call_in_a_case_makes_code() {
+    // cmp bx, 0; ja 11; shl bx, 1; jmp cs:[bx+12]; 0c: call far 2:0; 11: ret
+    // 12: the table
+    let code = [
+        0x83, 0xfb, 0, 0x77, 0x0c, 0xd1, 0xe3, 0x2e, 0xff, 0xa7, 0x12, 0, 0x9a, 0, 0, 2, 0, 0xc3,
+        0x0c, 0,
+    ];
+    let mut program = Dos::new(&code, &[0x0f]);
+    assert_eq!(program.segment(&[0xcb]), 2);
+    assert_eq!(starts(&program.open()), [CODE, 0x1002_0000]);
 }
 
 #[test]

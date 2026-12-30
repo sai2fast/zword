@@ -2731,8 +2731,11 @@ impl Traversal<'_> {
                 if let (Some(program), DecodedInstruction::X86(x86)) = (image.mz(), &instruction) {
                     use crate::mz::Step;
                     match program.step(cursor, x86, dos_ah) {
-                        Some(Step::Far { call, target }) if call => direct_target = Some(target),
+                        Some(Step::Far { call, target }) if call => {
+                            direct_target = Some(program.slot_end(target).unwrap_or(target));
+                        }
                         Some(Step::Far { target, .. }) => {
+                            let target = program.slot_end(target).unwrap_or(target);
                             if self.is_code_address(target) {
                                 self.candidate(
                                     target,
@@ -2918,6 +2921,14 @@ impl Traversal<'_> {
                                     slot,
                                 },
                             );
+                        } else if let Some(targets) = image.mz().and_then(|program| {
+                            crate::jump_table_x86_16::targets(program, cursor, |address| {
+                                self.decoded.is_start(address)
+                            })
+                        }) {
+                            for target in targets {
+                                self.enqueue(target, confidence, isa);
+                            }
                         } else {
                             self.warnings
                                 .insert("control flow has unresolved successors");
