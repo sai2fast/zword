@@ -4567,6 +4567,29 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether the edges from `a` and from `b` to `to` copy the same values
+    /// into the variables of its phis.
+    fn edges_copy_the_same(&self, a: BlockId, b: BlockId, to: BlockId) -> bool {
+        self.function.blocks[to as usize].phis.iter().all(|&phi| {
+            if self.plan.kind[phi as usize] != Kind::Phi {
+                return true;
+            }
+            let Op::Phi { inputs, .. } = &self.function.value(phi).op else {
+                return false;
+            };
+            let input = |from: BlockId| {
+                inputs
+                    .iter()
+                    .find(|(pred, _)| *pred == from)
+                    .map(|&(_, value)| value)
+            };
+            match (input(a), input(b)) {
+                (Some(x), Some(y)) => self.same_input(x, y),
+                _ => false,
+            }
+        })
+    }
+
     /// Lay out the two-test condition `compound_shape` found: `if (a || b)
     /// shared else other`, as the tree `if (a) shared else { if (b) shared
     /// else other }` whose two `shared` arms are one laid-out region and
@@ -4719,6 +4742,11 @@ impl Builder<'_> {
     /// dispatch prints nothing of its own and the other arm is not where
     /// the innermost loop continues or ends, which only the loop's own
     /// `continue` or `break` reaches.
+    ///
+    /// `default` prints what the guard's edge copies into the join it leads
+    /// to. A table entry with the same destination takes the dispatch's edge,
+    /// so the guard stays an `if` when the two edges copy different values:
+    /// the switch then lists the entry as a `case` with its own copies.
     fn folded_guard(&self, guard: BlockId) -> Option<(BlockId, BlockId)> {
         let Terminator::Branch { then_, else_, .. } = self.function.blocks[guard as usize].term
         else {
@@ -4733,6 +4761,12 @@ impl Builder<'_> {
                         .is_some_and(|switch| switch.guard == guard)
                 })?;
         if dispatch == default || self.emitted[dispatch as usize] {
+            return None;
+        }
+        if self.switches.get(&dispatch).is_some_and(|switch| {
+            switch.keeps_default_rows && switch.cases.iter().any(|&(_, target)| target == default)
+        }) && !self.edges_copy_the_same(guard, dispatch, default)
+        {
             return None;
         }
         let source = &self.function.blocks[dispatch as usize];

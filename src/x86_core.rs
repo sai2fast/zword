@@ -923,7 +923,8 @@ fn writes_unreported_memory(instruction: &Instruction) -> bool {
     }
 }
 
-fn may_write(access: OpAccess) -> bool {
+/// Whether an operand, register or memory use with this access can change it.
+pub(crate) fn may_write(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite

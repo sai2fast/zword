@@ -17,19 +17,33 @@
 //! observed as at a return to the caller. A jump into the function's own
 //! blocks, or one with inferred destinations, is left as it is.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
 use super::calls::stack_pointer;
 use super::hir::{
-    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Declared, Function, Issue, IssueKind, Op,
-    RetLoc, Target, Terminator, ValueId, VarId,
+    Arg, ArgLoc, Assumption, AssumptionKind, BlockId, CallSite, Declared, Function, Issue,
+    IssueKind, Op, RetLoc, Target, Terminator, ValueId, VarId,
 };
 use super::origin::AssumptionId;
 use super::pipeline::GraphSideInfo;
 
 /// Operations followed when folding an address or a stack offset.
 const MAX_FOLD_DEPTH: u32 = 32;
+
+/// Most values one folding visits. The depth alone does not bound it: an
+/// operand used twice, or a join of several paths, is read once per way
+/// that leads to it.
+const MAX_FOLD_STEPS: u32 = 4_096;
+
+/// One value visited of the `steps` left, where there is one.
+fn step(steps: &mut u32) -> Option<()> {
+    *steps = steps.checked_sub(1)?;
+    Some(())
+}
 
 pub(super) fn register(function: &Function, root: &str) -> Option<VarId> {
     function
@@ -63,9 +77,15 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// The value as a constant, folding additions, subtractions and ORs of
 /// constants at the value's width.
 pub(crate) fn constant(function: &Function, id: ValueId, depth: u32) -> Option<u128> {
+    constant_within(function, id, depth, &mut { MAX_FOLD_STEPS })
+}
+
+/// [`constant`] within `steps`.
+fn constant_within(function: &Function, id: ValueId, depth: u32, steps: &mut u32) -> Option<u128> {
     if depth > MAX_FOLD_DEPTH {
         return None;
     }
+    step(steps)?;
     let value = function.values.get(id as usize)?;
     let mask = if value.bits >= 128 {
         u128::MAX
@@ -76,8 +96,8 @@ pub(crate) fn constant(function: &Function, id: ValueId, depth: u32) -> Option<u
         Op::Const(constant) => constant.get(),
         Op::Bin(op, a, b) => {
             let (a, b) = (
-                constant(function, *a, depth + 1)?,
-                constant(function, *b, depth + 1)?,
+                constant_within(function, *a, depth + 1, steps)?,
+                constant_within(function, *b, depth + 1, steps)?,
             );
             match op {
                 BinaryOp::Add => a.wrapping_add(b),
@@ -98,62 +118,191 @@ pub(super) fn entry_offset(
     sp: VarId,
     depth: u32,
 ) -> Option<i128> {
-    entry_offset_with(function, id, sp, depth, None)
+    entry_offset_with(function, id, sp, depth, &mut Reading::new(None))
 }
 
-/// [`entry_offset`] through joins of paths at one offset (see
-/// [`entry_offset_with`]): every path to the value brings the entry value
-/// of `sp` plus the same constant.
-pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
-    joined_offset(function, id, sp, 64)
-}
-
-/// [`joined_entry_offset`] for a 32-bit stack pointer.
+/// [`entry_offset`] of a 32-bit stack pointer, through joins of paths at one
+/// offset (see [`entry_offset_with`]).
 pub(crate) fn joined_entry_offset_32(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
-    joined_offset(function, id, sp, 32)
+    ReadJoins::new(false).offset_of_width(function, id, sp, 32)
 }
 
-fn joined_offset(function: &Function, id: ValueId, sp: VarId, width: u16) -> Option<i128> {
-    let mut joins = Joins {
-        assumed: Vec::new(),
-        budget: MAX_STACK_JOINS,
-        width,
-    };
-    entry_offset_with(function, id, sp, 0, Some(&mut joins))
+/// Most values all readings of one function visit that share a
+/// [`ReadJoins`].
+const MAX_SHARED_STEPS: u32 = 1 << 24;
+
+/// [`MAX_SHARED_STEPS`] where the readings keep nothing
+/// ([`ReadJoins::pointer_tails`]) and each may visit all that is left. The
+/// functions of real programs stay below 3,000, and a function that goes over
+/// it keeps its jump.
+const MAX_UNKEPT_STEPS: u32 = 1 << 20;
+
+/// What readings of one function found at its joins, for one stack
+/// pointer. A pass that judges the jumps of the function keeps it over all
+/// of them, so that a join is read once and not again for each value
+/// behind it and each jump. The pass may add values, but not change one.
+///
+/// Without `SemanticProfile::has_pointer_tail_calls` nothing is kept, each
+/// input of a join is read one level deeper than the join, and only the stack
+/// pointer at a jump is read through joins: the answers of those profiles
+/// rest on these bounds.
+pub(super) struct ReadJoins {
+    /// `SemanticProfile::has_pointer_tail_calls`.
+    pointer_tails: bool,
+    /// The values the readings may still visit.
+    steps: u32,
+    /// The joins at one offset.
+    known: BTreeMap<ValueId, i128>,
+    /// The joins that gave no offset.
+    failed: BTreeSet<ValueId>,
+}
+
+impl ReadJoins {
+    pub(super) fn new(pointer_tails: bool) -> Self {
+        Self {
+            pointer_tails,
+            steps: if pointer_tails {
+                MAX_SHARED_STEPS
+            } else {
+                MAX_UNKEPT_STEPS
+            },
+            known: BTreeMap::new(),
+            failed: BTreeSet::new(),
+        }
+    }
+
+    /// Whether other stack addresses than the stack pointer at a jump are
+    /// read through joins ([`Self::address_offset`]).
+    pub(super) fn reads_addresses(&self) -> bool {
+        self.pointer_tails
+    }
+
+    /// [`Self::entry_offset`] of any stack address, with `pointer_tails`.
+    pub(super) fn address_offset(
+        &mut self,
+        function: &Function,
+        id: ValueId,
+        sp: VarId,
+    ) -> Option<i128> {
+        self.pointer_tails
+            .then(|| self.entry_offset(function, id, sp))
+            .flatten()
+    }
+
+    /// [`entry_offset`] through joins of paths at one offset (see
+    /// [`entry_offset_with`]): every path to the value brings the entry
+    /// value of `sp` plus the same constant.
+    pub(super) fn entry_offset(
+        &mut self,
+        function: &Function,
+        id: ValueId,
+        sp: VarId,
+    ) -> Option<i128> {
+        self.offset_of_width(function, id, sp, 64)
+    }
+
+    /// [`Self::entry_offset`] of a stack pointer of `width` bits.
+    fn offset_of_width(
+        &mut self,
+        function: &Function,
+        id: ValueId,
+        sp: VarId,
+        width: u16,
+    ) -> Option<i128> {
+        // Without `pointer_tails` the depth and the number of joins are the bounds a
+        // reading is known by. The smaller number would refuse a stack
+        // pointer those let through.
+        let steps = if self.pointer_tails {
+            self.steps.min(MAX_FOLD_STEPS)
+        } else {
+            self.steps
+        };
+        let mut reading = Reading::new(Some(self));
+        reading.steps = steps;
+        reading.width = width;
+        let offset = entry_offset_with(function, id, sp, 0, &mut reading);
+        let visited = steps - reading.steps;
+        self.steps -= visited;
+        offset
+    }
+}
+
+/// One reading of a stack offset: the values it may still visit, and with
+/// `joins` the joins of paths it reads through.
+struct Reading<'a> {
+    steps: u32,
+    /// The width of the stack pointer.
+    width: u16,
+    joins: Option<Joins<'a>>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(joins: Option<&'a mut ReadJoins>) -> Self {
+        Self {
+            steps: MAX_FOLD_STEPS,
+            width: 64,
+            joins: joins.map(|read| Joins {
+                assumed: Vec::new(),
+                read,
+                budget: MAX_STACK_JOINS,
+            }),
+        }
+    }
+
+    /// Keeps what the join `id` gave, read with nothing assumed. That a
+    /// reading ran out says nothing about the join, and a join on a loop
+    /// leads back into itself until the reading runs out: only there does
+    /// the depth it is read at matter.
+    fn keep(&mut self, id: ValueId, offset: Option<i128>) {
+        let Some(joins) = self.joins.as_mut().filter(|joins| joins.read.pointer_tails) else {
+            return;
+        };
+        match offset {
+            Some(offset) => {
+                joins.read.known.insert(id, offset);
+            }
+            None if self.steps > 0 && joins.budget > 0 => {
+                joins.read.failed.insert(id);
+            }
+            None => {}
+        }
+    }
 }
 
 /// The joins [`entry_offset_with`] reads: those it assumes an offset for
 /// while it reads the paths that come back into them, and how many more it
 /// may read.
-struct Joins {
+struct Joins<'a> {
     assumed: Vec<(ValueId, i128)>,
+    /// The joins read with nothing assumed: paths that part and meet again
+    /// several times lead to one join many times over.
+    read: &'a mut ReadJoins,
     budget: u32,
-    /// The width of the stack pointer; 64 where no joins are read.
-    width: u16,
 }
 
 /// Most joins one reading of the stack pointer at a jump reads.
 const MAX_STACK_JOINS: u32 = 64;
 
-/// [`entry_offset`], and with `joins` (semantic profile bit 70) also a
-/// join at one offset: the stack pointer where paths that popped the same
-/// frame meet. The inputs that do not come back through the join itself
-/// must agree on the offset; then, with the join assumed at it, so must
-/// the inputs that do (a path that jumps back to the function's start
-/// with the caller's frame, as a tail jump of a function the graph merged
-/// into this one does).
+/// [`entry_offset`], and with `joins` in the `reading` (semantic profile
+/// bit 70) also a join at one offset: the stack pointer where paths that
+/// popped the same frame meet. The inputs that do not come back through
+/// the join itself must agree on the offset; then, with the join assumed
+/// at it, so must the inputs that do (a path that jumps back to the
+/// function's start with the caller's frame, as a tail jump of a function
+/// the graph merged into this one does).
 fn entry_offset_with(
     function: &Function,
     id: ValueId,
     sp: VarId,
     depth: u32,
-    mut joins: Option<&mut Joins>,
+    reading: &mut Reading<'_>,
 ) -> Option<i128> {
     if depth > MAX_FOLD_DEPTH {
         return None;
     }
+    step(&mut reading.steps)?;
     let value = function.values.get(id as usize)?;
-    let width = joins.as_ref().map_or(64, |joins| joins.width);
+    let width = reading.width;
     if value.bits != width {
         return None;
     }
@@ -164,55 +313,83 @@ fn entry_offset_with(
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => {
-            match (
-                entry_offset_with(function, *a, sp, depth + 1, joins.as_deref_mut()),
-                constant(function, *b, depth + 1),
-            ) {
-                (Some(offset), Some(constant)) => Some(offset + signed(constant)),
-                _ => Some(
-                    entry_offset_with(function, *b, sp, depth + 1, joins)?
-                        + signed(constant(function, *a, depth + 1)?),
-                ),
-            }
+            // A constant has no offset from the stack pointer, so only the
+            // other operand is followed. Following both doubles the work at
+            // each addition of a chain.
+            let steps = &mut reading.steps;
+            let (base, constant) = match constant_within(function, *b, depth + 1, steps) {
+                Some(constant) => (*a, constant),
+                None => (*b, constant_within(function, *a, depth + 1, steps)?),
+            };
+            Some(entry_offset_with(function, base, sp, depth + 1, reading)? + signed(constant))
         }
         Op::Bin(BinaryOp::Subtract, a, b) => Some(
-            entry_offset_with(function, *a, sp, depth + 1, joins)?
-                - signed(constant(function, *b, depth + 1)?),
+            entry_offset_with(function, *a, sp, depth + 1, reading)?
+                - signed(constant_within(
+                    function,
+                    *b,
+                    depth + 1,
+                    &mut reading.steps,
+                )?),
         ),
         Op::Phi { inputs, .. } => {
-            let joins = joins?;
+            let joins = reading.joins.as_mut()?;
             if let Some(&(_, offset)) = joins.assumed.iter().find(|(join, _)| *join == id) {
                 return Some(offset);
             }
-            if joins.budget == 0 {
+            if let Some(&offset) = joins.read.known.get(&id) {
+                return Some(offset);
+            }
+            if joins.read.failed.contains(&id) {
                 return None;
             }
-            joins.budget -= 1;
-            let mut agreed = None;
-            let mut back = Vec::new();
-            for &(_, input) in inputs.iter().filter(|&&(_, input)| input != id) {
-                match entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins)) {
-                    Some(offset) if agreed.is_some_and(|seen| seen != offset) => return None,
-                    Some(offset) => agreed = Some(offset),
-                    None => back.push(input),
-                }
+            let nothing_assumed = joins.assumed.is_empty();
+            step(&mut joins.budget)?;
+            let offset = joined_offset(function, (id, inputs), sp, depth, reading);
+            if nothing_assumed {
+                reading.keep(id, offset);
             }
-            let offset = agreed?;
-            if !back.is_empty() {
-                joins.assumed.push((id, offset));
-                let agree = back.iter().all(|&input| {
-                    entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins))
-                        == Some(offset)
-                });
-                joins.assumed.pop();
-                if !agree {
-                    return None;
-                }
-            }
-            Some(offset)
+            offset
         }
         _ => None,
     }
+}
+
+/// The one offset the `inputs` of the join `id` bring (see
+/// [`entry_offset_with`]).
+fn joined_offset(
+    function: &Function,
+    (id, inputs): (ValueId, &[(BlockId, ValueId)]),
+    sp: VarId,
+    depth: u32,
+    reading: &mut Reading<'_>,
+) -> Option<i128> {
+    // The budget bounds how deep joins nest.
+    let inner = match &reading.joins {
+        Some(joins) if joins.read.pointer_tails => 0,
+        _ => depth + 1,
+    };
+    let mut agreed = None;
+    let mut back = Vec::new();
+    for &(_, input) in inputs.iter().filter(|&&(_, input)| input != id) {
+        match entry_offset_with(function, input, sp, inner, reading) {
+            Some(offset) if agreed.is_some_and(|seen| seen != offset) => return None,
+            Some(offset) => agreed = Some(offset),
+            None => back.push(input),
+        }
+    }
+    let offset = agreed?;
+    if !back.is_empty() {
+        reading.joins.as_mut()?.assumed.push((id, offset));
+        let agree = back.iter().all(|&input| {
+            entry_offset_with(function, input, sp, depth + 1, reading) == Some(offset)
+        });
+        reading.joins.as_mut()?.assumed.pop();
+        if !agree {
+            return None;
+        }
+    }
+    Some(offset)
 }
 
 /// Whether the computation of a value scales a variable index, as the
@@ -869,7 +1046,7 @@ pub fn indirect_tail_calls(
     pointers: bool,
     schema: u32,
 ) -> u32 {
-    indirect_tail_calls_after(function, side, resolvers, pointers, schema, None)
+    indirect_tail_calls_after(function, side, resolvers, pointers, schema, None, false)
 }
 
 /// [`indirect_tail_calls`], and with `built` (semantic profile bit 101,
@@ -888,6 +1065,9 @@ pub fn indirect_tail_calls(
 /// jump was given, and must also leave the registers the convention
 /// preserves unchanged (`tail_entry`), which a function
 /// without a frame restores from nowhere.
+///
+/// With `pointer_tails` (`SemanticProfile::has_pointer_tail_calls`) stack
+/// addresses are read through joins of paths too ([`ReadJoins`]).
 pub fn indirect_tail_calls_after(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
@@ -895,6 +1075,7 @@ pub fn indirect_tail_calls_after(
     pointers: bool,
     schema: u32,
     built: Option<usize>,
+    pointer_tails: bool,
 ) -> u32 {
     let Some(convention) = side.and_then(|side| super::calls::image_convention(schema, side))
     else {
@@ -914,6 +1095,7 @@ pub fn indirect_tail_calls_after(
         .filter_map(|root| register(function, root))
         .collect();
     let mut converted = 0;
+    let joins = RefCell::new(ReadJoins::new(pointer_tails));
     for index in 0..function.blocks.len() {
         let block = &function.blocks[index];
         let Terminator::IndirectJump {
@@ -932,7 +1114,7 @@ pub fn indirect_tail_calls_after(
         // the registers its convention preserves as it received them
         // (`tail_entry`).
         if let Some(built) = built {
-            let state = super::tail_entry::EntryState::new(function, convention, built);
+            let state = super::tail_entry::EntryState::new(function, convention, built, &joins);
             if !state.link_kept(values)
                 || (state.frameless() && !state.preserved_kept(values, convention))
             {
@@ -1001,13 +1183,12 @@ pub fn indirect_tail_calls_after(
             let Some(&(_, stack)) = values.iter().find(|(loc, _)| loc.var() == sp) else {
                 continue;
             };
-            let mut joins = Joins {
-                assumed: Vec::new(),
-                budget: MAX_STACK_JOINS,
-                width: 64,
+            let offset = if pointers {
+                joins.borrow_mut().entry_offset(function, stack, sp)
+            } else {
+                entry_offset(function, stack, sp, 0)
             };
-            if entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins)) != Some(0)
-            {
+            if offset != Some(0) {
                 continue;
             }
         }

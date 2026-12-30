@@ -43,6 +43,9 @@ pub(super) struct ReadSince<'a> {
     /// Every block with one behind it, by the latter.
     edges: OnceCell<Vec<(usize, usize)>>,
     flow: RefCell<Option<Rc<Flow>>>,
+    /// Whether an argument the callee provably does not read is left out
+    /// (`SemanticProfile::drops_unread_arguments`).
+    drops_unread: bool,
 }
 
 /// The answer of [`ReadSince::brought`], as masks over the argument registers of
@@ -83,6 +86,8 @@ struct State {
     read: u32,
     /// Left by the stack protector, and not written since.
     spent: u32,
+    /// Handed back by the last call, and not written since.
+    kept: u32,
 }
 
 /// What one block does to a [`State`].
@@ -114,6 +119,7 @@ impl State {
             set: self.set | other.set,
             read: self.read | other.read,
             spent: self.spent | other.spent,
+            kept: self.kept | other.kept,
         }
     }
 
@@ -123,7 +129,7 @@ impl State {
         Self {
             set: self.set & !registers,
             read: self.read | self.set & registers,
-            spent: self.spent,
+            ..self
         }
     }
 }
@@ -171,6 +177,16 @@ fn effect_accesses(registers: &[&str], schema: u32, effect: &Effect) -> Option<(
         variables.fold(0, |mask, one| mask | bit(&Read::Variable(one)))
     };
     Some((mask(&mut read.into_iter()), mask(&mut written.into_iter())))
+}
+
+/// The registers among `registers` a call hands back as they were, as a mask.
+/// The lifted call writes each of them with its own value
+/// (`callee_effects::keep_across_calls`).
+fn handed_back(registers: &[&str], call: &InstructionIr) -> u32 {
+    crate::callee_effects::kept_registers(&call.effects)
+        .iter()
+        .filter_map(|kept| registers.iter().position(|register| register == kept))
+        .fold(0, |mask, index| mask | 1 << index)
 }
 
 /// Whether an instruction behind the last call of `front` may write one of
@@ -255,7 +271,10 @@ impl Step {
         let Some((reads, writes)) = accesses(registers, schema, instruction) else {
             // Behind a call, or an instruction whose registers are not
             // known, nothing is.
-            self.own = State::default();
+            self.own = State {
+                kept: handed_back(registers, instruction),
+                ..State::default()
+            };
             self.ends = u32::MAX;
             return;
         };
@@ -265,6 +284,7 @@ impl Step {
         self.own.set |= writes;
         self.own.read &= !writes;
         self.own.spent &= !writes;
+        self.own.kept &= !writes;
         self.ends |= writes;
         let from = spent.partition_point(|spent| spent.address < instruction.address);
         for spent in spent[from..]
@@ -282,6 +302,7 @@ impl Step {
             set: self.own.set | before.set & !self.ends & !self.reads,
             read: self.own.read | (before.read | before.set & self.reads) & !self.ends,
             spent: self.own.spent | before.spent & !self.ends,
+            kept: self.own.kept | before.kept & !self.ends,
         }
     }
 }
@@ -298,6 +319,7 @@ impl<'a> ReadSince<'a> {
             starts: OnceCell::new(),
             edges: OnceCell::new(),
             flow: RefCell::new(None),
+            drops_unread: false,
         }
     }
 
@@ -327,6 +349,17 @@ impl<'a> ReadSince<'a> {
             .enumerate();
         let registers = registers.filter(|(_, root)| carried.contains(*root));
         registers.fold(0, |mask, (index, _)| mask | 1 << index)
+    }
+
+    /// The same answers for a function whose calls list no argument the
+    /// callee provably does not read, where `drops` says so.
+    pub(super) fn dropping_unread(mut self, drops: bool) -> Self {
+        self.drops_unread = drops;
+        self
+    }
+
+    pub(super) fn drops_unread(&self) -> bool {
+        self.drops_unread
     }
 
     fn starts(&self) -> &[(u64, usize)] {
@@ -487,6 +520,46 @@ impl<'a> ReadSince<'a> {
         self.in_front(address).map_or(0, |(index, front)| {
             self.followed(convention, index, front).spent
         })
+    }
+
+    /// The argument registers of `convention` that hold, at the call or jump
+    /// at `address`, what an earlier call handed back, as the mask of
+    /// [`Self::at`]. The function did not set them for this call. One path is
+    /// enough: what is set for a call is set on every one.
+    pub(super) fn kept(&self, address: u64, convention: CallConvention) -> u32 {
+        self.in_front(address).map_or(0, |(index, front)| {
+            self.followed(convention, index, front).kept
+        })
+    }
+
+    /// The argument registers of `convention` that the function wrote on some
+    /// path to the call or jump at `address`, behind the call before it, and did
+    /// not read since, as the mask of [`Self::at`].
+    pub(super) fn set(&self, address: u64, convention: CallConvention) -> u32 {
+        self.in_front(address).map_or(0, |(index, front)| {
+            self.followed(convention, index, front).set
+        })
+    }
+
+    /// Whether [`Self::kept`] has the register at `last`. Mostly the
+    /// instructions in front of the call say it, and the function is not
+    /// followed.
+    pub(super) fn keeps(&self, address: u64, convention: CallConvention, last: usize) -> bool {
+        let Some((_, front)) = self.in_front(address) else {
+            return false;
+        };
+        let Some(register) = super::calls::argument_registers(convention).get(last) else {
+            return false;
+        };
+        let schema = self.ir.schema_version;
+        for instruction in front.iter().rev() {
+            match accesses(&[register], schema, instruction) {
+                None => return handed_back(&[register], instruction) != 0,
+                Some((_, written)) if written != 0 => return false,
+                Some(_) => {}
+            }
+        }
+        self.kept(address, convention) & (1 << last) != 0
     }
 
     /// The argument registers of `convention` that only brought a number to a
@@ -671,7 +744,7 @@ impl Flow {
         // are written again or a call ends them.
         let needed = Self::needed(starts, &steps, &next);
         // Every block is looked at, and again when more reaches it. A state
-        // only grows, by at most three bits for each register.
+        // only grows, by at most four bits for each register.
         let mut before = vec![State::default(); ir.blocks.len()];
         let mut waiting = vec![true; ir.blocks.len()];
         let mut work: Vec<usize> = starts.iter().rev().map(|&(_, index)| index).collect();
@@ -884,6 +957,7 @@ mod tests {
             for (at, instruction) in block.instructions.iter().enumerate() {
                 let front = &block.instructions[..at];
                 let all = since.followed(convention, index, front).read;
+                let kept = since.kept(instruction.address, convention);
                 for (last, register) in registers.iter().enumerate() {
                     let expected = all & (1 << last) != 0;
                     let place = format!("{:#x} {register}", instruction.address);
@@ -894,10 +968,79 @@ mod tests {
                     let found = since.at(instruction.address, convention, last);
                     assert_eq!(found, if expected { all } else { 0 }, "{place}");
                     read += usize::from(expected);
+                    let keeps = since.keeps(instruction.address, convention, last);
+                    assert_eq!(keeps, kept & (1 << last) != 0, "{place}");
                 }
             }
         }
         (read, open)
+    }
+
+    /// `ir` where each call of an even address hands back RSI and RDX.
+    fn with_kept_registers(mut ir: FunctionIr) -> FunctionIr {
+        let kept: Vec<_> = (ir.blocks.iter())
+            .flat_map(|block| &block.instructions)
+            .flat_map(|instruction| &instruction.effects)
+            .filter_map(|effect| match effect {
+                Effect::AbiCall {
+                    target: crate::ir::ControlTarget::Direct { address },
+                    ..
+                } if address % 2 == 0 => {
+                    Some((*address, ["rsi", "rdx"].map(str::to_owned).to_vec()))
+                }
+                _ => None,
+            })
+            .collect();
+        crate::callee_effects::keep_across_calls(&mut ir, &kept);
+        ir
+    }
+
+    /// A call hands a register back until the function or another call writes
+    /// it. One path is enough.
+    #[test]
+    fn a_register_a_call_hands_back_was_not_set_for_the_next_one() {
+        // mov esi, 1; mov edx, 2; mov ecx, 3; je 0x101d
+        let entry: &[Code<'_>] = &[
+            ("be01000000", "next", &[]),
+            ("ba02000000", "next", &[]),
+            ("b903000000", "next", &[]),
+            ("740c", "conditional_branch", &[0x101d, 0x1011]),
+        ];
+        // call 0x2000; mov edx, 4; jmp 0x101d
+        let kept: &[Code<'_>] = &[
+            ("e8ea0f0000", "call", &[]),
+            ("ba04000000", "next", &[]),
+            ("eb00", "branch", &[0x101d]),
+        ];
+        // call 0x2001; call 0x2000; nop; ret
+        let calls: &[Code<'_>] = &[
+            ("e8df0f0000", "call", &[]),
+            ("e8d90f0000", "call", &[]),
+            ("6690", "next", &[]),
+            ("c3", "return", &[]),
+        ];
+        let graph = graph_of(
+            "elf",
+            "x86_64",
+            &[(0x1000, entry), (0x1011, kept), (0x101d, calls)],
+        );
+        let schema = profile::for_graph(profile::current(), &graph).ir_schema;
+        let ir = with_kept_registers(crate::ir::lift_function_for_schema(&graph, schema));
+        let since = ReadSince::new(&ir, Vec::new());
+        for (address, kept) in [
+            (0x1011, 0),
+            // Behind the call, and behind the write of RDX.
+            (0x1016, 0b0110),
+            (0x101b, 0b0010),
+            (0x101d, 0b0010),
+            // The call of 0x2001 hands nothing back.
+            (0x1022, 0),
+            (0x1027, 0b0110),
+        ] {
+            let found = since.kept(address, CallConvention::SysvAmd64);
+            assert_eq!(found, kept, "{address:#x}");
+        }
+        compare(&ir, CallConvention::SysvAmd64);
     }
 
     /// Around loops, across calls and in blocks no path reaches.
@@ -962,7 +1105,7 @@ mod tests {
                 .collect();
             let graph = graph_of("elf", "x86_64", &blocks);
             let schema = profile::for_graph(profile::current(), &graph).ir_schema;
-            let ir = crate::ir::lift_function_for_schema(&graph, schema);
+            let ir = with_kept_registers(crate::ir::lift_function_for_schema(&graph, schema));
             let found = compare(&ir, CallConvention::SysvAmd64);
             read += found.0;
             open += found.1;

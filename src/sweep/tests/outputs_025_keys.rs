@@ -467,7 +467,7 @@ fn a_plan_of_024_keeps_the_code_it_shows_at_a_landing_pad() -> Result<()> {
     let guarded = 0x40_1000;
     let (new_analyzer, new) = swept(&fixture, &fresh.sweep_id, guarded)?;
     let (old_analyzer, old) = swept(&fixture, &prior.sweep_id, guarded)?;
-    assert!(new_analyzer.ends_with("+reachable-disassembly-call-cycles-v1"));
+    assert!(new_analyzer.ends_with("+reachable-disassembly-outputs-027-v1"));
     assert_ne!(old_analyzer, new_analyzer);
     assert!(!pad_of(&new).1, "{new}");
     assert!(pad_of(&old).1, "{old}");

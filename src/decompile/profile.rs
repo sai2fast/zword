@@ -1419,6 +1419,44 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_027)
     }
 
+    /// Whether a table entry that goes to the guard's other destination with
+    /// other values is a `case` of its own
+    /// (`switch::Switch::keeps_default_rows`).
+    pub(crate) const fn keeps_default_rows(&self) -> bool {
+        self.has_outputs_027()
+    }
+
+    /// Whether a value printed in place of a returned variable states its
+    /// width where C would compute in a narrower type.
+    pub(crate) const fn states_returned_widths(&self) -> bool {
+        self.has_outputs_027()
+    }
+
+    /// Whether a jump table that a guard bounds is also a `switch` on the row
+    /// number the dispatch loads, where the guard compares the low bits of that
+    /// number (which ones: `switch::guard_admits_rows`). Only graphs of ELF
+    /// x86-64 code have the names of the Itanium ABI, and only their table
+    /// readers say what they know of the other bits.
+    pub(crate) const fn has_unguarded_tables(&self) -> bool {
+        self.has_outputs_027() && self.has_itanium_names()
+    }
+
+    /// Whether an indirect jump without a table is a tail call for more forms
+    /// of its target (`calls::NewerLayers::pointer_tails`), and stack addresses
+    /// are read through joins of paths where a jump is judged
+    /// (`structure_tail::ReadJoins`). For ELF x86-64 code, as
+    /// [`Self::has_unguarded_tables`].
+    pub(crate) const fn has_pointer_tail_calls(&self) -> bool {
+        self.has_outputs_027() && self.has_itanium_names()
+    }
+
+    /// Whether a call lists no argument that neither its callee nor a function
+    /// that one hands registers to can read (`calls::unread_behind`). For ELF
+    /// x86-64 code, as [`Self::has_unguarded_tables`].
+    pub(crate) const fn drops_unread_arguments(&self) -> bool {
+        self.has_outputs_027() && self.has_itanium_names()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -3091,6 +3129,15 @@ pub(crate) fn without_explicit_returns(base: &'static SemanticProfile) -> &'stat
 /// and has the bit; a caller that is decompiled alone reads the callee itself
 /// and must find the same. Every AArch64 graph takes the bit, so such
 /// callers ask one question as well.
+///
+/// The outputs of 0.2.7 stay for the same reason. They turn a jump out of the
+/// function into a call before the text is typed
+/// ([`SemanticProfile::has_pointer_tail_calls`]), and a function that ends in
+/// one has a signature only then. Read without them, such a callee would answer
+/// nothing while its own run answers, and what a caller finds would depend on
+/// which of the two came first. A function that only seemed to hand on a register
+/// also has a parameter less with them
+/// ([`SemanticProfile::drops_unread_arguments`]).
 pub(crate) fn callee_reader(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(
         base,
@@ -4684,6 +4731,14 @@ pub(crate) fn before_outputs_026() -> &'static SemanticProfile {
 /// The dispatcher before bits 109 and 88, the one 0.2.6 served.
 pub(crate) fn before_outputs_027() -> &'static SemanticProfile {
     without_outputs_027(before_aarch64_ldg())
+}
+
+/// The native profile with what [`SemanticProfile::has_unguarded_tables`] and
+/// [`SemanticProfile::has_pointer_tail_calls`] need and nothing else over it.
+#[cfg(test)]
+pub(crate) fn with_unguarded_tables() -> &'static SemanticProfile {
+    let offsets = ITANIUM_NAMES_PROFILE_OFFSET | OUTPUTS_027_PROFILE_OFFSET;
+    with_offsets(native(), offsets, 0)
 }
 
 /// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other

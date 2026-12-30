@@ -53,6 +53,7 @@ pub(crate) const RECORDED_UNDER: &str = identity_version!();
 mod aarch64;
 mod aarch64_ext;
 mod aarch64_jump_table;
+mod address_ranges;
 pub mod aea;
 pub mod aea_crypto;
 pub mod aea_reader;
@@ -248,6 +249,7 @@ pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod store;
+mod stored_code;
 pub mod strings;
 pub mod sweep;
 mod sweep_results;
@@ -269,6 +271,7 @@ pub mod wiiu_rpx;
 pub mod windows_path_trust;
 pub mod x86_32_abi;
 pub mod x86_32_results;
+mod x86_code_scan;
 pub mod xbe;
 pub mod xdvdfs;
 pub mod xnu_plist;

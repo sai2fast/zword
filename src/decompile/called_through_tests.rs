@@ -835,6 +835,644 @@ fn a_callee_that_reads_nothing_takes_nothing() {
     assert!(now.contains("sub_2000()"), "{now}");
 }
 
+/// `code` as a function whose calls of the functions at `callees` hand RSI and
+/// RDI back.
+fn with_kept_registers(code: &[(&str, &'static str)], callees: &[u64]) -> FunctionGraph {
+    let mut graph = body("elf", "x86_64", code);
+    let kept = ["rdi", "rsi"].map(str::to_owned).to_vec();
+    graph.warnings.extend(crate::callee_effects::warnings(
+        crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+        &callees
+            .iter()
+            .map(|&callee| (callee, kept.clone()))
+            .collect(),
+    ));
+    graph
+}
+
+/// `h(5, 6); g(2)` where the code of `h` leaves RSI alone: at the second call
+/// RSI holds what was set for the first. `g` is known to read RDI and nothing
+/// else, so RSI is none of its arguments.
+#[test]
+fn a_register_set_for_an_earlier_call_is_dropped_where_the_callee_does_not_read_it() {
+    // mov edi, 5; mov esi, 6; call 0x3000; mov edi, 2; [mov esi, 7;] call 0x2000;
+    // ret
+    let set = ("be07000000", "next");
+    let code = |again: bool| {
+        let mut code = vec![
+            ("bf05000000", "next"),
+            ("be06000000", "next"),
+            ("e8f11f0000", "call"),
+            ("bf02000000", "next"),
+        ];
+        code.extend(again.then_some(set));
+        code.push((if again { "e8e20f0000" } else { "e8e70f0000" }, "call"));
+        code.push(("c3", "return"));
+        with_kept_registers(&code, &[0x3000])
+    };
+    let (once, twice) = (code(false), code(true));
+    let run = |graph: &FunctionGraph, profile, least, exact| {
+        let reads = Reads {
+            least,
+            exact,
+            ..Reads::default()
+        };
+        let text = text_with(graph, profile, &reads);
+        assert!(text.contains("sub_3000("), "{text}");
+        let (settled, marked) = passed(&text);
+        assert!(marked.is_empty(), "{text}");
+        settled.len()
+    };
+    let now = profile::current();
+    for (least, exact, count) in [
+        (Some(0b1), Some(0b1), 1),
+        (None, Some(0b1), 1),
+        // RDI was set for this call and stays, read or not.
+        (Some(0), Some(0), 1),
+        // The callee may read RSI, by its own code or by code nobody followed.
+        (Some(0b1), Some(0b11), 2),
+        (Some(0b1), None, 2),
+        (None, None, 2),
+        // It reads RDX for certain, so RSI is one of its parameters, used or not.
+        (Some(0b101), Some(0b101), 2),
+        // Or it reads RSI for certain.
+        (Some(0b10), Some(0b1), 2),
+    ] {
+        assert_eq!(run(&once, now, least, exact), count, "{least:?} {exact:?}");
+        // What the function set for the call itself is an argument.
+        assert_eq!(run(&twice, now, least, exact), 2, "{least:?} {exact:?}");
+        for before in [profile::before_outputs_027(), profile::before_outputs_026()] {
+            assert_eq!(run(&once, before, least, exact), 2, "{least:?} {exact:?}");
+        }
+    }
+}
+
+/// The same code of a Mach-O program keeps the argument: only the code of ELF
+/// callees was compared with what their sources declare.
+#[test]
+fn a_mach_o_call_keeps_what_was_set_for_an_earlier_one() {
+    // mov edi, 5; mov esi, 6; call 0x3000; mov edi, 2; call 0x2000; ret
+    let code = [
+        ("bf05000000", "next"),
+        ("be06000000", "next"),
+        ("e8f11f0000", "call"),
+        ("bf02000000", "next"),
+        ("e8e70f0000", "call"),
+        ("c3", "return"),
+    ];
+    let mut graph = with_kept_registers(&code, &[0x3000]);
+    let reads = Reads {
+        least: Some(1),
+        exact: Some(1),
+        ..Reads::default()
+    };
+    for (format, count) in [("elf", 1), ("macho", 2)] {
+        graph.format = format.to_owned();
+        let text = text_with(&graph, profile::current(), &reads);
+        assert_eq!(passed(&text).0.len(), count, "{format}: {text}");
+    }
+}
+
+/// `h(5, 6); g()` where neither register was set for `g` and it reads none.
+#[test]
+fn a_callee_that_reads_nothing_takes_nothing_of_an_earlier_call() {
+    // mov edi, 5; mov esi, 6; call 0x3000; call 0x2000; ret
+    let code = [
+        ("bf05000000", "next"),
+        ("be06000000", "next"),
+        ("e8f11f0000", "call"),
+        ("e8ec0f0000", "call"),
+        ("c3", "return"),
+    ];
+    let graph = with_kept_registers(&code, &[0x3000]);
+    let run = |exact| {
+        let reads = Reads {
+            exact,
+            ..Reads::default()
+        };
+        text_with(&graph, profile::current(), &reads)
+    };
+    let now = run(Some(0));
+    assert!(now.contains("sub_2000()"), "{now}");
+    assert_eq!(passed(&run(Some(1))).0.len(), 1);
+    assert_eq!(passed(&run(None)).0.len(), 2);
+}
+
+/// `h(rdi, 6); return g(rdi)` as a jump, where RDI is moved back behind the call
+/// of `h`. A callee that reads it takes it, and no more. One that does not is
+/// jumped to with what the function received.
+#[test]
+fn a_restored_register_is_handed_on_where_the_callee_reads_none_listed() {
+    // mov r12, rdi; mov esi, 6; call 0x3000; mov rdi, r12; jmp 0x2000
+    let code = [
+        ("4989fc", "next"),
+        ("be06000000", "next"),
+        ("e8f31f0000", "call"),
+        ("4c89e7", "next"),
+        ("e9eb0f0000", "branch"),
+    ];
+    let mut graph = body("elf", "x86_64", &code);
+    graph.warnings.extend(crate::callee_effects::warnings(
+        crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+        &[(0x3000, vec!["rsi".to_owned()])].into(),
+    ));
+    name_tail_jumps(&mut graph, &[(0x1010, 0x2000)]);
+    for (exact, count) in [(None, 2), (Some(0b1), 1), (Some(0b1000), 0), (Some(0), 0)] {
+        let reads = Reads {
+            exact,
+            ..Reads::default()
+        };
+        let text = text_with(&graph, profile::current(), &reads);
+        let call = call_of_callee(&text);
+        let list = call.split_once('(').unwrap().1.split_once(')').unwrap().0;
+        let listed = list
+            .split(", ")
+            .filter(|name| name.contains("rdi") || *name == "6");
+        assert_eq!(listed.count(), count, "{exact:?} {call}: {text}");
+        assert_eq!(list == "/* forwarded */", count == 0, "{call}: {text}");
+    }
+}
+
+/// `h(.., 7); *p; g(5)` where RDX still holds what `h` was given and RSI, set
+/// behind that call, was read by the function itself. Neither is an argument of a
+/// callee that reads RDI alone: once RDX is gone, RSI is judged like a register
+/// at the end of any list.
+#[test]
+fn a_temporary_in_front_of_a_register_of_an_earlier_call_is_dropped_with_it() {
+    // mov edx, 7; call 0x3000, which keeps RDX; mov edi, 5; mov esi, 6;
+    // mov rax, [rsi]; call 0x2000; ret
+    let code = [
+        ("ba07000000", "next"),
+        ("e8f61f0000", "call"),
+        ("bf05000000", "next"),
+        ("be06000000", "next"),
+        ("488b06", "next"),
+        ("e8e40f0000", "call"),
+        ("c3", "return"),
+    ];
+    let mut graph = body("elf", "x86_64", &code);
+    graph.warnings.extend(crate::callee_effects::warnings(
+        crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+        &[(0x3000, vec!["rdx".to_owned()])].into(),
+    ));
+    for (exact, count) in [(None, 3), (Some(0b1), 1), (Some(0b11), 2), (Some(0b111), 3)] {
+        let reads = Reads {
+            exact,
+            ..Reads::default()
+        };
+        let text = text_with(&graph, profile::current(), &reads);
+        let call = call_of_callee(&text);
+        assert_eq!(passed(&text).0.len(), count, "{exact:?} {call}: {text}");
+    }
+}
+
+/// The answers for the first 256 callees are used, at every call of them. The
+/// calls of further ones keep the registers they have.
+#[test]
+fn a_function_asks_for_the_reads_of_256_callees() {
+    struct FirstOnly(std::cell::RefCell<std::collections::BTreeSet<u64>>);
+    impl CalleeSource for FirstOnly {
+        fn argument_reads_at_most(&self, address: u64, _: CallConvention) -> Option<u32> {
+            self.0.borrow_mut().insert(address);
+            Some(1)
+        }
+    }
+    // mov edi, 5; mov esi, 6; call 0x3000; then mov edi, 2; call for each
+    const FIRST: u64 = 0x9000;
+    let mut code = vec![
+        ("bf05000000".to_owned(), "next"),
+        ("be06000000".to_owned(), "next"),
+        ("e8f11f0000".to_owned(), "call"),
+    ];
+    let mut callees = vec![0x3000];
+    let mut at = 0x100f_u64;
+    // The first one again, behind them all.
+    for index in (0..257).chain([0]) {
+        let callee = FIRST + 16 * index;
+        callees.push(callee);
+        code.push(("bf02000000".to_owned(), "next"));
+        let offset = (callee - (at + 10)) as u32;
+        code.push((format!("e8{:08x}", offset.swap_bytes()), "call"));
+        at += 10;
+    }
+    code.push(("c3".to_owned(), "return"));
+    let code: Vec<_> = code
+        .iter()
+        .map(|(bytes, flow)| (bytes.as_str(), *flow))
+        .collect();
+    let graph = with_kept_registers(&code, &callees);
+    let asked = FirstOnly(Default::default());
+    let text = text_with(&graph, profile::current(), &asked);
+    let counts: Vec<(u64, usize)> = text
+        .match_indices("sub_9")
+        .chain(text.match_indices("sub_a"))
+        .map(|(at, _)| {
+            let (name, rest) = text[at + 4..].split_once('(').unwrap();
+            let list = rest.split_once(')').unwrap().0;
+            (
+                u64::from_str_radix(name, 16).unwrap(),
+                list.split(", ").count(),
+            )
+        })
+        .collect();
+    assert_eq!(counts.len(), 258, "{text}");
+    for (callee, count) in counts {
+        let known = callee < FIRST + 16 * 256;
+        assert_eq!(count, if known { 1 } else { 2 }, "{callee:#x} {text}");
+    }
+    assert_eq!(asked.0.borrow().len(), 256);
+}
+
+/// The same callee where it leaves RCX to a function that saves it for its
+/// variable arguments: what it may read lies behind the one register that the
+/// call has, and says nothing of that one.
+#[test]
+fn a_register_the_callee_may_read_behind_the_list_keeps_none_in_front_of_it() {
+    // mov rdi, [rdi]; mov eax, [rdi]; mov [rip + 0x2000], eax; call 0x2000;
+    // ret
+    let code = [
+        ("488b3f", "next"),
+        ("8b07", "next"),
+        ("890500200000", "next"),
+        ("e8f00f0000", "call"),
+        ("c3", "return"),
+    ];
+    let graph = body("elf", "x86_64", &code);
+    let run = |least, exact| {
+        let reads = Reads {
+            least: Some(least),
+            exact: Some(exact),
+            ..Reads::default()
+        };
+        text_with(&graph, profile::current(), &reads)
+    };
+    let now = run(0, 0b1000);
+    assert_eq!(passed(&now), (Vec::new(), Vec::new()), "{now}");
+    // It may read the register itself, or takes one behind it for certain.
+    for (least, exact) in [(0, 0b1001), (0b1000, 0b1000)] {
+        let now = run(least, exact);
+        assert_eq!(passed(&now).0.len(), 1, "{now}");
+    }
+}
+
+/// The call of 0x2000 in `text`, up to the end of its statement.
+fn call_of_callee(text: &str) -> &str {
+    let at = text.find("sub_2000(").unwrap_or_else(|| panic!("{text}"));
+    text[at..].split_once(';').unwrap().0
+}
+
+/// A list that ends in front of what the callee cannot read says the same
+/// whether an argument is left or not: that the count is inferred, and nothing
+/// of a register behind the list that the callee may read. It does not say that
+/// the arguments are unknown.
+#[test]
+fn a_list_without_unread_registers_does_not_turn_unknown() {
+    let emptied = [
+        // mov rdi, [rdi]; mov eax, [rdi]; mov [rip + 0x2000], eax
+        ("488b3f", "next"),
+        ("8b07", "next"),
+        ("890500200000", "next"),
+    ];
+    let shortened = [
+        // mov rsi, [rdi]; mov eax, [rsi]; mov edi, eax
+        ("488b37", "next"),
+        ("8b06", "next"),
+        ("89c7", "next"),
+    ];
+    // What a function saves that takes one word and variable arguments.
+    const SAVED: u32 = 0b11_1110;
+    for (front, distance, least, exact, counts) in [
+        (&emptied[..], "f00f0000", 0, 0, [0, 0]),
+        // It may read RCX.
+        (&emptied, "f00f0000", 0, 0b1000, [0, 0]),
+        // It hands what it saves on to such a function.
+        (&emptied, "f00f0000", 0, SAVED, [0, 0]),
+        // It reads RCX, or saves them itself: what is in front of the ones it
+        // reads is a parameter it does not use. A jump hands on what the
+        // function received there.
+        (&emptied, "f00f0000", 0b1000, 0b1000, [1, 4]),
+        (&emptied, "f00f0000", SAVED, SAVED, [1, 6]),
+        (&shortened, "f40f0000", 0b1, 0b1, [1, 1]),
+        (&shortened, "f40f0000", 0b1, 0b1001, [1, 1]),
+        (&shortened, "f40f0000", 0b1001, 0b1001, [2, 4]),
+    ] {
+        for (opcode, flow, count) in [("e8", "call", counts[0]), ("e9", "branch", counts[1])] {
+            let transfer = format!("{opcode}{distance}");
+            let mut code = front.to_vec();
+            code.push((transfer.as_str(), flow));
+            if flow == "call" {
+                code.push(("c3", "return"));
+            }
+            let mut graph = body("elf", "x86_64", &code);
+            if flow == "branch" {
+                let place: usize = front.iter().map(|(bytes, _)| bytes.len() / 2).sum();
+                name_tail_jumps(&mut graph, &[(0x1000 + place as u64, 0x2000)]);
+                let block = graph.blocks.last_mut().unwrap();
+                // It names where it goes: the step is chosen by that.
+                block.instructions.last_mut().unwrap().successors = vec![0x2000].into();
+            }
+            let reads = Reads {
+                least: Some(least),
+                exact: Some(exact),
+                ..Reads::default()
+            };
+            let now = text_with(&graph, profile::current(), &reads);
+            let call = call_of_callee(&now);
+            let place = format!("{flow} {least:b} {exact:b} {call}: {now}");
+            if count == 0 {
+                // The callee of a jump may still read what the function received.
+                let expected = match flow {
+                    "call" => "sub_2000()",
+                    _ => "sub_2000(/* forwarded */)",
+                };
+                assert_eq!(call, expected, "{place}");
+            } else {
+                assert_eq!(passed(&now).0.len(), count, "{place}");
+                let marked = call.ends_with(") /* arguments inferred */");
+                assert!(marked && call.matches("/*").count() == 1, "{place}");
+            }
+            // The header counts it with the calls whose arguments are inferred.
+            assert!(now.contains("1 call with inferred arguments"), "{place}");
+        }
+    }
+}
+
+/// A jump to a callee that reads none of what the function set is forwarded, also
+/// where that callee reads words on the stack. The steps before keep their text.
+#[test]
+fn a_jump_with_an_emptied_list_is_forwarded() {
+    const FORWARDED: &str = "sub_2000(/* forwarded */)";
+    const LISTED: &str = "sub_2000(v1) /* arguments inferred */";
+    let emptied = [
+        // mov rdi, [rdi]; mov eax, [rdi]; mov [rip + 0x2000], eax
+        ("488b3f", "next"),
+        ("8b07", "next"),
+        ("890500200000", "next"),
+        ("e9f00f0000", "branch"),
+    ];
+    for (exact, stack, before) in [
+        (0, 0, FORWARDED),
+        (0, 0b1, FORWARDED),
+        // It may read RCX.
+        (0b1000, 0, LISTED),
+        (0b1000, 0b1, LISTED),
+    ] {
+        let mut graph = body("elf", "x86_64", &emptied);
+        name_tail_jumps(&mut graph, &[(0x100b, 0x2000)]);
+        let block = graph.blocks.last_mut().unwrap();
+        block.instructions.last_mut().unwrap().successors = vec![0x2000].into();
+        let reads = Reads {
+            least: Some(0),
+            exact: Some(exact),
+            stack,
+            ..Reads::default()
+        };
+        for (asked, expected) in [
+            (profile::current(), FORWARDED),
+            (profile::before_outputs_027(), before),
+            (profile::before_outputs_026(), before),
+        ] {
+            let text = text_with(&graph, asked, &reads);
+            assert_eq!(call_of_callee(&text), expected, "{exact:b} {stack}: {text}");
+        }
+    }
+}
+
+/// A call that lists nothing for another reason still says that its arguments are
+/// unknown: the function set no register, and nothing is known of the callee.
+#[test]
+fn a_list_that_was_empty_before_stays_unknown() {
+    // sub rsp, 8; call 0x2000; add rsp, 8; ret
+    let code = [
+        ("4883ec08", "next"),
+        ("e8f70f0000", "call"),
+        ("4883c408", "next"),
+        ("c3", "return"),
+    ];
+    let graph = body("elf", "x86_64", &code);
+    for exact in [None, Some(0b1000), Some(0b1)] {
+        let reads = Reads {
+            least: Some(0),
+            exact,
+            ..Reads::default()
+        };
+        for asked in [profile::current(), profile::before_outputs_027()] {
+            let text = text_with(&graph, asked, &reads);
+            assert_eq!(
+                call_of_callee(&text).split_once(')').unwrap().0,
+                "sub_2000(/* unknown arguments */",
+                "{exact:?}: {text}"
+            );
+        }
+    }
+}
+
+/// An integer that was converted for a floating-point register may be an
+/// argument as well, as in `f(n, (double)n)`. Where the callee cannot read it, it
+/// is none, also with a register behind the list that the callee may read.
+#[test]
+fn an_integer_converted_for_the_call_is_dropped_where_the_callee_does_not_read_it() {
+    // sub rsp, 8; mov esi, 0x88; mov edx, 1; cvtsi2sd xmm0, edx; call 0x2000;
+    // add rsp, 8; ret
+    let code = [
+        ("4883ec08", "next"),
+        ("be88000000", "next"),
+        ("ba01000000", "next"),
+        ("f20f2ac2", "next"),
+        ("e8e90f0000", "call"),
+        ("4883c408", "next"),
+        ("c3", "return"),
+    ];
+    let graph = body("elf", "x86_64", &code);
+    for (exact, expected) in [
+        (None, (2, 1)),
+        (Some(0b11), (2, 0)),
+        (Some(0b1011), (2, 0)),
+        (Some(0b1111), (2, 1)),
+    ] {
+        let reads = Reads {
+            least: Some(0b11),
+            exact,
+            ..Reads::default()
+        };
+        let now = text_with(&graph, profile::current(), &Number(reads));
+        assert_eq!(integers(&now), expected, "{exact:?}: {now}");
+        assert!(now.contains("/*double*/"), "{now}");
+    }
+    // sub rsp, 8; mov rsi, [rdi]; mov eax, [rsi]; mov [rip + 0x2000], eax;
+    // mov edi, 3; mov edx, 1; cvtsi2sd xmm0, edx; call 0x2000; add rsp, 8; ret:
+    // the function used RSI itself, and the callee may read it.
+    let used = [
+        code[0],
+        ("488b37", "next"),
+        ("8b06", "next"),
+        ("890500200000", "next"),
+        ("bf03000000", "next"),
+        code[2],
+        code[3],
+        ("e8de0f0000", "call"),
+        code[5],
+        code[6],
+    ];
+    // sub rsp, 8; mov edi, 1; cvtsi2sd xmm0, edi; call 0x2000; add rsp, 8;
+    // ret: the number alone.
+    let number = [
+        code[0],
+        ("bf01000000", "next"),
+        ("f20f2ac7", "next"),
+        ("e8ee0f0000", "call"),
+        code[5],
+        code[6],
+    ];
+    for (code, least, exact, expected) in [
+        (&used[..], None, 0b11, (2, 0)),
+        (&used, Some(0b11), 0b11, (2, 0)),
+        (&number, Some(0), 0, (0, 0)),
+    ] {
+        let reads = Reads {
+            least,
+            exact: Some(exact),
+            ..Reads::default()
+        };
+        let graph = body("elf", "x86_64", code);
+        let now = text_with(&graph, profile::current(), &Number(reads));
+        assert_eq!(integers(&now), expected, "{least:?} {exact:b}: {now}");
+        assert!(now.contains("/*double*/"), "{now}");
+    }
+}
+
+/// `h(rdi); return g(1, 14, rdx)`: the call of `h` may change RDX, so the function
+/// keeps it in R12 and moves it back. It then holds what the function received,
+/// and was still set for this jump. Nothing is known of the callee here.
+#[test]
+fn a_register_restored_for_a_tail_call_is_an_argument() {
+    // mov r12, rdx; mov rbx, rdi; call 0x3000; mov esi, 14; mov rdx, r12;
+    // mov edi, 1
+    let restored = [
+        ("4989d4", "next"),
+        ("4889fb", "next"),
+        ("e8f51f0000", "call"),
+        ("be0e000000", "next"),
+        ("4c89e2", "next"),
+        ("bf01000000", "next"),
+    ];
+    // mov [rbx], rdx: the function needed the value itself.
+    let read = [&restored[..], &[("488913", "next")]].concat();
+    // mov rbx, rdi; call 0x3000, which keeps RDX; mov esi, 14; mov edi, 1
+    let kept = [
+        ("4889fb", "next"),
+        ("e8f81f0000", "call"),
+        ("be0e000000", "next"),
+        ("bf01000000", "next"),
+    ];
+    // mov r12, rdx; mov rbx, rdi; call 0x3000, which keeps RSI; mov rdx, r12;
+    // mov edi, 1: RSI, in front of the restored one, is as it came.
+    let behind_untouched = [
+        restored[0],
+        restored[1],
+        ("e8f51f0000", "call"),
+        restored[4],
+        restored[5],
+    ];
+    // mov esi, 14; mov rdi, [rdi]: RDX is as it came.
+    let untouched = [("be0e000000", "next"), ("488b3f", "next")];
+    for (front, distance, count, read_itself) in [
+        (&restored[..], "e30f0000", 3, false),
+        (&behind_untouched, "e80f0000", 3, false),
+        (&read, "e00f0000", 2, true),
+        (&kept, "e90f0000", 2, false),
+        (&untouched, "f30f0000", 2, false),
+    ] {
+        let before = if front == &behind_untouched[..] { 1 } else { 2 };
+        let direct = format!("e9{distance}");
+        // mov r11, [rbx]; jmp r11
+        let through: &[(&str, &'static str)] = &[("4c8b1b", "next"), ("41ffe3", "indirect_branch")];
+        for end in [&[(direct.as_str(), "branch")][..], through] {
+            let code = [front, end].concat();
+            let mut graph = body("elf", "x86_64", &code);
+            let handed_back = match front {
+                _ if front == &kept[..] => Some("rdx"),
+                _ if front == &behind_untouched[..] => Some("rsi"),
+                _ => None,
+            };
+            if let Some(register) = handed_back {
+                graph.warnings.extend(crate::callee_effects::warnings(
+                    crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+                    &[(0x3000, vec![register.to_owned()])].into(),
+                ));
+            }
+            if end.len() == 1 {
+                let place: usize = front.iter().map(|(bytes, _)| bytes.len() / 2).sum();
+                name_tail_jumps(&mut graph, &[(0x1000 + place as u64, 0x2000)]);
+            }
+            for (asked, count) in [
+                (profile::current(), count),
+                (profile::before_outputs_027(), before),
+                (profile::before_outputs_026(), before),
+            ] {
+                let text = text_with(&graph, asked, &Reads::default());
+                let line = text
+                    .lines()
+                    .find(|line| line.contains("tail call"))
+                    .unwrap();
+                let list = line.rsplit_once(") /* arguments inferred").unwrap().0;
+                let list = list.rsplit_once('(').unwrap().1;
+                assert_eq!(split(list).0.len(), count, "{end:?} {list}: {text}");
+                let has_parameter = text.contains("uint64_t rdx");
+                assert_eq!(has_parameter, count == 3 || read_itself, "{text}");
+            }
+        }
+    }
+}
+
+/// A pop in front of the jump that only drops the slot a push made for the
+/// alignment of the stack sets no argument, whatever register it takes.
+#[test]
+fn a_register_popped_to_drop_a_slot_is_no_argument_of_a_tail_call() {
+    // push rax; call 0x3000; mov edi, 1; pop rsi; jmp 0x2000
+    let code = [
+        ("50", "next"),
+        ("e8fa1f0000", "call"),
+        ("bf01000000", "next"),
+        ("5e", "next"),
+        ("e9ef0f0000", "branch"),
+    ];
+    let mut graph = body("elf", "x86_64", &code);
+    name_tail_jumps(&mut graph, &[(0x100c, 0x2000)]);
+    let text = text_with(&graph, profile::current(), &Reads::default());
+    let call = call_of_callee(&text);
+    assert_eq!(call, "sub_2000(1) /* arguments inferred */", "{text}");
+}
+
+/// `f(p, 4)` where the function still has two values of its own in RDX and R8
+/// and never wrote RCX. The callee reads RDI and RSI and may read RCX, so R8
+/// is no argument. That says nothing for RDX.
+#[test]
+fn a_dropped_register_leaves_the_temporary_in_front_of_it_one() {
+    // mov eax, [rdi]; mov edx, eax; mov r8d, eax; mov esi, 4;
+    // mov [rip + 0x2000], edx; mov [rip + 0x2000], r8d; call 0x2000; ret
+    let code = [
+        ("8b07", "next"),
+        ("89c2", "next"),
+        ("4189c0", "next"),
+        ("be04000000", "next"),
+        ("891500200000", "next"),
+        ("44890500200000", "next"),
+        ("e8e20f0000", "call"),
+        ("c3", "return"),
+    ];
+    let graph = body("elf", "x86_64", &code);
+    let reads = Reads {
+        least: Some(0b0011),
+        exact: Some(0b1011),
+        ..Reads::default()
+    };
+    let before = text_with(&graph, profile::before_outputs_027(), &reads);
+    let now = text_with(&graph, profile::current(), &reads);
+    assert_eq!(passed(&now), passed(&before), "{now}");
+    assert_eq!(passed(&now).0.len(), 2, "{now}");
+}
+
 /// `sum += exp(x)` under the hard-float convention: the compiler zeroes a
 /// double through R2 and R3 in front of a call that takes D0 alone. The two
 /// hold what the function needed itself, so nothing says that it hands R0
@@ -1675,6 +2313,10 @@ impl CalleeSource for Number {
 
     fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.0.argument_reads(address, convention)
+    }
+
+    fn argument_reads_at_most(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.0.argument_reads_at_most(address, convention)
     }
 
     fn passes_floats(&self, address: u64, _: CallConvention) -> bool {

@@ -1385,6 +1385,7 @@ fn infer_block(
         jump_address: jump.address,
         protected_start: first.address + u64::from(first.size),
         compare_address: first.address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: table.encoding.to_owned(),
             selector: format!("arm_r{}", halfword(compare)? >> 8 & 7),

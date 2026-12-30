@@ -1552,6 +1552,19 @@ fn landing_pad_analysis_profile() -> crate::analysis::AnalysisProfile {
     }
 }
 
+/// The graph analysis from the landing pad `pad`, with the analyzer of
+/// [`landing_pad_analysis_profile`]. The switches of Rust code make the
+/// cleanup code of ELF x86-64 functions long, and `Current` reads more of it
+/// there.
+fn pad_graph(image: &Image, pad: u64) -> anyhow::Result<crate::analysis::FunctionGraph> {
+    use super::unwind_parts::{LARGE_PAD_LIMITS, PAD_LIMITS};
+    let analysis = landing_pad_analysis_profile();
+    let large = analysis == crate::analysis::AnalysisProfile::Current
+        && crate::analysis::takes_checked_rows(&image.info.format, &image.info.architecture);
+    let limits = if large { LARGE_PAD_LIMITS } else { PAD_LIMITS };
+    crate::analysis::analyze_function_with_profile(image, pad, limits, analysis, None)
+}
+
 /// Bounds of the graph of a callee whose own signature the callee-types
 /// layer reads: larger than a wrapper's, so most callees are read whole;
 /// a callee past them has no signature.
@@ -3765,20 +3778,11 @@ impl StoredReads {
     }
 
     /// The code at the landing pad `pad` decoded as a routine of its own
-    /// (the unwind-parts layer), see `CalleeSource::landing_pad_graph`:
-    /// the graph analysis from `pad`, under the bounds of
-    /// `unwind_parts::PAD_LIMITS` and the analyzer of
-    /// [`landing_pad_analysis_profile`]. Not kept.
+    /// (the unwind-parts layer), see `CalleeSource::landing_pad_graph` and
+    /// [`pad_graph`]. Not kept.
     pub fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
         let image = self.image()?;
-        let graph = crate::analysis::analyze_function_with_profile(
-            image,
-            pad,
-            super::unwind_parts::PAD_LIMITS,
-            landing_pad_analysis_profile(),
-            None,
-        )
-        .ok()?;
+        let graph = pad_graph(image, pad).ok()?;
         image.capture_failure().is_none().then(|| Arc::new(graph))
     }
 
@@ -5334,7 +5338,10 @@ fn own_body<'a>(
             profile.has_repeated_tail_jumps(),
             profile.has_mixed_tail_jumps(),
             profile.has_arm32_apcs_frames(),
-            profile.has_outputs_025_later(),
+            super::calls::NewerLayers {
+                later: profile.has_outputs_025_later(),
+                pointer_tails: profile.has_pointer_tail_calls(),
+            },
         );
         let refused = super::calls::refused_tail_targets(&prepared, Some(&side));
         if refused.is_empty() {

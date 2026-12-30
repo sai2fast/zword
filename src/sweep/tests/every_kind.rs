@@ -827,6 +827,36 @@ fn tag_reads_are_shown_by_a_sweep_and_alone() -> Result<()> {
     Ok(())
 }
 
+/// Orbis and x32 programs are ELF x86-64 code with sweep plans of their own. A new
+/// sweep of one drops an argument the callee does not read as well, and one
+/// function alone shows the same. A plan of 0.2.6 keeps the argument.
+#[test]
+fn sweeps_of_orbis_and_x32_programs_drop_an_argument_no_callee_reads() -> Result<()> {
+    // `calls` hands an `int` to `from_int`, which takes no second argument.
+    for (name, bytes, at) in [
+        ("orbis", file!("every_kind/orbis.elf"), 0x20_1410),
+        ("x32", file!("every_kind/x32.elf"), 0x20_1290),
+    ] {
+        let kind = kind(name, bytes, View::File);
+        let ((fixture, id), (single, _)) = (stored(&kind)?, stored(&kind)?);
+        let root = &fixture.root;
+        let new = prepare_sweep(root, &id, DiscoveryLimits::default())?.sweep_id;
+        let old = plan_of_026(root, &id)?;
+        let answer = |plan: &str| -> Result<Answer> {
+            let rows = swept(root, &id, plan)?;
+            let mut rows = rows.into_iter();
+            let row = rows.find(|row| row.0.candidate.address == at);
+            Ok(row.context("no `calls`")?.1)
+        };
+        let now = answer(&new)?;
+        assert_eq!(now, alone(&single.root, &id, at, None)?, "{name}");
+        assert!(now.text.contains("from_int(rsi) "), "{name}: {}", now.text);
+        let before = answer(&old)?.text;
+        assert!(before.contains("from_int(v1, rsi) "), "{name}: {before}");
+    }
+    Ok(())
+}
+
 /// An x32 program of one function: enough padding to pass the limit of a
 /// sweep, and an addition behind it.
 fn long_function() -> Vec<u8> {
@@ -1061,7 +1091,7 @@ fn graph_for(root: &Path, id: &str, profile: AnalysisProfile) -> Result<Option<(
 }
 
 /// A plan as 0.2.6 made it.
-fn plan_of_026(root: &Path, id: &str) -> Result<String> {
+pub(super) fn plan_of_026(root: &Path, id: &str) -> Result<String> {
     let (name, _, cpu) = snapshot_sweep_profile(root, &open_snapshot(root, id)?)?;
     plan_with(root, id, keys_of_026(name, cpu).0)
 }

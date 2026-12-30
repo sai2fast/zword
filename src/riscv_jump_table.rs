@@ -475,6 +475,7 @@ fn infer_guarded(
         jump_address: jump_record.address,
         protected_start: fallthrough,
         compare_address: branch_record.address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: encoding.to_owned(),
             selector: riscv::register_name(selector).to_owned(),

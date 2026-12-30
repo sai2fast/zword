@@ -128,6 +128,19 @@ pub struct GraphSideInfo {
     /// belongs to, by jump address (see `analysis::fragment_exits`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// x86-64 indirect jumps without a jump table that follow a teardown of
+    /// the frame in their block (`stored_code::teardown_jumps`), by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teardown_jumps: Vec<u64>,
+    /// No row of a table of pointers in the image is a case of this function
+    /// (see `stored_code`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_stored_case: bool,
+    /// Tables of functions in the image's data that hold no case of this
+    /// function (`stored_code::function_tables`): the first address of each
+    /// and the one behind it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_tables: Vec<(u64, u64)>,
     /// Calls after which the graph does not go on because the bytes there
     /// are another function's, by call address (see
     /// `analysis::function_end_calls`). The graph is partial for each.
@@ -168,7 +181,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 20] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -188,6 +201,10 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
     // Evidence about a call's target (the profiling entry of `-pg`).
     crate::analysis::PROFILING_CALL_WARNING_PREFIX,
+    // Evidence about the function's own addresses, not a gap.
+    crate::stored_code::NO_STORED_CASE_WARNING_PREFIX,
+    // Evidence about a table in the image, not a gap.
+    crate::stored_code::FUNCTION_TABLE_WARNING_PREFIX,
     // Which text a one-function request prints the returns in, not a gap.
     crate::analysis::BARE_RETURNS_WARNING_PREFIX,
     // Which register a call through a `BX Rn` routine reads.
@@ -278,6 +295,15 @@ impl GraphSideInfo {
                 })
                 .collect(),
             tail_jumps: Self::tail_jumps_of(graph),
+            teardown_jumps: crate::stored_code::teardown_jumps(graph),
+            no_stored_case: graph.warnings.iter().any(|warning| {
+                warning.starts_with(crate::stored_code::NO_STORED_CASE_WARNING_PREFIX)
+            }),
+            function_tables: graph
+                .warnings
+                .iter()
+                .filter_map(|warning| crate::stored_code::function_table_of(warning))
+                .collect(),
             fragment_exits: graph
                 .warnings
                 .iter()
@@ -1869,6 +1895,7 @@ fn call_shapes(
     apcs_frames: bool,
     arm32_import_stubs: bool,
     later: bool,
+    pointer_tails: bool,
     schema: u32,
     import_tails: bool,
 ) {
@@ -1901,7 +1928,10 @@ fn call_shapes(
         repeated_tail_jumps,
         mixed_tail_jumps,
         apcs_frames,
-        later,
+        calls::NewerLayers {
+            later,
+            pointer_tails,
+        },
     );
     if import_tails
         && schema >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
@@ -1917,6 +1947,7 @@ fn call_shapes(
         tail_pointers,
         schema,
         built,
+        pointer_tails,
     );
     super::structure_tail::fragment_exits(function, side);
     super::structure_tail::function_ends(function, side);
@@ -2450,6 +2481,7 @@ fn native_forked(
             profile.has_arm32_apcs_frames(),
             profile.names_arm32_import_stubs(),
             profile.has_outputs_025_later(),
+            profile.has_pointer_tail_calls(),
             ir.schema_version,
             profile.has_outputs_025_later(),
         );
@@ -2615,6 +2647,7 @@ fn native_forked(
                     profile.has_arm32_apcs_frames(),
                     profile.names_arm32_import_stubs(),
                     profile.has_outputs_025_later(),
+                    profile.has_pointer_tail_calls(),
                     again.schema_version,
                     profile.has_outputs_025_later(),
                 );
@@ -2911,7 +2944,8 @@ fn native_forked(
                             && side.as_ref().is_some_and(|side| {
                                 calls::goes_on_by_reads(&side.format, &side.architecture)
                             }),
-                    );
+                    )
+                    .dropping_unread(profile.drops_unread_arguments());
                 let mut table = calls::recover_with_objc_arc(
                     &function,
                     callees,

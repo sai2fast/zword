@@ -14,7 +14,10 @@ pub struct JumpTableEvidence {
     pub encoding: String,
     pub selector: String,
     /// The conditional guard branch, or the selector extraction instruction
-    /// when the table covers its entire output range.
+    /// when that extraction limits the rows, also where the table has fewer
+    /// rows than it admits. For a table whose guards lie in other blocks, or
+    /// that neither a check nor a mask bounds, the instruction that loads the
+    /// row: nothing may enter the dispatch behind it.
     pub guard_address: u64,
     /// A second conditional guard whose in-range edge enters the same dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,8 +122,12 @@ pub(crate) struct Dispatch {
     pub jump_address: u64,
     pub protected_start: u64,
     /// Address of the instruction establishing the bound. Control may fall from it into the
-    /// protected range, and from nowhere else outside that range.
+    /// protected range, and from nowhere else outside that range. Where no single instruction
+    /// does, the row load, as for [`JumpTableEvidence::guard_address`].
     pub compare_address: u64,
+    /// The end of the protected range, where it is not the end of the jump: what follows the
+    /// instruction that makes the address is read again on every graph instead.
+    pub protected_end: Option<u64>,
     pub evidence: JumpTableEvidence,
 }
 
@@ -186,6 +193,7 @@ pub(crate) fn infer_all(
     pe_profile: PeSwitchProfile,
     pe_unwind: crate::image::PeUnwindRule,
     forms: DispatchForms,
+    reading: &mut values::Reading,
 ) -> Vec<Dispatch> {
     let read = match image.info.format.as_str() {
         "elf" | "pe" => true,
@@ -293,7 +301,17 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
-    if forms.unguarded && matches!(image.info.format.as_str(), "elf" | "macho") && !prospero {
+    if prospero {
+        return found;
+    }
+    if forms.checked_rows {
+        // Last, so that a jump any other form resolves keeps the rows it
+        // proves: the first form of a jump that is verified is kept. Also for
+        // a jump another form reads: its proof may fail on the graph the
+        // table completes (a second guard that leads to the dispatch), and
+        // the next form is then tried.
+        found.extend(reading.read(image, graph, &facts));
+    } else if forms.unguarded && matches!(image.info.format.as_str(), "elf" | "macho") {
         // Last, so that a jump any other form resolves keeps the rows it
         // proves.
         for block in &graph.blocks {
@@ -345,9 +363,11 @@ fn may_be_ja(record: &InstructionRecord) -> bool {
 
 /// The dispatch forms that only some analysis profiles read, besides the
 /// forms every profile since sweep v46 reads (`analysis::infer_dispatches`).
-/// Each is tried only at a jump the other forms leave unresolved, so a
-/// graph whose every indirect jump was resolved without them is the graph
-/// they make too.
+/// All but `checked_rows` are tried only at a jump the other forms leave
+/// unresolved. `checked_rows` is also tried where another form found a table,
+/// but after it, and the first form that is verified is kept. So a graph
+/// whose every indirect jump was resolved without them is the graph they
+/// make too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DispatchForms {
     /// The sequences GCC and Clang emit without optimization
@@ -374,21 +394,34 @@ pub(crate) struct DispatchForms {
     /// A table with no guard before its jump whose selector a mask bounds,
     /// wherever the base of the table is set, every row the mask admits
     /// leading to a case of the function (`unguarded::infer`, a Rust
-    /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
-    /// (one-function commands, sweep v191), and Mach-O x86-64 from 0.2.5 on.
+    /// `match`): ELF x86-64 under `AnalysisProfile::Current` and
+    /// `AnalysisProfile::PreOutputs027` (one-function commands, sweep v191),
+    /// and Mach-O x86-64 from 0.2.5 on.
     pub unguarded: bool,
     /// The tables of Mach-O x86-64 code, in every form an ELF image's are
     /// read in: from 0.2.5 on (`analysis::reads_intel_macho_tables`). No
     /// earlier plan reads one.
     pub macho: bool,
+    /// A table no single guard bounds, but a mask, guards on every way in or
+    /// its own end (the forms are in the head of
+    /// `jump_table_checked_rows.rs`), in place of `unguarded`: ELF x86-64
+    /// under `AnalysisProfile::Current` itself. What else that profile alone
+    /// does with the tables of such an image goes with it (`analysis::refine`).
+    pub checked_rows: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
 mod bounds;
+#[path = "jump_table_callee_ends.rs"]
+mod callee_ends;
+#[path = "jump_table_checked_rows.rs"]
+mod checked_rows;
 #[path = "jump_table_constant.rs"]
 mod constant;
 #[path = "jump_table_general.rs"]
 mod general;
+#[path = "jump_table_origin.rs"]
+mod origin;
 #[path = "jump_table_reentry.rs"]
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]
@@ -396,12 +429,26 @@ mod remap;
 #[path = "jump_table_shifted.rs"]
 mod shifted;
 #[path = "jump_table_unguarded.rs"]
-mod unguarded;
+pub(crate) mod unguarded;
+#[path = "jump_table_values.rs"]
+pub(crate) mod values;
+#[cfg(test)]
+pub(crate) use checked_rows::tests::open_elf_fixture;
+pub(crate) use checked_rows::{SAVED_DESTINATION, extent_around};
 pub(crate) use general::{MAX_DISPATCH_INSTRUCTIONS, MAX_ENTRIES as MAX_GUARDED_ENTRIES};
 pub use reentry::ReentryGuardEvidence;
 pub(crate) use remap::rows as remapped_rows;
 #[cfg(test)]
-pub(crate) use unguarded::tests::elf_fixture as unguarded_elf_fixture;
+pub(crate) use unguarded::tests::{
+    build_elf_of as elf_of_functions, code_elf as unguarded_elf_of,
+    elf_fixture as unguarded_elf_fixture,
+};
+pub(crate) use values::MAX_GUARDED_ROWS;
+
+/// A register as the evidence names it.
+fn register_name(register: Register) -> String {
+    format!("{register:?}").to_ascii_lowercase()
+}
 
 #[cfg(test)]
 #[path = "../tests/fixtures/macho_fixups/builder.rs"]
@@ -612,9 +659,10 @@ fn infer_guarded(
         jump_address: jump.ip(),
         protected_start: guarded_start.checked_add(1)?,
         compare_address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
-            selector: format!("{selector:?}").to_ascii_lowercase(),
+            selector: register_name(selector),
             guard_address: branch.ip(),
             alternate_guard_address: None,
             index_remap: None,
@@ -686,7 +734,7 @@ fn decode_jump(record: &InstructionRecord) -> Option<Instruction> {
 }
 
 /// Decode a record whatever its prefixes, to find out what it writes.
-fn decode_any(record: &InstructionRecord) -> Option<Instruction> {
+pub(crate) fn decode_any(record: &InstructionRecord) -> Option<Instruction> {
     let (bytes, size) = record_bytes(record)?;
     decode_bytes(record, &bytes[..size])
 }

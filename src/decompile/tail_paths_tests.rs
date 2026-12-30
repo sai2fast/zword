@@ -592,7 +592,9 @@ fn a_preserved_register_without_an_observed_value_is_not_kept() {
         .values
         .iter()
         .position(|value| value.op == Op::LiveIn(rbx));
-    let state = EntryState::new(function, CallConvention::SysvAmd64, function.vars.len());
+    let joins = std::cell::RefCell::new(super::structure_tail::ReadJoins::new(true));
+    let convention = CallConvention::SysvAmd64;
+    let state = EntryState::new(function, convention, function.vars.len(), &joins);
     // No value for RBX at the jump: a call or an unmodeled instruction
     // left it unknown.
     assert!(!state.preserved_kept(&[], CallConvention::SysvAmd64));
@@ -602,7 +604,7 @@ fn a_preserved_register_without_an_observed_value_is_not_kept() {
         assert!(state.preserved_kept(&values, CallConvention::SysvAmd64));
     }
     // A register named after the build holds its entry value.
-    let state = EntryState::new(function, CallConvention::SysvAmd64, 0);
+    let state = EntryState::new(function, convention, 0, &joins);
     assert!(state.preserved_kept(&[], CallConvention::SysvAmd64));
 }
 

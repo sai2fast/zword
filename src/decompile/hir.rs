@@ -1501,6 +1501,30 @@ impl Function {
         &self.values[id as usize]
     }
 
+    /// Hands `start` and every value `visit` lists from there to `visit`,
+    /// each once. `None` when `visit` returns it, when a listed value is
+    /// not in the function, or when there are more than `limit` values.
+    pub(super) fn walk_values(
+        &self,
+        start: ValueId,
+        limit: usize,
+        mut visit: impl FnMut(ValueId, &Value, &mut Vec<ValueId>) -> Option<()>,
+    ) -> Option<()> {
+        let mut pending = vec![start];
+        let mut seen = Vec::new();
+        while let Some(id) = pending.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() == limit {
+                return None;
+            }
+            seen.push(id);
+            visit(id, self.values.get(id as usize)?, &mut pending)?;
+        }
+        Some(())
+    }
+
     /// The address and byte count of the memory the value itself reads: a
     /// load, or with `lanes` a vector lane load (`ValueOp::LoadLanes`), the
     /// one value intrinsic that reads memory. Without `lanes` the lane load

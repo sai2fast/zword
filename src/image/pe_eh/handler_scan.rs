@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    OpKind, Register,
 };
 
 use super::handler_flow::routine_bytes;
+use crate::ir::may_write;
 
 const MAX_INSTRUCTIONS: usize = 512;
 const MAX_DEPTH: i64 = 0x1_0000;
@@ -55,13 +56,6 @@ pub(super) struct Scan {
     pub pointer_writes: Vec<(i64, u64)>,
     /// `None` when the routine does not keep the discipline [`Stack`] names.
     pub stack: Option<Stack>,
-}
-
-fn writes(access: OpAccess) -> bool {
-    matches!(
-        access,
-        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-    )
 }
 
 fn is_stack_pointer(register: Register) -> bool {
@@ -224,7 +218,7 @@ pub(super) fn scan<'data>(
             let used = info.info(&instruction);
             let mut writes_stack_pointer = false;
             for register in used.used_registers() {
-                if !writes(register.access()) {
+                if !may_write(register.access()) {
                     continue;
                 }
                 let register = register.register();
@@ -309,10 +303,10 @@ pub(super) fn scan<'data>(
                 let mut implied = used
                     .used_memory()
                     .iter()
-                    .filter(|memory| writes(memory.access()))
+                    .filter(|memory| may_write(memory.access()))
                     .count();
                 if let Some(operand) = explicit_memory
-                    && writes(used.op_access(operand))
+                    && may_write(used.op_access(operand))
                 {
                     implied = implied.saturating_sub(1);
                     let size = instruction.memory_size().size() as u64;
