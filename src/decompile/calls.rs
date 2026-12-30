@@ -3992,6 +3992,12 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
     None
 }
 
+/// The stack pointer of a DOS program in which the code counts the words of
+/// a call. Such a program has no convention that names one.
+pub(super) fn dos_stack_pointer(function: &Function) -> Option<&'static str> {
+    (!function.dos_arguments.is_empty()).then_some("dos_sp")
+}
+
 /// What the code of a DOS program says of the words the call at
 /// `instruction` passes.
 fn passed_at(function: &Function, instruction: InsnIx) -> Option<Passed> {
@@ -8972,7 +8978,7 @@ pub(super) fn recover_with_objc_arc(
             };
             let counted = passed_at(function, instruction).is_some();
             let frame = frame_for(if counted {
-                Some("dos_sp")
+                dos_stack_pointer(function)
             } else {
                 site.convention.and_then(stack_pointer)
             });

@@ -1727,7 +1727,7 @@ fn a_dos_call_shows_the_words_its_caller_takes_off() {
     // A register as the function got it: nothing else of the function shows it.
     let entry = near_call(&[0x50], &[0x83, 0xc4, 2, 0xc3], &[0xc3]);
     assert_passes(&entry, "(ax)");
-    assert!(entry.starts_with("void sub_10000000() {"), "{entry}");
+    assert!(entry.contains("void sub_10000000() {"), "{entry}");
 }
 
 #[test]
@@ -1971,4 +1971,70 @@ fn a_profile_from_before_shows_no_dos_arguments() {
     let old = pipeline::run(&graph, &pipeline::Context::for_profile(before)).decompilation;
     assert!(old.text().contains(UNKNOWN_ARGUMENTS), "{}", old.text());
     assert!(text(&graph).contains("(1)"), "{}", text(&graph));
+}
+
+/// The lines of `text` that store into the stack.
+fn stack_stores(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("*(uint16_t*)((uint16_t)(sp ") && line.contains(" = "))
+        .collect()
+}
+
+#[test]
+fn a_push_a_dos_call_shows_has_no_line_of_its_own() {
+    let cleanup = [0x83, 0xc4, 4, 0xc3];
+    let shown = near_call(&pushed(&[1, 2]), &cleanup, &[0xc3]);
+    assert_passes(&shown, "(2, 1)");
+    assert_eq!(stack_stores(&shown), [""; 0], "{shown}");
+    assert!(shown.contains("2 stores of stack arguments"), "{shown}");
+    // push cs; push ds; push ax: all three are shown.
+    let shown = near_call(&[0x0e, 0x1e, 0x50], &[0x83, 0xc4, 6, 0xc3], &[0xc3]);
+    assert_passes(&shown, "(ax, ds, cs)");
+    assert_eq!(stack_stores(&shown), [""; 0], "{shown}");
+    // The CS of a far function reached by `push cs; call near` is no argument.
+    let before = [&[0x0e][..], &pushed(&[1])].concat();
+    let shown = near_call(
+        &[&pushed(&[1])[..], &[0x0e]].concat(),
+        &[0xc3],
+        &[0xca, 2, 0],
+    );
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    assert!(stack_stores(&shown)[0].ends_with("= cs;"), "{shown}");
+    // A CS pushed in front of the argument is not one the call takes.
+    let shown = near_call(&before, &[0x83, 0xc4, 2, 0xc3], &[0xc3]);
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+}
+
+#[test]
+fn a_push_of_a_dos_call_keeps_its_line_where_it_is_needed() {
+    let cleanup = [0x83, 0xc4, 2, 0xc3];
+    // mov bp, sp; push 1; call; add sp, 2; mov ax, [bp-2]: read back
+    let before = [&[0x8b, 0xec][..], &pushed(&[1])].concat();
+    let after = [0x83, 0xc4, 2, 0x8b, 0x46, 0xfe, 0xc3];
+    let shown = near_call(&before, &after, &[0xc3]);
+    assert_passes(&shown, "(1)");
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    // mov bp, sp; sub bp, 2; mov [10], bp: the address of the slot is stored
+    let before = [
+        &[0x8b, 0xec, 0x83, 0xed, 2, 0x89, 0x2e, 0x10, 0][..],
+        &pushed(&[1]),
+    ]
+    .concat();
+    let shown = near_call(&before, &cleanup, &[0xc3]);
+    assert_passes(&shown, "(1)");
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    // No count, no arguments: the push stays.
+    let shown = near_call(&pushed(&[1]), &[0xc3], &[0xc3]);
+    assert_passes(&shown, UNKNOWN_ARGUMENTS);
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+}
+
+#[test]
+fn a_dos_call_without_its_pushes_runs_as_the_processor_does() {
+    // push 1; push 2; call F; add sp, 4; ret; F: ret
+    let mut code = pushed(&[1, 2]);
+    code.extend([0xe8, 4, 0, 0x83, 0xc4, 4, 0xc3]);
+    let (_, text) = run(&code);
+    assert_eq!(stack_stores(&text), [""; 0], "{text}");
 }

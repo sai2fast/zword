@@ -48,7 +48,7 @@ The same byte has many `segment:offset` names. Zword knows a segment from the en
 
 DOS has no common calling convention. A function is shown without parameters: what it reads from the stack reads as `*(uint16_t*)(sp + 2)`, counted from SP at the entry, and a register it reads before it sets it has the register's name. Zword shows AX as the result of a function that sets it. Every return of such a function then says what AX holds there: `return ax;` where it is as the function received it, and `return unknown_ax_10002fdd;` where a call left it. A value that the function leaves in another register is named behind the return; the function is then `partial`, because nothing says whether the caller reads it. It is also `partial` if it returns with the flags of a comparison, or a carry or direction flag it set, that nothing in it reads. Flags that other arithmetic leaves are not mentioned.
 
-A function can be `complete` although it stores through a pointer: such a store is taken not to reach the return address or a register the function saved. Where it goes into the stack segment, the function is `partial` and says so.
+A function can be `complete` although it stores through a pointer: such a store is taken not to reach the return address or a register the function saved. Where it goes into the stack segment, the function is `partial` and says so. In the same way a load through a pointer is taken not to read the words just pushed for a call.
 
 A call is taken to change every register but BP, SP and SS, the flags and all memory. So a function with a call is always `partial`, and the text states what was assumed. After a documented service of DOS only AX, the registers the service returns something in, the flags and memory count as changed.
 
@@ -68,7 +68,7 @@ Every other call reads `f(/* unknown arguments */)`, among them:
 - one with a store between a push and the call to a place not known to be off the stack, such as a store through DS;
 - one where both the function called and `add sp` take words off, which is only noticed where the returns of the function called are known.
 
-The pushes stay in the text. None of this changes a function's parameters, its status, or what is said about the result of a call.
+A push whose word the call shows has no line of its own, and the text counts such stores in a comment; it stays where the function reads the word back or stores its address. None of this changes a function's parameters, its status, or what is said about the result of a call.
 
 A register nobody knows the value of has the name of the place that left it so, such as `unknown_ax_10002fdd` behind the call at that address. Where paths with different unknown values meet, the name lists the places: `unknown_ax_10002fdd_or_10002ffa`.
 
