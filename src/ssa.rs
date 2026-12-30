@@ -1558,7 +1558,7 @@ fn x86_core_access(
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64) {
+            if !crate::ir::is_loop_counter(counter) {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -1652,6 +1652,29 @@ fn x86_core_access(
                     segment: segment.to_owned(),
                 }));
                 writes.extend([Variable::Flags, Variable::Memory]);
+                access.writes = writes_from(writes);
+            }
+            X86SystemOp::DosInterrupt { .. } | X86SystemOp::DosExit { .. } => {
+                access
+                    .reads
+                    .extend(op.dos_reads().into_iter().map(register));
+                access.reads.insert(Variable::Memory);
+            }
+            X86SystemOp::DosString { op: string, .. } => {
+                access
+                    .reads
+                    .extend(op.dos_reads().into_iter().map(register));
+                access
+                    .reads
+                    .extend([Variable::Memory, Variable::DirectionFlag]);
+                let mut writes: Vec<Variable> = op.dos_writes().into_iter().map(register).collect();
+                if string.writes_memory() {
+                    writes.push(Variable::Memory);
+                }
+                if string.compares() {
+                    access.reads.insert(Variable::Flags);
+                    writes.push(Variable::Flags);
+                }
                 access.writes = writes_from(writes);
             }
             X86SystemOp::Breakpoint

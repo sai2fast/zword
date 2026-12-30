@@ -74,6 +74,11 @@ const FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
 /// `mov edi, edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). (5 names the
 /// discovery of other images.)
 const PE_I386_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
+/// DOS programs indexed with the functions that only the cases of a `switch`
+/// lead to, and without those in a data segment of jump slots.
+const DOS_CODE_INDEX_DISCOVERY_VERSION: u32 = 1;
+/// PE indexes made with the tables of names read entry by entry.
+const PE_NAMES_CODE_INDEX_VERSION: u32 = 1;
 
 /// Whether discovery seeds import stubs from PLT sections (ELF) or refuses
 /// padding starts (PE) for an image of this format and architecture.
@@ -318,6 +323,10 @@ struct Manifest {
     /// without it is rebuilt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pe_i386_discovery_version: Option<u32>,
+    /// Set for plain DOS programs. An index of 0.2.7 is without it, and is
+    /// rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dos_discovery_version: Option<u32>,
     /// Set for the ELF images whose packed relocation tables `elf_relr`
     /// reads. An index without it, or of another version, is used only for
     /// an image whose stored input shows that it has no such table.
@@ -335,6 +344,33 @@ struct Manifest {
     /// rebuilt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     elf_header_left_out: bool,
+    /// Set for PE images. An index without it, made by a release up to 0.2.6,
+    /// lacks what an export or import table says if one entry made that
+    /// release refuse the table (`pe_metadata::refused_by_earlier_readers`),
+    /// and is then rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pe_names_version: Option<u32>,
+    /// Set for a Mach-O image with sections that name another segment
+    /// (`macho_section_names`). An index of such an image without it, made by
+    /// a release up to 0.2.6, lacks the references of these sections, and is
+    /// rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    macho_section_names: bool,
+    /// Set for a raw ARM32 view (`discovery::raw_arm_index`). An index of one
+    /// without it, made by a release up to 0.2.6, lacks the references of code
+    /// behind the first system instruction, and is rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    raw_arm_starts: bool,
+}
+
+/// Whether releases up to 0.2.6 refused a table of names of the stored PE
+/// image in `directory` for one entry.
+fn refused_pe_tables(directory: &Path) -> bool {
+    crate::elf_relr::of_stored_input(directory, |input| {
+        let file = File::open(input).ok()?;
+        Some(crate::pe_metadata::refused_by_earlier_readers(file.into()))
+    })
+    .unwrap_or(false)
 }
 
 /// Whether releases up to 0.2.4 took the file header of the stored input in
@@ -813,7 +849,10 @@ impl Walk<'_> {
             self.coverage.unreadable_instructions += 1;
             return Ok(false);
         };
-        let target = decoded.direct_target(address);
+        let target = match self.image.mz() {
+            Some(program) => program.transfer_target(address),
+            None => decoded.direct_target(address),
+        };
         match flow {
             FlowControl::Call => {
                 // `call $+5` calls nothing.
@@ -1105,6 +1144,8 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
     .filter(|(_, manifest)| {
         (manifest.metadata.format != crate::xbe::FORMAT
             || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.metadata.format != crate::mz::FORMAT
+                || manifest.dos_discovery_version == Some(DOS_CODE_INDEX_DISCOVERY_VERSION))
             && (manifest.large_pe_imports
                 || manifest.metadata.format != "pe"
                 || !crate::store::large_pe_imports(root, binary_id))
@@ -1116,6 +1157,17 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
             && (!searches_frame_starts(&manifest.metadata.format, &manifest.metadata.architecture)
                 || manifest.frame_starts_discovery_version
                     == Some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.metadata.format != "pe"
+                || manifest.pe_names_version == Some(PE_NAMES_CODE_INDEX_VERSION)
+                || !refused_pe_tables(directory))
+            && (manifest.metadata.format != "macho"
+                || manifest.macho_section_names
+                || !crate::macho_section_names::stored_input_has_them(root, binary_id))
+            && (manifest.raw_arm_starts
+                || !crate::discovery::raw_arm_index(
+                    &manifest.metadata.format,
+                    &manifest.metadata.architecture,
+                ))
             && (manifest.elf_header_left_out
                 || manifest.metadata.format != "elf"
                 || !started_at_elf_header(directory))
@@ -1321,11 +1373,20 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
         .then_some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION),
         pe_i386_discovery_version: is_pe_i386(&image.info.format, &image.info.architecture)
             .then_some(PE_I386_CODE_INDEX_DISCOVERY_VERSION),
+        dos_discovery_version: (image.info.format == crate::mz::FORMAT)
+            .then_some(DOS_CODE_INDEX_DISCOVERY_VERSION),
         elf_relr_version: crate::elf_relr::reads(&image.info.format, &image.info.architecture)
             .then_some(crate::elf_relr::VERSION),
         large_pe_imports: image.info.format == "pe"
             && crate::store::large_pe_imports(root, binary_id),
         elf_header_left_out: image.info.format == "elf" && started_at_elf_header(directory),
+        pe_names_version: (image.info.format == "pe").then_some(PE_NAMES_CODE_INDEX_VERSION),
+        macho_section_names: image.info.format == "macho"
+            && crate::macho_section_names::stored_input_has_them(root, binary_id),
+        raw_arm_starts: crate::discovery::raw_arm_index(
+            &image.info.format,
+            &image.info.architecture,
+        ),
     };
     let encoded = serde_json::to_vec(&manifest)?;
     ensure!(
@@ -1934,6 +1995,36 @@ fn store_older(
     Ok((id, String::from_utf8(encoded)?))
 }
 
+/// Put an index that a release up to 0.2.6 made of a PE image in the place of
+/// `index`. Returns its ID.
+#[cfg(test)]
+pub(crate) fn store_without_pe_names_version(root: &Path, index: &CodeIndex) -> Result<String> {
+    let (id, text) = store_older(root, index, |manifest| {
+        assert_eq!(manifest.pe_names_version, Some(PE_NAMES_CODE_INDEX_VERSION));
+        manifest.pe_names_version = None;
+    })?;
+    assert!(!text.contains("pe_names"));
+    Ok(id)
+}
+
+/// Put an index that a release up to 0.2.6 made of a Mach-O image in the
+/// place of `index`. Returns its ID.
+#[cfg(test)]
+pub(crate) fn store_without_macho_section_names(root: &Path, index: &CodeIndex) -> Result<String> {
+    let (id, text) = store_older(root, index, |manifest| manifest.macho_section_names = false)?;
+    assert!(!text.contains("macho_section_names"));
+    Ok(id)
+}
+
+/// Put an index that a release up to 0.2.6 made of a raw ARM32 view in the
+/// place of `index`.
+#[cfg(test)]
+pub(crate) fn store_without_raw_arm_starts(root: &Path, index: &CodeIndex) -> Result<()> {
+    let (_, text) = store_older(root, index, |manifest| manifest.raw_arm_starts = false)?;
+    assert!(!text.contains("raw_arm_starts"));
+    Ok(())
+}
+
 /// An index that took the file header of a library for code is built again;
 /// one of an image whose header no code maps keeps its ID.
 #[test]
@@ -2045,6 +2136,25 @@ fn an_index_with_late_starts_of_hot_patchable_functions_is_rebuilt() -> Result<(
     })?;
     assert!(!text.contains("pe_i386"));
     assert_ne!(old, first.index_id);
+    let again = build_or_open(root, &binary_id)?;
+    assert!(again.built);
+    assert_eq!(again.index_id, first.index_id);
+    Ok(())
+}
+
+/// An index of a DOS program made before its `switch` tables were read is built
+/// again.
+#[test]
+fn a_dos_index_without_switches_is_rebuilt() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("dos-code-index");
+    let root = &scratch.0;
+    let bytes = crate::mz::tests::sample().file();
+    let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+    let first = build_or_open(root, &binary_id)?;
+    assert!(!build_or_open(root, &binary_id)?.built);
+    store_older(root, &first, |manifest| {
+        manifest.dos_discovery_version = None;
+    })?;
     let again = build_or_open(root, &binary_id)?;
     assert!(again.built);
     assert_eq!(again.index_id, first.index_id);

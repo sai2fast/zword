@@ -153,22 +153,33 @@ fn packer_of(packed: &Packed) -> Option<Packer> {
     }
 }
 
-/// Read the header and the program image, whose size [`mz`] bounds.
+/// Read the header and the program image, at most 960 KiB.
 fn read_packed(source: &mut (impl Read + Seek)) -> Result<Packed> {
-    ensure!(mz::probe(source)?, "not a plain DOS MZ program");
-    let layout = mz::image_layout(source)?;
+    let header = mz::probe(source)?.context("not a plain DOS MZ program")?;
+    ensure!(
+        header.declared <= mz::MAX_IMAGE,
+        "the program image does not fit in the memory of DOS"
+    );
     let length = source.seek(SeekFrom::End(0))?;
-
-    let end = layout.start + layout.size;
+    let start = header.image_offset as usize;
+    let end = start + header.declared as usize;
+    ensure!(
+        end as u64 <= length,
+        "the file ends inside its program image"
+    );
     let mut head = vec![0; end];
     source.seek(SeekFrom::Start(0))?;
     source.read_exact(&mut head)?;
-    let image = head.split_off(layout.start);
+    let image = head.split_off(start);
+    let entry = header
+        .entry()
+        .filter(|&entry| entry < image.len())
+        .context("the entry lies outside the program image")?;
 
     Ok(Packed {
         head,
         image,
-        entry: layout.entry,
+        entry,
         trailing_bytes: length - end as u64,
     })
 }
@@ -217,7 +228,7 @@ fn write_program(packed: &Packed, original: &Original) -> Result<Vec<u8>> {
     program.extend(&original.image);
 
     ensure!(
-        mz::probe(&mut std::io::Cursor::new(&program[..]))?,
+        mz::probe(&mut std::io::Cursor::new(&program[..]))?.is_some(),
         "the unpacked program is not a valid DOS program"
     );
     Ok(program)

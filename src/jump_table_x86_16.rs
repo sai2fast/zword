@@ -26,6 +26,7 @@ use std::ops::Range;
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 use crate::jump_table::{Dispatch, IndexRemapEvidence, JumpTableEntry, JumpTableEvidence};
+use crate::mz::Program;
 
 /// The encoding name of a dense switch in the evidence.
 pub(crate) const DENSE_ENCODING: &str = "x86_16_cs_offset_u16";
@@ -270,24 +271,10 @@ fn take_selector_compare(setup: &mut Setup<'_>) -> Option<()> {
     Some(())
 }
 
-/// The addresses of the code segment that holds `address` and is stored in
-/// the file.
-fn code_segment(image: &Image, address: u64) -> Option<Range<u64>> {
-    image
-        .info
-        .segments
-        .iter()
-        .filter(|segment| segment.executable)
-        .map(|segment| segment.address..segment.address + segment.file_size)
-        .find(|range| range.contains(&address))
-}
-
 /// Read the form of the switch that jumps at `jump`.
-fn read_form(image: &Image, segment: &Range<u64>, jump: u64) -> Option<(Form, u64)> {
+fn read_form(program: &Program, segment: &Range<u64>, jump: u64) -> Option<(Form, u64)> {
     let start = jump.saturating_sub(MAX_SETUP_BYTES).max(segment.start);
-    let code = image
-        .read_code(start, usize::try_from(jump - start).ok()? + 5)
-        .ok()?;
+    let code = program.bytes(start, usize::try_from(jump - start).ok()? + 5);
     let (before, instruction) = code.split_at_checked(usize::try_from(jump - start).ok()?)?;
     let setup = || Setup {
         bytes: before,
@@ -309,9 +296,9 @@ fn read_form(image: &Image, segment: &Range<u64>, jump: u64) -> Option<(Form, u6
 
 /// Read the switch that jumps at `jump`: its form, and every row of its
 /// table. The table and each target must lie in the jump's code segment.
-fn read_switch(image: &Image, jump: u64) -> Option<Switch> {
-    let segment = code_segment(image, jump)?;
-    let (form, end) = read_form(image, &segment, jump)?;
+fn read_switch(program: &Program, jump: u64) -> Option<Switch> {
+    let segment = program.stored_range(jump)?;
+    let (form, end) = read_form(program, &segment, jump)?;
     if !(1..=MAX_ENTRIES).contains(&form.count) || !segment.contains(&form.default) {
         return None;
     }
@@ -320,11 +307,9 @@ fn read_switch(image: &Image, jump: u64) -> Option<Switch> {
     if form.table < segment.start || form.table + size > segment.end {
         return None;
     }
-    let rows = image
-        .read_mapped_bytes(form.table, usize::try_from(size).ok()?)
-        .ok()?;
-    let entries = rows
-        .bytes
+    let file_offset = program.file_offset(form.table)?;
+    let entries = program
+        .bytes(form.table, usize::try_from(size).ok()?)
         .as_chunks::<2>()
         .0
         .iter()
@@ -336,7 +321,7 @@ fn read_switch(image: &Image, jump: u64) -> Option<Switch> {
             is_valid.then(|| JumpTableEntry {
                 index,
                 entry_address: form.table + u64::from(index) * 2,
-                file_offset: rows.file_offset + u64::from(index) * 2,
+                file_offset: file_offset + u64::from(index) * 2,
                 bytes: crate::analysis::hex(row),
                 target_address,
             })
@@ -346,18 +331,15 @@ fn read_switch(image: &Image, jump: u64) -> Option<Switch> {
     Some(Switch { form, entries })
 }
 
-/// The destinations of the switch that jumps at `jump`, for function
-/// discovery. `is_decoded` tells whether an instruction is known to start at
-/// an address; the comparison must be one.
+/// The destinations of the switch that jumps at `jump`, for the walks that
+/// find segments and functions. `is_decoded` tells whether an instruction is
+/// known to start at an address; the comparison must be one.
 pub(crate) fn targets(
-    image: &Image,
+    program: &Program,
     jump: u64,
     is_decoded: impl Fn(u64) -> bool,
 ) -> Option<Vec<u64>> {
-    if image.info.format != crate::mz::FORMAT {
-        return None;
-    }
-    let switch = read_switch(image, jump)?;
+    let switch = read_switch(program, jump)?;
 
     is_decoded(switch.form.compare).then(|| {
         switch
@@ -370,24 +352,31 @@ pub(crate) fn targets(
 
 /// Every switch of the function whose blocks agree with its form.
 pub(crate) fn infer_all(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
+    let Some(program) = image.mz() else {
+        return Vec::new();
+    };
     graph
         .blocks
         .iter()
         .filter_map(|block| block.instructions.last())
         .filter(|record| record.flow == "indirect_branch")
-        .filter_map(|jump| infer(image, graph, jump))
+        .filter_map(|jump| infer(program, graph, jump))
+        .filter(|dispatch| {
+            let mut entries = dispatch.evidence.entries.iter();
+            entries.all(|entry| image.is_executable_address(entry.target_address))
+        })
         .collect()
 }
 
 /// The switch that jumps at `jump`, as table evidence.
-fn infer(image: &Image, graph: &FunctionGraph, jump: &InstructionRecord) -> Option<Dispatch> {
-    let Switch { form, entries } = read_switch(image, jump.address)?;
+fn infer(program: &Program, graph: &FunctionGraph, jump: &InstructionRecord) -> Option<Dispatch> {
+    let Switch { form, entries } = read_switch(program, jump.address)?;
     if !is_guarded(graph, &form) {
         return None;
     }
 
     let index_remap = match &form.search {
-        Some(search) => Some(case_values(image, search, form.count)?),
+        Some(search) => Some(case_values(program, search, form.count)?),
         None => None,
     };
     let encoding = if form.search.is_some() {
@@ -419,15 +408,11 @@ fn infer(image: &Image, graph: &FunctionGraph, jump: &InstructionRecord) -> Opti
 }
 
 /// The case values of a sparse switch.
-fn case_values(image: &Image, search: &Search, count: u16) -> Option<IndexRemapEvidence> {
-    let values = image
-        .read_mapped_bytes(search.values, usize::from(count) * 2)
-        .ok()?;
-
+fn case_values(program: &Program, search: &Search, count: u16) -> Option<IndexRemapEvidence> {
     Some(IndexRemapEvidence {
         address: search.values,
-        file_offset: values.file_offset,
-        bytes: crate::analysis::hex(&values.bytes),
+        file_offset: program.file_offset(search.values)?,
+        bytes: crate::analysis::hex(program.bytes(search.values, usize::from(count) * 2)),
     })
 }
 

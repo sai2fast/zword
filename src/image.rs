@@ -203,14 +203,20 @@ struct ImageTables {
     /// The RVA ranges a PE32+ image's loader metadata writes, read once for
     /// every static dispatch table check (see [`pe_loader_writes`]).
     pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
+    /// The same ranges for an image whose metadata is too large for the reader
+    /// up to 0.2.6 (see [`LoaderWriteLimit::AnySize`]).
+    pe_large_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
     /// The same of a PE32 image, for its jump tables
     /// ([`Image::read_i386_table`]).
     pe32_loader_writes: OnceLock<Result<i386_tables::Pe32LoaderWrites, String>>,
+    pe32_large_loader_writes: OnceLock<Result<i386_tables::Pe32LoaderWrites, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
     /// See [`Image::loader_slots`].
     loader_imports: OnceLock<loader_slots::Imports>,
     /// See [`Image::exiting_error_slots`].
     exiting_errors: OnceLock<BTreeSet<u64>>,
+    /// See [`Image::imports_error`].
+    imports_error: OnceLock<bool>,
     /// See [`Image::power_stubs`].
     power_code: OnceLock<power_code::Code>,
     /// Mach-O symbol stubs, read with the import slots.
@@ -221,11 +227,13 @@ struct ImageTables {
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
     /// See [`Image::macho_handlers`].
     macho_handlers: OnceLock<Option<MachoHandlers>>,
+    /// The same with the functions that have an exception table.
+    macho_table_handlers: OnceLock<Option<MachoHandlers>>,
     /// See [`Image::pe_x64_handler_cover`].
     pe_x64_handler_cover: OnceLock<Option<crate::unwind_fragments::PeHandlerCover>>,
     /// See [`Image::noreturn_closure_proof`]: one closure for each
     /// [`ClosureSlot`].
-    noreturn_closure: Mutex<[NoReturnClosure; 4]>,
+    noreturn_closure: Mutex<[NoReturnClosure; ClosureSlot::COUNT]>,
     /// See [`Image::elf_slot_definitions`].
     elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
     checked_plt_slots: OnceLock<Range<u64>>,
@@ -241,6 +249,8 @@ struct ImageTables {
     /// Callee summaries computed from this image's bytes, shared by every
     /// handle that reads the same capture.
     callee_summaries: std::sync::Mutex<crate::callee_effects::Cache>,
+    /// The segments of a DOS program and the walk that infers them.
+    mz: OnceLock<Arc<crate::mz::Program>>,
     /// Set once a read of the capture failed: the tables above may then hold
     /// "nothing there" for what could not be read. See
     /// [`Image::capture_failure`]. Never set for a handle on a plain file.
@@ -262,6 +272,8 @@ struct FunctionEvidence {
     proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
     /// See [`Image::known_stub_slot`].
     stub_slots: Mutex<Vec<(u64, Option<u64>)>>,
+    /// See [`Image::known_no_stub`].
+    no_stubs: crate::late_table::LateTable,
     strict_preview_stack_failure: bool,
     /// Applicability of the little-endian ARM argument summaries.
     arm_call_layout: OnceLock<bool>,
@@ -277,14 +289,16 @@ struct FunctionEvidence {
     macho_preview_fixups: OnceLock<Option<crate::macho_fixups::FixupTable>>,
     macho_early_stack_failure_slots: OnceLock<BTreeMap<u64, u64>>,
     pe_guard_dispatch: OnceLock<Option<(u64, u64, u64)>>,
+    /// Set when the image was opened as a plain DOS program.
+    mz: Option<Arc<crate::mz::Program>>,
     /// ARM64X, ARM64EC or x86 CHPE metadata, read once (`pe_hybrid`).
     pe_hybrid: OnceLock<Result<Option<pe_hybrid::PeHybrid>, String>>,
     /// A selected slice has its own bounds and cannot use the full-image cache.
     macho_slice_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
     /// Untyped and current compact-unwind indexes preserve historical row
-    /// budgets; each is read under both row orders
-    /// (`macho_unwind::RowOrder`), at `typed + 2 * libunwind`.
-    macho_cleanup: [OnceLock<Result<Option<MachoCleanupIndex>, String>>; 4],
+    /// budgets; each is read under every row order
+    /// (`macho_unwind::RowOrder`), at `typed + 2 * order`.
+    macho_cleanup: [OnceLock<Result<Option<MachoCleanupIndex>, String>>; 6],
 }
 
 impl std::ops::Deref for FunctionEvidence {
@@ -320,6 +334,9 @@ struct MachoCleanupIndex {
             std::result::Result<u64, &'static str>,
         ),
     >,
+    /// The functions whose table is not known, and why
+    /// (`macho_unwind::ByFunction`).
+    doubts: BTreeMap<u64, &'static str>,
     data_in_code: Vec<Range<u64>>,
 }
 
@@ -330,14 +347,14 @@ pub(crate) struct MachoHandlers {
     /// `LC_FUNCTION_STARTS`, in address order.
     starts: Box<[u64]>,
     /// The code without one: see [`crate::macho_unwind::without_handlers`] and
-    /// [`Image::macho_x64_handler_rows`].
+    /// [`Image::macho_handler_rows`].
     free: Box<[(u64, u64)]>,
-    /// The other rows of an x86-64 image.
+    /// The other rows, where they were asked for.
     handled: Box<[MachoHandled]>,
 }
 
-/// Unwind information of an x86-64 Mach-O image that names an exception table
-/// for the code of `range`, or does not say.
+/// Unwind information of a Mach-O image that names an exception table for the
+/// code of `range`, or does not say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MachoHandled {
     pub(crate) range: std::ops::Range<u64>,
@@ -420,6 +437,8 @@ pub(crate) struct ElfSlotDefinition {
     /// The definition is an IFUNC: its code chooses the function to call and
     /// is not that function.
     pub ifunc: bool,
+    /// The symbol is weak: the definition is there to be replaced.
+    pub weak: bool,
 }
 
 /// What the no-return closure has settled for an image
@@ -445,11 +464,23 @@ pub(crate) struct ClosureSlot {
     pub traversal: bool,
     /// Whether call cycles are settled to the end (`analysis::call_cycles`).
     pub cycles: bool,
+    /// Whether functions with an exception table are examined with their
+    /// landing pads (`analysis::landing_pad_proofs`).
+    pub pads: bool,
+    /// Whether a proof stands alone where the program branches to a trap
+    /// (`analysis::decides_by_traps`).
+    pub traps: bool,
 }
 
 impl ClosureSlot {
+    /// How many there are.
+    const COUNT: usize = 16;
+
     fn index(self) -> usize {
-        usize::from(self.traversal) | usize::from(self.cycles) << 1
+        usize::from(self.traversal)
+            | usize::from(self.cycles) << 1
+            | usize::from(self.pads) << 2
+            | usize::from(self.traps) << 3
     }
 }
 
@@ -672,12 +703,8 @@ pub(crate) struct GoImageFunctions {
 
 pub(crate) type GoCallIndex = OnceLock<Result<Option<Arc<GoImageFunctions>>, String>>;
 pub(crate) type PeImportCache = OnceLock<Result<Option<Arc<PeImportIndex>>, String>>;
-/// Fewest relocations with which a DOS program's segments are taken as known:
-/// a program unpacked at run time carries almost none.
-const MIN_MZ_RELOCATIONS: u16 = 4;
-
-/// The resolved far-pointer relocations of a 16-bit NE module or DOS program,
-/// by the linearized address each one patches.
+/// The resolved far-pointer relocations of a 16-bit NE module, by the
+/// linearized address each one patches.
 pub(crate) type NeRelocationCache =
     OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 /// What is read once of a linked ARM ELF and shared by the views of one
@@ -935,6 +962,9 @@ pub(crate) struct RuntimeStarts {
     /// the two the system's lookup finds is not determined
     /// (`FragmentsAnySize` only).
     pub skipped_shared_start: usize,
+    /// Entries left out because a tool that split the image removed their
+    /// code (`macho_section_names`).
+    pub skipped_removed: usize,
 }
 
 pub(crate) struct RuntimeStart {
@@ -1049,78 +1079,6 @@ fn ne_image_info(module: &crate::ne::NeModule) -> ImageInfo {
     }
 }
 
-/// The image layout of a parsed DOS program. Its code segments are the
-/// executable ones; every other segment is readable, writable data.
-fn mz_image_info(program: &crate::mz::Program) -> ImageInfo {
-    ImageInfo {
-        format: crate::mz::FORMAT.to_owned(),
-        architecture: crate::ne::ARCHITECTURE.to_owned(),
-        entry: Some(program.entry),
-        segments: program
-            .segments
-            .iter()
-            .map(|segment| Segment {
-                name: Some(format!("segment {:04x}", segment.paragraph)),
-                address: segment.address(),
-                memory_size: u64::from(segment.memory_size),
-                file_offset: program.file_offset(segment),
-                file_size: u64::from(segment.file_size),
-                readable: true,
-                writable: !segment.is_code,
-                executable: segment.is_code,
-            })
-            .collect(),
-        cli_directory: None,
-        encryption: None,
-        architecture_variant: None,
-        armv7_macho_entry: None,
-    }
-}
-
-/// What the layout of a DOS program rests on, and what it leaves out.
-fn mz_open_warnings(
-    program: &crate::mz::Program,
-    packer: Option<crate::dos_unpack::Packer>,
-) -> Vec<String> {
-    let mut warnings = vec![
-        "DOS code is addressed one segment per 64 KiB window, as if loaded at paragraph 0x1000: \
-         segment:offset is the address (segment << 16) | offset"
-            .to_owned(),
-        "MZ files declare no segments: segment bases are inferred from the relocated segment \
-         words, and a segment is code only when the entry point or a far call or jump of known \
-         code leads to it, other than through a jump slot in the data segment. Code reached only through a pointer is mapped as data"
-            .to_owned(),
-    ];
-    if let Some(packer) = packer {
-        warnings.push(format!(
-            "the program is packed with {}, so only its unpacker is analyzed: unpack it with \
-             `zword unpack-dos` (MCP `unpack_dos_program`) and analyze the result",
-            packer.name()
-        ));
-    } else if program.relocation_count < MIN_MZ_RELOCATIONS {
-        warnings.push(format!(
-            "the program has {} relocations, too few to tell its segments apart: it may be packed \
-             or use one segment for code and data",
-            program.relocation_count
-        ));
-    }
-    if program.unmapped_bytes != 0 {
-        warnings.push(format!(
-            "{} bytes of the program image lie more than 64 KiB after the last known segment base \
-             and are not mapped",
-            program.unmapped_bytes
-        ));
-    }
-    if program.trailing_bytes != 0 {
-        warnings.push(format!(
-            "{} bytes after the program image (overlays or appended data) are not mapped",
-            program.trailing_bytes
-        ));
-    }
-
-    warnings
-}
-
 /// The frame descriptions an image lists ([`Image::frame_rows`]).
 #[derive(Debug)]
 pub(crate) struct FrameRows {
@@ -1132,12 +1090,40 @@ pub(crate) struct FrameRows {
     pub layout: crate::unwind_fragments::Layout,
 }
 
-/// What an x86-64 Mach-O image says about its exception tables
+/// What an x86-64 or AArch64 Mach-O image says about its exception tables
 /// ([`Image::macho_exception_rows`]). `Err` with why a table does not read.
 #[derive(Debug)]
 pub(crate) struct MachoExceptionRows {
     pub compact: std::result::Result<Option<Vec<crate::macho_unwind::Row>>, String>,
     pub frames: std::result::Result<Option<FrameRows>, String>,
+}
+
+/// The image layout of a plain DOS program. Its segments are inferred, and
+/// each name says so. DOS protects no memory, so all of them are writable.
+pub(crate) fn mz_image_info(program: &crate::mz::Program) -> ImageInfo {
+    ImageInfo {
+        format: crate::mz::FORMAT.to_owned(),
+        architecture: crate::ne::ARCHITECTURE.to_owned(),
+        entry: program.entry(),
+        segments: program
+            .segments
+            .iter()
+            .map(|segment| Segment {
+                name: Some(format!("segment 0x{:04x} (inferred)", segment.paragraph)),
+                address: segment.address(),
+                memory_size: (segment.memory_end - segment.begin).into(),
+                file_offset: u64::from(program.header.image_offset) + u64::from(segment.begin),
+                file_size: (segment.end - segment.begin).into(),
+                readable: true,
+                writable: true,
+                executable: segment.code,
+            })
+            .collect(),
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
 }
 
 struct ElfMetadataRegion {
@@ -1149,6 +1135,12 @@ struct ElfMetadataRegion {
 }
 
 impl Image {
+    /// The plain DOS program this image is, with what its segments were
+    /// inferred from.
+    pub(crate) fn mz(&self) -> Option<&crate::mz::Program> {
+        self.function_evidence.mz.as_deref()
+    }
+
     /// Whether a sweep of this ELF AArch64 or ARM32 image plans a key that
     /// carries the explicit-returns layer (`sweep::takes_explicit_returns`):
     /// a little-endian ELF64 AArch64 image, or a little-endian ELF32 ARM one
@@ -1347,6 +1339,7 @@ impl Image {
             false
         };
         let mut open_warnings = Vec::new();
+        let mut mz = None;
         let mut xbe_kernel_imports = Vec::new();
         // Before the magics of two bytes, as `artifact::kind` asks: the
         // first word of a ROM is a branch, whose displacement may spell one.
@@ -1482,15 +1475,34 @@ impl Image {
                 ElfMetadata::default(),
                 BTreeSet::new(),
             )
-        } else if crate::mz::probe(&mut source)? {
-            let program = crate::mz::parse(&mut source)?;
-            let packer = crate::dos_unpack::identify(&mut source)?;
-            open_warnings.extend(mz_open_warnings(&program, packer));
-            (
-                mz_image_info(&program),
-                ElfMetadata::default(),
-                BTreeSet::new(),
-            )
+        } else if &magic[..2] == b"MZ"
+            && let Some(header) = crate::mz::probe(&mut source)?
+        {
+            // A plain DOS program. Every handle on one capture shares the
+            // walk that infers its segments.
+            let tables = source.capture_tables();
+            let program = match tables.as_ref().and_then(|tables| tables.mz.get()) {
+                Some(program) => Arc::clone(program),
+                None => {
+                    let program = Arc::new(crate::mz::Program::read(&mut source, header)?);
+                    if let Some(tables) = tables {
+                        // Another handle may have been first with the same.
+                        let _ = tables.mz.set(Arc::clone(&program));
+                    }
+                    program
+                }
+            };
+            open_warnings.push(format!(
+                "a DOS (MZ) header declares no segments: they are inferred from the entry, the \
+                 stack and the words the relocations patch. Offset o of the segment the file calls \
+                 p is the address (((0x{0:x} + p) mod 0x10000) << 16) | o. Paragraph 0x{0:x} is \
+                 zword's choice: DOS picks the load address when it runs the program",
+                crate::mz::LOAD_PARAGRAPH
+            ));
+            open_warnings.extend(program.notes.iter().cloned());
+            let info = mz_image_info(&program);
+            mz = Some(program);
+            (info, ElfMetadata::default(), BTreeSet::new())
         } else {
             let (info, high_vm_segments, symbols_hidden) =
                 parse_object(&source, &mut open_warnings)?;
@@ -1532,7 +1544,10 @@ impl Image {
                     .map(|warning| bounded_warning(warning, MAX_LAYOUT_WARNING_BYTES)),
             );
         }
-        let function_evidence = FunctionEvidence::for_source(&source);
+        let function_evidence = FunctionEvidence {
+            mz,
+            ..FunctionEvidence::for_source(&source)
+        };
         Ok(Self {
             info,
             path: path.to_path_buf(),
@@ -1938,6 +1953,13 @@ impl Image {
             });
         }
         let arm32 = view.architecture == "arm";
+        let mz = view
+            .is_dos_com()
+            .then(|| {
+                let header = crate::dos_view::header(view.segments[0].file_size)?;
+                crate::mz::Program::read(&mut &source, header).map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
             info: ImageInfo {
                 format: view
@@ -1967,7 +1989,10 @@ impl Image {
                     .collect(),
                 ..ElfMetadata::default()
             },
-            function_evidence: FunctionEvidence::default(),
+            function_evidence: FunctionEvidence {
+                mz,
+                ..FunctionEvidence::default()
+            },
             open_warnings: crate::raw_firmware::view_warnings(view),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
@@ -3557,6 +3582,7 @@ impl Image {
         const SYMBOL_BYTES: usize = 24;
         const STT_FUNC: u8 = 2;
         const STT_GNU_IFUNC: u8 = 10;
+        const STB_WEAK: u8 = 2;
         if self.reads_loader_slots() {
             return self.loader_definitions();
         }
@@ -3594,6 +3620,7 @@ impl Image {
                         // symbol may come first at run time.
                         interposable: row[5] & 3 == 0,
                         ifunc: kind == STT_GNU_IFUNC,
+                        weak: row[4] >> 4 == STB_WEAK,
                     },
                 );
             }
@@ -4426,6 +4453,14 @@ impl Image {
         self.elf_metadata.arm32_entry_mode
     }
 
+    /// Whether this is a raw ARM32 view of a processor that also runs A32 code,
+    /// as ARMv7-A and ARMv7-R do; not Cortex-M flash.
+    pub(crate) fn is_raw_a32_view(&self) -> bool {
+        self.info.format == "raw_firmware"
+            && self.info.architecture == "arm"
+            && !self.elf_metadata.arm32_thumb_only
+    }
+
     /// Thumb at any halfword-aligned executable address of a view that
     /// declares a Thumb-only core (raw Cortex-M flash), and the instruction
     /// set a GBA view declares for one of its entries; `None` otherwise.
@@ -4940,10 +4975,9 @@ impl Image {
             .map_err(String::as_str)
     }
 
-    /// The resolved far-pointer relocations of a 16-bit NE module, or of the
-    /// far calls and jumps of a DOS program, by the linearized address each
-    /// one patches. `None` for any other format.
-    pub(crate) fn far_relocation_index(
+    /// The resolved far-pointer relocations of a 16-bit NE module, by the
+    /// linearized address each one patches. `None` for any other format.
+    pub(crate) fn ne_relocation_index(
         &self,
     ) -> Result<Option<&BTreeMap<u64, crate::ne::NeRelocation>>, &str> {
         self.ne_relocations
@@ -4953,84 +4987,17 @@ impl Image {
             .map_err(String::as_str)
     }
 
-    /// The relocated far calls and jumps in the code of a DOS program: the
-    /// address of each instruction and of its target. Empty for any other
-    /// format; an NE module's far transfers stay relocation evidence only.
-    pub(crate) fn dos_far_transfers(&self) -> impl Iterator<Item = (u64, u64)> {
-        let relocations = (self.info.format == crate::mz::FORMAT)
-            .then(|| self.far_relocation_index().ok().flatten())
-            .flatten();
-
-        relocations
-            .into_iter()
-            .flatten()
-            .filter_map(|(pointer, target)| Some((pointer - 1, target.internal()?)))
-    }
-
-    /// The target of the relocated far call or jump of a DOS program at
-    /// `address`.
-    pub(crate) fn dos_far_target(&self, address: u64) -> Option<u64> {
-        if self.info.format != crate::mz::FORMAT {
-            return None;
-        }
-
-        // The inline far pointer follows the opcode.
-        self.far_relocation_index()
-            .ok()??
-            .get(&(address + 1))?
-            .internal()
-    }
-
-    /// Whether the instruction at `address` is a software interrupt of a DOS
-    /// program that returns to the next instruction
-    /// ([`crate::mz::interrupt_returns`]).
-    pub(crate) fn dos_interrupt_returns(&self, address: u64) -> bool {
-        /// Bytes before the interrupt that may load its function number.
-        const SETUP_BYTES: u64 = 5;
-
-        if self.info.format != crate::mz::FORMAT {
-            return false;
-        }
-        let Ok(code) = self.read_code(address, 2) else {
-            return false;
-        };
-        let &[0xcd, vector] = code.as_slice() else {
-            return false;
-        };
-
-        let start = (address - SETUP_BYTES..address)
-            .find(|&start| self.is_executable_address(start))
-            .unwrap_or(address);
-        let before = self.read_code(start, (address - start) as usize);
-        crate::mz::interrupt_returns(vector, before.as_deref().unwrap_or_default())
-    }
-
-    /// Whether this is an NE module or a DOS program: 16-bit code with one
-    /// segment per 64 KiB window.
-    pub(crate) fn is_segmented_x86_16(&self) -> bool {
-        matches!(
-            self.info.format.as_str(),
-            crate::ne::FORMAT | crate::mz::FORMAT
-        )
-    }
-
     fn open_ne_relocations(
         &self,
     ) -> Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String> {
-        if !self.is_segmented_x86_16() {
+        if self.info.format != "ne" {
             return Ok(None);
         }
-
         let file = self
             .file
             .lock()
             .map_err(|_| "image file lock poisoned".to_owned())?;
         let mut source = file.try_clone().map_err(|error| format!("{error:#}"))?;
-        if self.info.format == crate::mz::FORMAT {
-            let program = crate::mz::parse(&mut source).map_err(|error| format!("{error:#}"))?;
-            return Ok(Some(Arc::new(program.far_transfers)));
-        }
-
         let offset = crate::ne::probe(&mut source)
             .map_err(|error| format!("{error:#}"))?
             .ok_or_else(|| "the NE image has no NE header".to_owned())?;
@@ -5295,8 +5262,7 @@ impl Image {
         {
             return Ok(None);
         }
-        let slot =
-            usize::from(typed) + 2 * usize::from(order == crate::macho_unwind::RowOrder::Libunwind);
+        let slot = usize::from(typed) + 2 * order as usize;
         let Some(index) = self.function_evidence.macho_cleanup[slot]
             .get_or_init(|| {
                 self.read_macho_cleanup(typed, order)
@@ -5307,6 +5273,9 @@ impl Image {
         else {
             return Ok(None);
         };
+        if let Some(reason) = index.doubts.get(&entry) {
+            return Err(reason);
+        }
         let Some((owner, code_end)) = index.owners.get(&entry) else {
             return Ok(None);
         };
@@ -5322,7 +5291,7 @@ impl Image {
         typed: bool,
         order: crate::macho_unwind::RowOrder,
     ) -> Result<Option<MachoCleanupIndex>> {
-        use crate::macho_unwind::{Section, parse};
+        use crate::macho_unwind::{ByFunction, RowOrder, Section, parse, parse_by_function};
         let file = self
             .file
             .lock()
@@ -5349,8 +5318,28 @@ impl Image {
                 file_offset: 0,
                 bytes: &[],
             });
-        let owners = parse(base, compact, lsda, typed, order).map_err(|reason| anyhow!(reason))?;
-        if owners.is_empty() {
+        let read = if order == RowOrder::ByFunction {
+            let frames = match metadata.unwind.frames {
+                None => Err(crate::macho_unwind::NO_FRAME_DESCRIPTION),
+                Some(section) => section
+                    .map_err(|reason| anyhow!(reason))
+                    .and_then(|section| read_macho_frames(&data, section))
+                    .map(|(frames, _)| frames)
+                    .map_err(|_| "the frame descriptions of the file do not read"),
+            };
+            parse_by_function(base, compact, lsda, &frames)
+        } else {
+            parse(base, compact, lsda, typed, order).map(|owners| ByFunction {
+                owners,
+                ..ByFunction::default()
+            })
+        };
+        let ByFunction {
+            owners,
+            mut doubts,
+            strays,
+        } = read.map_err(|reason| anyhow!(reason))?;
+        if owners.is_empty() && doubts.is_empty() && strays.is_empty() {
             return Ok(None);
         }
         let data_in_code = match metadata.dice {
@@ -5384,6 +5373,16 @@ impl Image {
             .flat_map(|starts| starts.entries.into_iter().map(|row| row.address))
             .collect();
         starts.sort_unstable();
+        // One row can stand for several functions without a table.
+        for (address, row) in strays {
+            let next = starts.partition_point(|&start| start <= address);
+            let function = next
+                .checked_sub(1)
+                .map_or(row, |last| starts[last].max(row));
+            doubts
+                .entry(function)
+                .or_insert("a compact-unwind LSDA descriptor points into the function");
+        }
         let mut code: Vec<_> = metadata.sections.into_values().collect();
         code.sort_unstable_by_key(|section| section.vm.start);
         if code
@@ -5401,6 +5400,7 @@ impl Image {
             .collect();
         Ok(Some(MachoCleanupIndex {
             owners,
+            doubts,
             data_in_code,
         }))
     }
@@ -5433,16 +5433,22 @@ impl Image {
     /// exception handler covers, as two of its tables say it: a function that
     /// `LC_FUNCTION_STARTS` lists, in rows of the compact-unwind index that
     /// describe its frame and name no exception table
-    /// ([`crate::macho_unwind::without_handlers`]); in x86-64 code also where a
+    /// ([`crate::macho_unwind::without_handlers`]); with `tables` also where a
     /// frame description says it, and with the rows that name a table
-    /// ([`Self::macho_x64_handler_rows`]). None where one of the tables is
-    /// missing or does not read. Read once; only the no-return closure asks.
-    pub(crate) fn macho_handlers(&self) -> Option<&MachoHandlers> {
-        self.function_evidence
-            .macho_handlers
+    /// ([`Self::macho_handler_rows`]). None where one of the tables is
+    /// missing or does not read; without `tables` for an x86-64 image, too. Each
+    /// is read once, and only the no-return closure asks.
+    pub(crate) fn macho_handlers(&self, tables: bool) -> Option<&MachoHandlers> {
+        let evidence = &self.function_evidence;
+        let known = if tables {
+            &evidence.macho_table_handlers
+        } else {
+            &evidence.macho_handlers
+        };
+        known
             .get_or_init(|| {
-                let (free, handled) = if self.info.architecture == "x86_64" {
-                    self.macho_x64_handler_rows()?
+                let (free, handled) = if tables {
+                    self.macho_handler_rows()?
                 } else {
                     let free = self.with_macho_compact_unwind(|base, compact, _| {
                         crate::macho_unwind::without_handlers(base, compact)
@@ -5470,10 +5476,10 @@ impl Image {
             .as_ref()
     }
 
-    /// The code of an x86-64 Mach-O image by what its unwind information says
-    /// about exception tables: the ranges it names none for, where a call has
-    /// no landing pad in its own function, and the others. Both are in address
-    /// order.
+    /// The code of an x86-64 or AArch64 Mach-O image by what its unwind
+    /// information says about exception tables: the ranges it names none for,
+    /// where a call has no landing pad in its own function, and the others. Both
+    /// are in address order.
     ///
     /// A row of the compact-unwind index says so where it describes the frame
     /// itself and names neither a table nor a personality routine. One that
@@ -5481,8 +5487,8 @@ impl Image {
     /// information, says nothing: there, and in an image without an index, the
     /// frame description that starts at the same address does, if it names no
     /// language-specific data area.
-    fn macho_x64_handler_rows(&self) -> Option<(Vec<(u64, u64)>, Vec<MachoHandled>)> {
-        use crate::unwind_fragments::{CieCache, describe_with};
+    fn macho_handler_rows(&self) -> Option<(Vec<(u64, u64)>, Vec<MachoHandled>)> {
+        use crate::unwind_fragments::{CieCache, Layout, describe_table_with, describe_with};
         const UNKNOWN: Result<Option<u64>, ()> = Err(());
         let tables = self.macho_exception_rows().ok()??;
         let compact = tables.compact.ok()?;
@@ -5495,7 +5501,12 @@ impl Image {
                     .ok()
                     .map(|mapped| mapped.bytes)
             };
-            let frame = describe_with(&mut cies, start, fde, read)?;
+            // The entry frame that `describe_with` asks for is that of x86-64.
+            let frame = if self.info.architecture == "x86_64" {
+                describe_with(&mut cies, start, fde, read)
+            } else {
+                describe_table_with(&mut cies, start, fde, Layout::LE64, read)
+            }?;
             Some((frame.end, frame.lsda.transpose().or(UNKNOWN)))
         };
         let (mut free, mut handled) = (Vec::new(), Vec::new());
@@ -6370,9 +6381,12 @@ impl Image {
         let mut relative = *command;
         relative.dataoff.set(endian, 0);
         let starts = relative.function_starts(endian, &bytes[..], dyld.header_range.start)?;
-        Ok(Some(collect_macho_starts(starts, limit, |address| {
-            self.is_executable_address(address)
-        })?))
+        Ok(Some(collect_macho_starts(
+            starts,
+            limit,
+            |address| self.is_executable_address(address),
+            0..0,
+        )?))
     }
 
     /// Reads distinct addresses declared by an ELF unwind index. The index
@@ -6662,14 +6676,20 @@ impl Image {
         Ok((!rows.is_empty()).then_some(rows))
     }
 
-    /// The exception tables of an x86-64 Mach-O image: the rows of its compact
-    /// unwind index and the frame descriptions of `__TEXT,__eh_frame`, which
-    /// hold the functions the index refers to them, and all without an index.
-    /// `Ok(None)` for any other image, and one with neither.
+    /// The exception tables of an x86-64 or AArch64 Mach-O image: the rows of
+    /// its compact unwind index and the frame descriptions of
+    /// `__TEXT,__eh_frame`, which hold the functions the index refers to them,
+    /// and all without an index. `Ok(None)` for any other image, and one with
+    /// neither.
     pub(crate) fn macho_exception_rows(&self) -> Result<Option<MachoExceptionRows>> {
-        use crate::unwind_fragments::{FrameEnd, Layout, MAX_FRAME_BYTES, frame_rows};
+        use crate::macho_unwind::Machine;
+        use crate::unwind_fragments::Layout;
+        let machine = match self.info.architecture.as_str() {
+            "x86_64" => Machine::X86_64,
+            "aarch64" => Machine::Arm64,
+            _ => return Ok(None),
+        };
         if self.info.format != "macho"
-            || self.info.architecture != "x86_64"
             || self.fileset_header.is_some()
             || self.dyld.is_some()
             || self.info.encryption.is_some()
@@ -6691,27 +6711,12 @@ impl Image {
             let section = section.map_err(|reason| anyhow!(reason))?;
             let base = macho_unwind_text_base(&data, segments)?;
             let section = read_macho_unwind_section(&data, &metadata.sections, section)?;
-            crate::macho_unwind::rows(base, section).map_err(|reason| anyhow!(reason))
+            crate::macho_unwind::rows(base, section, machine).map_err(|reason| anyhow!(reason))
         });
         let frames = metadata.unwind.frames.map(|section| {
             let section = section.map_err(|reason| anyhow!(reason))?;
-            let size = section.file.end - section.file.start;
-            ensure!(
-                size <= MAX_FRAME_BYTES,
-                "the frame section is larger than the reader reads"
-            );
-            let bytes = data
-                .read_bytes_at(section.file.start, size)
-                .map_err(|_| anyhow!("reading the Mach-O frame section"))?;
-            let limit = crate::discovery::MAX_DISCOVERY_CANDIDATES;
-            let (mut rows, unread) = frame_rows(
-                bytes,
-                section.vm.start,
-                Layout::LE64,
-                FrameEnd::Bytes,
-                limit,
-            )
-            .map_err(|reason| anyhow!(reason))?;
+            let (frames, unread) = read_macho_frames(&data, section)?;
+            let mut rows = frames.rows;
             rows.retain(|&(start, _)| self.is_executable_address(start));
             rows.dedup_by_key(|row| row.0);
             Ok(FrameRows {
@@ -7326,22 +7331,17 @@ impl Image {
         let size = len as u64;
         // The loader metadata is the same for every table of the image:
         // read it once, not once per candidate table.
-        let writes = self
-            .function_evidence
-            .pe_loader_writes
-            .get_or_init(|| {
-                let writes = pe_loader_writes(&image, &bounded)
-                    .map(merge_loader_writes)
-                    .map_err(|error| format!("{error:#}"));
-                // A refused read may have hidden a loader write from the check.
-                if bounded.budget_refused.get() {
-                    Err("PE loader metadata exceeds the static table read budget".to_owned())
-                } else {
-                    writes
-                }
-            })
-            .as_ref()
-            .map_err(|error| anyhow!("{error}"))?;
+        let read = |bounded: &BoundedObjectRead<'_>, limit: LoaderWriteLimit| {
+            let image = object::read::pe::PeFile64::parse(bounded)?;
+            pe_loader_write_ranges(&image, bounded, true, limit.writes()).map(merge_loader_writes)
+        };
+        let evidence = &self.function_evidence;
+        let writes = loader_writes_for_tables(
+            &cache,
+            &evidence.pe_loader_writes,
+            &evidence.pe_large_loader_writes,
+            &read,
+        )?;
         let offset = verify_pe_dispatch_table(&image, writes, address, size, file.len()?)?;
         let bytes = bounded
             .read_bytes_at(offset, size)
@@ -7858,6 +7858,30 @@ impl Image {
         }
     }
 
+    /// Whether the code at `target` is known to be no import stub, read as
+    /// `context` says (one to fifteen: the instruction set, and which rules
+    /// of its stubs count). Kept once stubs were looked for very often.
+    pub(crate) fn known_no_stub(&self, target: u64, context: u8) -> bool {
+        let table = &self.function_evidence.no_stubs;
+        table.get(target, |kept| kept == context).is_some()
+    }
+
+    /// Count a look at the code at `target`, which found no import stub.
+    pub(crate) fn keep_no_stub(&self, target: u64, context: u8) {
+        const MANY: usize = 1 << 22;
+        const MAX_PLACES: usize = 1 << 18;
+        let table = &self.function_evidence.no_stubs;
+        // No more places than half the bytes that can be called.
+        table.count(MANY, || {
+            let code = self.info.segments.iter().filter(|part| part.executable);
+            let bytes = code.fold(0, |sum: u64, part| sum.saturating_add(part.file_size));
+            usize::try_from(bytes / 2).map_or(MAX_PLACES, |places| places.min(MAX_PLACES))
+        });
+        if table.active() && self.capture_failure().is_none() {
+            table.keep(target, context, |kept| kept == context);
+        }
+    }
+
     pub fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {
         Ok(self.read_code_evidence(address, max_len)?.bytes)
     }
@@ -7897,7 +7921,7 @@ impl Image {
         mut bytes: Vec<u8>,
     ) -> Result<Vec<u8>> {
         let (source_index, offset, available) = self.code_read_range(address, max_len)?;
-        bytes.clear();
+        // What it held is written over, or not returned.
         bytes.resize(available, 0);
         self.read_source(source_index, offset, &mut bytes)
             .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
@@ -8357,18 +8381,64 @@ fn verify_pe_static_table<'data, R: ReadRef<'data>>(
     mapping.context("table lacks a PE data mapping")
 }
 
-/// Locations of a PE32+ image the Windows loader or the delay-load helper
-/// writes, as RVA ranges: every data directory's own bytes, every base
-/// relocation's target, the import and delay-import address tables and
-/// module handle slots, the TLS index slot, and every in-image pointer slot
-/// of the load configuration (the security cookie and the control-flow
-/// guard function pointers among them). Bounded by `MAX_PE_LOADER_WRITES`.
-fn pe_loader_writes<'data, R: ReadRef<'data>>(
-    image: &object::read::pe::PeFile64<'data, R>,
-    data: R,
-) -> Result<Vec<Range<u64>>> {
-    pe_loader_write_ranges(image, data, true, MAX_PE_LOADER_WRITES)
+/// How much loader metadata the check of a static table reads before it
+/// refuses every table of the image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoaderWriteLimit {
+    /// As up to 0.2.6: `MAX_PE_LOADER_WRITES` writes, and an import directory
+    /// only in a section of at most one metadata read (8 MiB).
+    Earlier,
+    /// An image of any size. The check is the same: a read that fails, or a
+    /// write past the larger bound, still refuses every table.
+    AnySize,
 }
+
+impl LoaderWriteLimit {
+    fn writes(self) -> usize {
+        match self {
+            Self::Earlier => MAX_PE_LOADER_WRITES,
+            Self::AnySize => MAX_ANY_SIZE_LOADER_WRITES,
+        }
+    }
+}
+
+/// What the loader writes to an image, for the check of its static tables:
+/// read as up to 0.2.6, and only where that reader refused the image for its
+/// size read again as an image of any size. A smaller image so costs what it
+/// did. Rules of an earlier release keep the refusal
+/// (`analysis::large_pe_metadata`).
+fn loader_writes_for_tables<'a, T>(
+    cache: &object::read::ReadCache<ImageInput>,
+    earlier: &'a OnceLock<Result<T, String>>,
+    any_size: &'a OnceLock<Result<T, String>>,
+    read: &dyn Fn(&BoundedObjectRead<'_>, LoaderWriteLimit) -> Result<T>,
+) -> Result<&'a T> {
+    let read = |limit| {
+        // A budget of its own: a refusal must be of this read.
+        let bounded = BoundedObjectRead::new(cache, None);
+        let writes = read(&bounded, limit).map_err(|error| format!("{error:#}"));
+        // A refused read may have hidden a loader write from the check.
+        if bounded.budget_refused() {
+            Err(LOADER_METADATA_OVER_BUDGET.to_owned())
+        } else {
+            writes
+        }
+    };
+    let mut writes = earlier.get_or_init(|| read(LoaderWriteLimit::Earlier));
+    if let Err(error) = writes
+        && matches!(
+            error.as_str(),
+            LOADER_METADATA_OVER_BUDGET | TOO_MANY_LOADER_WRITES
+        )
+        && crate::analysis::large_pe_metadata::is_read()
+    {
+        writes = any_size.get_or_init(|| read(LoaderWriteLimit::AnySize));
+    }
+    writes.as_ref().map_err(|error| anyhow!("{error}"))
+}
+
+const LOADER_METADATA_OVER_BUDGET: &str = "PE loader metadata exceeds the static table read budget";
+const TOO_MANY_LOADER_WRITES: &str = "PE loader metadata exceeds static table limits";
 
 /// `writes` as the overlap test of [`verify_pe_dispatch_table`] reads them:
 /// sorted, with each run of nonempty ranges that overlap or touch made one.
@@ -8391,7 +8461,19 @@ fn merge_loader_writes(mut writes: Vec<Range<u64>>) -> Vec<Range<u64>> {
 /// Loader writes every reader up to sweep v124 collects before it gives up
 /// on the image's loader metadata.
 const MAX_PE_LOADER_WRITES: usize = 1 << 20;
+/// The same for a reader of an image of any size: the index of an exception
+/// directory of any size, and the check of a static table from 0.2.7 on. A
+/// relocation entry is two bytes of a directory that is read in one piece of
+/// at most 8 MiB, so no readable directory has more than about 4.2 million.
+const MAX_ANY_SIZE_LOADER_WRITES: usize = 8 << 20;
 
+/// Locations of a PE32+ image the Windows loader or the delay-load helper
+/// writes, as RVA ranges: every data directory's own bytes, every base
+/// relocation's target, the import and delay-import address tables and
+/// module handle slots, the TLS index slot, and every in-image pointer slot
+/// of the load configuration (the security cookie and the control-flow
+/// guard function pointers among them). Bounded by `max_writes`. More than
+/// `MAX_PE_LOADER_WRITES` asks for the reader of an image of any size.
 fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
@@ -8410,10 +8492,20 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     // DIR64 and every type this check does not size.
                     _ => 8,
                 };
-                if writes.len() >= max_writes {
-                    bail!("PE loader metadata exceeds static table limits");
-                }
                 let start = u64::from(relocation.virtual_address);
+                // A large image has millions of relocations, most of them of
+                // adjacent slots: a run of those takes one range.
+                if max_writes > MAX_PE_LOADER_WRITES
+                    && let Some(last) = writes.last_mut()
+                    && last.start <= start
+                    && start <= last.end
+                {
+                    last.end = last.end.max(start + width);
+                    continue;
+                }
+                if writes.len() >= max_writes {
+                    bail!(TOO_MANY_LOADER_WRITES);
+                }
                 writes.push(start..start + width);
             }
         }
@@ -8464,7 +8556,7 @@ where
     let mut writes = Vec::new();
     let push = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
         if writes.len() >= max_writes {
-            bail!("PE loader metadata exceeds static table limits");
+            bail!(TOO_MANY_LOADER_WRITES);
         }
         writes.push(start..start.saturating_add(len));
         Ok(())
@@ -8837,7 +8929,6 @@ fn verify_macho_static_table(
                 }
                 if found_section
                     || !overlaps_mapping
-                    || section.segname != segment.segname
                     || flags.typ() != S_REGULAR
                     // Dispatch reads (fixups given) also accept a table in a
                     // read-only code section, where clang places arm64e's
@@ -9815,6 +9906,36 @@ fn read_macho_unwind_section<'data>(
     })
 }
 
+/// The records of `__TEXT,__eh_frame`, and how many do not read.
+fn read_macho_frames<'data>(
+    data: &'data BoundedObjectRead<'data>,
+    section: MachoCodeSection,
+) -> Result<(crate::macho_unwind::Frames<'data>, usize)> {
+    use crate::unwind_fragments::{FrameEnd, Layout, MAX_FRAME_BYTES, frame_rows};
+    let size = section.file.end - section.file.start;
+    ensure!(
+        size <= MAX_FRAME_BYTES,
+        "the frame section is larger than the reader reads"
+    );
+    let bytes = data
+        .read_bytes_at(section.file.start, size)
+        .map_err(|_| anyhow!("reading the Mach-O frame section"))?;
+    let address = section.vm.start;
+    let limit = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+    let (rows, unread) = frame_rows(bytes, address, Layout::LE64, FrameEnd::Bytes, limit)
+        .map_err(|reason| anyhow!(reason))?;
+    let file_offset = data
+        .file_base()
+        .checked_add(section.file.start)
+        .context("the frame section's file offset overflows")?;
+    let section = crate::macho_unwind::Section {
+        address,
+        file_offset,
+        bytes,
+    };
+    Ok((crate::macho_unwind::Frames { section, rows }, unread))
+}
+
 fn macho_cleanup_code_end(
     owner: &crate::macho_unwind::Owner,
     code: &[MachoCodeSection],
@@ -10288,7 +10409,6 @@ fn checked_macho_go_section(
     let size = section.size.get(endian);
     let file_delta = offset.checked_sub(segment.fileoff.get(endian))?;
     if flags.0 & (SG_HIGHVM.0 | SG_FVMLIB.0 | SG_PROTECTED_VERSION_1.0) != 0
-        || section.segname != segment.segname
         || offset < header_end
         || address.checked_sub(segment.vmaddr.get(endian))? != file_delta
         || file_delta.checked_add(size)?
@@ -10306,6 +10426,8 @@ fn checked_macho_go_section(
     )
 }
 
+/// The code of a section inside its segment. The segment the section names
+/// does not matter ([`crate::macho_section_names`]).
 fn checked_macho_code_section(
     segment: &macho::SegmentCommand64<object::LittleEndian>,
     section: &macho::Section64<object::LittleEndian>,
@@ -10318,9 +10440,7 @@ fn checked_macho_code_section(
     use macho::*;
     let endian = object::LittleEndian;
     let flags = segment.flags.get(endian);
-    if flags.0 & (SG_HIGHVM.0 | SG_FVMLIB.0 | SG_PROTECTED_VERSION_1.0) != 0
-        || section.segname != segment.segname
-    {
+    if flags.0 & (SG_HIGHVM.0 | SG_FVMLIB.0 | SG_PROTECTED_VERSION_1.0) != 0 {
         return None;
     }
     let (_, size) = section.file_range(endian, offset)?;
@@ -11197,7 +11317,16 @@ fn macho_function_starts<'data, E: object::Endian>(
     limit: usize,
 ) -> Result<Option<RuntimeStarts>> {
     let mut command = None;
+    // A tool that cut code out of `__TEXT` and left the rest in segments of
+    // other names keeps the table as it was.
+    let mut split = false;
     while let Some(next) = commands.next()? {
+        if let Some((segment, sections)) = next.segment_64()? {
+            split |= segment
+                .sections(endian, sections)?
+                .iter()
+                .any(|section| section.segname != segment.segname);
+        }
         if next.cmd() == macho::LC_FUNCTION_STARTS {
             let LoadCommandVariant::LinkeditData(data) = next.variant()? else {
                 bail!("invalid LC_FUNCTION_STARTS data command");
@@ -11244,15 +11373,27 @@ fn macho_function_starts<'data, E: object::Endian>(
     // One index for every start: scanning the segments per start was
     // quadratic for an image with many segments (P2-M13).
     let mapped = MappedCodeIndex::new(segments);
-    Ok(Some(collect_macho_starts(starts, limit, |address| {
-        mapped.maps(address)
-    })?))
+    let code_end = segments
+        .iter()
+        .filter(|segment| split && segment.executable)
+        .map(|segment| segment.address.saturating_add(segment.file_size))
+        .max()
+        .unwrap_or(0);
+    Ok(Some(collect_macho_starts(
+        starts,
+        limit,
+        |address| mapped.maps(address),
+        text_address..code_end,
+    )?))
 }
 
+/// The starts of the table. An entry at an address without code refuses it,
+/// but in `split`, the span of an image cut into segments, is only left out.
 fn collect_macho_starts(
     mut starts: object::read::macho::FunctionStartsIterator<'_>,
     limit: usize,
     is_executable: impl Fn(u64) -> bool,
+    split: Range<u64>,
 ) -> Result<RuntimeStarts> {
     let mut result = RuntimeStarts {
         source: RuntimeStartSource::MachOFunctionStarts,
@@ -11260,6 +11401,7 @@ fn collect_macho_starts(
         truncated: false,
         skipped_empty: 0,
         skipped_shared_start: 0,
+        skipped_removed: 0,
     };
     while let Some(address) = starts.next()? {
         if result.entries.len() == limit {
@@ -11267,6 +11409,10 @@ fn collect_macho_starts(
             break;
         }
         if !is_executable(address) {
+            if split.contains(&address) {
+                result.skipped_removed += 1;
+                continue;
+            }
             bail!("LC_FUNCTION_STARTS entry is outside executable file-backed memory");
         }
         result.entries.push(RuntimeStart {
@@ -11334,6 +11480,7 @@ fn pe_function_starts<'data>(
         truncated: row_count > limit as u64,
         skipped_empty: 0,
         skipped_shared_start: 0,
+        skipped_removed: 0,
     };
     // The Windows loader sorts the exception directory by BeginAddress when
     // it maps an image, so a table Go's linker wrote out of order is still
@@ -15228,6 +15375,15 @@ mod tests {
             assert!(image.read_static_jump_table(0x11ff, 2).is_err());
             assert!(image.read_static_jump_table(0x1200, 513).is_err());
             drop(image);
+
+            // The segment a section names is not what maps it (issue #197).
+            let mut other_name = bytes;
+            other_name[46..48].copy_from_slice(b".1");
+            std::fs::write(&path, other_name)?;
+            assert_eq!(
+                Image::open(&path)?.read_static_jump_table(0x1200, 4)?,
+                (0x200, vec![0, 3, 1, 2])
+            );
 
             for (offset, value, reason) in [
                 (92, (VM_PROT_READ | VM_PROT_WRITE).0, "read-only"),

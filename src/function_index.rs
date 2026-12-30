@@ -167,6 +167,10 @@ const SPLIT_KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-split-kern
 /// lacks most functions of a program without symbols, so it is built again.
 /// (v22 to v26 name the profiles of other images.)
 const FRAME_STARTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v27-elf-frame-starts";
+/// A plain DOS program, with the functions only the cases of a `switch` lead
+/// to and without those in a data segment of jump slots. An index of 0.2.7,
+/// under v6, is built again.
+const DOS_FUNCTION_INDEX_PROFILE: &str = "function-index-v28-dos-switches";
 /// The name the PLT-alias profile had on the branch of PR #35 before it was
 /// merged with the ARM32 one, which also took v15. An index saved under it
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
@@ -361,6 +365,17 @@ pub struct FunctionIndexHeader {
     /// image without it is built again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_address_reads: bool,
+    /// Set for a Mach-O image with sections that name another segment
+    /// (`macho_section_names`), all of which this index reads. An index of
+    /// such an image without it, made by a release up to 0.2.6, lacks the
+    /// functions of these sections, and is built again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub macho_section_names: bool,
+    /// Set for a raw ARM32 view (`discovery::raw_arm_index`). An index of one
+    /// without it, made by a release up to 0.2.6, ends at the first system
+    /// instruction and lacks the Thumb functions, and is built again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_arm_starts: bool,
 }
 
 /// Union sizes within the image's file-backed executable virtual mappings.
@@ -645,6 +660,25 @@ impl FunctionIndex {
                         .flatten()
                         == Some(function.address)
                 })
+    }
+
+    /// Whether this index of an ARM32 ELF image, at `path`, has mapping symbols
+    /// among its names, as every build up to 0.2.6 gave a linked image that
+    /// is not stripped. It is built again; an index the store holds no input
+    /// for keeps its rows. An import of such a name is one in a new index, too.
+    fn lists_arm32_mapping_symbols(&self, path: &Path) -> bool {
+        self.header.format == "elf"
+            && self.header.architecture == "arm"
+            && self
+                .names_with_prefix("$")
+                .map(|ordinal| self.name(ordinal))
+                .any(|name| {
+                    matches!(name.kind, NameKind::Function | NameKind::Data)
+                        && arm32_elf_mapping_name(name.name)
+                })
+            && path
+                .parent()
+                .is_some_and(|directory| directory.join("input.bin").exists())
     }
 
     /// Ordinals of the names that start with `prefix`, by binary search.
@@ -1068,6 +1102,8 @@ fn index_path(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
 fn profile_for_format(format: &str) -> &'static str {
     if format == crate::xbe::FORMAT {
         XBE_FUNCTION_INDEX_PROFILE
+    } else if format == crate::mz::FORMAT {
+        DOS_FUNCTION_INDEX_PROFILE
     } else {
         FUNCTION_INDEX_PROFILE
     }
@@ -1089,6 +1125,11 @@ fn later_elf_profile(format: &str, architecture: &str) -> Option<&'static str> {
         crate::riscv::RV64_ARCHITECTURE => None,
         _ => Some(POWER_ELF_FUNCTION_INDEX_PROFILE),
     }
+}
+
+/// Whether an index is one 0.2.7 made of a DOS program (v6).
+fn lacks_dos_switches(header: &FunctionIndexHeader) -> bool {
+    header.format == crate::mz::FORMAT && header.profile == FUNCTION_INDEX_PROFILE
 }
 
 fn is_arm64_macho(format: &str, architecture: &str) -> bool {
@@ -1167,7 +1208,12 @@ fn plt_stub_symbol(name: &str, kind: NameKind, thunk: bool) -> Option<&str> {
         .filter(|symbol| !symbol.is_empty())
 }
 
-fn aarch64_elf_mapping_name(name: &str) -> bool {
+/// `$a`, `$t`, `$d` and `$x`, with a suffix or not.
+fn arm32_elf_mapping_name(name: &str) -> bool {
+    crate::elf_rel::is_arm_mapping_name(name) || aarch64_elf_mapping_name(name)
+}
+
+pub(crate) fn aarch64_elf_mapping_name(name: &str) -> bool {
     matches!(
         name.split_once('.').map_or(name, |(base, _)| base),
         "$x" | "$d"
@@ -1233,7 +1279,8 @@ fn open(
             || (crate::discovery::searches_frame_starts(&header.format, &header.architecture)
                 && header.profile == FRAME_STARTS_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
-                && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)),
+                && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
+            || lacks_dos_switches(&header)),
         "function index has another schema or profile"
     );
     ensure!(
@@ -1341,6 +1388,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             Ok(index) if index.header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE => {
                 Stored::Absent
             }
+            Ok(index) if lacks_dos_switches(&index.header) => Stored::Absent,
             // An ARM32 index built before direct branches that leave their
             // function started one (v15, v17), or before import stubs were
             // named (v18, v19).
@@ -1361,6 +1409,8 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             Ok(index) if lacks_frame_starts(&index.header) => Stored::Absent,
             // Built when the file header of an ELF image could be a function.
             Ok(index) if index.lists_elf_header(&path) => Stored::Absent,
+            // Built when a mapping symbol of ARM32 code could name a function.
+            Ok(index) if index.lists_arm32_mapping_symbols(&path) => Stored::Absent,
             // A PE i386 index built before hot-patchable functions started
             // at their first instruction (v13).
             Ok(index) if index.header.profile == PE_I386_IMPORTS_FUNCTION_INDEX_PROFILE => {
@@ -1372,6 +1422,23 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             // decoding (schema 1).
             Ok(index) if index.stored_with_name_only_details(root, &path) => Stored::Absent,
             Ok(index) if lacks_large_pe_imports(root, binary_id, &index.header) => Stored::Absent,
+            Ok(index) if lacks_refused_pe_tables(&path, &index.header) => Stored::Absent,
+            // Built when a Mach-O section had to name its own segment.
+            Ok(index)
+                if is_macho64(&index.header)
+                    && !index.header.macho_section_names
+                    && crate::macho_section_names::stored_input_has_them(root, binary_id) =>
+            {
+                Stored::Absent
+            }
+            Ok(index)
+                if crate::discovery::raw_arm_index(
+                    &index.header.format,
+                    &index.header.architecture,
+                ) && !index.header.raw_arm_starts =>
+            {
+                Stored::Absent
+            }
             // Built before the user's function definitions last changed.
             Ok(index) if !definitions_current(root, binary_id, &index.header)? => Stored::Absent,
             Ok(mut index) => {
@@ -1534,8 +1601,36 @@ pub(crate) fn lacks_large_pe_imports(
         && header
             .warnings
             .iter()
-            .any(|warning| warning.starts_with("PE imports were not read: "))
+            .any(|warning| warning.starts_with(IMPORTS_NOT_READ))
         && crate::store::large_pe_imports(root, binary_id)
+}
+
+const EXPORTS_NOT_READ: &str = "PE exports were not read: ";
+const IMPORTS_NOT_READ: &str = "PE imports were not read: ";
+
+/// Built when one entry that could not be read, such as a long name, cost
+/// the whole export or import table (releases up to 0.2.6), and the table is
+/// read now. One that still is not read keeps its index.
+pub(crate) fn lacks_refused_pe_tables(path: &Path, header: &FunctionIndexHeader) -> bool {
+    let said = |start: &str| header.warnings.iter().any(|line| line.starts_with(start));
+    if header.format != "pe" || !(said(EXPORTS_NOT_READ) || said(IMPORTS_NOT_READ)) {
+        return false;
+    }
+    path.parent()
+        .and_then(|directory| {
+            crate::elf_relr::of_stored_input(directory, |input| {
+                let read = |of: fn(crate::image::input::ImageInput) -> bool| {
+                    Some(of(File::open(input).ok()?.into()))
+                };
+                Some((
+                    read(crate::pe_metadata::exports_are_read)?,
+                    read(crate::pe_metadata::imports_are_read)?,
+                ))
+            })
+        })
+        .is_some_and(|(exports, imports)| {
+            (exports && said(EXPORTS_NOT_READ)) || (imports && said(IMPORTS_NOT_READ))
+        })
 }
 
 /// As [`unlaid_arm32_object_index`], for an SCE ELF. Its own symbols can be
@@ -1856,7 +1951,7 @@ pub(crate) fn pointer_data_ranges(root: &Path, snapshot: &Path, image: &Image) -
                         .map(|end| (section.address, end))
                 }));
             }
-            nav_format::Details::Elf(_) | nav_format::Details::Gba => {}
+            nav_format::Details::Elf(_) | nav_format::Details::Gba | nav_format::Details::Dos => {}
             nav_format::Details::Pe | nav_format::Details::Mach(_) => {
                 ranges.extend(layout.sections.iter().filter_map(|section| {
                     let start = section.address?;
@@ -2266,6 +2361,11 @@ fn build_index(
         .map(|range| range.end.saturating_sub(range.start))
         .sum();
 
+    // A mapping symbol says how the bytes at its address are read and names
+    // nothing. As a name it would hide the function's own (`$a` is shorter than
+    // any), the import that a stub jumps through, and the name of a variable.
+    let arm32_elf = image.info.format == "elf" && image.info.architecture == "arm";
+    let is_mapping = |name: &str| arm32_elf && arm32_elf_mapping_name(name);
     for candidate in &discovery.candidates {
         let (bits, declared) = evidence_bits(&candidate.evidence);
         functions.insert(
@@ -2277,7 +2377,9 @@ fn build_index(
                 evidence: bits,
             },
         );
-        if let Some(name) = candidate.name.as_deref().and_then(bounded_name) {
+        if let Some(name) = candidate.name.as_deref().and_then(bounded_name)
+            && !is_mapping(&name)
+        {
             names.push(PendingName {
                 detail: demangled(&name, macho, &mut name_work),
                 inferred_from: None,
@@ -2402,6 +2504,9 @@ fn build_index(
                         },
                     );
                 }
+                if is_mapping(&name) {
+                    continue;
+                }
                 let kind = if functions.contains_key(&address) {
                     NameKind::Function
                 } else {
@@ -2459,6 +2564,9 @@ fn build_index(
                 if page.next_offset.is_some() {
                     warnings.push(format!("only the first {MAX_EXPORTS} PE exports were read"));
                 }
+                if let Some(reason) = &page.diagnostic {
+                    warnings.push(format!("PE exports were read in part: {reason}"));
+                }
                 for export in page.records {
                     let Some(address) = base.checked_add(u64::from(export.target_rva)) else {
                         continue;
@@ -2487,7 +2595,7 @@ fn build_index(
                     });
                 }
             }
-            Err(error) => warnings.push(format!("PE exports were not read: {error:#}")),
+            Err(error) => warnings.push(format!("{EXPORTS_NOT_READ}{error:#}")),
         }
         // `pe_import_index` reads PE32+ images only; the 4-byte import
         // address table of a PE32 i386 image is read here (profile v13), so
@@ -2528,7 +2636,7 @@ fn build_index(
                 }
             }
             Ok(None) => {}
-            Err(error) => warnings.push(format!("PE imports were not read: {error}")),
+            Err(error) => warnings.push(format!("{IMPORTS_NOT_READ}{error}")),
         }
         not_read.push("PE delay-load import slots, COFF symbol table, PDB".to_owned());
     }
@@ -2911,18 +3019,6 @@ fn build_index(
     let plt_aliased = !plt_aliases.is_empty();
     names.extend(plt_aliases);
 
-    // ARM mapping symbols (`$a`, `$t`, `$d`, `$x`, with a suffix or not) say how
-    // bytes are read; they are not names. In the layout of a relocatable
-    // object they are left out, so the function symbol at an address is its
-    // name (`$a` is shorter than any). A linked image keeps them as its
-    // index profile lists them.
-    if image.info.format == "elf" && image.info.architecture == "arm" && image.is_laid_out_object()
-    {
-        names.retain(|name| {
-            !crate::elf_rel::is_arm_mapping_name(&name.name)
-                && !aarch64_elf_mapping_name(&name.name)
-        });
-    }
     names.sort_by(|a, b| {
         (a.name.as_str(), a.address, a.kind as u8).cmp(&(b.name.as_str(), b.address, b.kind as u8))
     });
@@ -3130,6 +3226,12 @@ fn build_index(
             &image.info.format,
             &image.info.architecture,
         ),
+        macho_section_names: image.info.format == "macho"
+            && crate::macho_section_names::stored_input_has_them(root, binary_id),
+        raw_arm_starts: crate::discovery::raw_arm_index(
+            &image.info.format,
+            &image.info.architecture,
+        ),
         discovery_scope: discovery.scope,
         extent_coverage: extent_coverage_unsupported
             .is_none()
@@ -3150,6 +3252,41 @@ fn build_index(
     })?;
     index.unchecked_backing = kernel_names_failed;
     Ok(index)
+}
+
+/// Put an index that a release up to 0.2.6 made of a Mach-O image in the
+/// place of `index`.
+#[cfg(test)]
+pub(crate) fn store_without_macho_section_names(
+    root: &Path,
+    binary_id: &str,
+    index: &FunctionIndex,
+) -> Result<()> {
+    let mut header = index.header.clone();
+    header.macho_section_names = false;
+    let header = serde_json::to_vec(&header)?;
+    assert!(!String::from_utf8_lossy(&header).contains("macho_section_names"));
+    let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+    let loaded = nav_file::pack(MAGIC, &[&header, functions, names, text], MAX_INDEX_BYTES)?;
+    publish(root, binary_id, open(loaded, binary_id, || None)?)?;
+    Ok(())
+}
+
+/// The same for a raw ARM32 view.
+#[cfg(test)]
+pub(crate) fn store_without_raw_arm_starts(
+    root: &Path,
+    binary_id: &str,
+    index: &FunctionIndex,
+) -> Result<()> {
+    let mut header = index.header.clone();
+    header.raw_arm_starts = false;
+    let header = serde_json::to_vec(&header)?;
+    assert!(!String::from_utf8_lossy(&header).contains("raw_arm_starts"));
+    let [functions, names, text] = [1, 2, 3].map(|part| index.loaded.section(part));
+    let loaded = nav_file::pack(MAGIC, &[&header, functions, names, text], MAX_INDEX_BYTES)?;
+    publish(root, binary_id, open(loaded, binary_id, || None)?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3204,6 +3341,15 @@ mod tests {
         let loaded = nav_file::pack(MAGIC, &[&bytes, &[], &[], &[]], MAX_INDEX_BYTES).unwrap();
         let old = open(loaded, &header.binary_id, || None).unwrap();
         publish(root, &header.binary_id, old).unwrap();
+    }
+
+    #[test]
+    fn a_dos_index_of_0_2_7_is_built_again() {
+        let (scratch, id, index) = built("fnidx-dos", &crate::mz::tests::sample().file());
+        assert_eq!(index.header.profile, DOS_FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Ready(_)));
+        publish_empty(&scratch.0, &index, FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Absent));
     }
 
     fn check_kernel_upgrade(
@@ -4854,6 +5000,112 @@ mod tests {
             assert_eq!(matches!(stored(), Stored::Absent), has_table);
             assert_eq!(build_stored(&scratch.0, &binary_id).index_id(), current);
         }
+    }
+
+    /// A mapping symbol names neither a function nor a variable, and an index
+    /// of a release up to 0.2.6 that has one is built again.
+    #[test]
+    fn mapping_symbols_of_arm32_code_are_no_names() {
+        let mut bytes = include_bytes!("../tests/fixtures/arm32_strings/thumb-fixed.elf").to_vec();
+        // `report` loses its name: the function symbol is a mapping symbol.
+        let at = bytes
+            .windows(8)
+            .rposition(|text| text == b"\0report\0")
+            .unwrap();
+        bytes[at + 1..at + 7].copy_from_slice(b"$t.0\0\0");
+        let (scratch, binary_id, index) = built("fnidx-arm-mapping", &bytes);
+        let mapping = |index: &FunctionIndex| {
+            index
+                .names_with_prefix("$")
+                .map(|ordinal| index.name(ordinal).name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mapping(&index), [""; 0]);
+        let names = (0..index.len())
+            .map(|ordinal| index.function(ordinal))
+            .map(|function| index.function_name(&function).map(|name| name.name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                Some("say"),
+                Some("set_path"),
+                Some("compare"),
+                None,
+                Some("name"),
+                Some("start"),
+            ]
+        );
+
+        // The index of 0.2.6: `$t` is a name of the first function, and its
+        // primary one.
+        let mut header = index.header.clone();
+        header.name_count += 1;
+        let mut functions = index.loaded.section(1).to_vec();
+        for record in functions.chunks_exact_mut(FUNCTION_BYTES) {
+            let name = u32_at(record, 16);
+            if name != NONE {
+                record[16..20].copy_from_slice(&(name + 1).to_le_bytes());
+            }
+        }
+        functions[16..20].fill(0);
+        let mut blob = index.loaded.section(3).to_vec();
+        let mut names = vec![0; NAME_BYTES];
+        names[..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+        names[4] = 2;
+        names[16..24].copy_from_slice(&index.function(0).address.to_le_bytes());
+        names[24] = NameKind::Function as u8;
+        names.extend_from_slice(index.loaded.section(2));
+        blob.extend_from_slice(b"$t");
+        let header = serde_json::to_vec(&header).unwrap();
+        let old = || {
+            let sections: [&[u8]; 4] = [&header, &functions, &names, &blob];
+            let loaded = nav_file::pack(MAGIC, &sections, MAX_INDEX_BYTES).unwrap();
+            open(loaded, &binary_id, || None).unwrap()
+        };
+        assert_eq!(mapping(&old()), ["$t"]);
+        let first = old().function(0);
+        assert_eq!(old().function_name(&first).unwrap().name, "$t");
+        publish(&scratch.0, &binary_id, old()).unwrap();
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Absent
+        ));
+        let rebuilt = build_stored(&scratch.0, &binary_id);
+        assert_eq!(rebuilt.index_id(), index.index_id());
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Ready(_)
+        ));
+    }
+
+    /// An import can be called like a mapping symbol. The index that has it is
+    /// not taken for an old one, or it would be built on every call.
+    #[test]
+    fn an_import_called_like_a_mapping_symbol_does_not_make_an_index_old() {
+        let mut bytes = include_bytes!("../tests/fixtures/arm32_plt/arm-ld.so").to_vec();
+        let names = bytes
+            .windows(6)
+            .enumerate()
+            .filter(|(_, text)| *text == b"\0puts\0")
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        assert!(!names.is_empty());
+        for at in names {
+            bytes[at + 1..at + 5].copy_from_slice(b"$d\0\0");
+        }
+        let (scratch, binary_id, index) = built("fnidx-arm-mapping-import", &bytes);
+        let kinds = index
+            .names_with_prefix("$")
+            .map(|ordinal| index.name(ordinal))
+            .filter(|name| name.name == "$d")
+            .map(|name| name.kind)
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&NameKind::Import), "{kinds:?}");
+        assert!(matches!(
+            load(&scratch.0, &binary_id).unwrap(),
+            Stored::Ready(_)
+        ));
     }
 
     /// PR #35: a PLT stub that discovery named `<symbol>@plt` also answers
