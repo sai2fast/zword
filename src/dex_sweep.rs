@@ -1772,6 +1772,7 @@ mod tests {
             panic!("the pending method is already claimed")
         })?;
         assert_eq!((busy.pending, busy.processed_this_call), (1, Some(0)));
+        held.unlock()?;
         drop(held);
 
         let restarted = Runner::open(root, id, &plan.sweep_id)?;
