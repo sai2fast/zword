@@ -214,7 +214,8 @@ fn a_plan_of_026_keeps_the_graphs_of_arm64_mac_code() -> Result<()> {
 
 /// A plan 0.2.6 made goes on under its own key, with texts that name the profile
 /// they were made with, beside the new plan of the same image. Both read the
-/// same graphs.
+/// same graphs, but for x86-64 code: its tables are read in another way, so the
+/// graphs have an analyzer name of their own.
 #[test]
 fn a_plan_of_026_keeps_its_profile_beside_the_new_one() -> Result<()> {
     for (machine, code) in [
@@ -259,7 +260,7 @@ fn a_plan_of_026_keeps_its_profile_beside_the_new_one() -> Result<()> {
         assert_ne!(old.sweep_id, new.sweep_id);
         assert_eq!(detached()?.sweep_id, new.sweep_id);
         let after = read(&new.sweep_id)?;
-        assert_eq!(after.0, before.0, "machine {machine}");
+        assert_eq!(after.0 == before.0, machine != 62, "machine {machine}");
         assert_eq!(before.1 & BIT, 0, "machine {machine}");
         // Bit 12 is the record of the instruction of a call beside its line.
         assert_eq!(after.1, before.1 | BIT | 1 << 12, "machine {machine}");

@@ -74,6 +74,8 @@ impl Layout {
 const ENTRY_BYTES: usize = 256;
 /// DWARF register number of RSP on x86-64.
 const RSP: u64 = 7;
+/// DWARF register number of RBP on x86-64.
+const RBP: u64 = 6;
 /// DWARF register number of the return address column on x86-64.
 const RETURN_ADDRESS: u64 = 16;
 
@@ -91,6 +93,16 @@ pub(crate) struct UnwindFacts {
     /// function (or, where `fragments` holds the row, the part) the unwind
     /// table describes there.
     pub ranges: BTreeMap<u64, u64>,
+}
+
+impl UnwindFacts {
+    /// Whether `address` lies in a part entered in another function's frame.
+    pub(crate) fn in_fragment(&self, address: u64) -> bool {
+        self.fragments
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(_, &end)| address < end)
+    }
 }
 
 /// The facts of `rows` (function start, FDE address). `read(address,
@@ -725,6 +737,188 @@ fn initial_frame_rule(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Bytes of one FDE [`frame_rules`] reads at most, and at a time.
+const MAX_FRAME_RULE_BYTES: usize = 64 * 1024;
+const READ_BYTES: usize = 4096;
+/// Rule sets one FDE may keep for later.
+const MAX_REMEMBERED: usize = 64;
+
+/// Where the canonical frame address (CFA), the caller's stack pointer in
+/// front of the call, lies while an instruction runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameRule {
+    /// At `rsp + 8`: the stack pointer is as at the function's entry.
+    Entry,
+    /// Farther above the stack pointer, or counted from RBP: a frame is set
+    /// up.
+    Framed,
+    /// The rule a linker gives its `.plt`: it depends on RIP, which no
+    /// compiler's does, as all stubs share one FDE.
+    Stub,
+    /// Anything else.
+    Unknown,
+}
+
+/// The rule of an FDE from each address on where one is stated, in order: the
+/// first is the FDE's own start. None unless the FDE at `fde` starts at
+/// `start` and it and its CIE are read and understood completely.
+/// `read(address, limit)` returns up to `limit` mapped bytes.
+pub(crate) fn frame_rules(
+    (start, fde): (u64, u64),
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<(u64, FrameRule)>> {
+    let length = Layout::LE64.u32(&read(fde, 4)?)? as usize;
+    let size = length
+        .checked_add(4)
+        .filter(|&size| size <= MAX_FRAME_RULE_BYTES)?;
+    let mut bytes = Vec::new();
+    while bytes.len() < size {
+        let at = fde.checked_add(bytes.len() as u64)?;
+        let more = read(at, (size - bytes.len()).min(READ_BYTES))?;
+        if more.is_empty() {
+            return None;
+        }
+        bytes.extend(more);
+    }
+    let cie = read(cie_of(&bytes, fde, Layout::LE64)?, ENTRY_BYTES)?;
+    let cie = parse_cie(&cie).filter(|cie| cie.known_entry)?;
+    let entry = parse_fde(&bytes, fde, &cie, Layout::LE64)?;
+    if entry.begin != start {
+        return None;
+    }
+    rules_of(bytes.get(entry.instructions)?, start)
+}
+
+/// [`frame_rules`] of the instructions of an FDE that starts at `start`,
+/// under a CIE that leaves the CFA at `rsp + 8`.
+fn rules_of(instructions: &[u8], start: u64) -> Option<Vec<(u64, FrameRule)>> {
+    /// The CFA as a register and an offset, or by an expression.
+    #[derive(Clone, Copy)]
+    enum Cfa {
+        At(u64, u64),
+        Expression(FrameRule),
+    }
+    let rule = |cfa| match cfa {
+        Cfa::At(RSP, 8) => FrameRule::Entry,
+        Cfa::At(RSP, 9..) | Cfa::At(RBP, 16..) => FrameRule::Framed,
+        Cfa::At(..) => FrameRule::Unknown,
+        Cfa::Expression(rule) => rule,
+    };
+    let mut cursor = Cursor {
+        bytes: instructions,
+        at: 0,
+    };
+    let (mut address, mut cfa, mut remembered) = (start, Cfa::At(RSP, 8), Vec::new());
+    let mut rules = vec![(start, FrameRule::Entry)];
+    while cursor.at < instructions.len() {
+        let mut advance = |delta: u64| {
+            address = address.checked_add(delta)?;
+            Some(())
+        };
+        match cursor.u8()? {
+            // nop, restore
+            0x00 | 0xc0..=0xff => continue,
+            delta @ 0x40..=0x7f => {
+                advance(u64::from(delta & 0x3f))?;
+                continue;
+            }
+            0x02 => {
+                advance(u64::from(cursor.u8()?))?;
+                continue;
+            }
+            0x03 => {
+                let delta = Layout::LE64.u16(instructions.get(cursor.at..)?)?;
+                cursor.skip(2)?;
+                advance(u64::from(delta))?;
+                continue;
+            }
+            0x04 => {
+                advance(u64::from(cursor.u32(Layout::LE64)?))?;
+                continue;
+            }
+            // Where a register is saved: offset_extended, register, offset.
+            0x05 | 0x09 => {
+                cursor.uleb()?;
+                cursor.uleb()?;
+                continue;
+            }
+            // restore_extended, undefined, same_value, GNU_args_size
+            0x06..=0x08 | 0x2e | 0x80..=0xbf => {
+                cursor.uleb()?;
+                continue;
+            }
+            // expression, val_expression: of a register
+            0x10 | 0x16 => {
+                cursor.uleb()?;
+                let end = cursor.uleb_span()?;
+                cursor.skip(end - cursor.at)?;
+                continue;
+            }
+            // offset_extended_sf
+            0x11 => {
+                cursor.uleb()?;
+                cursor.sleb()?;
+                continue;
+            }
+            0x0a if remembered.len() < MAX_REMEMBERED => {
+                remembered.push(cfa);
+                continue;
+            }
+            0x0b => cfa = remembered.pop()?,
+            0x0c => cfa = Cfa::At(cursor.uleb()?, cursor.uleb()?),
+            0x0d => {
+                let Cfa::At(_, offset) = cfa else {
+                    return None;
+                };
+                cfa = Cfa::At(cursor.uleb()?, offset);
+            }
+            0x0e => {
+                let Cfa::At(register, _) = cfa else {
+                    return None;
+                };
+                cfa = Cfa::At(register, cursor.uleb()?);
+            }
+            0x0f => {
+                let end = cursor.uleb_span()?;
+                let expression = instructions.get(cursor.at..end)?;
+                cursor.at = end;
+                cfa = Cfa::Expression(match expression {
+                    // rsp + 8, and 8 more behind the push of a stub:
+                    // ((rip & 15) >= n) << 3.
+                    [
+                        0x77,
+                        8,
+                        0x80,
+                        0,
+                        0x3f,
+                        0x1a,
+                        0x30..=0x4f,
+                        0x2a,
+                        0x33,
+                        0x24,
+                        0x22,
+                    ] => FrameRule::Stub,
+                    // The word at an address below RBP, where a function that
+                    // aligns its stack keeps the CFA.
+                    [0x76, offset @ .., 0x06]
+                        if crate::leb128::sleb64(offset)
+                            .is_ok_and(|(value, size)| value < 0 && size == offset.len()) =>
+                    {
+                        FrameRule::Framed
+                    }
+                    _ => FrameRule::Unknown,
+                });
+            }
+            _ => return None,
+        }
+        match rules.last_mut() {
+            Some(last) if last.0 == address => last.1 = rule(cfa),
+            _ => rules.push((address, rule(cfa))),
+        }
+    }
+    Some(rules)
+}
+
 /// Call-site rows one exception table may hold before the reader stops.
 pub(crate) const MAX_LSDA_ROWS: usize = 4096;
 /// Bytes of one exception table the reader reads at most.
@@ -1223,6 +1417,145 @@ pub(crate) fn arm_cover(rows: &[(u64, u64)], word: impl Fn(u64) -> Option<u32>) 
         found.handler_ends.push(greatest);
     }
     found
+}
+
+#[cfg(test)]
+mod frame_rule_tests {
+    use super::{FrameRule, frame_rules, rules_of};
+
+    use FrameRule::{Entry, Framed, Stub, Unknown};
+
+    const START: u64 = 0x1000;
+
+    fn read(instructions: &[u8]) -> Option<Vec<(u64, FrameRule)>> {
+        let rules = rules_of(instructions, START)?;
+        Some(
+            rules
+                .into_iter()
+                .map(|(at, rule)| (at - START, rule))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_rule_follows_the_code() {
+        // push, push, add rsp, 16.
+        let pushes = [0x41, 0x0e, 16, 0x83, 2, 0x42, 0x0e, 24, 0x44, 0x0e, 8];
+        assert_eq!(
+            read(&pushes),
+            Some(vec![(0, Entry), (1, Framed), (3, Framed), (7, Entry)])
+        );
+        // push rbp; mov rbp, rsp; an early `leave` and the frame again.
+        let base = [
+            0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x02, 0x40, 0x0a, 0x0c, 7, 8, 0x03, 0, 1, 0x0b,
+        ];
+        assert_eq!(
+            read(&base),
+            Some(vec![
+                (0, Entry),
+                (1, Framed),
+                (4, Framed),
+                (0x44, Entry),
+                (0x144, Framed)
+            ])
+        );
+        // The start of a split part, and an advance of four bytes.
+        assert_eq!(
+            read(&[0x0e, 0x80, 1, 0x04, 0, 0, 1, 0, 0x0e, 8]),
+            Some(vec![(0, Framed), (0x1_0000, Entry)])
+        );
+        // Nothing that concerns the frame address.
+        let others = [
+            0x00, 0xc3, 0x05, 3, 2, 0x06, 3, 0x07, 3, 0x08, 3, 0x09, 3, 4, 0x10, 3, 1, 0x30, 0x11,
+            3, 0x7e, 0x16, 3, 1, 0x30, 0x2e, 16, 0x83, 2,
+        ];
+        assert_eq!(read(&others), Some(vec![(0, Entry)]));
+    }
+
+    #[test]
+    fn a_frame_address_from_another_place_is_unknown() {
+        // rsp + 0, rbp + 8, r10 + 8.
+        for rule in [[0x0c, 7, 0], [0x0c, 6, 8], [0x0c, 10, 8]] {
+            assert_eq!(read(&rule), Some(vec![(0, Unknown)]), "{rule:x?}");
+        }
+        for (expression, rule) in [
+            // The word at rbp - 40, and at rbp + 8.
+            (&[0x76, 0x58, 0x06][..], Framed),
+            (&[0x76, 8, 0x06], Unknown),
+            (&[0x76, 0x58], Unknown),
+            (
+                &[0x77, 8, 0x80, 0, 0x3f, 0x1a, 0x39, 0x2a, 0x33, 0x24, 0x22],
+                Stub,
+            ),
+            (
+                &[0x77, 8, 0x80, 0, 0x3f, 0x1a, 0x39, 0x2a, 0x33, 0x24],
+                Unknown,
+            ),
+        ] {
+            let mut rules = vec![0x0f, expression.len() as u8];
+            rules.extend(expression);
+            assert_eq!(read(&rules), Some(vec![(0, rule)]), "{expression:x?}");
+            // An offset alone has no register to count from.
+            rules.extend([0x0e, 16]);
+            assert_eq!(read(&rules), None);
+        }
+    }
+
+    #[test]
+    fn rules_not_read_to_their_end_are_none() {
+        for rules in [
+            &[0x41, 0x1f][..],
+            &[0x0b],
+            &[0x0e],
+            &[0x0c, 7],
+            &[0x03, 1],
+            &[0x0f, 9, 0x77],
+            &[0x10, 3, 9, 0],
+            &[0x01, 0, 0, 0, 0],
+            &[0x0a; 65],
+        ] {
+            assert_eq!(read(rules), None, "{rules:x?}");
+        }
+        assert_eq!(read(&[0x0a; 64]), Some(vec![(0, Entry)]));
+    }
+
+    #[test]
+    fn rules_past_the_last_address_are_none() {
+        let start = u64::MAX - 1;
+        let read = |delta: u8| rules_of(&[0x02, delta, 0x0e, 16], start);
+        assert_eq!(read(1), Some(vec![(start, Entry), (u64::MAX, Framed)]));
+        assert_eq!(read(2), None);
+    }
+
+    /// An FDE of more bytes than one read gives, and its CIE in front.
+    #[test]
+    fn a_long_fde_is_read_in_pieces() {
+        let fde = |instructions: usize| {
+            let mut bytes = vec![0x14, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0];
+            bytes.extend([1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0]);
+            bytes.extend((13 + instructions as u32).to_le_bytes());
+            bytes.extend(0x1c_u32.to_le_bytes());
+            bytes.extend((START as u32).wrapping_sub(0x20).to_le_bytes());
+            bytes.extend([0, 1, 0, 0, 0]);
+            bytes.resize(bytes.len() + instructions - 3, 0);
+            bytes.extend([0x41, 0x0e, 16]);
+            bytes
+        };
+        let rules = |bytes: &[u8], start: u64| {
+            frame_rules((start, 0x18), |at, limit| {
+                assert!(limit <= 4096);
+                let bytes = bytes.get(usize::try_from(at).ok()?..)?;
+                Some(bytes[..limit.min(bytes.len())].to_vec())
+            })
+        };
+        let found = Some(vec![(START, Entry), (START + 1, Framed)]);
+        assert_eq!(rules(&fde(3), START), found);
+        assert_eq!(rules(&fde(9000), START), found);
+        assert_eq!(rules(&fde(3), START + 1), None);
+        let long = fde(9000);
+        assert_eq!(rules(&long[..long.len() - 1], START), None);
+        assert_eq!(rules(&fde(65 * 1024), START), None);
+    }
 }
 
 #[cfg(test)]

@@ -618,3 +618,284 @@ fn an_unmodeled_instruction_before_a_memory_less_jump_leaves_the_jump() {
         }
     }
 }
+
+/// x86-64: two paths that load `rax` and meet at `jmp rax`. The first load has
+/// four bytes.
+fn joined_x64(first: &str, second: &str) -> FunctionGraph {
+    let second_size = second.len() / 2;
+    let jump = 0x100a + second_size as u64;
+    let past_second = format!("eb{second_size:02x}");
+    graph_of(
+        "elf",
+        "x86_64",
+        &[
+            (
+                0x1000,
+                &[
+                    ("85d2", "next", &[]), // test edx, edx
+                    ("7406", "conditional_branch", &[0x100a, 0x1004]),
+                ],
+            ),
+            (
+                0x1004,
+                &[(first, "next", &[]), (&past_second, "branch", &[jump])],
+            ),
+            (0x100a, &[(second, "next", &[])]),
+            (jump, &[("ffe0", "indirect_branch", &[])]), // jmp rax
+        ],
+    )
+}
+
+/// x86-64: a pointer read from an indexed object, and the pointers of two
+/// paths that meet at one jump, as rustc and LLVM merge the tail calls of a
+/// `match` through a method table.
+#[test]
+fn a_jump_through_a_pointer_of_an_indexed_or_joined_object_is_a_tail_call() {
+    let indexed = graph_of(
+        "elf",
+        "x86_64",
+        &[(
+            0x1000,
+            &[
+                ("488b44f710", "next", &[]),      // mov rax, [rdi + rsi*8 + 0x10]
+                ("ffe0", "indirect_branch", &[]), // jmp rax
+            ],
+        )],
+    );
+    now_a_tail_call("indexed", &indexed);
+    // mov rax, [rdi + 8]; mov rax, [rsi + rdx*8 + 0x18]
+    let joined = joined_x64("488b4708", "488b44d618");
+    // One jump, which the text shows on each path.
+    let old = run(&joined, profile::before_mixed_tail_jumps());
+    let old_text = old.decompilation.text();
+    assert_eq!(tail_calls(&old), 0, "{old_text}");
+    assert!(old_text.contains("__jump_indirect("), "{old_text}");
+    let new = run(&joined, profile::current());
+    let text = new.decompilation.text();
+    assert_eq!(tail_calls(&new), 1, "{text}");
+    assert_eq!(text.matches("/* tail call */").count(), 2, "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
+    assert_eq!(new.decompilation.status, DecompilationStatus::Complete);
+}
+
+/// x86-64: a row of a table at a fixed address stays a jump, also when a
+/// register is added to the table's address, and also where the row joins a
+/// pointer read from an object.
+#[test]
+fn a_jump_through_a_row_of_a_fixed_table_stays_a_jump() {
+    for (name, load) in [
+        ("scaled", "488b04fd00204000"),  // mov rax, [rdi*8 + 0x402000]
+        ("indexed", "488b84f700204000"), // mov rax, [rdi + rsi*8 + 0x402000]
+    ] {
+        let lone = graph_of(
+            "elf",
+            "x86_64",
+            &[(
+                0x1000,
+                &[(load, "next", &[]), ("ffe0", "indirect_branch", &[])],
+            )],
+        );
+        stays_a_jump(name, &lone);
+        let joined = joined_x64("488b4608", load); // mov rax, [rsi + 8]
+        let output = run(&joined, profile::current());
+        let text = output.decompilation.text();
+        println!("{name}\n{text}");
+        assert!(text.contains("__jump_indirect("), "{name}: {text}");
+        assert_eq!(output.decompilation.status, DecompilationStatus::Partial);
+    }
+}
+
+/// x86-64: the tables of a small position-independent program lie at
+/// addresses as low as the offset of a field. A row of one stays a jump where
+/// some path has nothing but the table's address to add the index to; an
+/// offset added to a pointer stays a field.
+#[test]
+fn a_row_of_a_table_at_a_low_address_stays_a_jump() {
+    // test edx, edx; je; `one`; jmp; `other`; then `tail` and jmp rax.
+    let chosen = |one: &[&'static str], other: &'static str, tail: &[&'static str]| {
+        let next = |bytes: &'static str| -> Code<'static> { (bytes, "next", &[]) };
+        let length = |code: &[&str]| code.iter().map(|bytes| bytes.len() as u64 / 2).sum::<u64>();
+        assert_eq!((length(one), length(&[other])), (7, 7));
+        let mut last: Vec<Code<'static>> = tail.iter().map(|&bytes| next(bytes)).collect();
+        last.push(("ffe0", "indirect_branch", &[]));
+        let mut first: Vec<Code<'static>> = one.iter().map(|&bytes| next(bytes)).collect();
+        first.push(("eb07", "branch", &[0x1014]));
+        graph_of(
+            "elf",
+            "x86_64",
+            &[
+                (
+                    0x1000,
+                    &[
+                        ("85d2", "next", &[]),
+                        ("7409", "conditional_branch", &[0x100d, 0x1004]),
+                    ],
+                ),
+                (0x1004, &first),
+                (0x100d, &[next(other)]),
+                (0x1014, &last),
+            ],
+        )
+    };
+    let row = "488b04f0"; // mov rax, [rax + rsi*8]
+    let table = "488d05452d0000"; // lea rax, [rip + 0x2d45], 0x3d50 at 0x1004
+    let second = "488d055c2d0000"; // lea rax, [rip + 0x2d5c], 0x3d70 at 0x100d
+    let null = "48c7c000000000"; // mov rax, 0
+    let low = "48c7c008000000"; // mov rax, 8
+    let object = "488b8708010000"; // mov rax, [rdi + 0x108]
+    let field = "488b4018"; // mov rax, [rax + 0x18]
+    for (name, graph) in [
+        ("two tables", chosen(&[table], second, &[row])),
+        ("table or object", chosen(&[table], object, &[row])),
+        // mov edx, esi; mov rax, [rax + rdx]: the index is scaled already.
+        (
+            "byte index",
+            chosen(&[table], second, &["89f2", "488b0410"]),
+        ),
+    ] {
+        stays_a_jump(name, &graph);
+    }
+    for (name, graph) in [
+        ("two objects", chosen(&["488b8700010000"], object, &[row])),
+        ("null or object", chosen(&[null], object, &[field])),
+        // mov rax, [rdi + rax]
+        (
+            "field by path",
+            chosen(&[low], "48c7c010000000", &["488b0407"]),
+        ),
+    ] {
+        let output = run(&graph, profile::current());
+        let text = output.decompilation.text();
+        assert!(text.contains("/* tail call */"), "{name}: {text}");
+        assert!(!text.contains("__jump_indirect("), "{name}: {text}");
+    }
+    // cmp edx, 1; cmove rax, rcx after both addresses; and the frame torn
+    // down in front of a row.
+    let straight = |body: &[&'static str]| {
+        let mut code: Vec<Code<'static>> = body
+            .iter()
+            .map(|&bytes| -> Code<'static> { (bytes, "next", &[]) })
+            .collect();
+        code.push(("ffe0", "indirect_branch", &[]));
+        graph_of("elf", "x86_64", &[(0x1000, &code)])
+    };
+    stays_a_jump(
+        "selected",
+        &straight(&[
+            table,
+            "488d0d5c2d0000", // lea rcx, [rip + 0x2d5c]
+            "83fa01",
+            "480f44c1",
+            row,
+        ]),
+    );
+    stays_a_jump(
+        "teardown",
+        &straight(&["4883ec08", "488b04fd503d0000", "4883c408"]),
+    );
+    stays_a_jump(
+        "teardown, selected",
+        &straight(&[
+            "4883ec08",
+            table,
+            "488d0d5c2d0000",
+            "83fa01",
+            "480f44c1",
+            row,
+            "4883c408",
+        ]),
+    );
+    // The object of a tagged pointer: and rax, -8.
+    let tagged = straight(&["4883ec08", "4889f8", "4883e0f8", field, "4883c408"]);
+    let output = run(&tagged, profile::current());
+    let text = output.decompilation.text();
+    assert!(text.contains("/* tail call */"), "tagged: {text}");
+}
+
+/// x86-64: what the outputs of 0.2.7 make a tail call is an unresolved jump
+/// under the profiles before them, also when the graph carries the warning they
+/// read.
+#[test]
+fn the_tail_calls_through_pointers_are_jumps_under_earlier_profiles() {
+    let lone = |body: &[&'static str]| {
+        let mut code: Vec<Code<'static>> = body
+            .iter()
+            .map(|&bytes| -> Code<'static> { (bytes, "next", &[]) })
+            .collect();
+        code.push(("ffe0", "indirect_branch", &[])); // jmp rax
+        graph_of("elf", "x86_64", &[(0x1000, &code)])
+    };
+    let indexed = lone(&["488b44f710"]); // mov rax, [rdi + rsi*8 + 0x10]
+    let fixed = lone(&["488d0500001000"]); // lea rax, [rip + 0x100000]
+    let mut teardown = lone(&[
+        "4883ec08",         // sub rsp, 8
+        "488b04fd00204000", // mov rax, [rdi*8 + 0x402000]
+        "4883c408",         // add rsp, 8
+    ]);
+    teardown
+        .warnings
+        .push(crate::stored_code::NO_STORED_CASE_WARNING_PREFIX.to_owned());
+    for (name, graph) in [
+        ("indexed", &indexed),
+        ("fixed", &fixed),
+        ("teardown", &teardown),
+    ] {
+        let jumps = |profile| {
+            let output = run(graph, profile);
+            let text = output.decompilation.text();
+            assert!(!text.is_empty(), "{name}");
+            (
+                text.contains("__jump_indirect("),
+                text.contains("/* tail call */"),
+            )
+        };
+        let before = profile::before_outputs_027();
+        assert!(before.has_mixed_tail_jumps(), "{name}");
+        assert_eq!(jumps(before), (true, false), "{name}");
+        assert_eq!(jumps(profile::current()), (false, true), "{name}");
+    }
+}
+
+/// x86-64: a stack pointer that reaches a jump through more joins, one behind
+/// the other, than a reading of the earlier profiles follows.
+#[test]
+fn a_stack_pointer_behind_many_joins_is_read_under_the_current_profile() {
+    const JOINS: u64 = 40;
+    let targets: Vec<[u64; 2]> = (0..JOINS)
+        .map(|join| [0x1010 + join * 16, 0x1004 + join * 16])
+        .collect();
+    let mut blocks: Vec<(u64, Vec<Code<'_>>)> = Vec::new();
+    for (join, targets) in (0..).zip(&targets) {
+        let start = 0x1000 + join * 16;
+        // test edi, edi; je past the push and pop
+        let guard = vec![
+            ("85ff", "next", &[][..]),
+            ("740c", "conditional_branch", &targets[..]),
+        ];
+        // sub rsp, 8; add rsp, 8; nop dword [rax]
+        let paired = vec![
+            ("4883ec08", "next", &[][..]),
+            ("4883c408", "next", &[][..]),
+            ("0f1f4000", "next", &[][..]),
+        ];
+        blocks.extend([(start, guard), (start + 4, paired)]);
+    }
+    // jmp [rdi + 8]
+    blocks.push((
+        0x1000 + JOINS * 16,
+        vec![("ff6708", "indirect_branch", &[][..])],
+    ));
+    let blocks: Vec<(u64, &[Code<'_>])> = blocks
+        .iter()
+        .map(|(start, code)| (*start, code.as_slice()))
+        .collect();
+    let graph = graph_of("elf", "x86_64", &blocks);
+    let before = run(&graph, profile::before_outputs_027());
+    let text = before.decompilation.text();
+    assert!(text.contains("__jump_indirect("), "{text}");
+    assert_eq!(tail_calls(&before), 0, "{text}");
+    let current = run(&graph, profile::current());
+    let text = current.decompilation.text();
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert_eq!(tail_calls(&current), 1, "{text}");
+}

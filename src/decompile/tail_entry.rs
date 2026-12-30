@@ -39,7 +39,7 @@
 //! a pointer that is not an address of the frame, and a callee given
 //! another address of the frame, do not write the slot.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 
 use crate::ir::{Aarch64PacKey, Aarch64PacOp, BinaryOp, CallConvention, Effect};
@@ -47,15 +47,22 @@ use crate::ssa::Variable;
 
 use super::calls::{sp_entry_offset, stack_pointer};
 use super::hir::{ArgLoc, BlockId, Function, IntrinsicDef, Op, RetLoc, ValueId, VarId};
-use super::structure_tail::{constant, entry_offset, link_register, register};
+use super::structure_tail::{ReadJoins, constant, entry_offset, link_register, register};
 
 /// `value` as an offset from the entry value of the stack pointer `sp`:
 /// [`entry_offset`] reads 64-bit values and folds their constants, and
 /// `calls::sp_entry_offset` also reads the 32-bit stack pointers (ARM32,
-/// i386).
-fn offset(function: &Function, value: ValueId, sp: VarId) -> Option<i128> {
+/// i386). Where paths meet that each bring the same offset, so does the
+/// join, under the profile `joins` reads addresses through them for.
+fn offset(
+    function: &Function,
+    value: ValueId,
+    sp: VarId,
+    joins: &RefCell<ReadJoins>,
+) -> Option<i128> {
     entry_offset(function, value, sp, 0)
         .or_else(|| sp_entry_offset(function, value, sp).map(i128::from))
+        .or_else(|| joins.borrow_mut().address_offset(function, value, sp))
 }
 
 /// Most values, memory states and joins one judgement follows.
@@ -85,7 +92,7 @@ pub(crate) struct Later {
 }
 
 /// The judgement of one function as the builder left it.
-pub(crate) struct EntryState<'a> {
+pub(super) struct EntryState<'a> {
     function: &'a Function,
     /// The function's own convention.
     convention: CallConvention,
@@ -98,10 +105,18 @@ pub(crate) struct EntryState<'a> {
     /// The blocks with an instruction the IR does not model.
     unmodeled: OnceCell<Vec<BlockId>>,
     later: Option<Later>,
+    /// The joins read on the way to a stack address.
+    joins: &'a RefCell<ReadJoins>,
 }
 
 impl<'a> EntryState<'a> {
-    pub(crate) fn new(function: &'a Function, convention: CallConvention, built: usize) -> Self {
+    /// `joins` is shared by the judgements of one function.
+    pub(super) fn new(
+        function: &'a Function,
+        convention: CallConvention,
+        built: usize,
+        joins: &'a RefCell<ReadJoins>,
+    ) -> Self {
         let sp = stack_pointer(convention)
             .and_then(|root| register(function, root))
             .filter(|&sp| usize::from(sp) < built);
@@ -113,6 +128,7 @@ impl<'a> EntryState<'a> {
             escaped: OnceCell::new(),
             unmodeled: OnceCell::new(),
             later: None,
+            joins,
         }
     }
 
@@ -257,9 +273,15 @@ impl<'a> EntryState<'a> {
                     .all(|&(_, input)| self.entry(input, var, form, link, joins, steps))
             }
             Op::Load { .. } => match form {
-                Form::Whole => self
-                    .save(value, steps)
-                    .is_some_and(|saved| self.is_entry(saved, var)),
+                // The saved value may be the entry value a path reloaded
+                // before (a frame released and set up again).
+                Form::Whole => match self.save(value, steps) {
+                    Some(saved) if self.joins.borrow().reads_addresses() => {
+                        self.entry(saved, var, form, link, joins, steps)
+                    }
+                    Some(saved) => self.is_entry(saved, var),
+                    None => false,
+                },
                 Form::Low64 => false,
             },
             // `ldp d8, d9`: the low half reloaded, the rest cleared.
@@ -296,7 +318,7 @@ impl<'a> EntryState<'a> {
             return None;
         }
         let width = i128::from(reload.bits / 8);
-        let slot = offset(function, addr, sp)?;
+        let slot = offset(function, addr, sp, self.joins)?;
         if slot + width > 0 {
             return None;
         }
@@ -305,7 +327,7 @@ impl<'a> EntryState<'a> {
         }
         let escaped = self
             .escaped
-            .get_or_init(|| escaped(function, sp, self.later.is_some()));
+            .get_or_init(|| escaped(function, sp, self.joins, self.later.is_some()));
         if escaped.range(slot..slot + width).next().is_some() {
             return None;
         }
@@ -368,7 +390,7 @@ impl<'a> EntryState<'a> {
             match &function.values.get(memory as usize).ok_or(())?.op {
                 Op::Store { mem_in, addr, v } => {
                     let bytes = i128::from(function.value(*v).bits.div_ceil(8));
-                    if let Some(offset) = offset(function, *addr, sp) {
+                    if let Some(offset) = offset(function, *addr, sp, self.joins) {
                         if offset == slot && bytes == width {
                             return Ok(Some(*v));
                         }
@@ -390,7 +412,7 @@ impl<'a> EntryState<'a> {
                         ArgLoc::Register(_) => None,
                     });
                     let at_call = stack
-                        .and_then(|stack| offset(function, stack, sp))
+                        .and_then(|stack| offset(function, stack, sp, self.joins))
                         .ok_or(())?;
                     if slot < at_call + callee_home {
                         return Err(());
@@ -476,7 +498,7 @@ impl<'a> EntryState<'a> {
                 let sp = self.sp.or_else(|| {
                     stack_pointer(self.convention).and_then(|root| register(function, root))
                 })?;
-                if offset(function, arg(sp)?, sp)? != 0 {
+                if offset(function, arg(sp)?, sp, self.joins)? != 0 {
                     return None;
                 }
                 true
@@ -524,11 +546,16 @@ impl<'a> EntryState<'a> {
 /// another, and the flags and comparisons of a stack address (`sub rsp,
 /// 0x10` sets flags from the old stack pointer) put no address anywhere.
 /// With `folded` the step may be a computation of constants.
-fn escaped(function: &Function, sp: VarId, folded: bool) -> BTreeSet<i128> {
+fn escaped(
+    function: &Function,
+    sp: VarId,
+    joins: &RefCell<ReadJoins>,
+    folded: bool,
+) -> BTreeSet<i128> {
     let mut found = BTreeSet::new();
     let mut escape = |id: ValueId| {
         if !matches!(function.value(id).op, Op::LiveIn(_))
-            && let Some(offset) = offset(function, id, sp)
+            && let Some(offset) = offset(function, id, sp, joins)
         {
             found.insert(offset);
         }
@@ -537,7 +564,7 @@ fn escaped(function: &Function, sp: VarId, folded: bool) -> BTreeSet<i128> {
         matches!(function.value(id).op, Op::Const(_))
             || (folded && constant(function, id, 0).is_some())
     };
-    for value in &function.values {
+    for (id, value) in (0..).zip(&function.values) {
         match &value.op {
             Op::Load { .. } | Op::Flags { .. } | Op::Cmp { .. } => {}
             Op::Store { v, .. } => escape(*v),
@@ -550,6 +577,13 @@ fn escaped(function: &Function, sp: VarId, folded: bool) -> BTreeSet<i128> {
                 }
             }
             Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) if step(*b) || step(*a) => {}
+            // A join of one stack address is that address: its own uses
+            // are judged as such.
+            Op::Phi { .. }
+                if joins
+                    .borrow_mut()
+                    .address_offset(function, id, sp)
+                    .is_some() => {}
             op => op.for_each_operand(&mut escape),
         }
     }

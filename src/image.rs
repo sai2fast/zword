@@ -223,6 +223,14 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// See [`Image::lea_data_targets`].
+    lea_data_targets: OnceLock<Option<Vec<u64>>>,
+    /// See [`Image::absolute_data_operands`].
+    absolute_data_operands: OnceLock<Option<Vec<u64>>>,
+    /// See [`Image::stored_code`].
+    stored_code: OnceLock<Option<crate::stored_code::StoredCode>>,
+    /// See [`Image::function_tables`].
+    function_tables: OnceLock<Vec<Range<u64>>>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
     /// See [`Image::macho_handlers`].
@@ -2411,6 +2419,17 @@ impl Image {
                 .is_ok()
     }
 
+    /// Where the function symbol of `address` ends, when it declares a size.
+    /// `function_extents` keeps the end of the unwind row where both exist.
+    pub(crate) fn function_symbol_end(&self, address: u64) -> Option<u64> {
+        let symbols = self.evidence_symbols();
+        let at = symbols
+            .binary_search_by_key(&address, |&(start, _, _)| start)
+            .ok()?;
+        let size = symbols[at].1.filter(|&size| size != 0)?;
+        address.checked_add(size)
+    }
+
     pub(crate) fn function_extents(&self) -> &BTreeMap<u64, Option<u64>> {
         const MAX_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
         self.function_evidence.extents.get_or_init(|| {
@@ -3008,6 +3027,93 @@ impl Image {
             }
         }
         incomplete
+    }
+
+    /// The addresses the relocations of an x86-64 ELF image have the loader
+    /// store, except those in other files. A symbol counts with its value
+    /// here, although another file may define it first. None when a table is
+    /// not read or holds more than `limit` rows, and when a relocation stores
+    /// something this does not know. What the resolver of an indirect function
+    /// answers is no address the file stores, and is not among them.
+    pub(crate) fn elf_loader_addresses(&self, limit: u64) -> Option<Vec<u64>> {
+        const RELA_BYTES: u64 = 24;
+        const SYMBOL_BYTES: u64 = 24;
+        const BATCH_ROWS: u64 = 2048;
+        /// Bounds the reads of a symbol table by relocations far apart in it.
+        const MAX_SYMBOLS: u64 = 1 << 24;
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes().ok()? else {
+            return Some(Vec::new());
+        };
+        let mut tags = BTreeMap::new();
+        for row in dynamic.as_chunks::<16>().0 {
+            let (tag, value) = (u64_at(row, 0, endian).ok()?, u64_at(row, 8, endian).ok()?);
+            if tag == 0 {
+                break;
+            }
+            if *tags.entry(tag).or_insert(value) != value && matches!(tag, 2 | 6..=9 | 11 | 20 | 23)
+            {
+                return None;
+            }
+        }
+        // DT_REL, and DT_RELAENT, DT_SYMENT or DT_PLTREL of other rows.
+        if tags.contains_key(&17)
+            || tags.get(&9).is_some_and(|&size| size != RELA_BYTES)
+            || tags.get(&11).is_some_and(|&size| size != SYMBOL_BYTES)
+            || tags.get(&20).is_some_and(|&kind| kind != 7)
+        {
+            return None;
+        }
+        let mut addresses = Vec::new();
+        let mut symbols = Vec::new();
+        let mut left = limit;
+        // DT_RELA with DT_RELASZ, DT_JMPREL with DT_PLTRELSZ.
+        for (table, size) in [(7, 8), (23, 2)] {
+            let Some(&table) = tags.get(&table) else {
+                continue;
+            };
+            let rows = tags.get(&size)? / RELA_BYTES;
+            left = left.checked_sub(rows)?;
+            for first in (0..rows).step_by(BATCH_ROWS as usize) {
+                let start = table.checked_add(first * RELA_BYTES)?;
+                let size = (rows - first).min(BATCH_ROWS) * RELA_BYTES;
+                let bytes = self.read_elf_metadata(start, size).ok()?;
+                for row in bytes.as_chunks::<{ RELA_BYTES as usize }>().0 {
+                    let info = u64_at(row, 8, endian).ok()?;
+                    let addend = u64_at(row, 16, endian).ok()?;
+                    match info & 0xffff_ffff {
+                        // R_X86_64_RELATIVE and R_X86_64_RELATIVE64.
+                        8 | 38 => addresses.push(addend),
+                        // R_X86_64_64.
+                        1 => symbols.push((info >> 32, addend)),
+                        // R_X86_64_GLOB_DAT and R_X86_64_JUMP_SLOT, whose
+                        // addend loaders leave out.
+                        6 | 7 => symbols.push((info >> 32, 0)),
+                        // R_X86_64_NONE, a copy of another file's data, what
+                        // finds a thread's variables, and R_X86_64_IRELATIVE.
+                        0 | 5 | 16..=18 | 36 | 37 => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        symbols.sort_unstable();
+        symbols.dedup();
+        for near in symbols.chunk_by(|a, b| a.0 / BATCH_ROWS == b.0 / BATCH_ROWS) {
+            let (first, last) = (near.first()?.0, near.last()?.0);
+            if last >= MAX_SYMBOLS {
+                return None;
+            }
+            let start = tags.get(&6)?.checked_add(first * SYMBOL_BYTES)?;
+            let size = (last - first + 1) * SYMBOL_BYTES;
+            let bytes = self.read_elf_metadata(start, size).ok()?;
+            for (symbol, addend) in near {
+                let value = (symbol - first) * SYMBOL_BYTES + 8;
+                let value = u64_at(&bytes, value as usize, endian).ok()?;
+                // One of another file has the value zero, which names no code.
+                addresses.push(value.wrapping_add(*addend));
+            }
+        }
+        Some(addresses)
     }
 
     /// GOT slots of an ELF image whose dynamic relocation binds a symbol with
@@ -3706,6 +3812,42 @@ impl Image {
             found.push(address);
         }
         (!bounded.budget_refused()).then_some(found)
+    }
+
+    /// The data objects of an ELF64 image that a symbol declares with a size.
+    /// Sorted, and apart from each other: objects that overlap are one. None
+    /// when not all symbols were read.
+    pub(crate) fn elf_sized_objects(&self) -> Option<Vec<Range<u64>>> {
+        const MAX_SYMBOL_ROWS: usize = 1_000_000;
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(object) = object::File::parse(&bounded).ok()? else {
+            return None;
+        };
+        let mut declared = Vec::new();
+        let symbols = object.symbols().chain(object.dynamic_symbols());
+        for (row, symbol) in symbols.enumerate() {
+            if row == MAX_SYMBOL_ROWS {
+                return None;
+            }
+            if symbol.kind() == SymbolKind::Data && symbol.is_definition() && symbol.size() != 0 {
+                let start = symbol.address();
+                declared.push(start..start.checked_add(symbol.size())?);
+            }
+        }
+        if bounded.budget_refused() {
+            return None;
+        }
+        declared.sort_unstable_by_key(|object| object.start);
+        let mut objects: Vec<Range<u64>> = Vec::new();
+        for object in declared {
+            match objects.last_mut() {
+                Some(last) if object.start < last.end => last.end = last.end.max(object.end),
+                _ => objects.push(object),
+            }
+        }
+        Some(objects)
     }
 
     pub(crate) fn elf_entry_symbol(&self, entry: u64) -> Result<Option<FunctionSymbol>> {
@@ -6735,6 +6877,70 @@ impl Image {
         }))
     }
 
+    /// The addresses outside executable segments that a RIP-relative `lea`
+    /// of the image names, sorted. x86-64 only; None when the code was not
+    /// read in full. Read once.
+    pub(crate) fn lea_data_targets(&self) -> Option<&[u64]> {
+        self.function_evidence
+            .lea_data_targets
+            .get_or_init(|| crate::x86_code_scan::lea_data_targets(self))
+            .as_deref()
+    }
+
+    /// The addresses in loaded segments outside the code that an x86-64
+    /// instruction of the image has as the displacement of a memory operand
+    /// or as an immediate, other than those of [`Self::lea_data_targets`],
+    /// sorted. Data need not begin at one: a compiler takes the lowest index
+    /// of a table off its displacement, and a number can look like an
+    /// address. None when the code was not read in full. Read once.
+    pub(crate) fn absolute_data_operands(&self) -> Option<&[u64]> {
+        self.function_evidence
+            .absolute_data_operands
+            .get_or_init(|| crate::x86_code_scan::absolute_data_operands(self))
+            .as_deref()
+    }
+
+    /// The addresses of code an x86-64 ELF image's data holds once it is
+    /// loaded. None when they were not all read. Read once.
+    pub(crate) fn stored_code(&self) -> Option<&crate::stored_code::StoredCode> {
+        self.function_evidence
+            .stored_code
+            .get_or_init(|| crate::stored_code::stored_code(self))
+            .as_ref()
+    }
+
+    /// The tables of functions in the data of an x86-64 ELF image,
+    /// apart from each other and in order ([`crate::stored_code::tables`]).
+    /// Found once: it reads all symbols and relocations.
+    pub(crate) fn function_tables(&self) -> &[Range<u64>] {
+        self.function_evidence
+            .function_tables
+            .get_or_init(|| crate::stored_code::tables(self).unwrap_or_default())
+    }
+
+    /// Whether a linked ELF64 image is loaded at the addresses it was linked
+    /// for, so that its data is in the file as the program sees it. None when
+    /// it is not such an image, and when the loader stores addresses that
+    /// [`Self::elf_loader_addresses`] does not list: packed relocations,
+    /// or a moved image without a dynamic section.
+    pub(crate) fn elf_loads_where_linked(&self) -> Option<bool> {
+        /// DT_RELR and the packed tables of Android's linker.
+        const PACKED: [u64; 4] = [36, 0x6000_000f, 0x6000_0011, 0x6fff_e000];
+        let fixed = self.elf_metadata.lifecycle_file_type? == elf::ET_EXEC;
+        if !self.elf_metadata.little_endian_elf64 {
+            return None;
+        }
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes().ok()? else {
+            return fixed.then_some(true);
+        };
+        for row in dynamic.as_chunks::<16>().0 {
+            if PACKED.contains(&u64_at(row, 0, endian).ok()?) {
+                return None;
+            }
+        }
+        Some(fixed)
+    }
+
     /// What the ELF unwind index's frame descriptions say about the code at
     /// each row's start: the rows that run in a frame entered elsewhere (a
     /// compiler-split cold part), with the end of the range each covers, and
@@ -6804,6 +7010,18 @@ impl Image {
                 Some(crate::unwind_fragments::cover(&rows, layout, read))
             })
             .as_ref()
+    }
+
+    /// The range the ELF unwind index declares for the x86-64 function that
+    /// starts at exactly `address`. As with
+    /// [`Self::pe_x64_unwind_owner_extent`], a row that could not be read or
+    /// that another row overlaps gives no extent.
+    pub(crate) fn elf_x64_unwind_extent(&self, address: u64) -> Option<Range<u64>> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let (start, end) = self.unwind_cover()?.range(address)?;
+        (start == address).then_some(start..end)
     }
 
     /// What the exception directory of a PE32+ x64 image says about the

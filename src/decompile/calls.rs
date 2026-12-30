@@ -12,6 +12,7 @@
 //! one. Each call therefore records where its convention and arity came
 //! from, and each argument carries a confidence.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ use super::profile::SemanticProfile;
 use super::shown_arguments;
 use super::ssa_build::integer_return_register;
 use super::stack_arguments::StackWidths;
+use super::structure_tail::ReadJoins;
 
 #[path = "calls_arm.rs"]
 pub(crate) mod arm;
@@ -3200,7 +3202,22 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// `schema` is the IR schema of the function's lift: from schema 61 an
 /// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
 pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
-    prepare_with(function, side, schema, false, false, false, false)
+    let newer = NewerLayers::default();
+    prepare_with(function, side, schema, false, false, false, newer)
+}
+
+/// The layers over semantic profile bit 97 that [`prepare_with`] applies.
+#[derive(Clone, Copy, Default)]
+pub struct NewerLayers {
+    /// Bit 60: the registers are judged with what `tail_entry::Later` says.
+    pub later: bool,
+    /// `SemanticProfile::has_pointer_tail_calls`: more x86-64 jumps without a
+    /// table are tail calls: through a pointer read from an object or joined
+    /// from several, to a fixed address outside the function, through a row of
+    /// a table of functions, and behind a teardown of the frame. Stack
+    /// addresses are then read through joins of paths too
+    /// (`structure_tail::ReadJoins`).
+    pub pointer_tails: bool,
 }
 
 /// [`prepare`], and with `repeated` (semantic profile bit 100,
@@ -3231,8 +3248,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
 /// the entry value reloaded from the frame is in tail position too
 /// ([`in_tail_position`]).
 ///
-/// With `later` (semantic profile bit 60) the registers are judged with what
-/// `tail_entry::Later` says.
+/// What the later layers add is with them ([`NewerLayers`]).
 pub fn prepare_with(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
@@ -3240,7 +3256,7 @@ pub fn prepare_with(
     repeated: bool,
     mixed: bool,
     frames: bool,
-    later: bool,
+    newer: NewerLayers,
 ) -> u32 {
     let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
         return 0;
@@ -3264,9 +3280,16 @@ pub fn prepare_with(
         .unwrap_or(image_convention);
     let tail_targets: &[u64] = side.map_or(&[], |side| &side.tail_targets);
     let tail_jumps: &[u64] = side.map_or(&[], |side| &side.tail_jumps);
+    let NewerLayers {
+        later,
+        pointer_tails,
+    } = newer;
     let later = later.then(|| super::tail_entry::Later {
         toc: side.and_then(|side| side.toc_set_at_entry),
     });
+    let teardown_jumps: &[u64] = side.map_or(&[], |side| &side.teardown_jumps);
+    let no_stored_case = side.is_some_and(|side| side.no_stored_case);
+    let function_tables: &[(u64, u64)] = side.map_or(&[], |side| &side.function_tables);
     // A start Go's function table lists is entered under Go's convention,
     // whatever this function's own calls show (a wrapper that only jumps
     // has none).
@@ -3278,6 +3301,7 @@ pub fn prepare_with(
         image_convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
     );
+    let joins = RefCell::new(ReadJoins::new(pointer_tails));
     for index in 0..function.blocks.len() {
         let block = &function.blocks[index];
         if block.insn_count == 0 {
@@ -3287,6 +3311,9 @@ pub fn prepare_with(
         let Some(insn) = function.insns.get(last as usize) else {
             continue;
         };
+        // Asked by the condition of an arm below and by the arm.
+        let fixed_target = OnceCell::new();
+        let fixed_target = |target| *fixed_target.get_or_init(|| code_outside(function, target));
         let (target, values, convention, fresh) = match &block.term {
             // A jump through an observed import slot.
             Terminator::IndirectJump {
@@ -3302,14 +3329,41 @@ pub fn prepare_with(
             // An x86-64 jump in tail position to a code pointer that is not
             // computed from an index: one read from a fixed slot (an ELF
             // GOT entry, a PE pointer the loader fills) or through an
-            // object, or an entry register.
+            // object, or an entry register. With `pointer_tails` also to a pointer
+            // read from an object at an index, to a fixed address outside
+            // the function, to a row of a table of functions, and behind a
+            // teardown to any whole pointer.
             Terminator::IndirectJump {
                 target,
                 targets,
                 values,
             } if targets.is_empty()
                 && x86_64
-                && code_pointer(function, *target)
+                && (code_pointer(function, *target)
+                    || (pointer_tails
+                        && (object_pointers(function, *target)
+                            || fixed_target(*target).is_some()
+                            || (teardown_jumps.contains(&insn.address)
+                                && whole_pointer(
+                                    function,
+                                    *target,
+                                    image_convention,
+                                    no_stored_case,
+                                ))
+                            // No teardown speaks for a tail call here, so the
+                            // preserved registers are asked for with a frame
+                            // as well.
+                            || (row_of_functions(function, *target, function_tables)
+                                && built.is_some_and(|built| {
+                                    super::tail_entry::EntryState::new(
+                                        function,
+                                        image_convention,
+                                        built,
+                                        &joins,
+                                    )
+                                    .with_later(later)
+                                    .preserved_kept(values, image_convention)
+                                })))))
                 // Bit 101: not the entry value of a register outside the
                 // convention's parameters (`jmp rax` with RAX untouched).
                 && !(mixed
@@ -3318,14 +3372,21 @@ pub fn prepare_with(
                         *target,
                         image_convention,
                     ))
-                && in_tail_position(function, values, image_convention, built, frames, later) =>
-            {
-                (
-                    Target::Indirect { value: *target },
+                && in_tail_position(
+                    function,
                     values,
                     image_convention,
-                    true,
-                )
+                    built,
+                    frames,
+                    later,
+                    &joins,
+                ) =>
+            {
+                let target = match fixed_target(*target) {
+                    Some(address) => Target::Direct { address },
+                    _ => Target::Indirect { value: *target },
+                };
+                (target, values, image_convention, true)
             }
             // A direct jump in tail position to the start of another
             // function: one the graph did not follow, or one whose blocks
@@ -3336,7 +3397,15 @@ pub fn prepare_with(
                 values,
             } if targets.is_empty()
                 && (tail_jumps.contains(&insn.address) || tail_targets.contains(destination))
-                && in_tail_position(function, values, image_convention, built, frames, later) =>
+                && in_tail_position(
+                    function,
+                    values,
+                    image_convention,
+                    built,
+                    frames,
+                    later,
+                    &joins,
+                ) =>
             {
                 (
                     Target::Direct {
@@ -3358,8 +3427,9 @@ pub fn prepare_with(
         // function received them (`tail_entry`).
         if fresh
             && let Some(built) = built
-            && super::tail_entry::EntryState::new(function, image_convention, built).frameless()
-            && !super::tail_entry::EntryState::new(function, image_convention, built)
+            && super::tail_entry::EntryState::new(function, image_convention, built, &joins)
+                .frameless()
+            && !super::tail_entry::EntryState::new(function, image_convention, built, &joins)
                 .with_later(later)
                 .preserved_kept(values, convention)
         {
@@ -3770,7 +3840,7 @@ pub(crate) fn unnamed_may_change(function: &Function, index: usize) -> bool {
 /// (semantic profile bit 100): a stack pointer past them was named by no
 /// instruction either. Under that bit the stack pointer may also reach the
 /// jump through a join of paths that all bring its entry value
-/// (`structure_tail::joined_entry_offset`), when every register the
+/// (`structure_tail::ReadJoins`), when every register the
 /// convention preserves is proven to hold its entry value there, and the
 /// link register must hold its entry value, not merely something that is
 /// no constant and no call result (`tail_entry`). With `frames` as well
@@ -3778,13 +3848,14 @@ pub(crate) fn unnamed_may_change(function: &Function, index: usize) -> bool {
 /// reloaded from the function's own frame, as the frame restore of the ARM
 /// Procedure Call Standard leaves it (`EntryState::stack_reloaded`).
 /// `later` is there under semantic profile bit 60.
-pub(crate) fn in_tail_position(
+fn in_tail_position(
     function: &Function,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     built: Option<usize>,
     frames: bool,
     later: Option<super::tail_entry::Later>,
+    joins: &RefCell<ReadJoins>,
 ) -> bool {
     let sp = stack_pointer(convention)
         .and_then(|root| register(function, root))
@@ -3802,7 +3873,8 @@ pub(crate) fn in_tail_position(
         };
         return stack && super::structure_tail::link_is_the_callers(function, values, convention);
     };
-    let state = super::tail_entry::EntryState::new(function, convention, built).with_later(later);
+    let state =
+        super::tail_entry::EntryState::new(function, convention, built, joins).with_later(later);
     let stack = match sp {
         None => true,
         Some(sp) => {
@@ -3813,7 +3885,7 @@ pub(crate) fn in_tail_position(
                 // released its own), and each brings every preserved
                 // register as the function received it.
                 || (at_jump.is_some_and(|&(_, value)| {
-                    super::structure_tail::joined_entry_offset(function, value, sp) == Some(0)
+                    joins.borrow_mut().entry_offset(function, value, sp) == Some(0)
                 }) && state.preserved_kept(values, convention))
                 || (frames
                     && at_jump.is_some_and(|&(_, value)| state.stack_reloaded(value))
@@ -3878,6 +3950,281 @@ fn code_pointer(function: &Function, target: ValueId) -> bool {
         Some(_) => simple(target),
         None => false,
     }
+}
+
+/// The largest offset of a field. An address of an image may be as low where
+/// the image is a small position-independent one ([`table_alone`]).
+const MAX_FIELD: u128 = 0xffff;
+
+/// Most values looked at for the pointers that meet at a jump.
+const MAX_POINTER_VALUES: usize = 64;
+
+/// Whether an address names a place in the image, on some path at least: one
+/// of its terms is a constant as large as an address, or a constant is all
+/// there is to add an index to ([`table_alone`]). The table of a jump
+/// whose index the code keeps scaled has no scaled term, and code that
+/// chooses between two tables names each on its own path. An address with too
+/// many terms to look at counts as one that does.
+fn in_image(function: &Function, address: ValueId) -> bool {
+    let mut pending = vec![address];
+    let mut seen: Vec<ValueId> = Vec::new();
+    while let Some(id) = pending.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() == MAX_POINTER_VALUES {
+            return true;
+        }
+        seen.push(id);
+        match function.values.get(id as usize).map(|value| &value.op) {
+            Some(Op::Const(constant)) => {
+                let bits = u32::from(function.value(id).bits.clamp(1, 64));
+                let low = constant.get() & (u128::MAX >> (128 - bits));
+                if low > MAX_FIELD && low < (1 << (bits - 1)) {
+                    return true;
+                }
+            }
+            Some(Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)) => pending.extend([*a, *b]),
+            Some(Op::Phi { inputs, .. }) => {
+                pending.extend(inputs.iter().map(|&(_, input)| input));
+            }
+            Some(Op::Select { t, f, .. }) => pending.extend([*t, *f]),
+            _ => {}
+        }
+    }
+    table_alone(function, &seen)
+}
+
+/// Whether the first of `terms` is, on some path, a constant with nothing
+/// added to it but an index. Such a constant is no field, however small it
+/// is: a field is an offset from an object. `terms` holds every value the
+/// address is made of by sums and by choices between paths.
+fn table_alone(function: &Function, terms: &[ValueId]) -> bool {
+    /// What a term can be on some path.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    struct Paths {
+        /// Without an object: made of constants and indexes only.
+        bare: bool,
+        /// That, and with an address among the constants.
+        table: bool,
+    }
+    /// Most rounds until the terms of a loop agree.
+    const MAX_ROUNDS: usize = 8;
+
+    let mut paths = vec![Paths::default(); terms.len()];
+    for _ in 0..MAX_ROUNDS {
+        let mut changed = false;
+        // A term is found before the terms it is made of.
+        for index in (0..terms.len()).rev() {
+            let of = |id: ValueId| {
+                let known = terms.iter().position(|&term| term == id);
+                known.map_or_else(Paths::default, |known| paths[known])
+            };
+            let either = |a: Paths, b: Paths| Paths {
+                bare: a.bare || b.bare,
+                table: a.table || b.table,
+            };
+            let value = function.values.get(terms[index] as usize);
+            let now = match value.map(|value| &value.op) {
+                // The null pointer stands for an object, as code that
+                // chooses between one and none has it.
+                Some(Op::Const(constant)) => {
+                    let bits = u32::from(function.value(terms[index]).bits.clamp(1, 64));
+                    let low = constant.get() & (u128::MAX >> (128 - bits));
+                    Paths {
+                        bare: low != 0,
+                        table: low != 0 && low < (1 << (bits - 1)),
+                    }
+                }
+                Some(Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)) => {
+                    let (a, b) = (of(*a), of(*b));
+                    Paths {
+                        bare: a.bare && b.bare,
+                        table: (a.table && b.bare) || (a.bare && b.table),
+                    }
+                }
+                Some(Op::Phi { inputs, .. }) => inputs
+                    .iter()
+                    .fold(Paths::default(), |all, &(_, input)| either(all, of(input))),
+                Some(Op::Select { t, f, .. }) => either(of(*t), of(*f)),
+                Some(
+                    Op::Ext { .. }
+                    | Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, ..),
+                ) => Paths {
+                    bare: true,
+                    table: false,
+                },
+                _ => Paths::default(),
+            };
+            changed |= now != paths[index];
+            paths[index] = now;
+        }
+        if !changed {
+            return paths.first().is_some_and(|address| address.table);
+        }
+    }
+    true
+}
+
+/// Whether every value that reaches an indirect jump is a code pointer read
+/// whole from an object: a 64-bit load from an address with a base that is
+/// no constant (`p->f`, `p->rows[i].f`, a method table that depends on the
+/// path), an entry register, or a load from a fixed slot. [`code_pointer`]
+/// asks for one load through one pointer; optimized code indexes arrays of
+/// objects, and joins the pointers of several paths at one shared jump.
+///
+/// A row of a dispatch table is none of these: it is an offset added to the
+/// table's address, or a load whose only variable part is the scaled index
+/// from an address the code names. Neither is a call's result
+/// ([`code_pointer`]). Nor is a choice between two pointers (`Op::Select`)
+/// followed, as [`whole_pointer`] does: no teardown of the frame speaks for
+/// a tail call here.
+fn object_pointers(function: &Function, target: ValueId) -> bool {
+    /// Whether the address has a term that is neither constant nor scaled.
+    fn based(function: &Function, address: ValueId, depth: u32) -> bool {
+        match function.values.get(address as usize).map(|value| &value.op) {
+            Some(Op::Bin(BinaryOp::Add, a, b)) => {
+                depth > 0 && (based(function, *a, depth - 1) || based(function, *b, depth - 1))
+            }
+            Some(Op::Bin(BinaryOp::Subtract, a, _)) => depth > 0 && based(function, *a, depth - 1),
+            Some(
+                Op::Load { .. }
+                | Op::LiveIn(_)
+                | Op::Phi { .. }
+                | Op::CallResult { .. }
+                | Op::SlotAddr(_),
+            ) => function.value(address).bits == 64,
+            _ => false,
+        }
+    }
+    let mut loads = 0;
+    let pointers = function.walk_values(target, MAX_POINTER_VALUES, |id, value, pending| {
+        if value.bits != 64 {
+            return None;
+        }
+        match &value.op {
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Load { addr, .. } => {
+                let fixed = matches!(
+                    function.values.get(*addr as usize).map(|value| &value.op),
+                    Some(Op::Const(_))
+                );
+                if !fixed && (!based(function, *addr, 6) || in_image(function, *addr)) {
+                    return None;
+                }
+                loads += 1;
+            }
+            Op::LiveIn(_) => {}
+            // Another function's address, taken on one of the paths.
+            Op::Const(_) if code_outside(function, id).is_some() => {}
+            _ => return None,
+        }
+        Some(())
+    });
+    pointers.is_some() && loads > 0
+}
+
+/// The address a jump leads to when the code computes one fixed address
+/// (`lea rdx, [f]; jmp rdx`, a routine choosing its variant for the CPU),
+/// outside the recorded instructions of the function.
+fn code_outside(function: &Function, target: ValueId) -> Option<u64> {
+    let Op::Const(constant) = function.values.get(target as usize)?.op else {
+        return None;
+    };
+    let address = u64::try_from(constant.get()).ok()?;
+    let first = function.insns.iter().map(|insn| insn.address).min()?;
+    let last = function.insns.iter().map(|insn| insn.address).max()?;
+    (address > MAX_FIELD as u64 && address >> 47 == 0 && !(first..=last).contains(&address))
+        .then_some(address)
+}
+
+/// Whether the target of a jump behind a teardown of the frame
+/// (`GraphSideInfo::teardown_jumps`) is a pointer as such: any 64-bit value
+/// but the sum of a dispatch table's row and its base. Where the pointer was
+/// read is not asked, except for one: a row of a table in the image is a
+/// function only where no case of this function is stored
+/// (`GraphSideInfo::no_stored_case`), as a compiler that sets the frame up on
+/// one path only tears it down in front of a switch too. The result of a call
+/// in a Windows image stays a delay-load helper's ([`code_pointer`]).
+fn whole_pointer(
+    function: &Function,
+    target: ValueId,
+    convention: CallConvention,
+    no_stored_case: bool,
+) -> bool {
+    let pointers = function.walk_values(target, MAX_POINTER_VALUES, |id, value, pending| {
+        if value.bits != 64 {
+            return None;
+        }
+        match &value.op {
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Select { t, f, .. } => pending.extend([*t, *f]),
+            Op::Load { addr, .. } => {
+                let fixed = matches!(
+                    function.values.get(*addr as usize).map(|value| &value.op),
+                    Some(Op::Const(_))
+                );
+                if !fixed && !no_stored_case && in_image(function, *addr) {
+                    return None;
+                }
+            }
+            Op::LiveIn(_) | Op::Const(_) | Op::Result { .. } => {}
+            // What a call left in a register, on one of several paths: the
+            // call may be one that does not return.
+            Op::Unknown { .. } if id != target => {}
+            Op::CallResult { .. } if convention == CallConvention::SysvAmd64 => {}
+            _ => return None,
+        }
+        Some(())
+    });
+    pointers.is_some()
+}
+
+/// Whether `target` is a row of one of `tables`
+/// (`GraphSideInfo::function_tables`), read whole: a 64-bit load from an
+/// address made of a constant, which is the address of a row, and of indexes
+/// scaled by the size of one.
+fn row_of_functions(function: &Function, target: ValueId, tables: &[(u64, u64)]) -> bool {
+    const ROW_BYTES: u64 = 8;
+    const MAX_DEPTH: u32 = 6;
+    /// The constant part of a sum whose other terms are such indexes.
+    fn row(function: &Function, address: ValueId, depth: u32) -> Option<u64> {
+        let value = function.values.get(address as usize)?;
+        if value.bits != 64 {
+            return None;
+        }
+        let constant = |id: ValueId| match function.values.get(id as usize)?.op {
+            Op::Const(constant) => u64::try_from(constant.get()).ok(),
+            _ => None,
+        };
+        match &value.op {
+            Op::Const(_) => constant(address),
+            Op::Bin(BinaryOp::Add, a, b) => {
+                let depth = depth.checked_sub(1)?;
+                Some(row(function, *a, depth)?.wrapping_add(row(function, *b, depth)?))
+            }
+            Op::Bin(BinaryOp::Multiply, a, b) => {
+                (constant(*a) == Some(ROW_BYTES) || constant(*b) == Some(ROW_BYTES)).then_some(0)
+            }
+            Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, _, count) => {
+                (constant(*count) == Some(u64::from(ROW_BYTES.trailing_zeros()))).then_some(0)
+            }
+            _ => None,
+        }
+    }
+    let Some(value) = function.values.get(target as usize) else {
+        return false;
+    };
+    let Op::Load { addr, .. } = value.op else {
+        return false;
+    };
+    value.bits == 64
+        && !tables.is_empty()
+        && row(function, addr, MAX_DEPTH).is_some_and(|address| {
+            tables.iter().any(|&(start, end)| {
+                (start..end).contains(&address) && (address - start).is_multiple_of(ROW_BYTES)
+            })
+        })
 }
 
 /// Whether the memory at the end of block `index` is the memory the
@@ -5290,23 +5637,15 @@ fn clobbered_arguments(
         if arg.pointer {
             return true;
         }
-        let mut work = vec![arg.value];
-        let mut seen: Vec<ValueId> = Vec::new();
-        while let Some(id) = work.pop() {
-            if seen.contains(&id) {
-                continue;
-            }
-            if seen.len() >= 64 {
-                return false;
-            }
-            seen.push(id);
-            match &function.value(id).op {
+        let left_by_calls = function.walk_values(arg.value, 64, |_, value, pending| {
+            match &value.op {
                 Op::Unknown { cause, .. } if calls_at.contains(cause) => {}
-                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
-                _ => return false,
+                Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+                _ => return None,
             }
-        }
-        true
+            Some(())
+        });
+        left_by_calls.is_some()
     })
 }
 

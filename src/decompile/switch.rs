@@ -37,6 +37,15 @@
 //! layer the dispatch stays an indirect jump, as every earlier profile
 //! shows it.
 //!
+//! Optimized x86-64 code compares the low half of a register and indexes
+//! the table with the whole of it. The compared value then does not name
+//! the row, so the first of the two is not shown. In ELF code
+//! (`SemanticProfile::has_unguarded_tables`) the row number the dispatch
+//! loads is the selector, where the guard admits exactly the rows
+//! of the table and compares the low half of that number, or its low 8 or
+//! 16 bits where the function shows the others to be zero. The guard stays
+//! in front of the switch as its own condition.
+//!
 //! The case labels are then exactly the values the guard admits, so the
 //! switch needs no default: no other value reaches it. What the switch
 //! takes for granted is what the jump table evidence does: memory at the
@@ -47,13 +56,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ir::BinaryOp;
-use crate::jump_table::{JumpTableEvidence, SelectorProof};
+use crate::jump_table::{JumpTableEvidence, SAVED_DESTINATION, SelectorProof};
 
-use super::hir::{BlockId, Function, IntrinsicDef, Op, Pred, Terminator, ValueId};
+use super::hir::{BlockId, Function, IntrinsicDef, Op, Pred, Terminator, Value, ValueId};
 use super::id_hash::IdMap;
 use super::memory_order::Fence;
+use super::origin::InsnIx;
 
-/// Most selector values one recovered switch covers.
+/// Most selector values one recovered switch covers when each is tried, or
+/// lies in a range a guard shows. A table whose rows the analysis proved
+/// (`recover_indexed`) may have `jump_table::MAX_GUARDED_ROWS`: each row is
+/// one case.
 pub const MAX_CASES: u64 = 1024;
 /// Most operations of a target expression evaluated per selector value.
 const MAX_EXPRESSION_NODES: usize = 64;
@@ -78,6 +91,11 @@ pub struct Switch {
     /// and 88). The jump itself reads only the address or the row, which are
     /// often computed in the selector's register.
     pub read_at_jump: bool,
+    /// A table entry that goes to the guard's other destination is printed as
+    /// a `case` of its own when the jump and the guard hand different values
+    /// to the join there (`emit::Builder::folded_guard`). Without it such an
+    /// entry is always left to `default`, which prints the guard's values.
+    pub keeps_default_rows: bool,
 }
 
 /// The switches of a function, by dispatch block.
@@ -159,6 +177,14 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
     Some((x, u64::try_from(high).ok()?))
 }
 
+/// The one of `targets` that starts at `start`.
+fn block_at(function: &Function, targets: &[BlockId], start: u64) -> Option<BlockId> {
+    targets
+        .iter()
+        .copied()
+        .find(|&next| function.blocks[next as usize].start == start)
+}
+
 /// The table bytes, by address, from the evidence.
 fn table_bytes(evidence: &JumpTableEvidence) -> Option<HashMap<u64, u8>> {
     let mut bytes = HashMap::new();
@@ -207,7 +233,11 @@ fn insert_bytes(
 /// from the table.
 struct Evaluate<'a> {
     function: &'a Function,
-    sel: ValueId,
+    /// The selector, unless the expression has none left.
+    sel: Option<ValueId>,
+    /// A value that is no constant and holds the table's address, as the
+    /// evidence says of the base of the row load.
+    base: Option<(ValueId, u64)>,
     /// With the unoptimized-switches layer, the memory state and address of
     /// the selector when it is a load: another load of the same address in
     /// the same memory state reads the selector again.
@@ -291,13 +321,32 @@ pub(super) fn same_value(function: &Function, a: ValueId, b: ValueId, budget: &m
     }
 }
 
-impl Evaluate<'_> {
+impl<'a> Evaluate<'a> {
+    /// Without any of the layers, and with the selector 0.
+    fn new(function: &'a Function, sel: Option<ValueId>, table: &'a HashMap<u64, u8>) -> Self {
+        Self {
+            function,
+            sel,
+            base: None,
+            reload: None,
+            reloaded: None,
+            forward: false,
+            value: 0,
+            table,
+            read: Default::default(),
+            nodes: 0,
+            memo: Default::default(),
+            selects: false,
+            unbiased: None,
+        }
+    }
+
     /// Whether `id` reads the selector again: a load of the selector's
     /// width from the address the selector was loaded from, in the memory
     /// state it was loaded in, so that nothing the function does can have
     /// changed the bytes between the two.
     fn reloads(&self, id: ValueId) -> bool {
-        let Some((mem, addr)) = self.reload else {
+        let (Some((mem, addr)), Some(sel)) = (self.reload, self.sel) else {
             return false;
         };
         let Some(value) = self.function.values.get(id as usize) else {
@@ -311,7 +360,7 @@ impl Evaluate<'_> {
             return false;
         };
         at == mem
-            && value.bits == self.function.value(self.sel).bits
+            && value.bits == self.function.value(sel).bits
             && same_value(self.function, from, addr, &mut { MAX_SAME_NODES })
     }
 
@@ -339,7 +388,7 @@ impl Evaluate<'_> {
             return None;
         }
         let bits = self.function.values.get(id as usize)?.bits;
-        let mut at = self.sel;
+        let mut at = self.sel?;
         for _ in 0..4 {
             if same_value(self.function, at, id, &mut { MAX_SAME_NODES }) {
                 return Some(self.value & mask(bits));
@@ -353,13 +402,18 @@ impl Evaluate<'_> {
     }
 
     fn eval(&mut self, id: ValueId) -> Option<u128> {
-        if id == self.sel {
+        if Some(id) == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if let Some((base, bias)) = self.unbiased
             && id == base
         {
             return Some(self.value.wrapping_sub(bias) & mask(self.function.value(id).bits));
+        }
+        if let Some((base, address)) = self.base
+            && base == id
+        {
+            return Some(u128::from(address));
         }
         if self.reloads(id) {
             self.reloaded.get_or_insert(id);
@@ -598,19 +652,15 @@ fn recover_one(
         };
         let expected = *destination.get(&row)?;
         let mut evaluate = Evaluate {
-            function,
-            sel,
             reload,
             reloaded,
             forward: reloads,
             value: u128::from(value),
-            table: &table,
             read: std::mem::take(&mut read),
-            nodes: 0,
-            memo: Default::default(),
             selects: clamped || clamps,
             unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
                 .and_then(|_| unbiased(function, sel)),
+            ..Evaluate::new(function, Some(sel), &table)
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -618,10 +668,7 @@ fn recover_one(
         if address != u128::from(expected) {
             return None;
         }
-        let next = targets
-            .iter()
-            .copied()
-            .find(|&next| function.blocks[next as usize].start == expected)?;
+        let next = block_at(function, targets, expected)?;
         cases.push((value, next));
     }
     Some(Switch {
@@ -634,6 +681,7 @@ fn recover_one(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        keeps_default_rows: false,
     })
 }
 
@@ -645,13 +693,14 @@ fn recover_one(
 ///
 /// The selector is the AND of the dispatch's target expression whose
 /// constant is that mask; the evidence of such a table has no default and
-/// exactly `2^k` rows. Every value is then checked as for a guarded table:
-/// the target expression, evaluated with the selector set to it and loads
-/// served from the table's bytes, is the destination of its row. Only the
-/// masked readers (`general::infer_masked` and, on ELF, `unguarded::infer`
-/// in `jump_table`, and `i386_jump_table`) make x86 evidence without a
-/// default, and only in graphs of analyzers that have them, so no earlier
-/// graph changes its text.
+/// exactly `2^k` rows (a masked table with fewer is [`recover_indexed`]'s).
+/// Every value is then checked as for a guarded table: the target
+/// expression, evaluated with the selector set to it and loads served from
+/// the table's bytes, is the destination of its row. Only the masked readers
+/// (`general::infer_masked` and, on ELF, `unguarded::infer` and
+/// `checked_rows` in `jump_table`, and `i386_jump_table`) make x86 evidence
+/// without a default, and only in graphs of analyzers that have them, so no
+/// earlier graph changes its text.
 fn recover_masked(
     function: &Function,
     dispatch: BlockId,
@@ -675,6 +724,346 @@ fn recover_masked(
         return None;
     };
     let sel = masked_selector(function, *target, count - 1)?;
+    switch_on(function, dispatch, evidence, sel, None, *target, targets)
+}
+
+/// Whether the rows of `evidence` are the ones an x86-64 dispatch indexes
+/// directly, as [`recover_indexed`] reads them.
+pub(crate) fn names_rows(evidence: &JumpTableEvidence) -> bool {
+    row_size(evidence).is_some()
+}
+
+/// The size of the rows an x86-64 dispatch indexes directly, with no other
+/// table or proof between the index and the row: distances in position
+/// independent code, addresses in code linked to a fixed address.
+fn row_size(evidence: &JumpTableEvidence) -> Option<u32> {
+    if evidence.index_remap.is_some() || evidence.selector_proof.is_some() {
+        return None;
+    }
+    match evidence.encoding.as_str() {
+        "x86_64_rip_relative_i32" => Some(4),
+        "x86_64_absolute_u64" => Some(8),
+        _ => None,
+    }
+}
+
+/// Whether the only way into the dispatch is a guard that compares the low
+/// bits of the row number `index` and lets through exactly the numbers of
+/// `rows` rows. Of a guard on the low half the upper half is left open here;
+/// the reader that recorded the table proved it zero or recorded that it
+/// takes it for granted. That reader makes no such statement about a guard
+/// on one or two bytes, so there [`is_zero_above`] has to show it. A guard
+/// on the whole number is the selector of the ordinary reading.
+fn guard_admits_rows(function: &Function, dispatch: BlockId, index: ValueId, rows: usize) -> bool {
+    let Some(&[guard]) = function
+        .blocks
+        .get(dispatch as usize)
+        .map(|block| block.preds.as_slice())
+    else {
+        return false;
+    };
+    let Some((compared, high)) = admitted(function, guard, dispatch) else {
+        return false;
+    };
+    if !u64::try_from(rows).is_ok_and(|rows| high.checked_add(1) == Some(rows)) {
+        return false;
+    }
+    let number = function.value(compared);
+    matches!(number.op, Op::Extract { lo: 0, v } if v == index)
+        && match number.bits {
+            32 => true,
+            8 | 16 => is_zero_above(function, index, number.bits),
+            _ => false,
+        }
+}
+
+/// Whether every bit of `id` from `bits` up is zero, shown within
+/// `MAX_EXPRESSION_NODES` operations by the zero extensions and constants
+/// it is made of. Compilers widen a narrow selector where they load it, so
+/// at the guard it is often a join of such extensions. A join adds no bit
+/// of its own: one met a second time, around a loop, holds what its other
+/// inputs bring.
+fn is_zero_above(function: &Function, id: ValueId, bits: u16) -> bool {
+    let mut visited = 0;
+    let shown = function.walk_values(id, MAX_EXPRESSION_NODES, |_, value, pending| {
+        visited += 1;
+        match &value.op {
+            Op::Const(constant) if constant.get() <= mask(bits) => {}
+            Op::Ext { signed: false, v } => {
+                if function.value(*v).bits > bits {
+                    pending.push(*v);
+                }
+            }
+            Op::Extract { lo: 0, v } => pending.push(*v),
+            // A file chooses how many inputs a join has, so they count
+            // before they are listed.
+            Op::Phi { inputs, .. }
+                if visited + pending.len() + inputs.len() <= MAX_EXPRESSION_NODES =>
+            {
+                pending.extend(inputs.iter().map(|&(_, input)| input));
+            }
+            _ => return None,
+        }
+        Some(())
+    });
+    shown.is_some()
+}
+
+/// The switch of an x86-64 dispatch whose bound no single guard or mask in
+/// the HIR shows. The evidence has it: the analysis proved the rows (by the
+/// guards of several paths, or a guard on another width of the index), or
+/// takes their number for granted, and then so does the switch
+/// (`Switch::assumed`), which keeps the function partial. Such a table has
+/// no default: one bounded by a guard belongs to [`recover_one`] and the
+/// layers it asks, and comes here only when [`guard_admits_rows`]. It has one
+/// of the encodings [`row_size`] knows, which `general::infer`,
+/// `unguarded::infer` and `checked_rows` in `jump_table` write; a masked
+/// table with another is [`recover_masked`]'s alone. The selector is the
+/// index of the one table row the target expression loads, checked for every
+/// row as a masked one is.
+fn recover_indexed(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+) -> Option<Switch> {
+    let bounded = evidence.default_address.is_some();
+    let size = row_size(evidence)?;
+    if !(2..=crate::jump_table::MAX_GUARDED_ROWS).contains(&evidence.entries.len()) {
+        return None;
+    }
+    let block = function.blocks.get(dispatch as usize)?;
+    let Terminator::IndirectJump {
+        target, targets, ..
+    } = &block.term
+    else {
+        return None;
+    };
+    let row = row_index(function, *target, size);
+    if bounded
+        && !row.is_some_and(|(index, _)| {
+            guard_admits_rows(function, dispatch, index, evidence.entries.len())
+        })
+    {
+        return None;
+    }
+    if let Some(row) = row {
+        return switch_on_row(function, dispatch, evidence, row, *target, targets);
+    }
+    fixed_row(function, dispatch, evidence, *target, targets)
+        .or_else(|| sum_elsewhere(function, dispatch, evidence, targets))
+}
+
+/// The switch of a dispatch whose target expression does not show the row:
+/// the address was made in the block that loads the row and came to the jump
+/// over other blocks, as a value of several paths or through a stack slot a
+/// call may write to. The analysis proved that every path brings the address
+/// that block made from the row (`origin` in `jump_table`), so the index it
+/// was made with is the selector. That address is the value of the block that
+/// takes in the instruction the evidence names and leads each row number to
+/// the destination of its row. Where another value of the block does the
+/// latter with another index, none is taken. Every path from the index to the jump runs
+/// through the block, or a path around it would have refused the table, so
+/// the index still has the value the row was loaded with. The table has no
+/// default: with one, a target that shows no row is not read at all.
+fn sum_elsewhere(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    targets: &[BlockId],
+) -> Option<Switch> {
+    // The guard address is in the block of the row load.
+    let guard = (0..)
+        .zip(&function.insns)
+        .find_map(|(at, insn)| (insn.address == evidence.guard_address).then_some(at))?;
+    let (made_in, end) = (0..).zip(&function.blocks).find_map(|(id, block)| {
+        let end = block.first_insn + block.insn_count;
+        (block.first_insn..end)
+            .contains(&guard)
+            .then_some((id, end))
+    })?;
+    // The readers of a dispatch in one block say nothing about where the
+    // jump's address comes from, unless a stack slot held it.
+    if made_in == dispatch
+        && !evidence
+            .assumptions
+            .iter()
+            .any(|it| it == SAVED_DESTINATION)
+    {
+        return None;
+    }
+    let size = row_size(evidence)?;
+    let comes_from = |value: &Value, from: std::ops::Range<InsnIx>| {
+        let members = function.origins.members(value.origin);
+        members.iter().any(|insn| from.contains(insn))
+    };
+    let mut found: Option<Switch> = None;
+    let mut named = false;
+    for (id, value) in (0..).zip(&function.values) {
+        if value.uses == 0 || value.bits != 64 || !comes_from(value, guard..end) {
+            continue;
+        }
+        let Some(row) = row_index(function, id, size) else {
+            continue;
+        };
+        let Some(switch) = switch_on_row(function, dispatch, evidence, row, id, targets) else {
+            continue;
+        };
+        if found.as_ref().is_some_and(|known| known.sel != switch.sel) {
+            return None;
+        }
+        found = Some(switch);
+        function.walk_values(id, MAX_EXPRESSION_NODES, |_, value, pending| {
+            named |= comes_from(value, guard..guard + 1);
+            // What was made before the instruction does not take it in, and
+            // can be of any size.
+            value.op.for_each_operand(|operand| {
+                let made = function.values.get(operand as usize);
+                pending.extend(
+                    made.filter(|made| comes_from(made, guard..end))
+                        .map(|_| operand),
+                );
+            });
+            Some(())
+        })?;
+    }
+    found.filter(|_| named)
+}
+
+/// The switch on the index of `row` ([`row_index`]) that `target` takes.
+fn switch_on_row(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    (mut sel, base): (ValueId, Option<ValueId>),
+    target: ValueId,
+    targets: &[BlockId],
+) -> Option<Switch> {
+    // A zero extension keeps every row number its operand can hold.
+    while let Op::Ext { signed: false, v } = function.value(sel).op {
+        if mask(function.value(v).bits) < evidence.entries.len() as u128 - 1 {
+            break;
+        }
+        sel = v;
+    }
+    let base = base.map(|base| (base, evidence.table_address));
+    switch_on(function, dispatch, evidence, sel, base, target, targets)
+}
+
+/// The switch of a dispatch that always takes the same row, on that row's
+/// number: the compiler placed a copy of a loop's dispatch before the loop,
+/// where the state is known (`state = 0; jump table[state]`). The target
+/// expression has no index left and must lead to the row of a constant the
+/// function has; the other cases are the evidence's.
+fn fixed_row(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    target: ValueId,
+    targets: &[BlockId],
+) -> Option<Switch> {
+    let table = table_bytes(evidence)?;
+    let mut evaluate = Evaluate::new(function, None, &table);
+    let address = evaluate.eval(target)?;
+    let read = evaluate.read;
+    // The row is the one whose bytes the expression read.
+    let row = evidence
+        .entries
+        .iter()
+        .find(|entry| read.keys().next() == Some(&entry.entry_address))?;
+    if address != u128::from(row.target_address) {
+        return None;
+    }
+    let sel = (0..).zip(&function.values).find_map(|(id, value)| {
+        (matches!(value.op, Op::Const(constant) if constant.get() == u128::from(row.index))
+            && (8..=64).contains(&value.bits))
+        .then_some(id)
+    })?;
+    let cases = evidence.entries.iter().map(|entry| {
+        let next = block_at(function, targets, entry.target_address)?;
+        Some((u64::from(entry.index), next))
+    });
+    Some(Switch {
+        sel,
+        guard: dispatch,
+        cases: cases.collect::<Option<_>>()?,
+        image: read.into_iter().collect(),
+        assumed: !evidence.assumptions.is_empty(),
+        read_at_jump: false,
+        keeps_default_rows: false,
+    })
+}
+
+/// The index `x` of the one load from `y + x * size` in the expression at
+/// `target`, within `MAX_EXPRESSION_NODES` operations, and `y` when it is no
+/// constant (paths that set the table's address meet before the dispatch).
+/// `None` when there is no such load, or more than one.
+fn row_index(
+    function: &Function,
+    target: ValueId,
+    size: u32,
+) -> Option<(ValueId, Option<ValueId>)> {
+    let shift = u128::from(size.trailing_zeros());
+    let size = u128::from(size);
+    let constant = |id| constant(function, id);
+    let scaled = |id: ValueId| match function.values.get(id as usize)?.op {
+        Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, x, by) => {
+            (constant(by) == Some(shift)).then_some(x)
+        }
+        Op::Bin(BinaryOp::Multiply, a, b) => match (constant(a), constant(b)) {
+            (None, Some(by)) if by == size => Some(a),
+            (Some(by), None) if by == size => Some(b),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut found = None;
+    function.walk_values(target, MAX_EXPRESSION_NODES, |_, value, pending| {
+        match &value.op {
+            Op::Load { addr, .. } => {
+                let Op::Bin(BinaryOp::Add, a, b) = function.values.get(*addr as usize)?.op else {
+                    return Some(());
+                };
+                let row = scaled(a)
+                    .map(|index| (index, b))
+                    .or_else(|| scaled(b).map(|index| (index, a)));
+                if let Some((index, base)) = row {
+                    let row = (index, constant(base).is_none().then_some(base));
+                    if found.is_some_and(|known| known != row) {
+                        return None;
+                    }
+                    found = Some(row);
+                }
+            }
+            Op::Bin(_, a, b) => pending.extend([*a, *b]),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => pending.push(*v),
+            _ => {}
+        }
+        Some(())
+    })?;
+    found
+}
+
+/// The value of `id` when it is a constant.
+fn constant(function: &Function, id: ValueId) -> Option<u128> {
+    match function.values.get(id as usize)?.op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    }
+}
+
+/// The switch on `sel` with a case for each row of a table without a
+/// default, if the target expression at `target` leads each row number to
+/// the destination of its row.
+fn switch_on(
+    function: &Function,
+    dispatch: BlockId,
+    evidence: &JumpTableEvidence,
+    sel: ValueId,
+    base: Option<(ValueId, u64)>,
+    target: ValueId,
+    targets: &[BlockId],
+) -> Option<Switch> {
+    let count = evidence.entries.len() as u64;
     let destination: HashMap<u64, u64> = evidence
         .entries
         .iter()
@@ -686,28 +1075,17 @@ fn recover_masked(
     for value in 0..count {
         let expected = *destination.get(&value)?;
         let mut evaluate = Evaluate {
-            function,
-            sel,
-            reload: None,
-            reloaded: None,
-            forward: false,
+            base,
             value: u128::from(value),
-            table: &table,
             read: std::mem::take(&mut read),
-            nodes: 0,
-            memo: Default::default(),
-            selects: false,
-            unbiased: None,
+            ..Evaluate::new(function, Some(sel), &table)
         };
-        let address = evaluate.eval(*target)?;
+        let address = evaluate.eval(target)?;
         read = evaluate.read;
         if address != u128::from(expected) {
             return None;
         }
-        let next = targets
-            .iter()
-            .copied()
-            .find(|&next| function.blocks[next as usize].start == expected)?;
+        let next = block_at(function, targets, expected)?;
         cases.push((value, next));
     }
     Some(Switch {
@@ -718,6 +1096,7 @@ fn recover_masked(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        keeps_default_rows: false,
     })
 }
 
@@ -725,25 +1104,11 @@ fn recover_masked(
 /// value `x` that is no constant, within `MAX_EXPRESSION_NODES` operations.
 /// `None` when there is none, or more than one.
 fn masked_selector(function: &Function, target: ValueId, low: u64) -> Option<ValueId> {
-    let mut pending = vec![target];
-    let mut seen = Vec::new();
     let mut found = None;
-    while let Some(id) = pending.pop() {
-        if seen.contains(&id) {
-            continue;
-        }
-        if seen.len() == MAX_EXPRESSION_NODES {
-            return None;
-        }
-        seen.push(id);
-        let value = function.values.get(id as usize)?;
-        let constant = |operand: ValueId| match function.values.get(operand as usize)?.op {
-            Op::Const(constant) => Some(constant.get()),
-            _ => None,
-        };
+    function.walk_values(target, MAX_EXPRESSION_NODES, |id, value, pending| {
         match &value.op {
             Op::Bin(BinaryOp::And, a, b) => {
-                let masked = match (constant(*a), constant(*b)) {
+                let masked = match (constant(function, *a), constant(function, *b)) {
                     (None, Some(c)) | (Some(c), None) => c & mask(value.bits) == u128::from(low),
                     _ => false,
                 };
@@ -762,24 +1127,27 @@ fn masked_selector(function: &Function, target: ValueId, low: u64) -> Option<Val
             Op::Load { addr, .. } => pending.push(*addr),
             _ => {}
         }
-    }
+        Some(())
+    })?;
     found
 }
 
 /// The switches of a function from the jump tables of its graph.
 pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
-    recover_with(function, jump_tables, false, false)
+    recover_with(function, jump_tables, false, false, false)
 }
 
 /// [`recover`], with `reloads` (the unoptimized-switches layer) also
 /// accepting a dispatch that loads the guard's selector again, and
 /// `clamps` (the guarded clamp layer) one that clamps its row after the
-/// guard.
+/// guard. `rows` (`SemanticProfile::has_unguarded_tables`) also reads a table by the row
+/// its dispatch loads.
 pub fn recover_with(
     function: &Function,
     jump_tables: &[(u64, JumpTableEvidence)],
     reloads: bool,
     clamps: bool,
+    rows: bool,
 ) -> Switches {
     let mut switches = Default::default();
     if jump_tables.is_empty() {
@@ -798,7 +1166,13 @@ pub fn recover_with(
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloads, clamps) {
+        let dispatch = index as BlockId;
+        if let Some(switch) =
+            recover_one(function, dispatch, evidence, reloads, clamps).or_else(|| {
+                rows.then(|| recover_indexed(function, dispatch, evidence))
+                    .flatten()
+            })
+        {
             switches.insert(index as BlockId, switch);
         }
     }

@@ -2238,7 +2238,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-call-cycles-v1")
+                .ends_with("+reachable-disassembly-outputs-027-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")

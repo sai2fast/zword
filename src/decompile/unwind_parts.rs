@@ -2415,6 +2415,11 @@ pub(crate) const PAD_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
     max_instructions: 4096,
     max_blocks: 512,
 };
+/// The same for ELF x86-64 code under the current analyzer.
+pub(crate) const LARGE_PAD_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
+    max_instructions: 8192,
+    max_blocks: 2048,
+};
 
 fn landing_pads(
     report: &mut Report,

@@ -43,7 +43,7 @@ use iced_x86::{
 
 use super::{
     Dispatch, IndexRemapEvidence, JumpTableEntry, JumpTableEvidence, PeSwitchProfile,
-    SelectorProof, decode_any,
+    SelectorProof, decode_any, register_name,
 };
 use crate::analysis::{FunctionGraph, InstructionRecord};
 use crate::image::Image;
@@ -214,17 +214,34 @@ impl EntryStates {
     }
 }
 
-fn gpr(register: Register) -> Option<usize> {
+pub(super) fn gpr(register: Register) -> Option<usize> {
     let full = register.full_register();
     (Register::RAX..=Register::R15)
         .contains(&full)
         .then(|| full as usize - Register::RAX as usize)
 }
 
+/// The assumption of a guard that compares memory the dispatch reads again.
+pub(super) const RELOADED_SELECTOR: &str =
+    "the compared memory operand holds the same value when the dispatch reloads it";
+
+/// The assumption that a call keeps the value of `register`, which
+/// [`preserved`] allows.
+pub(super) fn kept_over_calls(format: &str, register: &str) -> String {
+    let convention = if format == "pe" {
+        "Microsoft x64"
+    } else {
+        "System V AMD64"
+    };
+    format!(
+        "{register} keeps its value across a call, as the {convention} calling convention requires"
+    )
+}
+
 /// Registers a callee preserves: RBX, RBP, RSP and R12 to R15 under the
 /// System V AMD64 ABI, and RSI and RDI as well under the Microsoft x64
 /// convention.
-fn preserved(format: &str, index: usize) -> bool {
+pub(super) fn preserved(format: &str, index: usize) -> bool {
     matches!(index, 3 | 4 | 5 | 12..=15) || (format == "pe" && matches!(index, 6 | 7))
 }
 
@@ -628,10 +645,7 @@ pub(super) fn infer(
             if register_is_high_byte(register) {
                 return None;
             }
-            (
-                Selector::Register { index, bits },
-                format!("{register:?}").to_ascii_lowercase(),
-            )
+            (Selector::Register { index, bits }, register_name(register))
         }
         OpKind::Memory => (Selector::Memory, "memory".to_owned()),
         _ => return None,
@@ -673,7 +687,7 @@ pub(super) fn infer(
                 count,
                 Some(SelectorProof::RegisterBound {
                     compare_address: compare.ip(),
-                    bound_register: format!("{:?}", compare.op1_register()).to_ascii_lowercase(),
+                    bound_register: register_name(compare.op1_register()),
                     upper_bound: proof.value,
                     definition_addresses: proof.definition_addresses,
                 }),
@@ -886,15 +900,7 @@ pub(super) fn infer(
     assumptions.sort_unstable();
     assumptions.dedup();
     for index in assumptions {
-        notes.push(format!(
-            "{} keeps its value across a call, as the {} calling convention requires",
-            REGISTER_NAMES[index],
-            if format == "pe" {
-                "Microsoft x64"
-            } else {
-                "System V AMD64"
-            }
-        ));
+        notes.push(kept_over_calls(format, REGISTER_NAMES[index]));
     }
     if prospero {
         notes.push(
@@ -908,15 +914,13 @@ pub(super) fn infer(
                 .to_owned(),
         );
     } else if selector == Selector::Memory {
-        notes.push(
-            "the compared memory operand holds the same value when the dispatch reloads it"
-                .to_owned(),
-        );
+        notes.push(RELOADED_SELECTOR.to_owned());
     }
     Some(Dispatch {
         jump_address: jump.ip(),
         protected_start: guarded_start.checked_add(1)?,
         compare_address: guarded_start,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: encoding.to_owned(),
             selector: selector_name,
@@ -1099,25 +1103,16 @@ fn masked_dispatch(
     }
     let notes = assumptions
         .into_iter()
-        .map(|register| {
-            format!(
-                "{} keeps its value across a call, as the {} calling convention requires",
-                REGISTER_NAMES[register],
-                if format == "pe" {
-                    "Microsoft x64"
-                } else {
-                    "System V AMD64"
-                }
-            )
-        })
+        .map(|register| kept_over_calls(format, REGISTER_NAMES[register]))
         .collect();
     Some(Dispatch {
         jump_address: jump.ip(),
         protected_start: masked_start.checked_add(1)?,
         compare_address: masked_start,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: table_encoding(row_bytes, signed, base, table_address).to_owned(),
-            selector: format!("{selector:?}").to_ascii_lowercase(),
+            selector: register_name(selector),
             guard_address: masked_start,
             alternate_guard_address: None,
             reentry_guards: Vec::new(),
