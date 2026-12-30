@@ -132,3 +132,70 @@ fn v140_ir_cache_keeps_sweep_graphs_distinct() -> Result<()> {
 fn v140_ir_cache_keeps_batched_sweep_graphs_distinct() -> Result<()> {
     check_orders(true)
 }
+
+#[test]
+fn thumb_sweep_materializes_only_composed_calls_without_the_image() -> Result<()> {
+    use crate::decompile::callees::CalleeNames;
+
+    for composed in [true, false] {
+        let mut bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-m.elf").to_vec();
+        if !composed {
+            // A predicated scale stays an ABI call, as does distance.
+            bytes[0x138..0x140].copy_from_slice(&[0x00, 0x28, 0x18, 0xbf, 0x01, 0x20, 0x70, 0x47]);
+        }
+        // Keep the image out of the store. Only the graph and pack survive.
+        let binary = format!("{:x}", Sha256::digest(&bytes));
+        let image = Image::open_snapshot_bytes("cortex-m.elf".as_ref(), bytes.into())?;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let graph = analyze_function(&image, 0x0800_0010, limits)?;
+        let names = CalleeNames::build(&image, None);
+        let selected = profile::for_graph_with_callees(profile::current(), &graph, &names);
+        let recording = Recording::for_graph(&names, selected, &graph);
+        let context = pipeline::Context::for_profile(selected);
+        let mut output = pipeline::run_with(&graph, &context, &recording);
+        let log = recording.into_log();
+        drop(names);
+        drop(image);
+        let scale = output
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .find(|i| i.address == 0x0800_001e)
+            .context("missing scale call")?;
+        assert_eq!(scale.status == crate::ir::LiftStatus::Exact, composed);
+        output.release_working_state();
+
+        let store = TestStore::new()?;
+        let root = &store.0;
+        let pin = crate::store::save_function(root, &binary, &graph)?.artifact_id;
+        let saved = save_output_for_sweep(root, &binary, &pin, &output, Some(&log))?;
+        let id = &saved.artifact_id;
+        let (_, manifest) = read_manifest(root, &binary, graph.entry, id)?;
+        assert_eq!(manifest.ssa.derived, !composed);
+        assert_eq!(manifest.ir.is_some(), composed);
+        for (kind, expected) in [
+            (SemanticDocument::Ir, serde_json::to_vec(&output.ir)?),
+            (
+                SemanticDocument::Ssa,
+                serde_json::to_vec(output.provenance.as_deref().context("missing provenance")?)?,
+            ),
+        ] {
+            let page = read_semantic_document_page(
+                root,
+                &binary,
+                graph.entry,
+                id,
+                kind,
+                0,
+                MAX_SEMANTIC_PAGE_BYTES,
+            )?;
+            assert_eq!(page.next_offset, None);
+            assert_eq!(STANDARD.decode(page.data_base64)?, expected);
+        }
+    }
+    Ok(())
+}

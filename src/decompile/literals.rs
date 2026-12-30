@@ -126,6 +126,12 @@ pub enum FunctionValue {
 
 /// The image's read-only strings and named data.
 pub trait LiteralSource {
+    /// A unique immutable mapping from a fixed ARM executable. A
+    /// symbol-only replay cannot supply this evidence.
+    fn fixed_arm_bytes(&self, _address: u64, _length: usize) -> Option<&[u8]> {
+        None
+    }
+
     /// A source that rewrites names or admits aliases supplies the
     /// original symbol evidence here, independently of direct-call names.
     fn function_value(&self, _address: u64) -> FunctionValue {

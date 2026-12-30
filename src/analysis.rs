@@ -4340,9 +4340,9 @@ pub(crate) fn takes_outputs_026(format: &str, architecture: &str) -> bool {
 /// table is proven not to return by its landing pads ([`landing_pad_proofs`]), as
 /// in Mach-O x86-64 code since 0.2.6.
 ///
-/// A raw view of an ARM32 image: its system instructions are read as those of
-/// ARM32 ELF code are ([`arm32_elf_current`]). Those of Cortex-M flash, which
-/// is such a view too, did not change; its graphs only have the new name.
+/// Raw ARM32 views use the ELF system instruction rules ([`arm32_elf_current`]).
+/// Both ELF and raw ARM32 graphs recover guarded Thumb returns. Fixed ELF
+/// images can supply further branch and saved-context evidence.
 ///
 /// PE images: a jump table is read whatever the size of the loader metadata
 /// ([`large_pe_metadata`]). The graphs of a smaller image only have the new
@@ -4351,7 +4351,7 @@ pub(crate) fn takes_outputs_027(format: &str, architecture: &str) -> bool {
     matches!(
         (format, architecture),
         ("macho", "aarch64" | "x86_64")
-            | ("raw_firmware", "arm")
+            | ("elf" | "raw_firmware", "arm")
             | ("pe", "x86_64" | "aarch64" | "i386")
     )
 }
@@ -9379,6 +9379,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     let arm32_extra_loads = arm32_extra_loads::active();
     let riscv_plt_jumps = riscv_plt_jumps::active();
     let mut saw_thumb_it = false;
+    let mut thumb_returns = Vec::new();
 
     'work: while let Some(start) = queue.pop_front() {
         if decoded.slots.contains_key(&start) || source.already_decoded(start) {
@@ -9881,7 +9882,19 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                             "indirect_call"
                         }
                         FlowControl::ConditionalBranch => {
-                            if let Some(target) = instruction
+                            if outputs_027::active()
+                                && original_flow == Some(FlowControl::Return)
+                                && let Some(slot) = slot
+                                && slot.last
+                                && slot.condition < 14
+                                && next > current
+                                && thumb_return_prefix(&decoded, slot, current)
+                            {
+                                // Walk the skipped path as usual, and keep the original
+                                // slot metadata until incoming edges have been checked.
+                                leaders.insert(slot.origin + 2);
+                                thumb_returns.push((slot.origin, current, next));
+                            } else if let Some(target) = instruction
                                 .direct_target(current)
                                 .or_else(|| {
                                     power_return_site(&instruction, &bytes[position..], current)
@@ -10300,6 +10313,41 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     let counted = decoded.slots.len();
     if saw_thumb_it {
         partial |= remove_illegal_it_entries(entry, &mut decoded, &mut calls, &mut warnings);
+        // Model an all-Then IT ending in RET as a branch on !cc over
+        // the complete group, including its actual return.
+        // No invented address, shared epilogue or speculative memory read.
+        for (origin, address, resume) in thumb_returns {
+            if !decoded.get(&address).is_some_and(|row| {
+                row.flow == "conditional_branch" && row.successors[..] == [resume]
+            }) {
+                continue;
+            }
+            let Some(marker) = decoded.get_mut(&origin) else {
+                continue;
+            };
+            let first = origin + 2;
+            if marker.flow != "thumb_it" || marker.successors[..] != [first] {
+                continue;
+            }
+            marker.flow = Flow::from_static("conditional_branch");
+            marker.successors.clear();
+            marker.successors.push(resume);
+            marker.successors.push(first);
+            // This path is now dominated by the guard. Prefix instructions
+            // have the same effects inside and outside IT. Keep the original
+            // marker bytes and addresses, and avoid a second predication.
+            if first != address {
+                let mut pc = first;
+                while pc <= address {
+                    let row = decoded.get_mut(&pc).expect("checked Thumb return group");
+                    row.thumb_it = None;
+                    pc += u64::from(row.size);
+                }
+            }
+            let row = decoded.get_mut(&address).expect("checked Thumb return");
+            row.flow = Flow::from_static("return");
+            row.successors.clear();
+        }
     }
     // A Linux system call that ends its path where some branch reaches the
     // call, or an instruction after the MOVZ that set X8, directly: X8 is
@@ -10357,6 +10405,41 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
         partial,
         limits,
     ))
+}
+
+/// The inverse of the first condition can skip the entire group only
+/// when all slots agree and the intervening operations preserve NZCV.
+/// Check the actual decoded path, not just the distance to the marker.
+fn thumb_return_prefix(decoded: &DecodedInstructions, slot: ThumbItSlot, address: u64) -> bool {
+    let mut pc = slot.origin + 2;
+    while pc < address {
+        let Some(row) = decoded.get(&pc) else {
+            return false;
+        };
+        let next = pc + u64::from(row.size);
+        if row.flow != "next"
+            || row.successors[..] != [next]
+            || row.thumb_it
+                != Some(ThumbItSlot {
+                    last: false,
+                    ..slot
+                })
+        {
+            return false;
+        }
+        // T16 STR/LDR, STRB/LDRB and STRH/LDRH with low registers
+        // and an immediate offset. T32 ADD.W (not ADDS), LSL, R0-R12.
+        // Reject implicit-S narrow ALU operations: outside an IT block
+        // they would acquire a flag write.
+        match row.bytes.as_slice() {
+            [_, 0x60..=0x8f] => {}
+            &[0..=12, 0xeb, lo, hi]
+                if lo & 0x30 == 0 && lo & 0xf <= 12 && hi & 0x80 == 0 && hi & 0xf <= 12 => {}
+            _ => return false,
+        }
+        pc = next;
+    }
+    pc == address
 }
 
 fn mark_thumb_it_conflict(
@@ -12546,6 +12629,123 @@ mod tests {
             "_RNvXs_NtCs1234_4core9panickingNtB5_10AssertKindNtNtB7_3fmt5Debug3fmt",
             true
         ));
+    }
+
+    #[test]
+    fn thumb_it_return_guards_the_original_slot() {
+        let run = |bytes: &[u8], profile| {
+            let _guard = outputs_027::enter(profile == AnalysisProfile::Current);
+            analyze_with_isa(
+                &TestCode(bytes.to_vec()),
+                0x1000,
+                Limits {
+                    max_instructions: 32,
+                    max_blocks: 16,
+                },
+                InstructionSet::Arm32(ArmMode::Thumb),
+                None,
+                None,
+                profile,
+            )
+            .unwrap()
+        };
+        // IT EQ; POP {r4,pc}, IT NE; POP.W {r4,r8,pc}, IT HI; BX LR.
+        // The skipped path has a different return in each case.
+        for (condition, bytes, resume) in [
+            (0, &[0x08, 0xbf, 0x10, 0xbd, 0x70, 0x47][..], 0x1004),
+            (1, &[0x18, 0xbf, 0xbd, 0xe8, 0x10, 0x81, 0x70, 0x47], 0x1006),
+            (8, &[0x88, 0xbf, 0x70, 0x47, 0x20, 0xbd], 0x1004),
+        ] {
+            let graph = run(bytes, AnalysisProfile::Current);
+            assert_eq!(
+                graph.status,
+                AnalysisStatus::Complete,
+                "{:?}",
+                graph.warnings
+            );
+            assert_eq!(graph.blocks.len(), 3);
+            let marker = &graph.blocks[0].instructions[0];
+            assert_eq!(marker.flow, "conditional_branch");
+            assert_eq!(marker.successors[..], [resume, 0x1002]);
+            let ret = &graph.blocks[1].instructions[0];
+            assert_eq!(ret.address, 0x1002);
+            assert_eq!(ret.flow, "return");
+            assert!(ret.successors.is_empty());
+            assert_eq!(
+                ret.thumb_it,
+                Some(ThumbItSlot {
+                    origin: 0x1000,
+                    condition,
+                    last: true
+                })
+            );
+            assert_eq!(graph.blocks[2].start, resume);
+            let old = run(bytes, AnalysisProfile::PreArm32Transfers);
+            assert_eq!(old.status, AnalysisStatus::Partial);
+        }
+        for bytes in [
+            &[0x08, 0xbf, 0x08, 0x47, 0x70, 0x47][..],         // BX r1
+            &[0x04, 0xbf, 0x01, 0x28, 0x10, 0xbd, 0x70, 0x47], // ITT; CMP; POP
+            &[0x08, 0xbf, 0xbd, 0xe8],                         // truncated POP.W
+            &[0x00, 0xd0, 0x08, 0xbf, 0x10, 0xbd, 0x70, 0x47], // branch into IT
+        ] {
+            let graph = run(bytes, AnalysisProfile::Current);
+            assert_eq!(graph.status, AnalysisStatus::Partial, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn thumb_it_return_only_hoists_a_uniform_flag_preserving_group() {
+        let _guard = outputs_027::enter(true);
+        let run = |marker: u8, add: u8, middle: [u8; 2]| {
+            // ADD.W r3,r1,r2,LSL #1; LDR r3,[r3]; POP {r6,pc}; BX LR.
+            let code = TestCode(vec![
+                marker, 0xbf, add, 0xeb, 0x42, 0x03, middle[0], middle[1], 0x40, 0xbd, 0x70, 0x47,
+            ]);
+            analyze_with_isa(
+                &code,
+                0x1000,
+                Limits {
+                    max_instructions: 32,
+                    max_blocks: 16,
+                },
+                InstructionSet::Arm32(ArmMode::Thumb),
+                None,
+                None,
+                AnalysisProfile::Current,
+            )
+            .unwrap()
+        };
+        for marker in [0x02, 0x1e] {
+            // ITTT EQ, ITTT NE
+            let graph = run(marker, 1, [0x1b, 0x68]);
+            assert_eq!(
+                graph.status,
+                AnalysisStatus::Complete,
+                "{:?}",
+                graph.warnings
+            );
+            assert_eq!(graph.blocks.len(), 3);
+            assert_eq!(graph.blocks[0].successors[..], [0x100a, 0x1002]);
+            let taken = &graph.blocks[1];
+            assert_eq!(taken.start, 0x1002);
+            assert_eq!(taken.instructions.len(), 3);
+            assert!(taken.instructions.iter().all(|row| row.thumb_it.is_none()));
+            assert_eq!(taken.instructions[2].address, 0x1008);
+            assert_eq!(taken.instructions[2].flow, "return");
+            assert!(taken.successors.is_empty());
+            assert_eq!(graph.blocks[2].start, 0x100a);
+        }
+        for (marker, add, middle) in [
+            (0x06, 1, [0x1b, 0x68]),    // ITTE EQ
+            (0x02, 0x11, [0x1b, 0x68]), // ADDS.W
+            (0x02, 1, [0x00, 0x28]),    // CMP
+            (0x02, 1, [0x40, 0x1c]),    // narrow ADD, implicit flag update outside IT
+        ] {
+            let graph = run(marker, add, middle);
+            assert_eq!(graph.status, AnalysisStatus::Partial);
+            assert_eq!(graph.blocks[0].instructions[0].flow, "thumb_it");
+        }
     }
 
     #[test]

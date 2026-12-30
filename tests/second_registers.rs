@@ -14,6 +14,8 @@ enum Expect {
     Own,
     /// The second half of the callee's result, with nothing open.
     Result,
+    /// The Thumb helper writes zero to r1. Adding it returns the original r0.
+    Identity,
     /// The same of a callee that takes the caller's own r1 as an argument.
     ResultForBoth,
     /// The same text, and partial because the callee's code is not known.
@@ -134,7 +136,7 @@ fn a_call_under_a_condition_is_asked_about_as_well() {
 /// call does, also for the calls behind it and through a linker's stub.
 #[test]
 fn a_call_says_which_instruction_set_its_callee_is_in() {
-    use Expect::{Open, Own, Result};
+    use Expect::{Identity, Open, Own, Result};
     use object::{Object, ObjectSymbol};
     // Named by the caller's set, then the callee's.
     let functions = [
@@ -148,7 +150,8 @@ fn a_call_says_which_instruction_set_its_callee_is_in() {
         ("t_by_a_keeps", Own),
         ("t_by_a_through_t", Own),
         ("t_by_t_jumps_a", Own),
-        ("t_by_t_writes", Result),
+        // Only the direct Thumb BL composes the MOVS r1, #0; BX LR helper.
+        ("t_by_t_writes", Identity),
         ("t_by_a_writes", Result),
     ];
     // The file says Thumb where the call says A32: neither is taken.
@@ -325,7 +328,10 @@ fn compare_in(file: &str, functions: &[(&str, Expect)]) {
         let text = answer["pseudocode"].as_str().unwrap();
         let context = format!("{file} {asked}: {} {reasons:?} {text}", answer["status"]);
         let name = asked.replace("0x", "sub_");
-        let shown = !matches!(expected, Expect::Own | Expect::HandedThrough);
+        let shown = !matches!(
+            expected,
+            Expect::Own | Expect::HandedThrough | Expect::Identity
+        );
         assert_eq!(text.contains(RESULT), shown, "{context}");
         // `f(arm_r0, arm_r1)`: the parameter is back in the signature, and the
         // body uses it. A signature alone may name R1 for a later register.
@@ -336,7 +342,15 @@ fn compare_in(file: &str, functions: &[(&str, Expect)]) {
         };
         let uses: Vec<&str> = mine.lines().filter(names_r1).collect();
         let declares = |line: &&str| line.contains(&format!("{name}("));
-        if expected == Expect::Own {
+        if expected == Expect::Identity {
+            assert_eq!(answer["status"], "complete", "{context}");
+            assert!(uses.is_empty(), "{context}");
+            assert!(
+                text.contains(&format!("uint32_t {name}(uint32_t arm_r0)")),
+                "{context}"
+            );
+            assert!(text.contains("return arm_r0;"), "{context}");
+        } else if expected == Expect::Own {
             assert!(uses.iter().any(declares) && uses.len() > 1, "{context}");
         } else if matches!(expected, Expect::ResultForBoth | Expect::OpenForAll) {
             let list = match expected {

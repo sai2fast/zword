@@ -643,6 +643,12 @@ impl<'a> ItaniumNames<'a> {
 }
 
 impl LiteralSource for ItaniumNames<'_> {
+    fn fixed_arm_bytes(&self, address: u64, length: usize) -> Option<&[u8]> {
+        self.inner
+            .constant_literals()?
+            .fixed_arm_bytes(address, length)
+    }
+
     fn function_value(&self, address: u64) -> FunctionValue {
         match self.inner.constant_literals() {
             Some(literals) => literals.function_value(address),

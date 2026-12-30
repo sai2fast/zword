@@ -701,9 +701,8 @@ pub fn save_output(
     published.finish()
 }
 
-/// Save the semantic artifacts of one pipeline run of a sweep: a native
-/// profile records the IR, SSA-slot, and HIR documents by digest only and
-/// stores its lines in the compact encoding (see [`derives_documents`]).
+/// Save the semantic artifacts of one pipeline run of a sweep. Reproducible
+/// native documents are recorded by digest only (see [`derives_documents`]).
 pub(crate) fn save_output_for_sweep(
     root: &Path,
     binary_id: &str,
@@ -783,8 +782,7 @@ enum OutputParts<'p, 'a> {
     Pruned(&'p SemanticParts<'a, crate::decompile::pipeline::PrunedSsa>),
 }
 
-/// `sweep` selects the storage of sweep output: a native profile then
-/// derives its documents (see [`derives_documents`]).
+/// `sweep` allows a native profile to derive its documents (see [`derives_documents`]).
 fn with_output_parts<T>(
     output: &Output,
     sweep: bool,
@@ -801,7 +799,7 @@ fn with_output_parts<T>(
     let semantic_profile = output.profile.id;
     let go_recovery = output.go_recovery.as_deref();
     let macho_cleanup = output.macho_cleanup.as_deref();
-    let derive = sweep && derives_documents(semantic_profile);
+    let derive = sweep && derives_documents(output);
     match &output.ssa {
         SsaDocument::Legacy(ssa) => f(OutputParts::Legacy(&SemanticParts {
             semantic_profile: if output.profile.is_legacy() {
@@ -1126,13 +1124,40 @@ struct EncodedDecompilation {
     payload_bytes: u64,
 }
 
-/// True when sweep output of a profile stores what an agent reads and
-/// derives the rest: the IR, SSA-slot, and HIR documents are recorded by
-/// digest only and the line chunks use the compact encoding. Every native
-/// profile does; no legacy profile does, so legacy artifacts keep their
-/// bytes and IDs.
-fn derives_documents(semantic_profile: ProfileId) -> bool {
-    profile::profile(semantic_profile).is_some_and(|profile| !profile.is_legacy())
+/// A native sweep can derive its documents from the pinned graph and
+/// recorded answers. An exact Thumb BL uses helper bytes outside both
+/// (`thumb_leaf::lift`). Store that caller's documents in full so paging
+/// still works after the image is gone. Ordinary ABI calls stay partial.
+fn derives_documents(output: &Output) -> bool {
+    use crate::arm32::{ArmMode, direct_call};
+
+    if profile::profile(output.profile.id).is_none_or(|profile| profile.is_legacy()) {
+        return false;
+    }
+    if !output.profile.has_outputs_027()
+        || !output.side.as_ref().is_some_and(|side| {
+            side.architecture == "arm"
+                && matches!(side.format.as_str(), "elf" | "raw_firmware")
+                && side.arm_mode == Some(ArmMode::Thumb)
+        })
+    {
+        return true;
+    }
+    !output
+        .ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            let mut bytes = [0; 4];
+            i.status == crate::ir::LiftStatus::Exact
+                && i.size == 4
+                && crate::ir::decode_hex_into(&i.bytes, &mut bytes) == Some(4)
+                && matches!(
+                    direct_call(ArmMode::Thumb, &bytes, i.address),
+                    Some((_, ArmMode::Thumb))
+                )
+        })
 }
 
 /// Write the semantic blobs to `pack` and build the manifest that indexes them.

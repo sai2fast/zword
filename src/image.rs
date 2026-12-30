@@ -4115,13 +4115,29 @@ impl Image {
     /// Read an inline ARM32 dispatch table under a fixed ELF load map.
     /// The ELF64 dynamic relocation rules do not establish this for ELF32.
     pub(crate) fn read_static_arm32_dispatch(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
-        if !self.elf_metadata.arm32_static_executable
-            || !(1..=MAX_STATIC_TABLE_BYTES).contains(&buffer.len())
-        {
+        if !self.is_arm32_static_executable() {
+            return None;
+        }
+        self.read_fixed_arm32_code(address, buffer)
+    }
+
+    /// A flat flash view declares a Thumb-only core. Other raw ARM views
+    /// can switch instruction sets or contain data at the same addresses.
+    pub(crate) fn is_cortex_m_flash(&self) -> bool {
+        self.info.format == "raw_firmware" && self.elf_metadata.arm32_thumb_only
+    }
+
+    /// Read code with a single immutable, file-backed mapping. Only the
+    /// Cortex-M code region below SRAM can supply bytes outside a static ELF.
+    pub(crate) fn read_fixed_arm32_code(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
+        if !(1..=MAX_STATIC_TABLE_BYTES).contains(&buffer.len()) {
             return None;
         }
         let size = buffer.len() as u64;
         let end = address.checked_add(size)?;
+        if !self.is_arm32_static_executable() && (!self.is_cortex_m_flash() || end > 0x2000_0000) {
+            return None;
+        }
         let mut overlaps = self.info.segments.iter().filter(|segment| {
             address.max(segment.address)
                 < end.min(segment.address.saturating_add(segment.memory_size))
@@ -13843,6 +13859,33 @@ mod tests {
                     .read_static_arm32_dispatch(address, &mut word)
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn thumb_flash_helpers_require_read_only_code_below_sram() {
+        // Reuse the fixture's file backing with only its code segment.
+        let mut image = arm32_fixture("flash", CORTEX_M);
+        image.info.segments.retain(|s| s.executable);
+        assert_eq!(image.info.segments.len(), 1);
+        let pc = image.info.segments[0].address;
+        let bytes = image.read_code(pc, 4).unwrap();
+        image.elf_metadata.arm32_static_executable = false;
+        image.info.format = "raw_firmware".to_owned();
+        let mut word = [0; 4];
+        image.elf_metadata.arm32_thumb_only = false;
+        assert!(image.read_fixed_arm32_code(pc, &mut word).is_none());
+        image.elf_metadata.arm32_thumb_only = true;
+        image.read_fixed_arm32_code(pc, &mut word).unwrap();
+        assert_eq!(word.as_slice(), bytes);
+        assert!(image.read_static_arm32_dispatch(pc, &mut word).is_none());
+
+        image.info.segments[0].writable = true;
+        assert!(image.read_fixed_arm32_code(pc, &mut word).is_none());
+        image.info.segments[0].writable = false;
+        for address in [0x1fff_fffe, 0x2000_0000] {
+            image.info.segments[0].address = address;
+            assert!(image.read_fixed_arm32_code(address, &mut word).is_none());
         }
     }
 

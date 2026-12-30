@@ -1072,6 +1072,7 @@ pub struct CalleeNames {
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
+    fixed_arm: Vec<(u64, Vec<u8>)>,
     /// The cartridge of a Game Boy Advance image.
     gba_rom: Option<crate::gba_rom::RomReader>,
 }
@@ -3435,6 +3436,7 @@ impl CalleeNames {
         if image.info.format == "macho" && tables.is_some() {
             (names.import_pointers, names.constant_data) = macho_layer_facts(image);
         }
+        names.fixed_arm = fixed_arm_segments(image);
         names.gba_rom = crate::gba_rom::RomReader::new(image);
         names.forwarded_entry = names
             .entry_signature
@@ -5273,7 +5275,54 @@ fn macho_sections(tables: CalleeTables<'_>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
     (cf_strings, data)
 }
 
+// Retain only finalized immutable code from linked images or Cortex-M flash.
+// The code reader rejects ambiguous mappings, zero-fill, and
+// aliases into writable segments. Never infer RAM contents here.
+fn fixed_arm_segments(image: &Image) -> Vec<(u64, Vec<u8>)> {
+    if !(image.is_arm32_static_executable() || image.is_cortex_m_flash())
+        || image.info.encryption.is_some()
+        || image.info.segments.len() > 128
+        || image.arm32_modes_status().is_err()
+    {
+        return Vec::new();
+    }
+    let mut budget = MAX_CONSTANT_DATA_BYTES;
+    let mut out = Vec::new();
+    for seg in &image.info.segments {
+        if !seg.readable || seg.writable || !seg.executable || seg.file_size == 0 {
+            continue;
+        }
+        let Ok(size) = usize::try_from(seg.file_size) else {
+            continue;
+        };
+        let Some(end) = seg.address.checked_add(seg.file_size) else {
+            continue;
+        };
+        if size > budget || end > 1u64 << 32 || !image.arm32_code_is_final(seg.address, end) {
+            continue;
+        }
+        budget -= size;
+        let mut bytes = vec![0; size];
+        let mut pc = seg.address;
+        if bytes.chunks_mut(4096).all(|chunk| {
+            let ok = image.read_fixed_arm32_code(pc, chunk).is_some();
+            pc += chunk.len() as u64;
+            ok
+        }) {
+            out.push((seg.address, bytes))
+        }
+    }
+    out
+}
+
 impl super::literals::LiteralSource for CalleeNames {
+    fn fixed_arm_bytes(&self, address: u64, length: usize) -> Option<&[u8]> {
+        self.fixed_arm.iter().find_map(|(base, bytes)| {
+            let offset = usize::try_from(address.checked_sub(*base)?).ok()?;
+            bytes.get(offset..offset.checked_add(length)?)
+        })
+    }
+
     fn function_value(&self, address: u64) -> super::literals::FunctionValue {
         use super::literals::FunctionValue;
         if self.address_book.is_data(address) {
@@ -8048,6 +8097,7 @@ impl Builder {
             address_book: super::names::AddressBook::default(),
             import_pointers: InputMap::default(),
             constant_data: ConstantData::default(),
+            fixed_arm: Vec::new(),
             gba_rom: None,
         }
     }

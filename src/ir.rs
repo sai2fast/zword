@@ -39,6 +39,9 @@ pub(crate) use mz_ir::{
     bounded_call as dos_call, interrupt_changes as dos_interrupt_changes,
     return_note as dos_return_note,
 };
+#[path = "thumb_guard.rs"]
+mod thumb_guard;
+pub(crate) use thumb_guard::needs_thumb_guard_pass;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
@@ -4770,6 +4773,37 @@ pub(crate) fn aarch64_instruction(word: u32, address: u64) -> Option<Instruction
     Some(aarch64_ir::lift_record(&record, true, true, schema))
 }
 
+/// Feed a verified, non-control Thumb instruction to the same lifter
+/// as the ordinary graph path. Only used for register expressions.
+pub(crate) fn thumb_scalar(bytes: &[u8], address: u64) -> Option<InstructionIr> {
+    if !matches!(bytes.len(), 2 | 4) {
+        return None;
+    }
+    let mut record = crate::analysis::InstructionRecord {
+        address,
+        size: bytes.len() as u32,
+        bytes: crate::analysis::RecordBytes::new(bytes),
+        text: String::new(),
+        flow: "next".into(),
+        successors: Default::default(),
+        thumb_it: None,
+        jump_table: None,
+        go_call: None,
+        pe_import: None,
+        xbe_kernel_import: None,
+    };
+    record
+        .successors
+        .push(address.checked_add(bytes.len() as u64)?);
+    Some(arm32_ir::lift_record_with(
+        &record,
+        crate::arm32::ArmMode::Thumb,
+        ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        true,
+        false,
+    ))
+}
+
 /// One ARM32 instruction as the current schema lifts it.
 #[cfg(test)]
 pub(crate) fn arm32_instruction(
@@ -5013,6 +5047,9 @@ pub(crate) fn lift_function_for_profile(
         profile.has_outputs_025_later(),
         tag_schema,
     );
+    if profile.has_outputs_027() && profile.has_arm32_predicated_effects() {
+        thumb_guard::apply(graph, &mut ir, profile.ir_schema);
+    }
     if profile.has_darwin_exit() {
         mark_darwin_exits(graph, &mut ir);
     }
