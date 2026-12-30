@@ -179,6 +179,8 @@ use super::{
 use crate::arm32::ArmMode;
 use crate::image::{ClosureSlot, Image};
 
+pub(super) mod thumb_context;
+
 /// Rounds in which the members of one component are examined again, for
 /// the plans of releases before 0.2.5.
 const MAX_ROUNDS: usize = 8;
@@ -251,29 +253,116 @@ pub(super) fn calls(
 }
 
 /// Why `call`, which enters `target`, does not return, and whether that also
-/// needs evidence at the call site: a well-known name, or the closure's proof.
+/// needs evidence at the call site. Only names can cross instruction sets.
 fn target_evidence(
     image: &Image,
     target: u64,
     isa: InstructionSet,
     call: &InstructionRecord,
 ) -> Option<(String, bool)> {
+    if !stays_in_isa(isa, call) {
+        return named_noreturn_target(image, target, isa);
+    }
     let slot = slot(image, isa);
     // Only a function that no name decides is ever settled (this is where
     // every search starts, and [`Search::enter`] visits no other), so the name
     // of a settled one is not looked for again: most calls are to one, and the
     // code at a target has to be read to know that it is no import stub.
-    if let Some(known) = image.noreturn_closure_proof(target, slot)
-        && stays_in_isa(isa, call)
-    {
-        return known.map(|proof| proof_evidence(image, proof));
+    let settled = if let Some(known) = image.noreturn_closure_proof(target, slot) {
+        known
+    } else {
+        if let Some(named) = named_noreturn_target(image, target, isa) {
+            return Some(named);
+        }
+        proof(image, target, isa)
+    };
+    // A cached absence of a proof still permits site-local evidence.
+    settled
+        .map(|proof| proof_evidence(image, proof))
+        .or_else(|| thumb_context_evidence(image, target, isa))
+}
+
+/// This is intentionally site-local evidence. A restored LR need not point
+/// to a caller, but what the runtime put there is not a fact of the image.
+/// Keep the independent dead-site check in noreturn_calls_by, including
+/// withdrawal if the literal is no longer loaded. Do not seed the closure.
+fn thumb_context_evidence(
+    image: &Image,
+    target: u64,
+    isa: InstructionSet,
+) -> Option<(String, bool)> {
+    if !super::outputs_027::active() {
+        return None;
     }
-    named_noreturn_target(image, target, isa).or_else(|| {
-        stays_in_isa(isa, call)
-            .then(|| proof(image, target, isa))
-            .flatten()
-            .map(|proof| proof_evidence(image, proof))
-    })
+    let (ctx, helper) = thumb_transfer(image, target, isa)?;
+    let via = helper
+        .map(|next| format!(" via direct helper 0x{next:x}"))
+        .unwrap_or_default();
+    Some((
+        format!(
+            "Thumb saved-context transfer at 0x{:x} restores SP from [0x{:x}] and branches to LR from [0x{:x}] assuming a valid saved context{via}",
+            ctx.restore, ctx.sp, ctx.lr
+        ),
+        true,
+    ))
+}
+
+// Keep the evidence and the nested effect checker on the same decoder.
+// Warning strings are for presentation only.
+pub(super) fn thumb_transfer(
+    image: &Image,
+    target: u64,
+    isa: InstructionSet,
+) -> Option<(thumb_context::Transfer, Option<u64>)> {
+    if isa != InstructionSet::Arm32(ArmMode::Thumb) || !image.is_arm32_static_executable() {
+        return None;
+    }
+    let read = |address: u64, dst: &mut [u8], code: bool| {
+        // Both the instructions and the pool supplying the absolute
+        // address must be fixed. The saved words themselves are runtime data.
+        if !super::thumb_adr::read_only(image, address, address + dst.len() as u64) {
+            return false;
+        }
+        if code
+            && (!is_candidate(image, address, isa)
+                || observed_arm_mode_with(image, address, true) != Some(ArmMode::Thumb)
+                || is_import_stub(image, address, isa))
+        {
+            return false;
+        }
+        let len = dst.len();
+        image
+            .read_code_into(address, dst)
+            .is_ok_and(|bytes| bytes.len() == len)
+    };
+    let call = |address: u64, bytes: &[u8]| {
+        let (callee, mode) = crate::arm32::direct_call(ArmMode::Thumb, bytes, address)?;
+        (mode == ArmMode::Thumb).then_some(callee)
+    };
+    let (ctx, via) = if let Some(ctx) = thumb_context::derive(target, read, call) {
+        (ctx, None)
+    } else {
+        // At most one straight-line helper. Its own terminal call must end at
+        // a referenced constant, and the outer call still needs a dead site.
+        let (next, status) = thumb_context::forwarder(target, read, call)?;
+        if !super::thumb_adr::read_only(image, target, target.checked_add(28)?)
+            || image.is_executable_address(status)
+        {
+            return None;
+        }
+        let ctx = thumb_context::derive(next, read, call)?;
+        if (ctx.base..ctx.end).contains(&status) {
+            return None;
+        }
+        (ctx, Some(next))
+    };
+    if image.info.segments.iter().any(|s| {
+        let end = s.address.saturating_add(s.file_size.min(s.memory_size));
+        s.executable && ctx.base.max(s.address) < ctx.end.min(end)
+    }) {
+        return None;
+    }
+    Some((ctx, via))
 }
 
 /// Where the image keeps the closure's answers for what this thread analyzes.

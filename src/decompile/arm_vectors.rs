@@ -532,7 +532,7 @@ fn vector_register(root: &str) -> Option<u8> {
 /// value (a write under a condition). The upper bits an operation takes over
 /// from its destination are no read, and nor is the value such a write
 /// keeps. `false` for an effect with no answer.
-fn accesses(
+pub(super) fn accesses(
     effect: &Effect,
     schema: u32,
     on: &mut OnRead<'_>,

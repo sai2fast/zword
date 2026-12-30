@@ -35,6 +35,7 @@ mod arm32_predicated_tests;
 #[cfg(test)]
 mod arm_semantics_tests;
 pub(crate) mod arm_vectors;
+pub(crate) mod arm_vfp_uses;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;

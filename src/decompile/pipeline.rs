@@ -15,6 +15,9 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, InstructionRecord, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
+
+#[path = "thumb_leaf.rs"]
+pub(crate) mod thumb_leaf;
 use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_profile};
 use crate::jump_table::JumpTableEvidence;
 use crate::power;
@@ -705,7 +708,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
             Some(spelled) => spelled,
             None => callees,
         };
-        let ir = lift_function_for_profile(graph, profile);
+        let ir = thumb_leaf::lift(graph, profile, callees);
         let mut side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(graph);
@@ -868,7 +871,7 @@ fn with_unwind_parts(
                             } else {
                                 profile
                             };
-                            let ir = lift_function_for_profile(&graph, profile);
+                            let ir = thumb_leaf::lift(&graph, profile, callees);
                             let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
                             if let Some(side) = &mut side {
                                 side.in_unwind_report = true;
@@ -943,7 +946,7 @@ pub fn run_owned_with(
             Some(spelled) => spelled,
             None => callees,
         };
-        let ir = lift_function_for_profile(&graph, profile);
+        let ir = thumb_leaf::lift(&graph, profile, callees);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
@@ -1127,7 +1130,7 @@ pub(crate) fn run_owned_selected_with_signature(
             Some(spelled) => spelled,
             None => callees,
         };
-        let ir = lift_function_for_profile(&graph, profile);
+        let ir = thumb_leaf::lift(&graph, profile, callees);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
@@ -1336,7 +1339,7 @@ pub(crate) fn read_signature_unless(
             only: true,
             answer: None,
         };
-        let ir = lift_function_for_profile(&graph, profile);
+        let ir = thumb_leaf::lift(&graph, profile, callees);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
         drop(run_lifted_forked(
@@ -1487,7 +1490,7 @@ fn with_exception_continuations(
             pe_catch::Kind::LandingPad => profile::with_precise_noreturn_for_graph(profile, &graph),
             pe_catch::Kind::Continuation => profile,
         };
-        let ir = lift_function_for_profile(&graph, profile);
+        let ir = thumb_leaf::lift(&graph, profile, callees);
         let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
         if let Some(side) = &mut side {
             side.landing_pad = true;
@@ -2965,6 +2968,7 @@ fn native_forked(
                         side.as_ref().is_some_and(|side| side.landing_pad),
                         own_registers,
                         callees,
+                        profile.has_outputs_027(),
                     );
                 }
                 if profile.has_outputs_025_later()
@@ -3990,7 +3994,11 @@ fn typed_text(
             // The status of the function is the status of what
             // was emitted: an assumed convention alone does not
             // make it partial, and is counted instead.
+            let vfp_exit = function.has_issue(IssueKind::ArmVfpExitState);
             function.status = match decompilation.status {
+                // Showing every register expression resolves a rendering
+                // question only. Keep the unresolved ABI on the SSA axis.
+                DecompilationStatus::Complete if vfp_exit => Status::Partial,
                 DecompilationStatus::Complete => Status::Complete,
                 DecompilationStatus::Partial => Status::Partial,
                 DecompilationStatus::Unsupported => Status::Unsupported,
@@ -4005,6 +4013,7 @@ fn typed_text(
             if stack_words {
                 assumed.min = Confidence::Low;
             }
+            assumed.undecided_result |= vfp_exit;
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(

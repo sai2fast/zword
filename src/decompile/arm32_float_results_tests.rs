@@ -713,3 +713,251 @@ fn what_two_calls_left_is_no_value_of_the_functions() {
         assert_eq!(found, 0, "{second} {result:?} {reasons}: {text}");
     }
 }
+
+/// Without a VFP calling-convention declaration, stores still tell us
+/// exactly which bits are live at this exit. They do not prove a result.
+#[test]
+fn thumb_stored_vfp_lanes_are_shown_once_and_stay_undecided() {
+    use super::shared_returns_tests::decompile;
+    use crate::decompile::DecompilationStatus;
+
+    let code = [
+        0x90, 0xed, 0x00, 0x0a, // vldr s0, [r0]
+        0x90, 0xed, 0x01, 0x1a, // vldr s2, [r0, #4]
+        0x30, 0xee, 0x01, 0x0a, // vadd.f32 s0, s0, s2
+        0x80, 0xed, 0x02, 0x0a, // vstr s0, [r0, #8]
+        0x80, 0xed, 0x03, 0x1a, // vstr s2, [r0, #12]
+        0x70, 0x47, // bx lr
+    ];
+    let output = decompile(Cpu::Thumb, &code);
+    let result = &output.decompilation;
+    let text = result.text();
+    assert_eq!(result.status, DecompilationStatus::Complete, "{result:?}");
+    assert!(result.confidence.as_ref().unwrap().undecided_result);
+    let hir = output.ssa.hir().unwrap();
+    assert!(hir.has_issue(IssueKind::ArmVfpExitState));
+    assert_eq!(hir.status, super::hir::Status::Partial);
+    assert!(text.contains("__arm32_exit_s0_s2("), "{text}");
+    assert!(text.contains("caller use unknown"), "{text}");
+    if let Some(signature) = super::callee_reads::signature_of_output(&output, START, "elf", "arm")
+    {
+        assert_eq!(signature.returns, super::library_types::BodyReturn::Unknown);
+    }
+    assert!(
+        !text.contains("arm_s1") && !text.contains("__invalid_operand"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("__arm32_float_bits32_add_32(").count(),
+        1,
+        "{text}"
+    );
+}
+
+/// Reusing the register after its store invalidates that store as
+/// evidence of what the register contains at the return.
+#[test]
+fn thumb_overwritten_vfp_store_is_not_a_result() {
+    use super::shared_returns_tests::decompile;
+    let code = [
+        0x90, 0xed, 0x00, 0x0a, // vldr s0, [r0]
+        0x80, 0xed, 0x02, 0x0a, // vstr s0, [r0, #8]
+        0x90, 0xed, 0x01, 0x0a, // vldr s0, [r0, #4]
+        0x70, 0x47, // bx lr
+    ];
+    let output = decompile(Cpu::Thumb, &code);
+    let result = &output.decompilation;
+    assert!(!result.text().contains("VFP at exit"), "{result:?}");
+    assert!(!result.text().contains("__arm32_exit_"), "{result:?}");
+    assert!(
+        result
+            .unknowns
+            .iter()
+            .any(|item| item.reason == issue_reason(IssueKind::FloatReturnNotRendered)),
+        "{result:?}"
+    );
+}
+
+/// The second lane is not stored verbatim. The store reads the sum,
+/// which in turn reads S2. Both exact lanes must be shown at this exit.
+#[test]
+fn thumb_vfp_store_also_accounts_for_the_other_addend() {
+    let code = [
+        0x90, 0xed, 0x00, 0x0a, // vldr s0, [r0]
+        0x90, 0xed, 0x01, 0x1a, // vldr s2, [r0, #4]
+        0x30, 0xee, 0x01, 0x0a, // vadd.f32 s0, s0, s2
+        0x80, 0xed, 0x02, 0x0a, // vstr s0, [r0, #8]
+        0x70, 0x47,
+    ];
+    let output = super::shared_returns_tests::decompile(Cpu::Thumb, &code);
+    let result = &output.decompilation;
+    let text = result.text();
+    assert_eq!(
+        result.status,
+        super::DecompilationStatus::Complete,
+        "{result:?}"
+    );
+    assert_eq!(text.matches("__arm32_exit_s0_s2(").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("__arm32_float_bits32_add_32(").count(),
+        1,
+        "{text}"
+    );
+    assert!(result.confidence.as_ref().unwrap().undecided_result);
+    assert!(!text.contains("__invalid_operand"));
+    // The exact same instructions without the data store prove no such use.
+    let no_store = [&code[..12], &code[16..]].concat();
+    let other = super::shared_returns_tests::decompile(Cpu::Thumb, &no_store);
+    assert!(!other.decompilation.text().contains("__arm32_exit_"));
+    assert_eq!(
+        other.decompilation.status,
+        super::DecompilationStatus::Partial
+    );
+}
+
+/// Dn overlaps S(2n) and S(2n+1) (AAPCS32, VFP register usage conventions).
+/// For each write order, independently vary which values are stored and
+/// which are overwritten afterwards. D4 is just outside the tracked set.
+#[test]
+fn thumb_stored_vfp_exit_matches_the_last_write_to_each_lane() {
+    use super::shared_returns_tests::decompile;
+    use crate::decompile::DecompilationStatus;
+
+    fn check(d: u8, lanes: &[&(u8, u8, String)], stored: u32, overwritten: u32, pop: bool) -> bool {
+        let all = (1 << lanes.len()) - 1;
+        let mut code = Vec::new();
+        if pop {
+            code.extend([0x10, 0xb5]); // push {r4, lr}
+        }
+        for (mask, op, offset) in [(all, 0x90, 0), (stored, 0x80, 4), (overwritten, 0x90, 8)] {
+            for (i, &&(bit, size, _)) in lanes.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    code.extend([op | bit, 0xed, offset + i as u8, d << 4 | size]);
+                }
+            }
+        }
+        code.extend(if pop { [0x10, 0xbd] } else { [0x70, 0x47] });
+        let output = decompile(Cpu::Thumb, &code);
+        let result = &output.decompilation;
+        let text = result.text();
+        let expected = if d < 4 { stored & !overwritten } else { 0u32 };
+        let has = |kind| {
+            result
+                .unknowns
+                .iter()
+                .any(|u| u.reason == issue_reason(kind))
+        };
+        let hir = output.ssa.hir().unwrap();
+        let correct = if expected == all {
+            // Register order is independent of which half was written first.
+            let mut names: Vec<_> = lanes
+                .iter()
+                .map(|lane| lane.2.trim_start_matches("arm_"))
+                .collect();
+            names.sort_unstable();
+            let call = format!("__arm32_exit_{}(", names.join("_"));
+            text.matches("__arm32_exit_").count() == 1
+                && text.contains(&call)
+                && !text.contains("VFP at exit")
+                && !text.contains("__invalid_operand")
+                && text.contains("caller use unknown")
+                && result.status == DecompilationStatus::Complete
+                && result
+                    .confidence
+                    .as_ref()
+                    .is_some_and(|c| c.undecided_result)
+                && hir.status == super::hir::Status::Partial
+                && hir.has_issue(IssueKind::ArmVfpExitState)
+                && !has(IssueKind::FloatReturnNotRendered)
+        } else {
+            !text.contains("__arm32_exit_")
+                && !hir.has_issue(IssueKind::ArmVfpExitState)
+                && text.matches(" (VFP at exit) = ").count() == expected.count_ones() as usize
+                && lanes.iter().enumerate().all(|(i, lane)| {
+                    let note = format!("{} (VFP at exit) = ", lane.2);
+                    text.contains(&note) == (expected & (1 << i) != 0)
+                })
+                && has(IssueKind::FloatReturnNotRendered) == (d < 4)
+                && (d >= 4 || result.status == DecompilationStatus::Partial)
+        };
+        if !correct {
+            eprintln!(
+                "{code:02x?}, expected lane mask {expected:02b}, got {:?} {text}",
+                result.unknowns
+            );
+        }
+        correct
+    }
+
+    let mut failures = 0;
+    // ARMv7-M A7.7.236 and A7.7.259, VLDR/VSTR T1 and T2 with base R0.
+    for d in 0..=4u8 {
+        let double = (0, 0x0b, format!("arm_d{d}"));
+        let low = (0, 0x0a, format!("arm_s{}", 2 * d));
+        let high = (0x40, 0x0a, format!("arm_s{}", 2 * d + 1));
+        for lanes in [
+            &[&double][..],
+            &[&low],
+            &[&high],
+            &[&low, &high],
+            &[&high, &low],
+        ] {
+            let all = (1 << lanes.len()) - 1;
+            for stored in 0..=all {
+                for overwritten in 0..=all {
+                    for pop in [false, true] {
+                        if !check(d, lanes, stored, overwritten, pop) {
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+/// A partial transfer does not establish a stored D value. A store on
+/// only one incoming path does not establish one at a shared exit either.
+#[test]
+fn thumb_stored_vfp_double_requires_both_words_on_the_exit_path() {
+    use super::shared_returns_tests::decompile;
+    for body in [
+        &[0x80, 0xed, 0x04, 0x0a][..], // vstr s0, [r0, #16]
+        &[0xc0, 0xed, 0x05, 0x0a],     // vstr s1, [r0, #20]
+        &[
+            0x00, 0x29, 0x01, 0xd0, // cmp r1, #0; beq out
+            0x80, 0xed, 0x04, 0x0b, // vstr d0, [r0, #16]
+        ],
+    ] {
+        let mut code = vec![0x90, 0xed, 0x00, 0x0b]; // vldr d0, [r0]
+        code.extend_from_slice(body);
+        code.extend([0x70, 0x47]); // out: bx lr
+        let output = decompile(Cpu::Thumb, &code);
+        let result = &output.decompilation;
+        let text = result.text();
+        assert!(
+            !text.contains("VFP at exit") && !text.contains("__arm32_exit_"),
+            "{code:02x?}: {text}"
+        );
+        assert_eq!(
+            result.status,
+            super::DecompilationStatus::Partial,
+            "{code:02x?}: {text}"
+        );
+        assert!(
+            !output
+                .ssa
+                .hir()
+                .unwrap()
+                .has_issue(IssueKind::ArmVfpExitState)
+        );
+        assert!(
+            result
+                .unknowns
+                .iter()
+                .any(|u| u.reason == issue_reason(IssueKind::FloatReturnNotRendered)),
+            "{code:02x?}: {result:?}"
+        );
+    }
+}

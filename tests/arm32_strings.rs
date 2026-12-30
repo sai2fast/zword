@@ -169,19 +169,41 @@ fn a_reference_index_of_a_sweep_has_the_strings_of_arm32_code() {
             let found = users(text);
             assert_eq!(found["status"], "partial", "{name}: {found}");
             let row = &found["strings"][0];
-            // The sweep may end at the `switch` of `report`. The index then
-            // does not say that no code uses the strings behind it.
-            if user == "report" && row["reference_total"] == 0 {
+            let references = row["references"].as_array().unwrap();
+            if name == "thumb-fixed.elf" && user == "report" {
+                // TBB at 0x100ce reaches each case. Case 1 joins the default,
+                // but case 4 builds the final address again after its call.
+                // Each MOVT below completes the MOVW of the string address.
+                let (address, sources): (u64, &[u64]) = match text {
+                    "nothing to report" => (0x101fc, &[0x10108]),
+                    "one: %s" => (0x10210, &[0x100dc]),
+                    "two of %s" => (0x10218, &[0x10118]),
+                    "three" => (0x10224, &[0x1012a]),
+                    "four times %s" => (0x1022c, &[0x1013a]),
+                    "end of the report" => (0x10244, &[0x100e8, 0x10146]),
+                    _ => panic!("unexpected report string: {text}"),
+                };
+                assert_eq!(row["string"]["address"], address, "{name}: {row}");
+                assert_eq!(references.len(), sources.len(), "{name}: {row}");
+                for (reference, &source) in references.iter().zip(sources) {
+                    assert_eq!(reference["function_address"], 0x100c8, "{name}: {row}");
+                    assert_eq!(reference["source"], source, "{name}: {row}");
+                    assert_eq!(reference["bytes"], "c0f20100", "{name}: {row}");
+                }
+            } else if user == "report" && row["reference_total"] == 0 {
+                // A32 switches and the shared image's TBB can still stop
+                // traversal before the code that uses the string.
                 assert_eq!(row["references_state"], "partial", "{name}: {row}");
                 continue;
+            } else {
+                assert_eq!(references.len(), 1, "{name}: {row}");
             }
             assert_eq!(row["references_state"], "found", "{name}: {row}");
-            assert_eq!(row["reference_total"], 1, "{name}: {row}");
-            assert_eq!(row["references"][0]["function_name"], user, "{name}: {row}");
-            assert_eq!(
-                row["references"][0]["kind"], "data_address",
-                "{name}: {row}"
-            );
+            assert_eq!(row["reference_total"], references.len(), "{name}: {row}");
+            for reference in references {
+                assert_eq!(reference["function_name"], user, "{name}: {row}");
+                assert_eq!(reference["kind"], "data_address", "{name}: {row}");
+            }
         }
         let found = users("name in a table");
         assert_eq!(found["strings"][0]["references_state"], "partial");

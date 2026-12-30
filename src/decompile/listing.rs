@@ -612,6 +612,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
             "only some paths set the value returned; on the others the register is as the function received it"
         }
         IssueKind::FloatLeft(register) => float_left_reason(register),
+        IssueKind::ArmVfpExitState => "ARM VFP exit values have no proven caller result type",
         IssueKind::UsedResultNotProven => {
             "the function reads the value it leaves in the result register itself; whether that is a result is not known"
         }

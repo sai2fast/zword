@@ -258,6 +258,8 @@ enum PreloadOffset {
 
 #[derive(Debug)]
 enum VfpOperation {
+    MinimumNumber,
+    SelectEqual,
     MoveRegister,
     MoveImmediate,
     MoveCore,
@@ -798,6 +800,19 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         }
         return None;
     }
+    // T32 scalar FPv5 encodings in the unconditional space. Restrict
+    // these to single precision and match the complete operation field.
+    // EQ selects a source operand, it does not predicate a branch.
+    if mode == ArmMode::Thumb && profile.system() {
+        let op = match word & 0xffb0_0f50 {
+            0xfe80_0a40 => Some(VfpOperation::MinimumNumber),
+            0xfe00_0a00 => Some(VfpOperation::SelectEqual),
+            _ => None,
+        };
+        if let Some(op) = op {
+            return Some(Extension::Vfp(op, word, None));
+        }
+    }
     let condition = (word >> 28) as u8;
     if (mode == ArmMode::Arm && condition == 15) || (mode == ArmMode::Thumb && condition != 14) {
         return None;
@@ -1081,6 +1096,19 @@ impl VfpOperation {
                 format!(
                     "vmov{suffix}.{precision} {}, #{value:?}",
                     vfp_register(vd, d, double)
+                )
+            }
+            Self::MinimumNumber | Self::SelectEqual => {
+                let op = if matches!(self, Self::MinimumNumber) {
+                    "vminnm"
+                } else {
+                    "vseleq"
+                };
+                format!(
+                    "{op}.f32 {}, {}, {}",
+                    vfp_register(vd, d, false),
+                    vfp_register(vn, n, false),
+                    vfp_register(vm, m, false)
                 )
             }
             Self::MultiplyAccumulate => {
@@ -2058,6 +2086,27 @@ mod tests {
                     |instruction| instruction.to_string(),
                 );
             assert_eq!(legacy.text(), original);
+        }
+    }
+
+    #[test]
+    fn thumb_scalar_fp_select_and_minimum_have_verified_fallthrough() {
+        for (word, text) in [
+            (0xfec2_3ae5u32, "vminnm.f32 s7, s5, s11"),
+            (0xfe42_3aa5, "vseleq.f32 s7, s5, s11"),
+        ] {
+            let bytes = (word.rotate_left(16)).to_le_bytes();
+            let d = decode_with_profile(ArmMode::Thumb, &bytes, 0x1002, DecodeProfile::System);
+            assert_eq!(d.flow(), Some(FlowControl::Next));
+            assert_eq!(d.text(), text);
+            assert_eq!(d.len(), 4);
+            assert!(decode_extension(ArmMode::Thumb, word, DecodeProfile::Transfers).is_none());
+            for bit in [4, 8] {
+                assert!(
+                    decode_extension(ArmMode::Thumb, word ^ (1 << bit), DecodeProfile::System)
+                        .is_none()
+                );
+            }
         }
     }
 

@@ -159,9 +159,7 @@ fn stripped_cortex_m_functions_decode_as_thumb_from_the_elf_metadata() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn thumb_predicated_integer_write_resolves_the_zero_fallback() {
-    let root = scratch("predicated-select");
+fn predicated_scale_image() -> Vec<u8> {
     let mut bytes = CORTEX_M.to_vec();
     // Replace scale with cmp r0, #0; it ne; movne r0, #1; bx lr.
     patch(
@@ -169,6 +167,13 @@ fn thumb_predicated_integer_write_resolves_the_zero_fallback() {
         &[0x00, 0xeb, 0x40, 0x00, 0x07, 0x30, 0x70, 0x47],
         &[0x00, 0x28, 0x18, 0xbf, 0x01, 0x20, 0x70, 0x47],
     );
+    bytes
+}
+
+#[test]
+fn thumb_predicated_integer_write_resolves_the_zero_fallback() {
+    let root = scratch("predicated-select");
+    let bytes = predicated_scale_image();
     let input = write(&root, "predicated-select.elf", &bytes);
     let reply = decompile(&root, &input, "0x08000038", false);
     assert_eq!(reply["status"], "complete", "{reply}");
@@ -559,28 +564,39 @@ fn a_branch_from_another_function_gives_its_target_the_branch_mode() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// The Cortex-M3 entry calls `scale(sink)` and `distance(sink, 5)`. Under
-/// AAPCS32 the calls show their arguments and results, nothing after a call
-/// reads an unknown stack pointer or register, and the save of r7 and LR is
-/// left out as the save of a preserved register and the return address.
+/// The Cortex-M3 entry stores scale(sink) before calling distance(sink, 5).
+/// Check the composed arithmetic and a predicated helper that stays a call.
+/// Both callers keep their stack pointer and omit the saves of r7 and LR.
 #[test]
 fn aapcs32_calls_show_their_arguments_and_keep_the_stack_pointer() {
     let root = scratch("aapcs32");
-    let input = write(&root, "cortex-m.elf", CORTEX_M);
-    let reply = decompile(&root, &input, "0x08000010", false);
-    assert_eq!(reply["status"], "complete", "{reply}");
-    let text = pseudocode(&reply);
-    // sink is the word at 0x20000000 (.bss); scale and distance as above.
-    assert!(
-        text.contains("g_20000000 = sub_8000038(g_20000000)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("g_20000000 = sub_8000040(g_20000000, 5)"),
-        "{text}"
-    );
-    for absent in ["(?)", "unknown_arm_r", "= arm_r7", "= arm_r14", "__opaque"] {
-        assert!(!text.contains(absent), "{absent}: {text}");
+    for (name, bytes, scale) in [
+        // ADD.W r0, r0, r0, LSL #1; ADDS r0, #7; BX LR.
+        (
+            "cortex-m.elf",
+            CORTEX_M,
+            "g_20000000 = g_20000000 + (g_20000000 << 1) + 7;",
+        ),
+        (
+            "predicated.elf",
+            &predicated_scale_image()[..],
+            "g_20000000 = sub_8000038(g_20000000)",
+        ),
+    ] {
+        let input = write(&root, name, bytes);
+        let reply = decompile(&root, &input, "0x08000010", false);
+        assert_eq!(reply["status"], "complete", "{reply}");
+        let text = pseudocode(&reply);
+        let (_, after) = text
+            .split_once(scale)
+            .unwrap_or_else(|| panic!("{name}: {text}"));
+        assert!(
+            after.contains("g_20000000 = sub_8000040(g_20000000, 5)"),
+            "{name}: {text}"
+        );
+        for absent in ["(?)", "unknown_arm_r", "= arm_r7", "= arm_r14", "__opaque"] {
+            assert!(!text.contains(absent), "{name}: {absent}: {text}");
+        }
     }
     fs::remove_dir_all(root).unwrap();
 }

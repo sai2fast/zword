@@ -435,17 +435,229 @@ pub fn leave_out(ir: &mut FunctionIr, starts: &[u64]) {
         position += 1;
         kept
     });
-    let (mut exact, mut partial, mut opaque) = (0, 0, 0);
-    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-        match instruction.status {
-            LiftStatus::Exact => exact += 1,
-            LiftStatus::Partial => partial += 1,
-            LiftStatus::Opaque => opaque += 1,
+    // Recount on each trim, including a retry that reinstates a target.
+    // FunctionIr::status still describes the recorded graph. A missing
+    // edge or an uncertain effect in a tail target remains relevant there.
+    let lift = RetainedLift::count(&ir.blocks);
+    ir.exact_count = lift.exact;
+    ir.partial_count = lift.partial;
+    ir.opaque_count = lift.opaque;
+}
+
+/// Instruction effects in the retained body only. In particular an exact
+/// branch to a tail target does not certify the effects of that target.
+/// These counts must never replace FunctionIr::status in the aggregate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedLift {
+    pub exact: usize,
+    pub partial: usize,
+    pub opaque: usize,
+}
+
+impl RetainedLift {
+    fn count(blocks: &[IrBlock]) -> Self {
+        let mut lift = Self::default();
+        for instruction in blocks.iter().flat_map(|block| &block.instructions) {
+            match instruction.status {
+                LiftStatus::Exact => lift.exact += 1,
+                LiftStatus::Partial => lift.partial += 1,
+                LiftStatus::Opaque => lift.opaque += 1,
+            }
+        }
+        lift
+    }
+
+    /// The native emitter counts each retained instruction by lift status.
+    /// Check the partition and both denominators before reusing the recorded
+    /// counts. A missing, truncated or empty listing cannot establish this.
+    pub(crate) fn from_coverage(c: &super::Coverage) -> Option<Self> {
+        let total = c
+            .rendered_exact
+            .checked_add(c.rendered_partial)?
+            .checked_add(c.rendered_opaque)?;
+        if c.output_limited
+            || c.blocks == 0
+            || total == 0
+            || total != c.rendered_instructions
+            || total != c.recorded_instructions
+        {
+            return None;
+        }
+        Some(Self {
+            exact: c.rendered_exact,
+            partial: c.rendered_partial,
+            opaque: c.rendered_opaque,
+        })
+    }
+
+    pub(crate) fn all_exact(self) -> bool {
+        self.exact != 0 && self.partial == 0 && self.opaque == 0
+    }
+}
+
+/// Evidence for the part of a recorded Thumb graph behind trimmed tail
+/// calls. The callee can itself tail-jump or revisit a shared block. List
+/// every instruction at most once, including calls in a cycle. This is a
+/// replay diagnostic only and cannot promote the caller's IR status.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TailObligations {
+    pub removed_blocks: usize,
+    pub removed_instructions: usize,
+    pub exact: usize,
+    pub partial: usize,
+    pub opaque: usize,
+    pub handoffs: Vec<TailHandoff>,
+    pub residuals: Vec<TailResidual>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TailHandoff {
+    pub site: String,
+    pub target: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TailResidual {
+    pub site: String,
+    pub block: String,
+    pub status: LiftStatus,
+    pub kind: &'static str,
+    pub direct_target: Option<String>,
+}
+
+/// Check the retained/removed partition using the *final* stored IR. An
+/// initially proposed tail can be refused, so tracing the first trim or
+/// merely subtracting counts would give spurious obligations. Every block
+/// claimed removed must be reached across a direct, exact handoff. No
+/// answer is preferable to an incomplete list or a mismatched replay.
+pub(crate) fn tail_obligations(
+    recorded: &FunctionIr,
+    retained: &FunctionIr,
+) -> Option<TailObligations> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if recorded.entry != retained.entry
+        || recorded.schema_version != retained.schema_version
+        || recorded.source_schema_version != retained.source_schema_version
+        || recorded.status != retained.status
+        || recorded.blocks.len() > 1024
+        || retained.blocks.len() >= recorded.blocks.len()
+    {
+        return None;
+    }
+    let all: BTreeMap<_, _> = recorded.blocks.iter().map(|b| (b.start, b)).collect();
+    let kept: BTreeSet<_> = retained.blocks.iter().map(|b| b.start).collect();
+    if all.len() != recorded.blocks.len()
+        || kept.len() != retained.blocks.len()
+        || !kept.contains(&retained.entry)
+    {
+        return None;
+    }
+    let mut handoffs = Vec::new();
+    let mut pending = Vec::new();
+    for block in &retained.blocks {
+        let pre = *all.get(&block.start)?;
+        if block.successors != pre.successors
+            || block.instructions.len() != pre.instructions.len()
+            || block
+                .instructions
+                .iter()
+                .zip(&pre.instructions)
+                .any(|(a, b)| {
+                    a.address != b.address
+                        || a.size != b.size
+                        || a.bytes != b.bytes
+                        || a.status != b.status
+                })
+        {
+            return None;
+        }
+        for target in &block.successors {
+            if kept.contains(target) || !all.contains_key(target) {
+                continue;
+            }
+            let last = pre.instructions.last()?;
+            if pre.successors.len() != 1
+                || last.status != LiftStatus::Exact
+                || jump_destination(&last.effects) != Some(*target)
+                || jump_destination(&block.instructions.last()?.effects) != Some(*target)
+                || handoffs.len() >= 64
+            {
+                return None;
+            }
+            handoffs.push(TailHandoff {
+                site: format!("0x{:x}", last.address),
+                target: format!("0x{target:x}"),
+            });
+            pending.push(*target);
         }
     }
-    ir.exact_count = exact;
-    ir.partial_count = partial;
-    ir.opaque_count = opaque;
+
+    let mut removed = BTreeSet::new();
+    let mut residuals = Vec::new();
+    let mut exact = 0;
+    let mut partial = 0;
+    let mut opaque = 0;
+    while let Some(address) = pending.pop() {
+        if !removed.insert(address) {
+            continue;
+        }
+        let block = *all.get(&address)?;
+        if block.instructions.is_empty() {
+            return None;
+        }
+        for op in &block.instructions {
+            match op.status {
+                LiftStatus::Exact => {
+                    exact += 1;
+                    continue;
+                }
+                LiftStatus::Partial => partial += 1,
+                LiftStatus::Opaque => opaque += 1,
+            }
+            if residuals.len() >= 128 {
+                return None;
+            }
+            let mut calls = op.effects.iter().filter_map(|e| match e {
+                Effect::Call { target } | Effect::AbiCall { target, .. } => Some(target),
+                _ => None,
+            });
+            let (kind, direct_target) = match calls.next() {
+                Some(ControlTarget::Direct { address }) => {
+                    ("direct_call", Some(format!("0x{address:x}")))
+                }
+                Some(ControlTarget::Indirect { .. }) => ("indirect_call", None),
+                None => ("other_effect", None),
+            };
+            if calls.next().is_some() {
+                return None;
+            }
+            residuals.push(TailResidual {
+                site: format!("0x{:x}", op.address),
+                block: format!("0x{address:x}"),
+                status: op.status,
+                kind,
+                direct_target,
+            });
+        }
+        for next in &block.successors {
+            if !kept.contains(next) && all.contains_key(next) {
+                pending.push(*next);
+            }
+        }
+    }
+    if removed.len() + kept.len() != all.len() || residuals.is_empty() {
+        return None;
+    }
+    Some(TailObligations {
+        removed_blocks: removed.len(),
+        removed_instructions: exact + partial + opaque,
+        exact,
+        partial,
+        opaque,
+        handoffs,
+        residuals,
+    })
 }
 
 #[cfg(test)]

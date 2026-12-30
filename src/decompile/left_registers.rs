@@ -50,7 +50,7 @@ use super::entry_registers::{
     MAX_BODIES, SideRegisters, asks_what_is_left, bit, is_own_frame, keeps_its_frame, names,
     registers, stack_offset, stack_pointer,
 };
-use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
+use super::hir::{Function, IssueKind, Op, RetLoc, Target, Terminator, ValueId, VarId};
 use super::pair_results::{PairConvention, explicit_destination, is_return};
 use super::pipeline::GraphSideInfo;
 use super::result_addresses;
@@ -933,6 +933,217 @@ pub(crate) struct LeftRegisters {
     given_back: Vec<&'static str>,
 }
 
+/// An ARM image without hard-float metadata may still have a value of its
+/// own in D0 through D3 at a return. A store and a return of that value
+/// can have the same code as the store alone. Show the bits at the exit
+/// without changing the signature or treating a later call as a reader.
+///
+/// Keep the whole root in the HIR. Both operand accounting and the exit
+/// printer must use the same lanes, so an S write never creates a read of
+/// its unknown neighbour or a second evaluation of the stored expression.
+pub(super) struct StoredVfp {
+    pub(super) lanes: [Option<(&'static str, ValueId)>; 2],
+    pub(super) complete: bool,
+}
+
+pub(super) fn stored_vfp_lanes(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    var: VarId,
+    value: ValueId,
+) -> Option<StoredVfp> {
+    let (double, singles) = match function.var_name_ref(var).as_ref() {
+        "arm_d0" => ("arm_d0", ["arm_s0", "arm_s1"]),
+        "arm_d1" => ("arm_d1", ["arm_s2", "arm_s3"]),
+        "arm_d2" => ("arm_d2", ["arm_s4", "arm_s5"]),
+        "arm_d3" => ("arm_d3", ["arm_s6", "arm_s7"]),
+        _ => return None,
+    };
+    // Walk back from this exit, stopping at a join or a call. All uses
+    // of the live root, including operand accounting, recover the same lanes.
+    let mut memory = values
+        .iter()
+        .find_map(|&(loc, id)| matches!(loc, RetLoc::Memory(_)).then_some(id));
+    let stores = std::iter::from_fn(|| {
+        let id = memory?;
+        let Op::Store { mem_in, .. } = function.value(id).op else {
+            return None;
+        };
+        memory = Some(mem_in);
+        Some(id)
+    });
+    let data = stored_data(function, stores);
+    let stored = |operand| {
+        data.contains(&operand)
+            && !matches!(
+                function.value(operand).op,
+                Op::Unknown { .. } | Op::Phi { .. } | Op::CallResult { .. }
+            )
+    };
+    let mut found = StoredVfp {
+        lanes: [None; 2],
+        complete: true,
+    };
+    let mut written = [false; 2];
+    let mut next = value;
+    // The outermost Insert for each half is its last write. Even if its
+    // operand was never stored, it hides all earlier writes to that half.
+    for _ in 0..MAX_FOLLOWED {
+        if function.value(next).bits != 64 {
+            break;
+        }
+        match function.value(next).op {
+            Op::Insert { lo, into, v } if matches!(lo, 0 | 32) && function.value(v).bits == 32 => {
+                let i = usize::from(lo / 32);
+                if !written[i] {
+                    written[i] = true;
+                    found.lanes[i] = stored(v).then_some((singles[i], v));
+                    found.complete &= found.lanes[i].is_some();
+                    if written == [true; 2] {
+                        return Some(found);
+                    }
+                }
+                next = into;
+            }
+            // Once the upper half is overwritten, condense_demand can
+            // replace the earlier low Insert with a zero extension.
+            Op::Ext { signed: false, v } if written[1] && function.value(v).bits == 32 => {
+                found.lanes[0] = stored(v).then_some((singles[0], v));
+                found.complete &= found.lanes[0].is_some();
+                return Some(found);
+            }
+            Op::LiveIn(source) if source == var => return Some(found),
+            Op::Unknown { .. } => return Some(found),
+            Op::Insert { .. } | Op::LiveIn(_) => break,
+            _ if next == value => {
+                found.lanes[0] = stored(value).then_some((double, value));
+                found.complete = found.lanes[0].is_some();
+                return Some(found);
+            }
+            _ => break,
+        }
+    }
+    found.complete = false;
+    Some(found)
+}
+
+/// Values demonstrably used to form the data of the given stores.
+/// Follow only pure scalar computation, never the memory input of a load,
+/// an address, the operands of a call, a join or the old bits of an insert.
+/// Budget exhaustion can only lose evidence.
+fn stored_data(function: &Function, stores: impl Iterator<Item = ValueId>) -> BTreeSet<ValueId> {
+    let mut seen = BTreeSet::new();
+    let mut work = Vec::new();
+    for id in stores {
+        let Op::Store { mem_in, v, .. } = function.value(id).op else {
+            continue;
+        };
+        // VSTR.64 writes two words. Only a matched pair of extracts from
+        // the same instruction establishes use of the entire double.
+        if let Op::Extract { lo: 32, v: root } = function.value(v).op
+            && function.value(v).bits == 32
+            && function.value(root).bits == 64
+            && let Op::Store { v: low, .. } = function.value(mem_in).op
+            && function.value(id).origin == function.value(mem_in).origin
+            && function.value(low).bits == 32
+            && matches!(function.value(low).op, Op::Extract { lo: 0, v } if v == root)
+        {
+            work.push(root);
+        } else {
+            work.push(v);
+        }
+        if work.len() == MAX_FOLLOWED {
+            break;
+        }
+    }
+    for _ in 0..MAX_FOLLOWED {
+        let Some(id) = work.pop() else { break };
+        if !seen.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Intrinsic { args, .. } if args.len() <= 4 => work.extend_from_slice(args),
+            Op::Bin(_, a, b) => work.extend([*a, *b]),
+            Op::Ext { v, .. } | Op::Neg(v) | Op::Not(v) => work.push(*v),
+            _ => {}
+        }
+    }
+    seen
+}
+
+fn show_stored_vfp(function: &mut Function) {
+    let missing = IssueKind::FloatReturnNotRendered;
+    if !function.has_issue(missing) {
+        return;
+    }
+    let mut changed = false;
+    for index in 0..function.blocks.len() {
+        let block = &function.blocks[index];
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let Some(last) = (block.first_insn + block.insn_count)
+            .checked_sub(1)
+            .and_then(|last| function.insns.get(last as usize))
+        else {
+            continue;
+        };
+        let address = last.address;
+        let Some(issue) = function
+            .issues
+            .iter()
+            .position(|issue| issue.kind == missing && issue.address == Some(address))
+        else {
+            continue;
+        };
+        let data = stored_data(function, block.body.iter().rev().copied());
+        let mut shown = Vec::new();
+        let mut all = true;
+        let mut steps = result_addresses::MAX_STEPS;
+        for (place, &(loc, value)) in values.iter().enumerate() {
+            let RetLoc::Live(var) = loc else { continue };
+            if matches!(function.value(value).op, Op::Unknown { .. } | Op::LiveIn(_)) {
+                continue;
+            }
+            let Some(found) = stored_vfp_lanes(function, values, var, value) else {
+                continue;
+            };
+            // The store must also be in this return block. A predecessor's
+            // store cannot supply evidence for a lane at a shared return.
+            if found.lanes.iter().flatten().any(|&(_, operand)| {
+                !data.contains(&operand)
+                    || !result_addresses::is_known(function, operand, &mut steps)
+            }) {
+                all = false;
+                continue;
+            }
+            if found.lanes.iter().any(Option::is_some) {
+                shown.push((place, var));
+            }
+            all &= found.complete;
+        }
+        if shown.is_empty() {
+            continue;
+        }
+        if let Terminator::Return { values, .. } = &mut function.blocks[index].term {
+            for (place, var) in shown {
+                values[place].0 = RetLoc::Left(var);
+            }
+        }
+        // No type decision follows from store dataflow. Require a separate
+        // printer witness before considering this exit fully rendered.
+        if all {
+            function.issues[issue].kind = IssueKind::ArmVfpExitState;
+            changed = true;
+        }
+    }
+    if changed {
+        function
+            .issues
+            .sort_by_key(|issue| (issue.kind, issue.address));
+    }
+}
+
 /// Marks the values that `function` leaves for its caller at its returns and
 /// jumps, so that the text names them there ([`RetLoc::Left`]), and notes the
 /// registers for the line of assumptions. Behind `calls::prepare`. `own` is
@@ -944,10 +1155,14 @@ pub(crate) fn settle(
     landing_pad: bool,
     own: Option<SideRegisters>,
     callees: &dyn CalleeSource,
+    show_vfp: bool,
 ) {
     let Some(convention) = convention.filter(|_| !landing_pad) else {
         return;
     };
+    if show_vfp && convention == CallConvention::Aapcs32 {
+        show_stored_vfp(function);
+    }
     let own = own.unwrap_or_default().left;
     if own == Left::default() {
         return;
@@ -1004,6 +1219,29 @@ pub(crate) fn settle(
     };
 }
 
+/// Each named operand, with the lane name for VFP registers. The printer
+/// and operand accounting must agree on the set.
+pub(super) fn named_operands<'a>(
+    function: &'a Function,
+    values: &'a [(RetLoc, ValueId)],
+) -> impl Iterator<Item = (VarId, ValueId, Option<&'static str>)> + 'a {
+    values
+        .iter()
+        .filter_map(|&(loc, value)| match loc {
+            RetLoc::Left(var) => Some((var, value)),
+            _ => None,
+        })
+        .flat_map(move |(var, value)| {
+            let items = match stored_vfp_lanes(function, values, var, value) {
+                Some(found) => found
+                    .lanes
+                    .map(|lane| lane.map(|(name, v)| (var, v, Some(name)))),
+                None => [Some((var, value, None)), None],
+            };
+            items.into_iter().flatten()
+        })
+}
+
 /// The values of this layer that a return or a jump out of the function names.
 /// Those of the 68000 family are `m68k_results`'. Those of DOS programs
 /// (`dos_results`) are among them: what the text names is printed there, so
@@ -1012,9 +1250,8 @@ pub(crate) fn shown<'a>(
     function: &'a Function,
     values: &'a [(RetLoc, ValueId)],
 ) -> impl Iterator<Item = ValueId> + 'a {
-    values.iter().filter_map(|&(loc, value)| match loc {
-        RetLoc::Left(var) if !function.var_name_ref(var).starts_with("m68k_") => Some(value),
-        _ => None,
+    named_operands(function, values).filter_map(|(var, value, _)| {
+        (!function.var_name_ref(var).starts_with("m68k_")).then_some(value)
     })
 }
 
