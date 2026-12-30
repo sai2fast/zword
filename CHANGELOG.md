@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`switch` tables in DOS programs.** The two forms Borland C emits, whose tables lie in the code segment, are resolved: functions and segments that only a case leads to are found, and a dense `switch` is shown as one. The length of a table comes from the code, never from a guess. See [DOS programs](docs/dos.md).
+
+### Fixed
+
+- **The data segment of a DOS program with overlays stays data.** Such programs call through far jumps in their data segment, which they fill in when they load an overlay. Zword took the whole segment for code because of these calls. A slot whose jump the file already holds is followed to its function.
+
 ## 0.2.7 · 2026-12-29
 
 ### Added

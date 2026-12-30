@@ -74,6 +74,9 @@ const FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION: u32 = 5;
 /// `mov edi, edi` (`DiscoveryPolicy::pe_i386_hotpatch_starts`). (5 names the
 /// discovery of other images.)
 const PE_I386_CODE_INDEX_DISCOVERY_VERSION: u32 = 6;
+/// DOS programs indexed with the functions that only the cases of a `switch`
+/// lead to, and without those in a data segment of jump slots.
+const DOS_CODE_INDEX_DISCOVERY_VERSION: u32 = 1;
 /// PE indexes made with the tables of names read entry by entry.
 const PE_NAMES_CODE_INDEX_VERSION: u32 = 1;
 
@@ -320,6 +323,10 @@ struct Manifest {
     /// without it is rebuilt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pe_i386_discovery_version: Option<u32>,
+    /// Set for plain DOS programs. An index of 0.2.7 is without it, and is
+    /// rebuilt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dos_discovery_version: Option<u32>,
     /// Set for the ELF images whose packed relocation tables `elf_relr`
     /// reads. An index without it, or of another version, is used only for
     /// an image whose stored input shows that it has no such table.
@@ -1137,6 +1144,8 @@ fn open_pointed(root: &Path, directory: &Path, binary_id: &str) -> Result<Option
     .filter(|(_, manifest)| {
         (manifest.metadata.format != crate::xbe::FORMAT
             || manifest.xbe_discovery_version == Some(XBE_CODE_INDEX_DISCOVERY_VERSION))
+            && (manifest.metadata.format != crate::mz::FORMAT
+                || manifest.dos_discovery_version == Some(DOS_CODE_INDEX_DISCOVERY_VERSION))
             && (manifest.large_pe_imports
                 || manifest.metadata.format != "pe"
                 || !crate::store::large_pe_imports(root, binary_id))
@@ -1364,6 +1373,8 @@ fn build(root: &Path, directory: &Path, binary_id: &str, image: &Image) -> Resul
         .then_some(FRAME_STARTS_CODE_INDEX_DISCOVERY_VERSION),
         pe_i386_discovery_version: is_pe_i386(&image.info.format, &image.info.architecture)
             .then_some(PE_I386_CODE_INDEX_DISCOVERY_VERSION),
+        dos_discovery_version: (image.info.format == crate::mz::FORMAT)
+            .then_some(DOS_CODE_INDEX_DISCOVERY_VERSION),
         elf_relr_version: crate::elf_relr::reads(&image.info.format, &image.info.architecture)
             .then_some(crate::elf_relr::VERSION),
         large_pe_imports: image.info.format == "pe"
@@ -2125,6 +2136,25 @@ fn an_index_with_late_starts_of_hot_patchable_functions_is_rebuilt() -> Result<(
     })?;
     assert!(!text.contains("pe_i386"));
     assert_ne!(old, first.index_id);
+    let again = build_or_open(root, &binary_id)?;
+    assert!(again.built);
+    assert_eq!(again.index_id, first.index_id);
+    Ok(())
+}
+
+/// An index of a DOS program made before its `switch` tables were read is built
+/// again.
+#[test]
+fn a_dos_index_without_switches_is_rebuilt() -> Result<()> {
+    let scratch = crate::strings::fixtures::Scratch::new("dos-code-index");
+    let root = &scratch.0;
+    let bytes = crate::mz::tests::sample().file();
+    let binary_id = crate::native_view::publish(root, &bytes)?.binary_id;
+    let first = build_or_open(root, &binary_id)?;
+    assert!(!build_or_open(root, &binary_id)?.built);
+    store_older(root, &first, |manifest| {
+        manifest.dos_discovery_version = None;
+    })?;
     let again = build_or_open(root, &binary_id)?;
     assert!(again.built);
     assert_eq!(again.index_id, first.index_id);

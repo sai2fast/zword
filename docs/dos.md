@@ -42,6 +42,8 @@ The same byte has many `segment:offset` names. Zword knows a segment from the en
 - **Returns:** Zword follows the stack of each function. A return where the top of the stack is not known to be the return address is not shown as a return.
 - **Arithmetic:** as a 286 or later processor does it: an 8086 pushes another value for `push sp` and does not cut shift counts to 5 bits. `mul`, `imul`, `div`, `idiv`, rotates, shifts, `loop`, `loope`, `loopne` and `jcxz`. A function that divides is `partial`: a divisor of 0, or a quotient that does not fit, raises interrupt 0, and the text only says so.
 - **String instructions:** one without a repeat prefix is a plain load, store or comparison where the function itself set the direction flag. Every other one is shown as one operation, such as `__rep_movsb(…)`, with the registers it takes.
+- **Jump slots:** programs with overlays call through far jumps in their data segment, which they fill in at run time. A far call to such a slot (`jmp far`, or zero bytes, in the segment the startup code loads first into DS or SS) does not make that segment code. If a relocation patches the slot's jump, its target is a function. The functions behind an empty slot are unknown. The call keeps the address of the slot in both cases.
+- **`switch` tables** of Borland C, in both of its forms. The dense one compares `bx` with the highest case and jumps through `cs:[bx + table]`; it is shown as `switch`. The sparse one searches a list of case values with `loop`; its case bodies are shown under labels, and the graph's table evidence holds the values (`index_remap`). The number of rows comes from the code, never from a guess, and the table and all targets must lie in the code segment.
 - **DOS services:** `int 21h` has the name of its service where AH is a proven constant: `__int_21h_open(…)`. Three services and `int 20h` end the program, and a function ends there.
 
 ## Results and calls
@@ -69,7 +71,7 @@ A register nobody knows the value of has the name of the place that left it so, 
 - A string or variable that code names by its offset in DS has no use listed: which segment DS holds is not followed. `find-string` finds the text and its address, but not who uses it. The use listed for the first string of a segment is the place that loads the segment.
 - Functions are found from the entry, by calls and jumps, and by the usual start of a function. One that only a table or a pointer leads to can be missing.
 - In a file whose near calls lead to more than 32,768 different places, which no real program has, the called places are not listed as functions, and a warning says so. One can still be analyzed by its address.
-- `switch` tables are not resolved.
+- `switch` tables of other compilers are not resolved, such as the Microsoft C form (`shl ax, 1; xchg ax, bx; jmp cs:[bx + table]`).
 - A `ret` in the entry function of an `.EXE` is shown as a return, although DOS leaves no address there. In a `.COM` file it ends the program.
 - Calls show no arguments, and the result of a call is not followed into the caller.
 - Named, but not translated: access to I/O ports, `cli` and `sti`, decimal arithmetic, the flags as a word (`pushf`, `popf`, `lahf`), `iret`, x87 instructions and 32-bit registers.

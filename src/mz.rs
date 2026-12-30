@@ -8,7 +8,9 @@
 //! A segment is code only when known code leads there: the entry, or a far
 //! call or jump whose segment word a relocation patches ([`Walk`]). Every
 //! other segment is data and never becomes a function, also when a stored
-//! pointer names it.
+//! pointer names it. A far call to a jump slot, which the program fills in at
+//! run time in its data segment, does not make that segment code
+//! ([`Program::slot_end`]).
 //!
 //! Addresses. DOS picks the paragraph a program is loaded at when it runs
 //! it. zword loads it at [`LOAD_PARAGRAPH`]: offset `o` of the segment the
@@ -41,6 +43,8 @@ const HEADER_BYTES: usize = 0x1c;
 /// How far before an interrupt AH may have been set, in bytes. One rule for
 /// every reader of an interrupt, so that all of them say the same.
 const AH_REACH: u64 = 64;
+/// How many instructions from the entry may load the data segment.
+const STARTUP_INSTRUCTIONS: usize = 64;
 /// Said of a program for which [`Program::calls_everywhere`] holds.
 pub(crate) const CALLS_EVERYWHERE: &str = "the near calls of this DOS program lead to more than 32768 \
      different places, which is not what code looks like: the places they lead to are not listed as \
@@ -426,6 +430,8 @@ pub(crate) struct Program {
     /// The words the relocations patch, by their place in the load image,
     /// and whether each is patched once and alone.
     places: Vec<(u32, bool)>,
+    /// The paragraphs the startup code loads first into DS and into SS.
+    startup_data: Vec<u16>,
     /// What a reader has to know about the file and the inference.
     pub notes: Vec<String>,
     /// Exits a branch enters between the instruction that sets AH and the
@@ -516,12 +522,14 @@ impl Program {
             after,
             segments: Vec::new(),
             places,
+            startup_data: Vec::new(),
             notes,
             resumed: BTreeSet::new(),
             returns: Mutex::default(),
             stated: Mutex::default(),
             called: OnceLock::new(),
         };
+        program.startup_data = program.find_startup_data();
         program.infer_segments();
         Ok(program)
     }
@@ -561,6 +569,22 @@ impl Program {
         (!instruction.is_invalid()).then_some(instruction)
     }
 
+    /// The place of `address` in the file.
+    pub(crate) fn file_offset(&self, address: u64) -> Option<u64> {
+        Some(u64::from(self.header.image_offset) + u64::from(self.linear(address)?))
+    }
+
+    /// The addresses of the segment that holds `address`, as far as the file
+    /// stores it. It may end in the paragraph the next segment starts in.
+    pub(crate) fn stored_range(&self, address: u64) -> Option<std::ops::Range<u64>> {
+        const SHARED: u32 = 15;
+        let segment = &self.segments[self.index(address)?];
+        let end = (segment.end + SHARED).min(self.image.len() as u32);
+        let from = segment.address();
+        let range = from..(from + u64::from(end - segment.begin)).min((from | 0xffff) + 1);
+        range.contains(&address).then_some(range)
+    }
+
     /// The segment whose window holds `address`.
     fn index(&self, address: u64) -> Option<usize> {
         let loaded = u16::try_from(address >> 16).ok()?;
@@ -587,6 +611,65 @@ impl Program {
     fn target(&self, paragraph: u16, offset: u16) -> Option<u64> {
         let target = address(paragraph, offset);
         (self.linear(target).is_some() && self.index(target).is_some()).then_some(target)
+    }
+
+    /// The paragraphs the startup code loads first into DS and into SS, read
+    /// in address order from the entry. The entry's own segment is not one: a
+    /// small program uses it for everything.
+    fn find_startup_data(&self) -> Vec<u16> {
+        let mut address = address(self.header.cs, self.header.ip);
+        let mut loaded = BTreeMap::new();
+        let mut first = BTreeMap::new();
+        for _ in 0..STARTUP_INSTRUCTIONS {
+            let Some(instruction) = self.decode(address) else {
+                address += 1;
+                continue;
+            };
+            let bytes = self.bytes(address, instruction.len());
+            address += instruction.len() as u64;
+            if instruction.mnemonic() != iced_x86::Mnemonic::Mov {
+                continue;
+            }
+            let into = instruction.op0_register();
+            if matches!(into, Register::DS | Register::SS) {
+                first
+                    .entry(into)
+                    .or_insert_with(|| loaded.get(&instruction.op1_register()).copied());
+                continue;
+            }
+            loaded.remove(&into);
+            if into.is_gpr16()
+                && let Some(Ok(paragraph)) = self.segment_word(instruction.ip(), bytes)
+            {
+                loaded.insert(into, paragraph);
+            }
+        }
+        first
+            .into_values()
+            .flatten()
+            .filter(|&paragraph| paragraph != self.header.cs)
+            .collect()
+    }
+
+    /// Whether `target` is a far jump the program can fill in, or room for
+    /// one, in the segment of its data. Overlay managers call through these.
+    fn is_slot(&self, target: u64) -> bool {
+        let paragraph = ((target >> 16) as u16).wrapping_sub(LOAD_PARAGRAPH);
+        self.startup_data.contains(&paragraph)
+            && matches!(self.bytes(target, 2), [0xea, ..] | [0, 0])
+    }
+
+    /// Where a far transfer to `target` arrives: there, or where the
+    /// relocated jump of the slot at `target` leads. `None` for a slot the
+    /// program has yet to fill in, and for one that leads to another slot.
+    pub(crate) fn slot_end(&self, target: u64) -> Option<u64> {
+        if !self.is_slot(target) {
+            return Some(target);
+        }
+        match self.step(target, &self.decode(target)?, Ah::default()) {
+            Some(Step::Far { target: end, .. }) if !self.is_slot(end) => Some(end),
+            _ => None,
+        }
     }
 
     /// What the instruction at `address` does, when it is one that only the
@@ -674,6 +757,7 @@ impl Program {
         let far_call = instruction.code() == Code::Call_ptr1616;
         let target = self
             .transfer_target(address)
+            .and_then(|target| self.slot_end(target))
             .filter(|&target| self.maps(target))?;
         let found = known.lock().unwrap().get(&target).copied();
         let Returns { far, taken } = found.unwrap_or_else(|| {
@@ -1067,7 +1151,7 @@ impl Program {
         if only_named != 0 {
             self.notes.push(format!(
                 "{only_named} segments are only named by a stored segment word. They are data \
-                 here: no known code calls or jumps there"
+                 here: no known code calls or jumps there, other than to a jump slot"
             ));
         }
         if walked.cut != 0 {
@@ -1292,6 +1376,17 @@ impl<'a> Walk<'a> {
         true
     }
 
+    /// Whether an instruction that starts at `address` was decoded.
+    fn decoded(&self, address: u64) -> bool {
+        let program = self.program;
+        let place = program.index(address).zip(program.linear(address));
+        place.is_some_and(|(index, at)| {
+            let bit = at.wrapping_sub(program.segments[index].begin);
+            let word = self.seen[index].get(bit as usize / 64);
+            word.is_some_and(|word| word & (1 << (bit % 64)) != 0)
+        })
+    }
+
     /// Decode from `start` until control leaves the straight run.
     fn path(&mut self, start: u64) {
         let program = self.program;
@@ -1346,7 +1441,10 @@ impl<'a> Walk<'a> {
         let flow = instruction.flow_control();
         match step {
             Some(Step::Far { call, target }) => {
-                self.reach(target, Basis::Far { source: address });
+                if let Some(end) = self.program.slot_end(target) {
+                    let source = if end == target { address } else { target };
+                    self.reach(end, Basis::Far { source });
+                }
                 return call;
             }
             Some(Step::Returns { .. }) => return true,
@@ -1368,6 +1466,13 @@ impl<'a> Walk<'a> {
         }
         if let Some(target) = near_target(address, instruction) {
             self.enter(target);
+        }
+        if flow == FlowControl::IndirectBranch {
+            let decoded = |address| self.decoded(address);
+            let cases = crate::jump_table_x86_16::targets(self.program, address, decoded);
+            for case in cases.into_iter().flatten() {
+                self.enter(case);
+            }
         }
         match flow {
             FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => true,
