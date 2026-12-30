@@ -677,6 +677,7 @@ fn hms(seconds_of_day: u32) -> String {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn local_seconds_of_day(secs: i64) -> u32 {
     let time = secs as libc::time_t;
     // SAFETY: `tm` is plain data (a null zone pointer is valid), and

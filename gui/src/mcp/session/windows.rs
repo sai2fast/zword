@@ -103,20 +103,22 @@ pub(crate) fn create_staging_dir(path: &Path) -> io::Result<()> {
         .chain([0])
         .collect::<Vec<_>>();
     // The absolute descriptor, ACL and user token storage all outlive CreateDirectoryW.
-    let created = unsafe {
-        InitializeAcl(acl, std::mem::size_of_val(&buffer) as u32, ACL_REVISION) != 0
-            && AddAccessAllowedAceEx(
-                acl,
-                ACL_REVISION,
-                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                FILE_ALL_ACCESS,
-                user.sid(),
-            ) != 0
-            && InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) != 0
-            && SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0
-            && SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
-            && CreateDirectoryW(name.as_ptr(), &attributes) != 0
-    };
+    let created =
+        unsafe { InitializeAcl(acl, std::mem::size_of_val(&buffer) as u32, ACL_REVISION) } != 0
+            && unsafe {
+                AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                    FILE_ALL_ACCESS,
+                    user.sid(),
+                )
+            } != 0
+            && unsafe { InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) } != 0
+            && unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) } != 0
+            && unsafe { SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+                != 0
+            && unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0;
     if !created {
         return Err(io::Error::last_os_error());
     }
@@ -234,12 +236,10 @@ fn private_acl(dacl: *const ACL, user: PSID) -> io::Result<bool> {
 
 fn trusted_sid(sid: PSID, current: PSID) -> bool {
     !sid.is_null()
-        && unsafe {
-            IsValidSid(sid) != 0
-                && (EqualSid(sid, current) != 0
-                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
-        }
+        && unsafe { IsValidSid(sid) } != 0
+        && (unsafe { EqualSid(sid, current) } != 0
+            || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0
+            || unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0)
 }
 
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
@@ -425,10 +425,8 @@ impl PipeStream {
             if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
                 // Cancellation is asynchronous. Wait until the OS no longer
                 // references our stack operation or the caller's buffer.
-                unsafe {
-                    CancelIoEx(handle, &operation);
-                    GetOverlappedResult(handle, &operation, &mut transferred, 1);
-                }
+                unsafe { CancelIoEx(handle, &operation) };
+                unsafe { GetOverlappedResult(handle, &operation, &mut transferred, 1) };
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Zword session I/O timed out.",

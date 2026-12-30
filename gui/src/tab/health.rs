@@ -370,6 +370,7 @@ mod tests {
     /// itself and leaves no record either.
     #[test]
     #[cfg(unix)]
+    #[allow(unsafe_code)]
     fn live_a_killed_engine_is_reported_reaped_and_forgotten() {
         let (Ok(executable), Ok(base_store), Ok(sample)) = (
             std::env::var("ZWORD_GUI_MCP"),

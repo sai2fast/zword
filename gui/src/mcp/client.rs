@@ -251,6 +251,7 @@ fn reap_later(process: ServerProcess) {
 /// However the process ends (the window's own exit waits already; tests
 /// and other callers may not), give the reapers a bounded time first so
 /// staged imports are removed.
+#[cfg_attr(unix, allow(unsafe_code))]
 fn wait_at_exit() {
     #[cfg(unix)]
     {
@@ -428,6 +429,7 @@ fn forget_reaped(pid: u32) {
 /// still its own), mark the client not alive, fail its waiting calls and
 /// wake the UI. A stop by this client removes the record itself.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn watch_exit(
     pid: u32,
     watch: Arc<Watch>,
@@ -1463,6 +1465,7 @@ mod tests {
     /// its own PID until it is reaped, and reaping it makes the client not
     /// alive for good and says how it ended.
     #[cfg(unix)]
+    #[allow(unsafe_code)]
     #[test]
     fn reaping_an_ended_server_makes_it_not_alive() {
         let child = Command::new("/bin/sleep")
@@ -1550,6 +1553,7 @@ mod tests {
 
     /// One that does not is killed after the grace period.
     #[cfg(unix)]
+    #[allow(unsafe_code)]
     #[test]
     fn a_stop_kills_a_server_that_stays() {
         let child = Command::new("/bin/sleep")
@@ -1572,6 +1576,7 @@ mod tests {
     /// (here killed after the grace period: `sleep` ignores its input),
     /// reaped (no zombie, no orphan) and its staged import removed.
     #[cfg(unix)]
+    #[allow(unsafe_code)]
     #[test]
     fn background_stop_returns_now_and_reaps_later() {
         let source = tempfile::tempdir().unwrap();

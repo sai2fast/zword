@@ -9,8 +9,10 @@ use std::time::Duration;
 use serde::Deserialize;
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 mod unix;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod windows;
 #[cfg(unix)]
 use unix as platform;

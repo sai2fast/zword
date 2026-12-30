@@ -62,6 +62,7 @@ mod parent {
     }
 
     impl HasWindowHandle for Parent {
+        #[allow(unsafe_code)]
         fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
             // SAFETY: eframe's one native window outlives every dialog, which
             // is modal and opened on the UI thread while the app runs.
@@ -70,6 +71,7 @@ mod parent {
     }
 
     impl HasDisplayHandle for Parent {
+        #[allow(unsafe_code)]
         fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
             // SAFETY: as above, for the window's display connection.
             Ok(unsafe { DisplayHandle::borrow_raw(self.display) })
