@@ -1419,6 +1419,13 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_027)
     }
 
+    /// Whether a table entry that goes to the guard's other destination with
+    /// other values is a `case` of its own
+    /// (`switch::Switch::keeps_default_rows`).
+    pub(crate) const fn keeps_default_rows(&self) -> bool {
+        self.has_outputs_027()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }

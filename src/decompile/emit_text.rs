@@ -11012,6 +11012,7 @@ fn emit_with(
     for switch in switches.values_mut() {
         // 0.2.6 has it for x86-64 code only.
         switch.read_at_jump = profile.has_outputs_026() || profile.has_outputs_027();
+        switch.keeps_default_rows = profile.keeps_default_rows();
     }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
