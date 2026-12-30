@@ -86,6 +86,7 @@ mod divide_facts;
 #[cfg(test)]
 mod divide_tests;
 pub mod dom;
+mod dos_arguments;
 pub(crate) mod dos_results;
 mod elf_i386_words;
 pub(crate) mod elf_plt_exports;

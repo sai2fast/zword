@@ -25,6 +25,7 @@ use crate::ssa::Variable;
 
 use super::abi::{AbiId, MIPS_O32};
 use super::confidence::Confidence;
+use super::dos_arguments::{Evidence, Passed};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, BlockId, BlockKind, CallSite, Class, Declared,
     Function, Issue, IssueKind, Op, RetLoc, Target, Terminator, Value, ValueId, Var, VarId,
@@ -41,6 +42,8 @@ use super::stack_arguments::StackWidths;
 pub(crate) mod arm;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+#[path = "calls_stack_words.rs"]
+mod stack_words;
 #[path = "calls_x64.rs"]
 pub(crate) mod x64;
 
@@ -3989,6 +3992,19 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
     None
 }
 
+/// The stack pointer of a DOS program in which the code counts the words of
+/// a call. Such a program has no convention that names one.
+pub(super) fn dos_stack_pointer(function: &Function) -> Option<&'static str> {
+    (!function.dos_arguments.is_empty()).then_some("dos_sp")
+}
+
+/// What the code of a DOS program says of the words the call at
+/// `instruction` passes.
+fn passed_at(function: &Function, instruction: InsnIx) -> Option<Passed> {
+    let insn = function.insns.get(instruction as usize)?;
+    function.dos_arguments.calls.get(&insn.address).copied()
+}
+
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
     let value = function.values.get(value as usize)?;
@@ -4000,6 +4016,8 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
     let signed = |constant: u128| match value.bits {
         64 => Some(constant as u64 as i64),
         32 => Some(i64::from(constant as u32 as i32)),
+        // The stack pointer of a DOS program.
+        16 if function.dos_program => Some(i64::from(constant as u16 as i16)),
         _ => None,
     };
     match &value.op {
@@ -4020,8 +4038,11 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
 /// a value. A slot among them is a local, not an outgoing argument.
 pub(crate) struct Frame {
     sp: VarId,
-    /// Entry-relative offset and width in bytes of every load.
-    loaded: Vec<(i64, i64)>,
+    /// Entry-relative offset and width in bytes of every load, with the
+    /// memory state it reads.
+    loaded: BTreeSet<(i64, i64, ValueId)>,
+    /// The width of the widest of those loads.
+    widest: i64,
     /// Entry-relative offsets whose address is used as a value.
     escaped: BTreeSet<i64>,
 }
@@ -4043,7 +4064,8 @@ impl Frame {
     pub(crate) fn new(function: &Function, sp: VarId) -> Self {
         let mut frame = Self {
             sp,
-            loaded: Vec::new(),
+            loaded: BTreeSet::new(),
+            widest: 0,
             escaped: BTreeSet::new(),
         };
         let escape = |frame: &mut Self, id: ValueId| {
@@ -4055,11 +4077,11 @@ impl Frame {
         };
         for value in &function.values {
             match &value.op {
-                Op::Load { addr, .. } => {
+                Op::Load { mem, addr } => {
                     if let Some(offset) = entry_stack_offset(function, *addr, sp) {
-                        frame
-                            .loaded
-                            .push((offset, i64::from(value.bits.div_ceil(8))));
+                        let bytes = i64::from(value.bits.div_ceil(8));
+                        frame.widest = frame.widest.max(bytes);
+                        frame.loaded.insert((offset, bytes, *mem));
                     }
                 }
                 Op::Store { v, .. } => escape(&mut frame, *v),
@@ -4090,35 +4112,24 @@ impl Frame {
     /// Whether a slot that the function writes in front of a tail call, and may
     /// have read before, is free of escapes and of loads behind the store.
     /// `states` are the memory states from it to the call.
-    fn is_handed_on(
-        &self,
-        function: &Function,
-        offset: i64,
-        bytes: i64,
-        states: &[ValueId],
-    ) -> bool {
-        let reads = |value: &super::hir::Value| {
-            let Op::Load { mem, addr } = &value.op else {
-                return false;
-            };
-            let from = entry_stack_offset(function, *addr, self.sp);
-            states.contains(mem)
-                && from.is_some_and(|from| {
-                    let end = from.saturating_add(i64::from(value.bits.div_ceil(8)));
-                    from < offset.saturating_add(bytes) && offset < end
-                })
-        };
-        !self.escapes_slot(offset, bytes) && !function.values.iter().any(reads)
+    fn is_handed_on(&self, offset: i64, bytes: i64, states: &[ValueId]) -> bool {
+        !self.escapes_slot(offset, bytes)
+            && !self.loads(offset, bytes).any(|mem| states.contains(&mem))
+    }
+
+    /// The memory states that the loads of any of these bytes read.
+    fn loads(&self, offset: i64, bytes: i64) -> impl Iterator<Item = ValueId> {
+        let from = (offset.saturating_sub(self.widest), 0, 0);
+        let end = (offset.saturating_add(bytes), 0, 0);
+        self.loaded
+            .range(from..end.max(from))
+            .filter(move |&&(start, width, _)| offset < start.saturating_add(width))
+            .map(|&(_, _, mem)| mem)
     }
 
     /// Whether this slot is free of loads and escapes.
     pub(super) fn is_outgoing(&self, offset: i64, bytes: i64) -> bool {
-        let end = offset.saturating_add(bytes);
-        !self
-            .loaded
-            .iter()
-            .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
-            && !self.escapes_slot(offset, bytes)
+        self.loads(offset, bytes).next().is_none() && !self.escapes_slot(offset, bytes)
     }
 }
 
@@ -5591,6 +5602,79 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// The stack words of a call of a DOS program whose code counts them
+/// (`dos_arguments`): all of them, or none.
+fn dos_words(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    passed: Passed,
+) -> (Vec<RecoveredArg>, Source) {
+    // Whether the instruction that made a store pushes CX; nothing where it
+    // is no push.
+    let pushes_cx = |memory: ValueId| {
+        let origin = function.values.get(memory as usize)?.origin;
+        let &first = function.origins.members(origin).first()?;
+        let address = function.insns.get(first as usize)?.address;
+        function.dos_arguments.pushes.get(&address).copied()
+    };
+    // Whether the function loads the word that a store wrote while the memory
+    // is what stood between it and the call: room for a local made by a push
+    // is no argument.
+    let loaded_before_call = |memory: ValueId, states: &[ValueId]| {
+        let Some(frame) = frame else {
+            return false;
+        };
+        let Op::Store { addr, v, .. } = function.value(memory).op else {
+            return false;
+        };
+        entry_stack_offset(function, addr, frame.sp).is_some_and(|offset| {
+            let bytes = i64::from(function.value(v).bits.div_ceil(8));
+            frame.loads(offset, bytes).any(|mem| states.contains(&mem))
+        })
+    };
+    // The words from `base` bytes above the stack pointer, all of them.
+    let found = |base: u32, count: u16, accepts: &dyn Fn(ValueId, &[ValueId]) -> bool| {
+        let wanted = usize::from(count);
+        let args = stack_words::arguments(
+            function,
+            site,
+            frame,
+            2,
+            base,
+            stack_words::WordCount::Fixed(wanted),
+            Confidence::Medium,
+            accepts,
+        );
+        (args.len() == wanted).then_some(args)
+    };
+    let base = u32::from(passed.base);
+    let args = match passed.evidence {
+        Evidence::CalleeTakes { behind } => {
+            let args = found(base, passed.words, &|_, _| true);
+            // Words behind them that the caller pushed for this call and
+            // takes off again contradict the count.
+            let behind_them = base + 2 * u32::from(passed.words);
+            let cleaned = behind > 0
+                && found(behind_them, behind, &|memory, _| {
+                    pushes_cx(memory) == Some(false)
+                })
+                .is_some();
+            args.filter(|_| !cleaned)
+        }
+        Evidence::CallerAdds => found(base, passed.words, &|memory, states| {
+            pushes_cx(memory).is_some() && !loaded_before_call(memory, states)
+        }),
+        Evidence::CallerPops => found(base, passed.words, &|memory, states| {
+            pushes_cx(memory) == Some(false) && !loaded_before_call(memory, states)
+        }),
+    };
+    match args {
+        Some(args) => (args, Source::Summary),
+        None => (Vec::new(), Source::Unknown),
+    }
+}
+
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`. `valid_c`: the valid-C layer, under which a
@@ -6651,7 +6735,7 @@ fn outgoing_slots(
                 if slot < slots.len()
                     && slots[slot].is_none()
                     && (frame.is_outgoing(offset, slot_bytes)
-                        || tail && frame.is_handed_on(function, offset, slot_bytes, &states))
+                        || tail && frame.is_handed_on(offset, slot_bytes, &states))
                 {
                     slots[slot] = Some(*v);
                 }
@@ -7149,6 +7233,7 @@ fn describe(
     arm_floats: Option<&arm::ArmFloats>,
     closed: &ClosedReads,
 ) -> RecoveredCall {
+    let passed = passed_at(function, instruction).filter(|_| !tail);
     let import = function
         .insns
         .get(instruction as usize)
@@ -7547,19 +7632,22 @@ fn describe(
             .and_then(|fixed| declared_arguments(fixed, &mut stack))
             .map(|args| (args, Source::Prototype));
         if found.is_none() {
-            let inferred = arguments(
-                function,
-                site,
-                frame,
-                counted,
-                callees,
-                tail,
-                further,
-                calls_at,
-                valid_c,
-                call_boundaries,
-                &mut stack,
-            );
+            let inferred = match passed {
+                Some(passed) => dos_words(function, site, frame, passed),
+                None => arguments(
+                    function,
+                    site,
+                    frame,
+                    counted,
+                    callees,
+                    tail,
+                    further,
+                    calls_at,
+                    valid_c,
+                    call_boundaries,
+                    &mut stack,
+                ),
+            };
             // An XMM register shown for a declared integer parameter.
             fixed = (win64_declared
                 && inferred.1 == Source::Prototype
@@ -7864,6 +7952,8 @@ fn describe(
             || missing_arguments
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
+            || passed
+                .is_some_and(|passed| matches!(passed.evidence, Evidence::CalleeTakes { .. }))
             || match arity {
                 Source::Prototype => {
                     counted.is_some_and(|prototype| args.len() < usize::from(prototype.parameters))
@@ -7916,7 +8006,13 @@ fn describe(
         arity = Source::Summary;
         inferred_arity = false;
     }
-    let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
+    // A constant of a DOS program is an offset in a segment: no address of
+    // the image to name a string or an object by.
+    let (arg_strings, arg_symbols) = if passed.is_some() {
+        Default::default()
+    } else {
+        constant_arguments(&args, function, callees, &selector)
+    };
     // Under a declaration the text shows the register it names.
     let float_withheld = match fixed {
         Some(_) => 0,
@@ -8862,8 +8958,8 @@ pub(super) fn recover_with_objc_arc(
         ..CallTable::default()
     };
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
-    let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
-        let sp = register(function, stack_pointer(convention?)?)?;
+    let mut frame_for = |stack_pointer: Option<&str>| -> Option<usize> {
+        let sp = register(function, stack_pointer?)?;
         if let Some(position) = frames.iter().position(|(known, _)| *known == sp) {
             return Some(position);
         }
@@ -8880,13 +8976,18 @@ pub(super) fn recover_with_objc_arc(
             let Some(&instruction) = function.origins.members(value.origin).first() else {
                 continue;
             };
-            let frame = frame_for(site.convention);
+            let counted = passed_at(function, instruction).is_some();
+            let frame = frame_for(if counted {
+                dos_stack_pointer(function)
+            } else {
+                site.convention.and_then(stack_pointer)
+            });
             sites.push((Some(id), index as BlockId, instruction, site, frame));
         }
         if let Terminator::TailCall { site, .. } = &block.term
             && block.insn_count > 0
         {
-            let frame = frame_for(site.convention);
+            let frame = frame_for(site.convention.and_then(stack_pointer));
             sites.push((
                 None,
                 index as BlockId,

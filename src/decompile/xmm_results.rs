@@ -562,6 +562,9 @@ pub struct Sites {
     pub left_returns: BTreeMap<u64, Vec<&'static str>>,
     /// A function of a DOS program: its returns show AX (`dos_results`).
     pub sixteen_bit_result: bool,
+    /// The calls of a DOS program, by address, at which the builder lists
+    /// the stack pointer (`dos_arguments`).
+    pub passes_stack: BTreeSet<u64>,
     /// The registers the builder observes at every return because they can
     /// hold a floating-point result and no return shows one
     /// (`left_floats::registers`).
@@ -635,6 +638,7 @@ impl Sites {
         },
         left_returns: BTreeMap::new(),
         sixteen_bit_result: false,
+        passes_stack: BTreeSet::new(),
         left_floats: &[],
         declared: BTreeMap::new(),
         needed: BTreeMap::new(),
@@ -658,6 +662,7 @@ impl Sites {
             && self.float_alone.alone.is_empty()
             && self.left_returns.is_empty()
             && !self.sixteen_bit_result
+            && self.passes_stack.is_empty()
             && self.left_floats.is_empty()
             && self.declared.is_empty()
             && self.needed.is_empty()

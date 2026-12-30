@@ -1450,6 +1450,13 @@ pub struct Function {
     /// division without a result raises interrupt 0 and does not go on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dos_program: bool,
+    /// The calls of such a function whose code counts the stack words they
+    /// pass (`dos_arguments`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::dos_arguments::Counted::is_empty"
+    )]
+    pub(crate) dos_arguments: super::dos_arguments::Counted,
     /// The integer return register, where a return also shows its value if some
     /// path reaches it with the register as the function received it
     /// (`one_path_results`, semantic profile bit 88). It says nothing of the

@@ -39,7 +39,9 @@
 //! left-out or folded statement on the line that holds its place, in tree
 //! order: a folded call runs before the line that reads it.
 
-use super::calls::{CallTable, CarriedAs, Frame, entry_stack_offset, stack_pointer};
+use super::calls::{
+    CallTable, CarriedAs, Frame, dos_stack_pointer, entry_stack_offset, stack_pointer,
+};
 use super::emit::{Kind, Node, Stmt, Tree, VarIx, printed_operands, terminator_operands};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, VarId,
@@ -1122,7 +1124,10 @@ impl Planner<'_> {
     /// callee reach the frame.
     fn quiet_argument_stores(&mut self, convention: Option<CallConvention>, use_types: bool) {
         let function = self.function;
-        let Some(sp) = convention.and_then(stack_pointer).and_then(|root| {
+        let root = convention
+            .and_then(stack_pointer)
+            .or_else(|| dos_stack_pointer(function));
+        let Some(sp) = root.and_then(|root| {
             function.vars.iter().position(
                 |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
             )

@@ -1664,3 +1664,377 @@ fn mutated_programs_never_panic_from_the_header_to_pseudocode() {
     assert!(opened > 500, "{opened}");
     assert!(decompiled_count > 500, "{decompiled_count}");
 }
+
+/// The statement of the first call of `text`, from its name to the `;`.
+fn call_of(text: &str) -> &str {
+    let line = text
+        .lines()
+        .find(|line| line.contains("sub_") && !line.ends_with('{'))
+        .expect(text);
+    let from = line.find("sub_").unwrap();
+    line[from..].split(';').next().unwrap()
+}
+
+/// The text of the program `before; call F; after; F: callee`.
+fn near_call(before: &[u8], after: &[u8], callee: &[u8]) -> String {
+    let code = [before, &[0xe8, after.len() as u8, 0], after, callee].concat();
+    text(&graph(&Dos::new(&code, &[]).open(), CODE))
+}
+
+/// The same with `callee` in a segment of its own, far called.
+fn far_call(before: &[u8], after: &[u8], callee: &[u8]) -> String {
+    let code = [before, &[0x9a, 0, 0, 0, 0], after].concat();
+    let segment_word = before.len() + 3;
+    let mut program = Dos::new(&code, &[segment_word as u16]);
+    let segment = program.segment(callee);
+    put16(&mut program.image, segment_word, segment);
+    text(&graph(&program.open(), CODE))
+}
+
+/// mov ax, n; push ax for each of `values`.
+fn pushed(values: &[u8]) -> Vec<u8> {
+    values.iter().flat_map(|&n| [0xb8, n, 0, 0x50]).collect()
+}
+
+const UNKNOWN_ARGUMENTS: &str = "(/* unknown arguments */)";
+
+#[track_caller]
+fn assert_passes(text: &str, arguments: &str) {
+    let call = call_of(text);
+    let after = &call[call.find('(').unwrap()..];
+    assert!(after.starts_with(arguments), "{arguments}\n{text}");
+}
+
+#[test]
+fn a_dos_call_shows_the_words_its_caller_takes_off() {
+    for (values, shown) in [
+        (&[1][..], "(1)"),
+        (&[1, 2], "(2, 1)"),
+        (&[1, 2, 3], "(3, 2, 1)"),
+    ] {
+        // call; add sp, 2n; ret, near and far
+        let after = [0x83, 0xc4, 2 * values.len() as u8, 0xc3];
+        assert_passes(&near_call(&pushed(values), &after, &[0xc3]), shown);
+        assert_passes(&far_call(&pushed(values), &after, &[0xcb]), shown);
+    }
+    // add sp, 2 as imm16
+    let after = [0x81, 0xc4, 2, 0, 0xc3];
+    assert_passes(&near_call(&pushed(&[1]), &after, &[0xc3]), "(1)");
+    // pop cx, once and twice
+    assert_passes(&near_call(&pushed(&[1]), &[0x59, 0xc3], &[0xc3]), "(1)");
+    let twice = near_call(&pushed(&[1, 2]), &[0x59, 0x59, 0xc3], &[0xc3]);
+    assert_passes(&twice, "(2, 1)");
+    // A register as the function got it: nothing else of the function shows it.
+    let entry = near_call(&[0x50], &[0x83, 0xc4, 2, 0xc3], &[0xc3]);
+    assert_passes(&entry, "(ax)");
+    assert!(entry.contains("void sub_10000000() {"), "{entry}");
+}
+
+#[test]
+fn a_dos_call_shows_the_words_the_function_called_takes() {
+    let shown = "(2, 1 /* , more arguments unknown */)";
+    let near = near_call(&pushed(&[1, 2]), &[0xc3], &[0xc2, 4, 0]);
+    assert_passes(&near, shown);
+    let far = far_call(&pushed(&[1, 2]), &[0xc3], &[0xca, 4, 0]);
+    assert_passes(&far, shown);
+    // push cs; call near of a far function: CS lies below the words.
+    let before = [&pushed(&[1, 2])[..], &[0x0e]].concat();
+    assert_passes(&near_call(&before, &[0xc3], &[0xca, 4, 0]), shown);
+    let cleaned = near_call(&before, &[0x83, 0xc4, 4, 0xc3], &[0xcb]);
+    assert_passes(&cleaned, "(2, 1)");
+    // Both take words off: nothing says which count is right.
+    let both = near_call(&pushed(&[1, 2]), &[0x83, 0xc4, 2, 0xc3], &[0xc2, 2, 0]);
+    assert_passes(&both, UNKNOWN_ARGUMENTS);
+}
+
+#[test]
+fn a_dos_pop_cx_counts_nothing_where_it_fetches_a_value() {
+    let two = pushed(&[1, 2]);
+    // pop cx; pop cx; then pop ax, bx or dx: a saved long comes back.
+    for pop in [0x58, 0x5a, 0x5b] {
+        let shown = near_call(&two, &[0x59, 0x59, pop, 0xc3], &[0xc3]);
+        assert_passes(&shown, UNKNOWN_ARGUMENTS);
+    }
+    // CX is read behind the run: mov ax, cx; mov al, ch; push cx.
+    for after in [
+        &[0x59, 0x89, 0xc8, 0xc3][..],
+        &[0x59, 0xb1, 0, 0x88, 0xe8, 0xc3],
+        &[0x59, 0x51, 0x58, 0xc3],
+    ] {
+        assert_passes(&near_call(&two, after, &[0xc3]), UNKNOWN_ARGUMENTS);
+    }
+    // Written first, whole or by xor: mov cx, 0 or xor cx, cx; mov ax, cx.
+    for after in [
+        &[0x59, 0x59, 0xb9, 0, 0, 0x89, 0xc8, 0xc3][..],
+        &[0x59, 0x59, 0x31, 0xc9, 0x89, 0xc8, 0xc3],
+    ] {
+        assert_passes(&near_call(&two, after, &[0xc3]), "(2, 1)");
+    }
+    // The epilogue: pop cx; pop cx; pop si; pop bp; ret.
+    let shown = near_call(&two, &[0x59, 0x59, 0x5e, 0x5d, 0xc3], &[0xc3]);
+    assert_passes(&shown, "(2, 1)");
+}
+
+/// test ax, ax; je L; push 1; push 2; call F; `run`; L: `rest`: what runs
+/// behind the call does not depend on who else gets to L.
+#[test]
+fn a_dos_cleanup_goes_on_where_other_ways_lead_as_well() {
+    for (run, rest) in [
+        // The run ends at the join: pop cx; pop cx; L: ret.
+        (&[0x59, 0x59][..], &[0xc3][..]),
+        // It goes on through it: pop cx; L: pop cx; ret.
+        (&[0x59], &[0x59, 0xc3]),
+    ] {
+        let mut code = vec![0x85, 0xc0, 0x74, 0];
+        code.extend(pushed(&[1, 2]));
+        code.extend([0xe8, (run.len() + rest.len()) as u8, 0]);
+        code.extend(run);
+        code[3] = (code.len() - 4) as u8;
+        code.extend(rest);
+        code.push(0xc3);
+        let shown = text(&graph(&Dos::new(&code, &[]).open(), CODE));
+        assert_passes(&shown, "(2, 1)");
+    }
+}
+
+#[test]
+fn a_dos_cleanup_is_followed_through_a_jmp() {
+    let two = pushed(&[1, 2]);
+    for after in [
+        // pop cx; jmp L; ret; L: pop cx; ret
+        &[0x59, 0xeb, 1, 0xc3, 0x59, 0xc3][..],
+        // jmp L; ret; L: add sp, 4; ret
+        &[0xeb, 1, 0xc3, 0x83, 0xc4, 4, 0xc3],
+    ] {
+        assert_passes(&near_call(&two, after, &[0xc3]), "(2, 1)");
+    }
+    // L: pop cx; jmp L, and jmp to itself.
+    for after in [&[0x59, 0xeb, 0xfd][..], &[0xeb, 0xfe]] {
+        assert_passes(&near_call(&two, after, &[0xc3]), UNKNOWN_ARGUMENTS);
+    }
+}
+
+#[test]
+fn a_dos_pop_cx_counts_nothing_where_cx_may_be_read() {
+    let two = pushed(&[1, 2]);
+    for after in [
+        // jc L; ret; L: mov [0], cx; ret
+        &[0x59, 0x72, 1, 0xc3, 0x89, 0x0e, 0, 0, 0xc3][..],
+        // jc L; mov [0], cx; L: mov cx, 0; ret
+        &[0x59, 0x72, 4, 0x89, 0x0e, 0, 0, 0xb9, 0, 0, 0xc3],
+        // mov ah, 40h; int 21h
+        &[0x59, 0xb4, 0x40, 0xcd, 0x21, 0xc3],
+        // rep movsb, loop, jcxz, shl ax, cl and pusha
+        &[0x59, 0xf3, 0xa4, 0xc3],
+        &[0x59, 0xe2, 0, 0xc3],
+        &[0x59, 0xe3, 0, 0xc3],
+        &[0x59, 0xd3, 0xe0, 0xc3],
+        &[0x59, 0x60, 0xc3],
+    ] {
+        assert_passes(&near_call(&two, after, &[0xc3]), UNKNOWN_ARGUMENTS);
+    }
+    // No path reads it: jc L; ret; L: ret, and mov cx, 0 on both.
+    for after in [
+        &[0x59, 0x59, 0x72, 1, 0xc3, 0xc3][..],
+        &[0x59, 0x59, 0x72, 4, 0xb9, 0, 0, 0xc3, 0xb9, 0, 0, 0xc3],
+    ] {
+        assert_passes(&near_call(&two, after, &[0xc3]), "(2, 1)");
+    }
+    // Further off than the code is read: 160 times nop.
+    let far_off = [&[0x59, 0x59][..], &[0x90; 160], &[0xc3]].concat();
+    assert_passes(&near_call(&two, &far_off, &[0xc3]), UNKNOWN_ARGUMENTS);
+}
+
+/// mov bp, sp; push ax; mov dx, [bp-2]; push dx: the first push made room
+/// for a local.
+#[test]
+fn a_dos_push_whose_word_is_loaded_before_the_call_is_no_argument() {
+    let room = [0x8b, 0xec, 0x50];
+    let load = [0x8b, 0x56, 0xfe];
+    let before = [&room[..], &load, &[0x52]].concat();
+    for cleanup in [&[0x83, 0xc4, 4, 0xc3][..], &[0x59, 0x59, 0xc3]] {
+        let shown = near_call(&before, cleanup, &[0xc3]);
+        assert_passes(&shown, UNKNOWN_ARGUMENTS);
+    }
+    // A load behind the call reads what the callee was handed: mov [0], dx.
+    let after = [&[0x83, 0xc4, 2][..], &load, &[0x89, 0x16, 0, 0, 0xc3]].concat();
+    assert_passes(&near_call(&room, &after, &[0xc3]), "(ax)");
+}
+
+/// 3000 times je N; call F; pop cx; jmp T; N:, and at T 30000 instructions
+/// that leave CX alone.
+#[test]
+fn a_file_of_dos_calls_before_one_long_tail_ends_in_time() {
+    let started = std::time::Instant::now();
+    let in_time = || {
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    };
+    let (units, unit) = (3000, 9);
+    let tail = units * unit + 1;
+    let callee = tail + 30_000 + 1;
+    let mut code = Vec::new();
+    for _ in 0..units {
+        code.extend([0x74, unit as u8 - 2, 0xe8]);
+        code.extend(
+            (callee as u16)
+                .wrapping_sub(code.len() as u16 + 2)
+                .to_le_bytes(),
+        );
+        code.extend([0x59, 0xe9]);
+        code.extend(
+            (tail as u16)
+                .wrapping_sub(code.len() as u16 + 2)
+                .to_le_bytes(),
+        );
+    }
+    code.push(0xc3);
+    code.resize(tail + 30_000, 0x90);
+    code.extend([0xc3, 0xc3]);
+    let limits = Limits {
+        max_instructions: 65_536,
+        max_blocks: 16_384,
+    };
+    let graph = analyze_function(&Dos::new(&code, &[]).open(), CODE, limits).unwrap();
+    in_time();
+    let (_, text) = reasoned(&graph);
+    in_time();
+    assert!(!text.is_empty());
+}
+
+#[test]
+fn a_dos_call_shows_no_arguments_the_code_does_not_count_and_hold() {
+    let cleanup = [0x83, 0xc4, 2, 0xc3];
+    for (before, after) in [
+        // no cleanup
+        (pushed(&[1]), &[0xc3][..]),
+        // push cx; call; pop cx saves CX around the call
+        (vec![0x51], &[0x59, 0xc3]),
+        // add sp of an odd number, and of more than was pushed
+        (pushed(&[1, 2]), &[0x83, 0xc4, 3, 0xc3]),
+        (pushed(&[1]), &[0x83, 0xc4, 6, 0xc3]),
+        // a word pushed on one path only:
+        // test ax, ax; je L; push ax; jmp J; L: sub sp, 2; J:
+        (
+            vec![0x85, 0xc0, 0x74, 3, 0x50, 0xeb, 3, 0x83, 0xec, 2],
+            &cleanup,
+        ),
+        // mov bp, sp; sub sp, 2; mov [bp-2], ax is no push
+        (vec![0x8b, 0xec, 0x83, 0xec, 2, 0x89, 0x46, 0xfe], &cleanup),
+    ] {
+        let shown = near_call(&before, after, &[0xc3]);
+        assert_passes(&shown, UNKNOWN_ARGUMENTS);
+    }
+    // A function that takes the word itself needs no push.
+    let stored = [0x8b, 0xec, 0x83, 0xec, 2, 0x89, 0x46, 0xfe];
+    let shown = near_call(&stored, &[0xc3], &[0xc2, 2, 0]);
+    assert_passes(&shown, "(ax /* , more arguments unknown */)");
+}
+
+/// push 1; push 2; call G; add sp, 2; push ax; call F; add sp, 4: the first
+/// word of F lies before the call of G.
+#[test]
+fn a_dos_word_pushed_before_an_earlier_call_is_not_read() {
+    let mut code = pushed(&[1, 2]);
+    code.extend([0xe8, 11, 0, 0x83, 0xc4, 2, 0x50]);
+    code.extend([0xe8, 5, 0, 0x83, 0xc4, 4, 0xc3, 0xc3, 0xc3]);
+    let shown = text(&graph(&Dos::new(&code, &[]).open(), CODE));
+    let calls: Vec<_> = shown
+        .lines()
+        .filter(|line| line.contains("sub_") && !line.starts_with("void "))
+        .collect();
+    assert_eq!(calls.len(), 2, "{shown}");
+    assert!(calls[0].contains("(2) /*"), "{shown}");
+    assert!(calls[1].contains(UNKNOWN_ARGUMENTS), "{shown}");
+}
+
+#[test]
+fn a_dos_pop_behind_a_function_that_takes_words_contradicts_only_a_push() {
+    // The pop gives back a CX the function saved around the call.
+    let saved = [&[0x51][..], &pushed(&[1])].concat();
+    let shown = near_call(&saved, &[0x59, 0xc3], &[0xc2, 2, 0]);
+    assert_passes(&shown, "(1 /* , more arguments unknown */)");
+    // It takes off another word pushed for the call.
+    let shown = near_call(&pushed(&[1, 2]), &[0x59, 0xc3], &[0xc2, 2, 0]);
+    assert_passes(&shown, UNKNOWN_ARGUMENTS);
+}
+
+#[test]
+fn a_profile_from_before_shows_no_dos_arguments() {
+    let code = [&pushed(&[1])[..], &[0xe8, 4, 0, 0x83, 0xc4, 2, 0xc3, 0xc3]].concat();
+    let graph = graph(&Dos::new(&code, &[]).open(), CODE);
+    let before = crate::decompile::profile::profile(
+        crate::decompile::profile::current().id
+            & !crate::decompile::profile::OUTPUTS_027_PROFILE_OFFSET,
+    )
+    .unwrap();
+    let old = pipeline::run(&graph, &pipeline::Context::for_profile(before)).decompilation;
+    assert!(old.text().contains(UNKNOWN_ARGUMENTS), "{}", old.text());
+    assert!(text(&graph).contains("(1)"), "{}", text(&graph));
+}
+
+/// The lines of `text` that store into the stack.
+fn stack_stores(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("*(uint16_t*)((uint16_t)(sp ") && line.contains(" = "))
+        .collect()
+}
+
+#[test]
+fn a_push_a_dos_call_shows_has_no_line_of_its_own() {
+    let cleanup = [0x83, 0xc4, 4, 0xc3];
+    let shown = near_call(&pushed(&[1, 2]), &cleanup, &[0xc3]);
+    assert_passes(&shown, "(2, 1)");
+    assert_eq!(stack_stores(&shown), [""; 0], "{shown}");
+    assert!(shown.contains("2 stores of stack arguments"), "{shown}");
+    // push cs; push ds; push ax: all three are shown.
+    let shown = near_call(&[0x0e, 0x1e, 0x50], &[0x83, 0xc4, 6, 0xc3], &[0xc3]);
+    assert_passes(&shown, "(ax, ds, cs)");
+    assert_eq!(stack_stores(&shown), [""; 0], "{shown}");
+    // The CS of a far function reached by `push cs; call near` is no argument.
+    let before = [&[0x0e][..], &pushed(&[1])].concat();
+    let shown = near_call(
+        &[&pushed(&[1])[..], &[0x0e]].concat(),
+        &[0xc3],
+        &[0xca, 2, 0],
+    );
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    assert!(stack_stores(&shown)[0].ends_with("= cs;"), "{shown}");
+    // A CS pushed in front of the argument is not one the call takes.
+    let shown = near_call(&before, &[0x83, 0xc4, 2, 0xc3], &[0xc3]);
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+}
+
+#[test]
+fn a_push_of_a_dos_call_keeps_its_line_where_it_is_needed() {
+    let cleanup = [0x83, 0xc4, 2, 0xc3];
+    // mov bp, sp; push 1; call; add sp, 2; mov ax, [bp-2]: read back
+    let before = [&[0x8b, 0xec][..], &pushed(&[1])].concat();
+    let after = [0x83, 0xc4, 2, 0x8b, 0x46, 0xfe, 0xc3];
+    let shown = near_call(&before, &after, &[0xc3]);
+    assert_passes(&shown, "(1)");
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    // mov bp, sp; sub bp, 2; mov [10], bp: the address of the slot is stored
+    let before = [
+        &[0x8b, 0xec, 0x83, 0xed, 2, 0x89, 0x2e, 0x10, 0][..],
+        &pushed(&[1]),
+    ]
+    .concat();
+    let shown = near_call(&before, &cleanup, &[0xc3]);
+    assert_passes(&shown, "(1)");
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+    // No count, no arguments: the push stays.
+    let shown = near_call(&pushed(&[1]), &[0xc3], &[0xc3]);
+    assert_passes(&shown, UNKNOWN_ARGUMENTS);
+    assert_eq!(stack_stores(&shown).len(), 1, "{shown}");
+}
+
+#[test]
+fn a_dos_call_without_its_pushes_runs_as_the_processor_does() {
+    // push 1; push 2; call F; add sp, 4; ret; F: ret
+    let mut code = pushed(&[1, 2]);
+    code.extend([0xe8, 4, 0, 0x83, 0xc4, 4, 0xc3]);
+    let (_, text) = run(&code);
+    assert_eq!(stack_stores(&text), [""; 0], "{text}");
+}

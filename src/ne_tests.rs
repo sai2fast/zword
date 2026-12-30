@@ -410,6 +410,23 @@ fn decompiled(graph: &crate::analysis::FunctionGraph) -> String {
         .join("\n")
 }
 
+/// The words a call passes are shown for DOS programs only.
+#[test]
+fn a_call_of_a_module_shows_no_words() {
+    // push ax; call F; add sp, 2; retf; F: retf
+    let one = [0x50, 0xe8, 4, 0, 0x83, 0xc4, 2, 0xcb, 0xcb];
+    let file = module(&[code(&one, Vec::new())], (1, 0), &[], &[0, 0]);
+    let image = open(&file).unwrap();
+    let limits = Limits {
+        max_instructions: 1000,
+        max_blocks: 100,
+    };
+    let entry = image.info.entry.unwrap();
+    let graph = crate::analysis::analyze_function(&image, entry, limits).unwrap();
+    let text = decompiled(&graph);
+    assert!(text.contains("(/* unknown arguments */)"), "{text}");
+}
+
 #[test]
 fn the_entry_decompiles_with_its_relocated_far_calls() {
     let file = entry_module();

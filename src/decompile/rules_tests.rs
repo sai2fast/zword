@@ -82,6 +82,7 @@ impl Sketch {
                 joined_lanes: false,
                 copied_unknowns: false,
                 dos_program: false,
+                dos_arguments: Default::default(),
                 one_path_result: None,
                 void_leftovers: Vec::new(),
                 device_memory: false,

@@ -21,7 +21,7 @@ use super::{
 use crate::analysis::InstructionRecord;
 
 /// The instruction of a record, or why its bytes are not one.
-pub(super) fn decode_record(record: &InstructionRecord) -> Result<Instruction, &'static str> {
+pub(crate) fn decode_record(record: &InstructionRecord) -> Result<Instruction, &'static str> {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return Err("invalid source byte encoding");

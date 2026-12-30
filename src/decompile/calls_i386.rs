@@ -3,8 +3,7 @@
 //!
 //! The register arguments are the convention's (ECX for `__thiscall`, ECX
 //! and EDX for `__fastcall`). The stack arguments are the words at the
-//! stack pointer of the call: the values the last stores to those slots
-//! before the call wrote (the pushes that set the call up). When the call's
+//! stack pointer of the call (`calls_stack_words.rs`). When the call's
 //! evidence fixes how many words it passes, exactly those are shown, and a
 //! word whose store is not found makes the argument list incomplete;
 //! without it, the stored words from the stack pointer up are shown as a
@@ -20,26 +19,24 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{
-    BinaryOp, CallConvention, Effect, I386Basis, I386Call, I386Kind, X86Implicit, X86Repeat,
-};
+use crate::ir::{BinaryOp, CallConvention, I386Basis, I386Call, I386Kind};
 use crate::ssa::Variable;
 use crate::x86_32_abi::import_evidence;
 
 use super::super::abi::{DataModel, ParamKind};
 use super::super::emit::writes_memory;
 use super::super::hir::{
-    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Class, Declared, Function, IntrinsicDef,
-    Issue, IssueKind, Op, RetLoc, Target, Terminator, Value, ValueId, VarId,
+    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Class, Declared, Function, Issue, IssueKind,
+    Op, RetLoc, Target, Terminator, Value, ValueId, VarId,
 };
 use super::super::origin::{AssumptionId, Basis, InsnIx};
 use super::super::protos;
 use super::super::structure_tail::joined_entry_offset_32;
 use super::super::summary::MAX_STACK_PARAMETERS;
+use super::stack_words::{self, WordCount, string_store};
 use super::{
-    ArgPlace, CallTable, Confidence, Frame, MAX_STACK_ARGUMENTS, MAX_STORE_WALK, RecoveredArg,
-    RecoveredCall, Source, entry_stack_offset, entry_value, narrow_argument, register,
-    unnamed_may_change,
+    ArgPlace, CallTable, Confidence, Frame, MAX_STACK_ARGUMENTS, RecoveredArg, RecoveredCall,
+    Source, entry_value, narrow_argument, register, unnamed_may_change,
 };
 
 /// Most stack words one call with a fixed count shows.
@@ -120,162 +117,22 @@ pub(super) fn arguments(
         );
         return (args, source);
     }
-    let Some(frame) = frame else {
-        return (args, source);
+    // A guess is shown as one whatever the call's evidence.
+    let (count, confidence) = match call.stack_words {
+        Some(_) => (WordCount::Fixed(wanted), confidence),
+        None => (WordCount::Guess(wanted), Confidence::Low),
     };
-    let Some(sp_at_call) = site
-        .args
-        .iter()
-        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
-        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
-    else {
-        return (args, source);
-    };
-    // The last store to each word before the call. The walk ends at the
-    // previous call, at a join, or at anything else that is not a store.
-    // A store that writes part of a word not yet found leaves that word
-    // unknown.
-    let mut slots: Vec<Option<Option<ValueId>>> = vec![None; wanted];
-    let mut memory = site.mem;
-    for _ in 0..MAX_STORE_WALK {
-        if let Some(store) = string_store(function, memory, frame.sp) {
-            // `rep movsd` into an argument that is a structure: its words
-            // are not what an earlier store left there.
-            let Some((offset, bytes)) = store.bytes else {
-                break;
-            };
-            let relative = offset.wrapping_sub(sp_at_call);
-            for (slot, found) in slots.iter_mut().enumerate() {
-                let start = 4 * slot as i64;
-                if found.is_none() && relative < start + 4 && relative + bytes > start {
-                    *found = Some(None);
-                }
-            }
-            memory = store.before;
-            continue;
-        }
-        let Some(Op::Store { mem_in, addr, v }) =
-            function.values.get(memory as usize).map(|value| &value.op)
-        else {
-            break;
-        };
-        if let Some(offset) = entry_stack_offset(function, *addr, frame.sp) {
-            let relative = offset.wrapping_sub(sp_at_call);
-            let bytes = i64::from(function.value(*v).bits.div_ceil(8));
-            for (slot, found) in slots.iter_mut().enumerate() {
-                let start = 4 * slot as i64;
-                if found.is_some() || relative >= start + 4 || relative + bytes <= start {
-                    continue;
-                }
-                *found = Some((relative == start && bytes == 4).then_some(*v));
-            }
-        } else if call.stack_words.is_some() {
-            // A store to an address not known to be outside the words may
-            // have changed one of them.
-            break;
-        }
-        memory = *mem_in;
-    }
-    let confidence = match call.stack_words {
-        Some(_) => confidence,
-        None => Confidence::Low,
-    };
-    for (index, slot) in slots.iter().enumerate() {
-        let Some(Some(value)) = slot else {
-            break;
-        };
-        // Without a fixed count only words no load reads back are shown.
-        let offset = sp_at_call + 4 * index as i64;
-        if call.stack_words.is_none() && !frame.is_outgoing(offset, 4) {
-            break;
-        }
-        args.push(RecoveredArg {
-            unknown: false,
-            place: ArgPlace::Stack {
-                offset: (4 * index) as u32,
-            },
-            value: *value,
-            confidence,
-            float: None,
-        });
-    }
+    args.extend(stack_words::arguments(
+        function,
+        site,
+        frame,
+        4,
+        0,
+        count,
+        confidence,
+        &|_, _| true,
+    ));
     (args, source)
-}
-
-/// What a string instruction stores.
-struct StringStore {
-    /// The memory before it.
-    before: ValueId,
-    /// The offset of its first byte from the stack pointer at entry and the
-    /// number of bytes. `None` where the start, the count or the direction
-    /// is not known: any byte may then have changed.
-    bytes: Option<(i64, i64)>,
-}
-
-/// The string instruction that left the memory `memory`.
-fn string_store(function: &Function, memory: ValueId, sp: VarId) -> Option<StringStore> {
-    let op = |value: ValueId| function.values.get(value as usize).map(|value| &value.op);
-    let intrinsic = match op(memory)? {
-        Op::Result { of, .. } => op(*of)?,
-        other => other,
-    };
-    let Op::Intrinsic { name, args } = intrinsic else {
-        return None;
-    };
-    let IntrinsicDef::Effect { effect, reads, .. } = function.intrinsics.get(*name as usize)?
-    else {
-        return None;
-    };
-    let Effect::X86String {
-        op: operation,
-        element_bits,
-        repeat,
-        ia32: true,
-    } = effect.as_ref()
-    else {
-        return None;
-    };
-    if !operation.writes_memory() {
-        return None;
-    }
-    let read = |variable: &Variable| {
-        let is_it = |var: &VarId| {
-            function
-                .vars
-                .get(usize::from(*var))
-                .is_some_and(|var| var.variable == *variable)
-        };
-        let index = reads.iter().position(is_it)?;
-        args.get(index).copied()
-    };
-    let register = |register: X86Implicit| {
-        read(&Variable::Register {
-            root: register.root(true).to_owned(),
-        })
-    };
-    let bytes = || {
-        let start = entry_stack_offset(function, register(X86Implicit::Di)?, sp)?;
-        let count = match repeat {
-            X86Repeat::None => 1,
-            _ => match op(register(X86Implicit::C)?)? {
-                Op::Const(count) => i64::try_from(count.get()).ok()?,
-                _ => return None,
-            },
-        };
-        // The convention has the flag clear at entry, and only `std` and
-        // `popf` set it.
-        let is_upward = match op(read(&Variable::DirectionFlag)?)? {
-            Op::Const(flag) => flag.get() == 0,
-            Op::LiveIn(_) => true,
-            _ => false,
-        };
-        let bytes = count.checked_mul(i64::from(*element_bits / 8))?;
-        is_upward.then_some((start, bytes))
-    };
-    Some(StringStore {
-        before: read(&Variable::Memory)?,
-        bytes: bytes(),
-    })
 }
 
 /// Mark as a guess each stack argument that is what EAX, ECX or EDX held
