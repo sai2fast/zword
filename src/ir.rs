@@ -47,6 +47,7 @@ mod x86_32_ir;
 mod x86_byte_order;
 #[path = "x86_core.rs"]
 mod x86_core;
+pub(crate) use x86_core::may_write;
 #[cfg(test)]
 #[path = "x86_eval.rs"]
 mod x86_eval;

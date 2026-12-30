@@ -3354,7 +3354,11 @@ mod tests {
     /// calls are settled over the closure.
     #[test]
     fn a_truncated_first_traversal_is_examined_in_intel_mac_code() {
-        for profile in [AnalysisProfile::PreOutputs026, AnalysisProfile::Current] {
+        for profile in [
+            AnalysisProfile::PreOutputs026,
+            AnalysisProfile::PreOutputs027,
+            AnalysisProfile::Current,
+        ] {
             let root = fixtures::Scratch::new("closure-limits-intel");
             let binary_id = import_fixture(&root.0, &truncated_image_bytes(false, 0));
             let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();

@@ -1,0 +1,159 @@
+//! Machine code of dispatches through a table of addresses that no guard
+//! or only a narrow one bounds. GNU as made the bytes, and the comments are objdump's. The table is
+//! at 0x402000, and one `ret` stands behind the function.
+
+use super::super::forms::Form;
+
+/// Nothing bounds the index: a discriminant loaded from memory.
+#[rustfmt::skip]
+pub(super) const OPEN: Form = Form {
+    code: &[
+        0x8b, 0x07,                                     // 0x401000 mov eax,[rdi]
+        0xff, 0x24, 0xc5, 0x00, 0x20, 0x40, 0x00,       // 0x401002 jmp [rax*8+0x402000]
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x401009 mov eax,0x0
+        0xc3,                                           // 0x40100e ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x40100f mov eax,0x1
+        0xc3,                                           // 0x401014 ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x401015 mov eax,0x2
+        0xc3,                                           // 0x40101a ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x40101b mov eax,0x3
+        0xc3,                                           // 0x401020 ret
+        0xc3,                                           // 0x401021 ret
+    ],
+    size: 0x21,
+    jump: 0x401002,
+    cases: &[0x401009, 0x40100f, 0x401015, 0x40101b],
+};
+
+/// A mask bounds the index.
+#[rustfmt::skip]
+pub(super) const MASKED: Form = Form {
+    code: &[
+        0x83, 0xe7, 0x03,                               // 0x401000 and edi,0x3
+        0xff, 0x24, 0xfd, 0x00, 0x20, 0x40, 0x00,       // 0x401003 jmp [rdi*8+0x402000]
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x40100a mov eax,0x0
+        0xc3,                                           // 0x40100f ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x401010 mov eax,0x1
+        0xc3,                                           // 0x401015 ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x401016 mov eax,0x2
+        0xc3,                                           // 0x40101b ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x40101c mov eax,0x3
+        0xc3,                                           // 0x401021 ret
+        0xc3,                                           // 0x401022 ret
+    ],
+    size: 0x22,
+    jump: 0x401003,
+    cases: &[0x40100a, 0x401010, 0x401016, 0x40101c],
+};
+
+/// Two dispatches, each with a table of its own.
+#[rustfmt::skip]
+pub(super) const TWO_OPEN: Form = Form {
+    code: &[
+        0x8b, 0x07,                                     // 0x401000 mov eax,[rdi]
+        0x85, 0xf6,                                     // 0x401002 test esi,esi
+        0x74, 0x07,                                     // 0x401004 je 40100d
+        0xff, 0x24, 0xc5, 0x00, 0x20, 0x40, 0x00,       // 0x401006 jmp [rax*8+0x402000]
+        0xff, 0x24, 0xc5, 0x20, 0x20, 0x40, 0x00,       // 0x40100d jmp [rax*8+0x402020]
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x401014 mov eax,0x0
+        0xc3,                                           // 0x401019 ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x40101a mov eax,0x1
+        0xc3,                                           // 0x40101f ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x401020 mov eax,0x2
+        0xc3,                                           // 0x401025 ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x401026 mov eax,0x3
+        0xc3,                                           // 0x40102b ret
+        0xb8, 0x04, 0x00, 0x00, 0x00,                   // 0x40102c mov eax,0x4
+        0xc3,                                           // 0x401031 ret
+        0xb8, 0x05, 0x00, 0x00, 0x00,                   // 0x401032 mov eax,0x5
+        0xc3,                                           // 0x401037 ret
+        0xb8, 0x06, 0x00, 0x00, 0x00,                   // 0x401038 mov eax,0x6
+        0xc3,                                           // 0x40103d ret
+        0xb8, 0x07, 0x00, 0x00, 0x00,                   // 0x40103e mov eax,0x7
+        0xc3,                                           // 0x401043 ret
+        0xc3,                                           // 0x401044 ret
+    ],
+    size: 0x44,
+    jump: 0x401006,
+    cases: &[0x401014, 0x40101a, 0x401020, 0x401026, 0x40102c, 0x401032, 0x401038, 0x40103e],
+};
+
+/// The code has a number that can be the address of a row.
+#[rustfmt::skip]
+pub(super) const NAMES_AN_ADDRESS: Form = Form {
+    code: &[
+        0x8b, 0x07,                                     // 0x401000 mov eax,[rdi]
+        0xbe, 0x10, 0x20, 0x40, 0x00,                   // 0x401002 mov esi,0x402010
+        0xff, 0x24, 0xc5, 0x00, 0x20, 0x40, 0x00,       // 0x401007 jmp [rax*8+0x402000]
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x40100e mov eax,0x0
+        0xc3,                                           // 0x401013 ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x401014 mov eax,0x1
+        0xc3,                                           // 0x401019 ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x40101a mov eax,0x2
+        0xc3,                                           // 0x40101f ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x401020 mov eax,0x3
+        0xc3,                                           // 0x401025 ret
+        0xc3,                                           // 0x401026 ret
+    ],
+    size: 0x26,
+    jump: 0x401007,
+    cases: &[0x40100e, 0x401014, 0x40101a, 0x401020],
+};
+
+/// The guard reads the low byte of an index that other blocks set, over a call.
+#[rustfmt::skip]
+pub(super) const NARROW_GUARD: Form = Form {
+    code: &[
+        0x53,                                           // 0x401000 push rbx
+        0x40, 0x0f, 0xb6, 0xdf,                         // 0x401001 movzx ebx,dil
+        0x85, 0xf6,                                     // 0x401005 test esi,esi
+        0x74, 0x04,                                     // 0x401007 je 40100d
+        0x40, 0x0f, 0xb6, 0xde,                         // 0x401009 movzx ebx,sil
+        0x90,                                           // 0x40100d nop
+        0x80, 0xfb, 0x04,                               // 0x40100e cmp bl,0x4
+        0x73, 0x0c,                                     // 0x401011 jae 40101f
+        0xe8, 0x27, 0x00, 0x00, 0x00,                   // 0x401013 call 40103f
+        0xff, 0x24, 0xdd, 0x00, 0x20, 0x40, 0x00,       // 0x401018 jmp [rbx*8+0x402000]
+        0x31, 0xc0,                                     // 0x40101f xor eax,eax
+        0x5b,                                           // 0x401021 pop rbx
+        0xc3,                                           // 0x401022 ret
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x401023 mov eax,0x0
+        0x5b,                                           // 0x401028 pop rbx
+        0xc3,                                           // 0x401029 ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x40102a mov eax,0x1
+        0x5b,                                           // 0x40102f pop rbx
+        0xc3,                                           // 0x401030 ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x401031 mov eax,0x2
+        0x5b,                                           // 0x401036 pop rbx
+        0xc3,                                           // 0x401037 ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x401038 mov eax,0x3
+        0x5b,                                           // 0x40103d pop rbx
+        0xc3,                                           // 0x40103e ret
+        0xc3,                                           // 0x40103f ret
+    ],
+    size: 0x3f,
+    jump: 0x401018,
+    cases: &[0x401023, 0x40102a, 0x401031, 0x401038],
+};
+
+/// A `lea` names the data behind the four rows.
+#[rustfmt::skip]
+pub(super) const LEA_BEHIND: Form = Form {
+    code: &[
+        0x8b, 0x07,                                     // 0x401000 mov eax,[rdi]
+        0x48, 0x8d, 0x35, 0x17, 0x10, 0x00, 0x00,       // 0x401002 lea rsi,[rip+0x1017] # 402020
+        0xff, 0x24, 0xc5, 0x00, 0x20, 0x40, 0x00,       // 0x401009 jmp [rax*8+0x402000]
+        0xb8, 0x00, 0x00, 0x00, 0x00,                   // 0x401010 mov eax,0x0
+        0xc3,                                           // 0x401015 ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,                   // 0x401016 mov eax,0x1
+        0xc3,                                           // 0x40101b ret
+        0xb8, 0x02, 0x00, 0x00, 0x00,                   // 0x40101c mov eax,0x2
+        0xc3,                                           // 0x401021 ret
+        0xb8, 0x03, 0x00, 0x00, 0x00,                   // 0x401022 mov eax,0x3
+        0xc3,                                           // 0x401027 ret
+        0xc3,                                           // 0x401028 ret
+    ],
+    size: 0x28,
+    jump: 0x401009,
+    cases: &[0x401010, 0x401016, 0x40101c, 0x401022],
+};

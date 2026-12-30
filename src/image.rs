@@ -223,6 +223,10 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// See [`Image::lea_data_targets`].
+    lea_data_targets: OnceLock<Option<Vec<u64>>>,
+    /// See [`Image::absolute_data_operands`].
+    absolute_data_operands: OnceLock<Option<Vec<u64>>>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
     /// See [`Image::macho_handlers`].
@@ -2409,6 +2413,17 @@ impl Image {
                 .evidence_symbols()
                 .binary_search_by_key(&address, |&(start, _, _)| start)
                 .is_ok()
+    }
+
+    /// Where the function symbol of `address` ends, when it declares a size.
+    /// `function_extents` keeps the end of the unwind row where both exist.
+    pub(crate) fn function_symbol_end(&self, address: u64) -> Option<u64> {
+        let symbols = self.evidence_symbols();
+        let at = symbols
+            .binary_search_by_key(&address, |&(start, _, _)| start)
+            .ok()?;
+        let size = symbols[at].1.filter(|&size| size != 0)?;
+        address.checked_add(size)
     }
 
     pub(crate) fn function_extents(&self) -> &BTreeMap<u64, Option<u64>> {
@@ -6735,6 +6750,52 @@ impl Image {
         }))
     }
 
+    /// The addresses outside executable segments that a RIP-relative `lea`
+    /// of the image names, sorted. x86-64 only; None when the code was not
+    /// read in full. Read once.
+    pub(crate) fn lea_data_targets(&self) -> Option<&[u64]> {
+        self.function_evidence
+            .lea_data_targets
+            .get_or_init(|| crate::x86_code_scan::lea_data_targets(self))
+            .as_deref()
+    }
+
+    /// The addresses in loaded segments outside the code that an x86-64
+    /// instruction of the image has as the displacement of a memory operand
+    /// or as an immediate, other than those of [`Self::lea_data_targets`],
+    /// sorted. Data need not begin at one: a compiler takes the lowest index
+    /// of a table off its displacement, and a number can look like an
+    /// address. None when the code was not read in full. Read once.
+    pub(crate) fn absolute_data_operands(&self) -> Option<&[u64]> {
+        self.function_evidence
+            .absolute_data_operands
+            .get_or_init(|| crate::x86_code_scan::absolute_data_operands(self))
+            .as_deref()
+    }
+
+    /// Whether a linked ELF64 image is loaded at the addresses it was linked
+    /// for, so that its data is in the file as the program sees it. None when
+    /// it is not such an image, and when the loader stores addresses that no
+    /// table of relocations lists: packed relocations, or a moved image
+    /// without a dynamic section.
+    pub(crate) fn elf_loads_where_linked(&self) -> Option<bool> {
+        /// DT_RELR and the packed tables of Android's linker.
+        const PACKED: [u64; 4] = [36, 0x6000_000f, 0x6000_0011, 0x6fff_e000];
+        let fixed = self.elf_metadata.lifecycle_file_type? == elf::ET_EXEC;
+        if !self.elf_metadata.little_endian_elf64 {
+            return None;
+        }
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes().ok()? else {
+            return fixed.then_some(true);
+        };
+        for row in dynamic.as_chunks::<16>().0 {
+            if PACKED.contains(&u64_at(row, 0, endian).ok()?) {
+                return None;
+            }
+        }
+        Some(fixed)
+    }
+
     /// What the ELF unwind index's frame descriptions say about the code at
     /// each row's start: the rows that run in a frame entered elsewhere (a
     /// compiler-split cold part), with the end of the range each covers, and
@@ -6804,6 +6865,18 @@ impl Image {
                 Some(crate::unwind_fragments::cover(&rows, layout, read))
             })
             .as_ref()
+    }
+
+    /// The range the ELF unwind index declares for the x86-64 function that
+    /// starts at exactly `address`. As with
+    /// [`Self::pe_x64_unwind_owner_extent`], a row that could not be read or
+    /// that another row overlaps gives no extent.
+    pub(crate) fn elf_x64_unwind_extent(&self, address: u64) -> Option<Range<u64>> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let (start, end) = self.unwind_cover()?.range(address)?;
+        (start == address).then_some(start..end)
     }
 
     /// What the exception directory of a PE32+ x64 image says about the
