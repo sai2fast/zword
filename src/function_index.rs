@@ -167,6 +167,10 @@ const SPLIT_KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-split-kern
 /// lacks most functions of a program without symbols, so it is built again.
 /// (v22 to v26 name the profiles of other images.)
 const FRAME_STARTS_FUNCTION_INDEX_PROFILE: &str = "function-index-v27-elf-frame-starts";
+/// A plain DOS program, with the functions only the cases of a `switch` lead
+/// to and without those in a data segment of jump slots. An index of 0.2.7,
+/// under v6, is built again.
+const DOS_FUNCTION_INDEX_PROFILE: &str = "function-index-v28-dos-switches";
 /// The name the PLT-alias profile had on the branch of PR #35 before it was
 /// merged with the ARM32 one, which also took v15. An index saved under it
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
@@ -1098,6 +1102,8 @@ fn index_path(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
 fn profile_for_format(format: &str) -> &'static str {
     if format == crate::xbe::FORMAT {
         XBE_FUNCTION_INDEX_PROFILE
+    } else if format == crate::mz::FORMAT {
+        DOS_FUNCTION_INDEX_PROFILE
     } else {
         FUNCTION_INDEX_PROFILE
     }
@@ -1119,6 +1125,11 @@ fn later_elf_profile(format: &str, architecture: &str) -> Option<&'static str> {
         crate::riscv::RV64_ARCHITECTURE => None,
         _ => Some(POWER_ELF_FUNCTION_INDEX_PROFILE),
     }
+}
+
+/// Whether an index is one 0.2.7 made of a DOS program (v6).
+fn lacks_dos_switches(header: &FunctionIndexHeader) -> bool {
+    header.format == crate::mz::FORMAT && header.profile == FUNCTION_INDEX_PROFILE
 }
 
 fn is_arm64_macho(format: &str, architecture: &str) -> bool {
@@ -1268,7 +1279,8 @@ fn open(
             || (crate::discovery::searches_frame_starts(&header.format, &header.architecture)
                 && header.profile == FRAME_STARTS_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
-                && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)),
+                && header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE)
+            || lacks_dos_switches(&header)),
         "function index has another schema or profile"
     );
     ensure!(
@@ -1376,6 +1388,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Stored> {
             Ok(index) if index.header.profile == UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE => {
                 Stored::Absent
             }
+            Ok(index) if lacks_dos_switches(&index.header) => Stored::Absent,
             // An ARM32 index built before direct branches that leave their
             // function started one (v15, v17), or before import stubs were
             // named (v18, v19).
@@ -3328,6 +3341,15 @@ mod tests {
         let loaded = nav_file::pack(MAGIC, &[&bytes, &[], &[], &[]], MAX_INDEX_BYTES).unwrap();
         let old = open(loaded, &header.binary_id, || None).unwrap();
         publish(root, &header.binary_id, old).unwrap();
+    }
+
+    #[test]
+    fn a_dos_index_of_0_2_7_is_built_again() {
+        let (scratch, id, index) = built("fnidx-dos", &crate::mz::tests::sample().file());
+        assert_eq!(index.header.profile, DOS_FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Ready(_)));
+        publish_empty(&scratch.0, &index, FUNCTION_INDEX_PROFILE);
+        assert!(matches!(load(&scratch.0, &id).unwrap(), Stored::Absent));
     }
 
     fn check_kernel_upgrade(

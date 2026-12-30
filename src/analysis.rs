@@ -6908,6 +6908,9 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        (crate::mz::FORMAT, crate::ne::ARCHITECTURE) => {
+            crate::jump_table_x86_16::infer_all(image, graph)
+        }
         (crate::gba::FORMAT, _) => crate::gba_flow::infer_all(image, graph),
         ("elf" | "pe", "i386") if i386_table_scope::active() => {
             crate::i386_jump_table::infer_all(image, graph, finished)
@@ -8722,6 +8725,10 @@ fn verified_dispatch(
     {
         return None;
     }
+    // A 16-bit switch may be entered by the taken edge of its guard, over a
+    // jump to the default or out of a search loop.
+    let guard_enters = crate::jump_table_x86_16::is_encoding(&dispatch.evidence.encoding);
+    let guarded_entry = (dispatch.evidence.guard_address, dispatch.protected_start);
     let mut reentries = Vec::new();
     let mut owner = None;
     for block in &graph.blocks {
@@ -8732,6 +8739,7 @@ fn verified_dispatch(
             for &target in &record.successors {
                 if !protected.contains(&target)
                     || alternate_entry == Some((record.address, target))
+                    || (guard_enters && (record.address, target) == guarded_entry)
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
                         || crate::i386_jump_table::starts_range(dispatch, record.address)

@@ -21,7 +21,7 @@ pub(crate) const ARCH: &str = "com";
 /// Where DOS puts the first byte of the file in its segment.
 const ENTRY: u16 = 0x100;
 /// The segment, counted from the first byte of the file.
-const PARAGRAPH: u16 = 0xfff0;
+const PARAGRAPH: u16 = mz::PSP_PARAGRAPH;
 /// DOS loads no longer file: the segment also holds the 256 bytes before it
 /// and one word of stack.
 const MAX_BYTES: u64 = 0x1_0000 - ENTRY as u64 - 2;

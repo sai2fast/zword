@@ -8,6 +8,7 @@ It was tried on 124 programs of FreeDOS and other free software, among them outp
 
 ```sh
 zword inspect game.exe                 # header, segments, where each one comes from
+zword unpack-dos game.exe              # the original of a packed program
 zword functions game.exe
 zword decompile game.exe 0x10000000    # one function
 zword find-string game.exe "Hello"
@@ -42,7 +43,24 @@ The same byte has many `segment:offset` names. Zword knows a segment from the en
 - **Returns:** Zword follows the stack of each function. A return where the top of the stack is not known to be the return address is not shown as a return.
 - **Arithmetic:** as a 286 or later processor does it: an 8086 pushes another value for `push sp` and does not cut shift counts to 5 bits. `mul`, `imul`, `div`, `idiv`, rotates, shifts, `loop`, `loope`, `loopne` and `jcxz`. A function that divides is `partial`: a divisor of 0, or a quotient that does not fit, raises interrupt 0, and the text only says so.
 - **String instructions:** one without a repeat prefix is a plain load, store or comparison where the function itself set the direction flag. Every other one is shown as one operation, such as `__rep_movsb(…)`, with the registers it takes.
+- **Jump slots:** programs with overlays call through far jumps in their data segment, which they fill in at run time. A far call to such a slot (`jmp far`, or zero bytes, in the segment the startup code loads first into DS or SS) does not make that segment code. If a relocation patches the slot's jump, its target is a function. The functions behind an empty slot are unknown. The call keeps the address of the slot in both cases.
+- **`switch` tables** of Borland C, in both of its forms. The dense one compares `bx` with the highest case and jumps through `cs:[bx + table]`; it is shown as `switch`. The sparse one searches a list of case values with `loop`; its case bodies are shown under labels, and the graph's table evidence holds the values (`index_remap`). The number of rows comes from the code, never from a guess, and the table and all targets must lie in the code segment.
 - **DOS services:** `int 21h` has the name of its service where AH is a proven constant: `__int_21h_open(…)`. Three services and `int 20h` end the program, and a function ends there.
+
+## Strings and data
+
+`find-string` lists the functions that use a string, and `xrefs` the uses of a data address. 16-bit code names data by an offset in a segment, so Zword reports an address only where the code joins the two:
+
+- a memory operand at a fixed offset, such as `mov ax, [1234h]`
+- a far pointer that is pushed, such as `push ds; push 1234h`
+- the pointer in `ds:dx` of a DOS service (`int 21h`) that takes one, where the code loads AH and DX with numbers
+- a far pointer set in two registers or two neighbouring words of memory by consecutive instructions
+
+The segment comes from a relocated segment number, or from DS. Zword takes the program's data segment from the first load of DS at the entry, or else from the most frequent one, and assumes that DS holds it at the start of each function. In a `.COM` program it is the only segment. All of these references are inferred:
+
+- A function that runs with its caller's DS, as assembly routines can, gets addresses in the wrong segment.
+- Other near pointers (`push 1234h` alone) are not reported, because they look like any other number. Neither are far pointers stored in data, such as tables of strings. A string with no function listed can therefore be in use.
+- Text in the characters of an old code page is split at each character outside ASCII. Search for a part without one.
 
 ## Results and calls
 
@@ -58,18 +76,31 @@ A register nobody knows the value of has the name of the place that left it so, 
 
 | File or code | Answer |
 | --- | --- |
-| Packed with UPX, EXEPACK, PKLITE, LZEXE or DIET | refused, with the name of the packer: the program's own code is there only after it unpacked itself. Unpack it first |
+| Packed with UPX, EXEPACK, PKLITE, LZEXE or DIET | refused, with the name of the packer: the program's own code is there only after it unpacked itself. Unpack it first; for EXEPACK and PKLITE, [Zword can](#packed-programs) |
 | Bytes after the load image: overlays, another program, the program behind a DOS extender | named in the warnings, not read |
 | `int 34h` to `int 3dh` | calls of a floating-point emulator, whose operands follow the interrupt. The function ends there, `partial` |
 | `int 3fh` | the overlay manager. The function ends there, `partial` |
 | PE, NE, LE and LX files | not plain DOS programs. They are recognized as before, and their DOS stub is not analysed |
 
+## Packed programs
+
+`inspect` reports a packer Zword can undo in `dos_packer`, and `zword unpack-dos` (MCP `unpack_dos_program`) writes the original program as a new MZ file, to analyze in its place:
+
+| Packer | Supported | Refused |
+| --- | --- | --- |
+| EXEPACK | headers of 16 and 18 bytes | other header sizes |
+| PKLITE | 1.00 to 1.15, small and large programs | extra compression, 1.20 and later |
+
+The data is decoded directly and no code of the program runs. The decoded program must agree with what the packer stored about it: for PKLITE the original header, with its image size, relocation count and registers, and for EXEPACK the sizes. Otherwise it is refused. Packed `.COM` programs are not supported.
+
+Data after the packed program image, such as overlays, is not copied. `trailing_bytes` gives its size.
+
 ## Limits
 
-- A string or variable that code names by its offset in DS has no use listed: which segment DS holds is not followed. `find-string` finds the text and its address, but not who uses it. The use listed for the first string of a segment is the place that loads the segment.
+- The first string of a segment also lists the places that load the segment.
 - Functions are found from the entry, by calls and jumps, and by the usual start of a function. One that only a table or a pointer leads to can be missing.
 - In a file whose near calls lead to more than 32,768 different places, which no real program has, the called places are not listed as functions, and a warning says so. One can still be analyzed by its address.
-- `switch` tables are not resolved.
+- `switch` tables of other compilers are not resolved, such as the Microsoft C form (`shl ax, 1; xchg ax, bx; jmp cs:[bx + table]`).
 - A `ret` in the entry function of an `.EXE` is shown as a return, although DOS leaves no address there. In a `.COM` file it ends the program.
 - Calls show no arguments, and the result of a call is not followed into the caller.
 - Named, but not translated: access to I/O ports, `cli` and `sti`, decimal arithmetic, the flags as a word (`pushf`, `popf`, `lahf`), `iret`, x87 instructions and 32-bit registers.

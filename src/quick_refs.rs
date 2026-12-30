@@ -73,7 +73,9 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 ///
 /// v5 (0.2.7) records the uses of variables in the zero-filled part of a
 /// segment, and the addresses that ARM32 code builds.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
+///
+/// v6 records the data addresses that the code of DOS programs names.
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v6";
 /// The data reference model of ARM32 images other than those of a Game Boy
 /// Advance.
 const ARM32_MODEL: &str = "ARM32: in code that a function's entry leads to, the word of a \
@@ -81,14 +83,16 @@ const ARM32_MODEL: &str = "ARM32: in code that a function's entry leads to, the 
      one or as a distance that the same straight run adds to PC, and adr";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
-const PARTIAL_NAME: &str = "quick-references-v5.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v6.zwi";
+const PARTIAL_NAME: &str = "quick-references-v6.partial";
 /// The files of earlier profiles. They are never read, and a build removes them.
-const STALE_NAMES: [&str; 4] = [
+const STALE_NAMES: [&str; 6] = [
     "quick-references-v2.zwi",
     "quick-references-v2.partial",
     "quick-references-v4.zwi",
     "quick-references-v4.partial",
+    "quick-references-v5.zwi",
+    "quick-references-v5.partial",
 ];
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
@@ -1213,7 +1217,7 @@ fn scan_x86(
     window: &mut CodeWindow<'_>,
     bits: u32,
     info: &mut InstructionInfoFactory,
-    dos: Option<&crate::mz::Program>,
+    dos: Option<(&crate::mz::Program, &crate::dos_data::Segments)>,
 ) -> bool {
     let image = window.image();
     let mut cursor = scan.start;
@@ -1222,6 +1226,7 @@ fn scan_x86(
     // the instruction count then.
     let mut address_register: Option<(Register, u64, u32)> = None;
     let mut count = 0_u32;
+    let mut dos_data = dos.map(|(_, segments)| crate::dos_data::Reader::new(segments));
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
         let chunk = window.get(cursor, want);
@@ -1298,7 +1303,12 @@ fn scan_x86(
                     .then(|| x86_static_memory(instruction))
                     .flatten()
             };
-            if let Some(program) = dos {
+            if let Some(data) = &mut dos_data
+                && let Some((kind, address)) = data.read(&decoder, &instruction, info)
+            {
+                scan.data(kind, source, address, size);
+            }
+            if let Some((program, _)) = dos {
                 let kind = match instruction.flow_control() {
                     FlowControl::Call => RefKind::Call,
                     FlowControl::UnconditionalBranch => RefKind::Jump,
@@ -2826,6 +2836,8 @@ pub fn build(
     let layout = Layout::new(image);
     let mut window = CodeWindow::new(image);
     let mut info = InstructionInfoFactory::new();
+    let dos_segments = image.mz().map(crate::dos_data::Segments::new);
+    let dos = image.mz().zip(dos_segments.as_ref());
     let fraction = |next: usize| {
         if function_count == 0 {
             1.0
@@ -2901,7 +2913,7 @@ pub fn build(
                     scan_x86(&mut scan, &mut window, 32, &mut info, None)
                 }
                 Some(InstructionSet::X86_16) => {
-                    scan_x86(&mut scan, &mut window, 16, &mut info, image.mz())
+                    scan_x86(&mut scan, &mut window, 16, &mut info, dos)
                 }
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) if image.info.format == crate::gba::FORMAT => {
@@ -3054,8 +3066,9 @@ pub fn build(
             Some(InstructionSet::X86_16) if image.mz().is_some() => {
                 "DOS program: near calls and jumps within their segment's 64 KiB window, far calls \
                  and jumps whose segment a relocation patches, and each relocated segment word as a \
-                 reference to the start of that segment; offsets in 16-bit memory operands, \
-                 immediates and stored pointers are not matched to addresses"
+                 reference to the start of that segment; fixed memory operands and far pointers \
+                 the code builds, with segments inferred from relocations and the program's data \
+                 segment; near pointers and stored pointers are not matched to addresses"
             }
             Some(InstructionSet::X86_16) => {
                 "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`switch` tables in DOS programs.** The two forms Borland C emits, whose tables lie in the code segment, are resolved: functions and segments that only a case leads to are found, and a dense `switch` is shown as one. The length of a table comes from the code, never from a guess. See [DOS programs](docs/dos.md).
+- **Unpacking of DOS programs: `zword unpack-dos` (MCP `unpack_dos_program`).** `inspect` names the packer of a DOS program packed with EXEPACK or PKLITE (`dos_packer`), and the command writes the original program, with its relocations and registers, as a new file to analyze. No code of the program runs. PKLITE's extra compression and versions from 1.20 are refused. See [Packed programs](docs/dos.md#packed-programs).
+- **Uses of strings and variables in DOS programs.** `find-string` lists the functions that use a string of a DOS program, and `xrefs` the uses of a data address. An address is reported only where the code joins an offset to a known segment: a fixed memory operand, a far pointer it pushes or stores, or the pointer it passes to a DOS service in `ds:dx`. Other near pointers and far pointers in data are not matched. See [Strings and data](docs/dos.md#strings-and-data).
+
+### Fixed
+
+- **The data segment of a DOS program with overlays stays data.** Such programs call through far jumps in their data segment, which they fill in when they load an overlay. Zword took the whole segment for code because of these calls. A slot whose jump the file already holds is followed to its function.
+
 ## 0.2.7 · 2026-12-29
 
 ### Added
