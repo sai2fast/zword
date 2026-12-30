@@ -7507,6 +7507,28 @@ fn decompile_function(
             "note": UNIFORM_ARM_MODE,
         });
     }
+    if options.with_evidence
+        && options.offset == 0
+        && !options.compact_evidence
+        && session.reply_bytes.is_none()
+        && !session.out_of_budget()
+        && quick.graph.artifact_id == artifact.graph_artifact_id
+        && let Ok((graph, _)) = store::load_function_graph(
+            session.root,
+            session.binary_id,
+            entry,
+            Some(&quick.graph.artifact_id),
+            8192,
+            1024,
+        )
+        && graph.arm_mode == Some(ArmMode::Thumb)
+        && graph.format == "elf"
+        && let Ok(Ok((_, image))) = session.image()
+    {
+        if let Some(witness) = crate::analysis::callback_evidence(&graph, image) {
+            result["decompilation"]["thumb_callback_sources"] = witness;
+        }
+    }
     if let Some(confidence) = &artifact.confidence {
         result["decompilation"]["confidence"] = json!(confidence);
         if confidence.abi_assumed_calls > 0 || confidence.heuristic_arity_calls > 0 {

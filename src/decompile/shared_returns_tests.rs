@@ -237,13 +237,10 @@ fn a_thumb_result_joined_with_the_first_argument_is_returned() {
     // cmp r0, r1; bne out; mov r0, r2; out: bx lr
     let branch = halves(&[0x4288, 0xd100, 0x4610, 0x4770]);
     assert_result("branch", Cpu::Thumb, &branch, &["arm_r0", "arm_r2"]);
-    // cmp r0, r1; it ne; bxne lr; mov r0, r2; bx lr: a return in an IT block
-    // is not modeled, and the function says so.
+    // cmp r0, r1; it ne; bxne lr; mov r0, r2; bx lr: the false arm updates R0,
+    // while the true arm returns the first argument unchanged.
     let it = halves(&[0x4288, 0xbf18, 0x4770, 0x4610, 0x4770]);
-    assert_eq!(
-        decompile(Cpu::Thumb, &it).decompilation.status,
-        DecompilationStatus::Partial
-    );
+    assert_result("guarded return", Cpu::Thumb, &it, &["arm_r0", "arm_r2"]);
     // cbz r0, out; ldr r0, [r0]; out: bx lr
     let load = halves(&[0xb100, 0x6800, 0x4770]);
     assert_result("cbz", Cpu::Thumb, &load, &["arm_r0", "*(uint32_t*)"]);
