@@ -72,10 +72,11 @@ enum Under {
     Kept,
 }
 
-/// Decide [`Function::narrow_result`] of a simplified function.
-pub fn settle(function: &mut Function) {
+/// Decide [`Function::narrow_result`] of a simplified function. With `shifts`
+/// (outputs of 0.2.7) a result made from a bit above the part is none.
+pub fn settle(function: &mut Function, shifts: bool) {
     function.narrow_result = None;
-    let Some((result, constants)) = decide(function) else {
+    let Some((result, constants)) = decide(function, shifts) else {
         return;
     };
     // `mov eax, 0xffffffff` returns the byte 0xff.
@@ -91,7 +92,7 @@ pub fn settle(function: &mut Function) {
 }
 
 /// The result and the constants returned that say more than it holds.
-fn decide(function: &Function) -> Option<(NarrowResult, Vec<ValueId>)> {
+fn decide(function: &Function, shifts: bool) -> Option<(NarrowResult, Vec<ValueId>)> {
     let mut walk = Walk {
         function,
         register: 0,
@@ -122,6 +123,9 @@ fn decide(function: &Function) -> Option<(NarrowResult, Vec<ValueId>)> {
         roots.push(walk.node(value, false));
     }
     let nodes = walk.reached(&roots)?;
+    if shifts && walk.read_past_part(&nodes) {
+        return None;
+    }
     let states = walk.states(&nodes)?;
     let state = |node: &Node| {
         nodes
@@ -459,6 +463,65 @@ impl Walk<'_> {
                 | &Op::Select { t: a, f: b, .. } => {
                     add(a);
                     add(b);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the result is computed from a bit that stands above a part an
+    /// instruction wrote: `or cl, 0xff; mov eax, ecx; sar eax, 28; or eax, 2`
+    /// reads all of ECX, so what stands above CL is no leftover. `nodes` are
+    /// the values the result is made of. A shift right among them, or below
+    /// one of them, brings such a bit down.
+    fn read_past_part(&self, nodes: &[Node]) -> bool {
+        let function = self.function;
+        let mut seen: Vec<(ValueId, bool)> = Vec::new();
+        let mut open: Vec<(ValueId, bool)> = nodes.iter().map(|&(id, _)| (id, false)).collect();
+        while let Some((id, shifted)) = open.pop() {
+            if seen.contains(&(id, shifted)) {
+                continue;
+            }
+            if seen.len() == MAX_VALUES {
+                return false;
+            }
+            seen.push((id, shifted));
+            match function.value(id).op {
+                Op::Insert { lo: 0, v, .. }
+                    if shifted && matches!(function.value(v).bits, 8 | 16) =>
+                {
+                    return true;
+                }
+                Op::Bin(
+                    BinaryOp::ShiftRight
+                    | BinaryOp::ShiftArithmeticRight
+                    | BinaryOp::X86ShiftRight
+                    | BinaryOp::X86ShiftArithmeticRight,
+                    a,
+                    _,
+                ) => open.push((a, true)),
+                // Below a mask no bit above a part is left.
+                Op::Bin(BinaryOp::And, a, b)
+                    if self.fits(a, 16) != Some(false) || self.fits(b, 16) != Some(false) => {}
+                Op::Bin(
+                    BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor,
+                    a,
+                    b,
+                ) => open.extend([(a, shifted), (b, shifted)]),
+                Op::Select { t, f, .. } => open.extend([(t, shifted), (f, shifted)]),
+                Op::Ext { v, .. } | Op::Extract { lo: 0, v }
+                    if function.value(v).bits.min(function.value(id).bits) > 16 =>
+                {
+                    open.push((v, shifted));
+                }
+                Op::Phi { ref inputs, .. } => {
+                    open.extend(inputs.iter().map(|&(_, input)| (input, shifted)));
                 }
                 _ => {}
             }

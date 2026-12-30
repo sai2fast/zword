@@ -2783,7 +2783,7 @@ fn native_forked(
                     if profile.passes.contains(PassSet::EMIT) {
                         calls::keep_checked_results(&mut function);
                     }
-                    super::narrow_results::settle(&mut function);
+                    super::narrow_results::settle(&mut function, profile.has_outputs_027());
                 }
                 let stats = super::condense_canary::run_and_simplify(
                     &mut function,
