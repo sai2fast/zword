@@ -1450,6 +1450,11 @@ pub struct Function {
     /// division without a result raises interrupt 0 and does not go on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dos_program: bool,
+    /// Every return of the function is reached with a value in the integer
+    /// return register that an instruction makes for it and for nothing else
+    /// (`return_uses::makes_an_integer_result`, semantic profile bit 88).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub integer_made: bool,
     /// The integer return register, where a return also shows its value if some
     /// path reaches it with the register as the function received it
     /// (`one_path_results`, semantic profile bit 88). It says nothing of the

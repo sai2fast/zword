@@ -535,7 +535,10 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// return alone. What the integer register holds is no such value when it
 /// is a leftover (`calls::leftover`): the result an earlier call left
 /// there, the entry stack pointer, a value an instruction of the function
-/// reads. Where both registers hold a value made for the return, the two
+/// reads. A copy (`mov eax, ebx`) shares its value with the register it was
+/// copied from, so the value may be read although the copy was made for the
+/// return: where XMM0 is a leftover as well, that copy is the result
+/// (`Function::integer_made`). Where both registers hold a value made for the return, the two
 /// contend, the integer one is shown as before and the function keeps its
 /// floating-point issue.
 ///
@@ -602,7 +605,15 @@ fn returned_under(
     });
     match (integer, float) {
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            // Of two registers that instructions of the function read, the
+            // result is the one that an instruction set for the return alone.
+            let made = function.integer_made
+                && values.iter().any(|&(loc, held)| {
+                    matches!(loc, RetLoc::Vector(var) if Some(loc) == Some(float.0)
+                        && function.var_is(var, "xmm0"))
+                        && super::calls::leftover(function, held, true)
+                });
+            if !made && super::calls::leftover(function, value, true) {
                 Some(float)
             } else {
                 integer

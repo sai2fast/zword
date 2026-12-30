@@ -2647,6 +2647,8 @@ fn native_forked(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            function.integer_made =
+                profile.has_outputs_027() && super::one_path_results::always_made(&function, &ir);
             function.device_memory = side
                 .as_ref()
                 .is_some_and(|side| side.format == crate::gba::FORMAT);

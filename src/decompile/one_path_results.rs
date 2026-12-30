@@ -63,6 +63,32 @@ pub(super) fn settle(function: &mut Function, ir: &FunctionIr) {
     report_returns(function, IssueKind::ResultOnOnePath, &shown);
 }
 
+/// Whether an instruction makes a value in RAX for each return and for nothing
+/// else, in a function whose returns may also show XMM0.
+pub(super) fn always_made(function: &Function, ir: &FunctionIr) -> bool {
+    let mut returns = Vec::new();
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        let holds = |name: &str, vector: bool| {
+            values.iter().any(|&(loc, _)| match loc {
+                RetLoc::Integer(var) => !vector && function.var_is(var, name),
+                RetLoc::Vector(var) => vector && function.var_is(var, name),
+                _ => false,
+            })
+        };
+        if !holds("rax", false) || !holds("xmm0", true) {
+            return false;
+        }
+        returns.push(return_address(function, block));
+    }
+    !returns.is_empty()
+        && returns
+            .iter()
+            .all(|&address| return_uses::makes_an_integer_result(ir, &[address]))
+}
+
 /// Those of `returns` that show the integer register.
 fn shown_at(function: &Function, returns: &[u64]) -> Vec<u64> {
     let blocks = function.blocks.iter();

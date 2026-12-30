@@ -4746,6 +4746,7 @@ impl<'a> Builder<'a> {
                 copied_unknowns: false,
                 dos_program: false,
                 one_path_result: None,
+                integer_made: false,
                 void_leftovers: Vec::new(),
                 device_memory: false,
                 inside_frame: false,

@@ -843,7 +843,8 @@ fn returned_call_result(function: &Function, value: ValueId) -> bool {
 ///
 /// A return that shows what a call left in the integer register drops the
 /// issue of the floating-point one, which the same call or an earlier one
-/// left. With `written_results` (semantic profile bit 60) it keeps the issue
+/// left. So does one that shows a value an instruction made for the return
+/// (`Function::integer_made`). With `written_results` (semantic profile bit 60) it keeps the issue
 /// of a value the function wrote on every path and read nowhere: the integer
 /// is then the leftover, and the value has a form the text cannot show. It also
 /// keeps every issue `hidden_none` does not have: another analysis found it
@@ -875,7 +876,9 @@ pub(crate) fn discharge(
                 return None;
             };
             let (loc, value) = super::emit::returned_at(function, values)?;
-            if !matches!(loc, RetLoc::Integer(_)) || !returned_call_result(function, value) {
+            if !matches!(loc, RetLoc::Integer(_))
+                || !(returned_call_result(function, value) || function.integer_made)
+            {
                 return None;
             }
             let last = block.first_insn + block.insn_count.checked_sub(1)?;
