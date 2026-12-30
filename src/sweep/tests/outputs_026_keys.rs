@@ -66,6 +66,7 @@ fn plans_of_x86_64_code_carry_the_outputs_over_their_025_key() {
     }
     for name in [
         PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
+        PE_I386_MSVC_RTTI_SWEEP_PROFILE,
         PE_I386_RET_SWEEP_PROFILE,
         XBE_SWEEP_PROFILE,
         PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE,

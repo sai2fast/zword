@@ -146,10 +146,11 @@ const CURRENT_SINCE_024: [&str; 5] = [
 /// The names whose plans analyze as one-function commands do since 0.2.5
 /// only: with semantic bit 60. 0.2.4 analyzed them under an earlier profile.
 /// A plan of 0.2.5 has that of its release (`PreOutputs026`).
-const CURRENT_WITH_THE_OUTPUTS: [&str; 3] = [
+const CURRENT_WITH_THE_OUTPUTS: [&str; 4] = [
     MACHO_VIEW_SWEEP_PROFILE,
     MACHO_SLICE_SWEEP_PROFILE,
     PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
+    PE_I386_MSVC_RTTI_SWEEP_PROFILE,
 ];
 
 /// The name whose plans do so since 0.2.6 only: with semantic bit 89.
@@ -570,6 +571,7 @@ fn every_new_plan_carries_the_outputs_over_its_024_key() {
         SWEEP_PROFILE,
         XBE_SWEEP_PROFILE,
         PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
+        PE_I386_MSVC_RTTI_SWEEP_PROFILE,
         PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
         PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE,
         COFF_X64_OBJECT_SWEEP_PROFILE,

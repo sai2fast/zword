@@ -563,7 +563,7 @@ fn compared(kind: &Kind) -> Result<Compared> {
 pub(super) const PLAN_NAMES: [&str; 36] = [
     SWEEP_PROFILE,
     XBE_SWEEP_PROFILE,
-    PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
+    PE_I386_MSVC_RTTI_SWEEP_PROFILE,
     MACHO_SLICE_SWEEP_PROFILE,
     PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
     COFF_X64_OBJECT_SWEEP_PROFILE,
@@ -716,7 +716,13 @@ fn a_plan_of_026_goes_on_by_its_own_rules_beside_a_new_one() -> Result<()> {
         };
         assert!(graphs(&new)? == AnalysisProfile::Current, "{name}");
         let rows = swept(root, &id, &new)?;
-        let (last, before) = keys_of_026(&key.name, cpu);
+        // 0.2.6 planned v188 for PE32 i386, before v217 added RTTI vtable seeds.
+        let old_name = if key.name == PE_I386_MSVC_RTTI_SWEEP_PROFILE {
+            PE_I386_CALLER_CLEANUP_SWEEP_PROFILE
+        } else {
+            &key.name
+        };
+        let (last, before) = keys_of_026(old_name, cpu);
         let shared = before.is_some();
         found += name;
         for (index, key) in [last].into_iter().chain(before).enumerate() {
