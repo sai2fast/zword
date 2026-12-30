@@ -39,6 +39,9 @@ pub(crate) use mz_ir::{
     bounded_call as dos_call, interrupt_changes as dos_interrupt_changes,
     return_note as dos_return_note,
 };
+#[path = "thumb_guard.rs"]
+mod thumb_guard;
+pub(crate) use thumb_guard::needs_thumb_guard_pass;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
@@ -5013,6 +5016,9 @@ pub(crate) fn lift_function_for_profile(
         profile.has_outputs_025_later(),
         tag_schema,
     );
+    if profile.has_outputs_027() && profile.has_arm32_predicated_effects() {
+        thumb_guard::apply(graph, &mut ir, profile.ir_schema);
+    }
     if profile.has_darwin_exit() {
         mark_darwin_exits(graph, &mut ir);
     }

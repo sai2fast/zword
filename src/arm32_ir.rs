@@ -32,6 +32,7 @@ mod float;
 mod indexed;
 #[path = "arm32_indirect_ir.rs"]
 mod indirect;
+pub(super) use indirect::{bound_thumb_bx, unresolved_thumb_bx};
 #[path = "arm32_multiply_ir.rs"]
 mod multiply;
 #[path = "arm32_narrow_ir.rs"]
@@ -187,12 +188,19 @@ pub(super) fn lift_record_with(
             pe_import: None,
         };
     }
-    let thumb_it = (record.thumb_it.is_some() || record.flow == "thumb_it").then(|| {
-        if schema_version < THUMB_IT_IR_SCHEMA_VERSION || mode != ArmMode::Thumb {
-            return unsupported("Thumb IT predication is unavailable for this IR schema or mode");
-        }
-        lift_thumb_it(record, bytes, &decoded, schema_version, loose_families)
-    });
+    let return_guard = mode == ArmMode::Thumb
+        && record.flow == "conditional_branch"
+        && record.thumb_it.is_none()
+        && is_thumb_it_start(bytes);
+    let thumb_it =
+        (record.thumb_it.is_some() || record.flow == "thumb_it" || return_guard).then(|| {
+            if schema_version < THUMB_IT_IR_SCHEMA_VERSION || mode != ArmMode::Thumb {
+                return unsupported(
+                    "Thumb IT predication is unavailable for this IR schema or mode",
+                );
+            }
+            lift_thumb_it(record, bytes, &decoded, schema_version, loose_families)
+        });
     let extended = thumb_it.or_else(|| {
         if enable_transfers {
             lift_transfers(
@@ -351,6 +359,25 @@ fn is_next(record: &InstructionRecord, decoded: &Decoded) -> bool {
         && record.successors[..] == [next]
 }
 
+/// The graph records the skip edge on an all-Then IT marker. For odd
+/// conditions, subsequent Then bits in the mask are ones instead of zeros.
+fn thumb_return_span(encoding: u8, span: u64) -> bool {
+    let mask = encoding & 0xf;
+    if mask == 0 || encoding >> 4 >= 14 {
+        return false;
+    }
+    let terminator = if encoding & 0x10 == 0 {
+        mask
+    } else {
+        16 - mask
+    };
+    if !terminator.is_power_of_two() {
+        return false;
+    }
+    let slots = 4 - u64::from(terminator.trailing_zeros());
+    span.is_multiple_of(2) && (2 * slots..=4 * slots).contains(&span)
+}
+
 fn lift_thumb_it(
     record: &InstructionRecord,
     bytes: &[u8],
@@ -362,6 +389,30 @@ fn lift_thumb_it(
     let enable_transfers = schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION;
     let enable_wide = schema_version >= ARM32_WIDE_IR_SCHEMA_VERSION;
     let enable_parallel = schema_version >= ARM32_PARALLEL_IR_SCHEMA_VERSION;
+    // The graph splits a verified IT return at the marker. The branch
+    // skips the whole group on the inverse of the IT predicate.
+    if record.flow == "conditional_branch" && record.thumb_it.is_none() {
+        if let [encoding, 0xbf] = bytes
+            && let &[resume, slot] = record.successors.as_slice()
+            && slot == next
+            && slot > record.address
+            && resume <= u64::from(u32::MAX)
+            && resume
+                .checked_sub(slot)
+                .is_some_and(|span| thumb_return_span(*encoding, span))
+        {
+            return (
+                LiftStatus::Exact,
+                vec![Effect::Arm32Branch {
+                    target: resume,
+                    condition: Arm32Condition::Nzcv {
+                        code: (encoding >> 4) ^ 1,
+                    },
+                }],
+            );
+        }
+        return unsupported("Thumb IT return guard disagrees with its bytes or flow");
+    }
     if record.flow == "thumb_it" {
         if record.thumb_it.is_none()
             && bytes.len() == 2
@@ -429,7 +480,7 @@ fn lift_thumb_it(
 
     let reason = "Thumb IT predicated instruction effects are unsupported";
     if slot.last
-        && slot.condition == 14
+        && (slot.condition == 14 || record.address - slot.origin == 2)
         && record.flow == "return"
         && record.successors.is_empty()
         && decoded.flow() == Some(FlowControl::Return)
@@ -1592,6 +1643,90 @@ mod tests {
         assert!(matches!(ir.effects.as_slice(), [Effect::Arm32GuardedFlags {
             condition: 1, rule: FlagRule::Arm32Subtract, left, right, bits: 32, ..
         }] if *left == read(2) && *right == constant(0)));
+    }
+
+    #[test]
+    fn thumb_it_return_guard_lifts_inverse_condition_and_original_stack_effects() {
+        let lift = |row: &InstructionRecord| {
+            lift_record(row, ArmMode::Thumb, ARM32_INDIRECT_IR_SCHEMA_VERSION)
+        };
+        for (marker, hex, condition, resume) in [
+            ("08bf", "10bd", 0, 0x1004),
+            ("18bf", "bde81081", 1, 0x1006),
+            ("88bf", "7047", 8, 0x1004),
+        ] {
+            let guard = it_record(marker, "conditional_branch", vec![resume, 0x1002], None);
+            let branch = lift(&guard);
+            assert_eq!(branch.status, LiftStatus::Exact);
+            assert_eq!(
+                branch.effects,
+                [Effect::Arm32Branch {
+                    target: resume,
+                    condition: Arm32Condition::Nzcv {
+                        code: condition ^ 1
+                    },
+                }]
+            );
+            let ret = it_record(hex, "return", vec![], Some((condition, true)));
+            let plain = it_record(hex, "return", vec![], None);
+            let taken = lift(&ret);
+            assert_eq!(taken.status, LiftStatus::Exact);
+            assert_eq!(taken.effects, lift(&plain).effects);
+            assert!(matches!(
+                taken.effects.last(),
+                Some(Effect::Arm32Return { .. })
+            ));
+        }
+        for (marker, successors) in [
+            ("04bf", vec![0x1004, 0x1002]), // too short for two slots
+            ("e8bf", vec![0x1004, 0x1002]), // unconditional
+            ("08bf", vec![0x1002, 0x1004]), // reversed
+            ("08bf", vec![0x1008, 0x1002]), // impossible return width
+            ("08bf", vec![0x1002]),         // missing edge
+        ] {
+            let guard = it_record(marker, "conditional_branch", successors, None);
+            assert_eq!(lift(&guard).status, LiftStatus::Opaque);
+        }
+        let mut ret = it_record("10bd", "return", vec![], Some((0, true)));
+        ret.address += 2; // last slot of a longer block
+        assert_eq!(lift(&ret).status, LiftStatus::Partial);
+    }
+
+    #[test]
+    fn thumb_it_return_group_requires_then_bits_and_valid_widths() {
+        for condition in 0..14_u8 {
+            for mask in 1..16_u8 {
+                let encoding = (condition << 4) | mask;
+                let mut state = crate::thumb_it::ThumbItState::default();
+                state.step(0x1000, &[encoding, 0xbf], None);
+                let mut count = 0;
+                let mut uniform = true;
+                while state.active() {
+                    let pc = 0x1002 + 2 * count;
+                    uniform &= state.slot_at(pc).unwrap().condition == condition;
+                    state.step(pc, &[0x1b, 0x68], Some(FlowControl::Next));
+                    count += 1;
+                }
+                for span in 0..=18 {
+                    assert_eq!(
+                        thumb_return_span(encoding, span),
+                        uniform && span % 2 == 0 && (2 * count..=4 * count).contains(&span),
+                        "IT {encoding:x} span {span}"
+                    );
+                }
+            }
+        }
+        for (marker, code) in [("02bf", 1), ("1ebf", 0)] {
+            let guard = it_record(marker, "conditional_branch", vec![0x100a, 0x1002], None);
+            let ir = lift_record(&guard, ArmMode::Thumb, ARM32_INDIRECT_IR_SCHEMA_VERSION);
+            assert_eq!(
+                ir.effects,
+                [Effect::Arm32Branch {
+                    target: 0x100a,
+                    condition: Arm32Condition::Nzcv { code },
+                }]
+            );
+        }
     }
 
     #[test]
