@@ -8239,11 +8239,14 @@ mod tests {
         use crate::strings::{fixtures, import_fixture};
         const ENTRY: u64 = 0x0800_0038;
         for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
-            // The extra-loads analyzer is the current one since 0.2.5; the
-            // two analyses before it keep the names their graphs were
-            // stored under.
+            // Thumb control flow changes the current analyzer. Keep the
+            // previous extra-loads graph and its pin readable.
             assert_eq!(
                 analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
+                OUTPUTS_027_ANALYZER
+            );
+            assert_eq!(
+                analyzer_version(AnalysisProfile::PreOutputs027, "elf", "arm", mode),
                 ARM32_EXTRA_LOADS_ANALYZER
             );
             assert_eq!(
@@ -8339,7 +8342,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, ARM32_EXTRA_LOADS_ANALYZER),
+            (AnalysisProfile::Current, OUTPUTS_027_ANALYZER),
+            (AnalysisProfile::PreOutputs027, ARM32_EXTRA_LOADS_ANALYZER),
             (AnalysisProfile::PreOutputs025, ARM32_ELF_APCS_ANALYZER),
             (AnalysisProfile::PreArm32ApcsFrames, ARM32_ELF_CORE_ANALYZER),
             (

@@ -15,6 +15,8 @@ use crate::decompile::profile::{self, PassSet, SemanticProfile};
 use crate::image::Image;
 use crate::ir::{Effect, FunctionIr, LiftStatus, lift_function_for_profile};
 
+mod thumb;
+
 const FORMS: &[u8] = include_bytes!("../../tests/fixtures/arm32_predicated/forms.elf");
 const WAYS: &[u8] = include_bytes!("../../tests/fixtures/arm32_predicated/ways.elf");
 
@@ -49,7 +51,7 @@ const WHOLE: [&str; 26] = [
 ];
 
 /// The functions the layer has nothing to say about.
-const UNTOUCHED: [&str; 5] = ["p_ret", "ldrd_base", "n_overlap", "n_overlap_ne", "n_thumb"];
+const UNTOUCHED: [&str; 4] = ["p_ret", "ldrd_base", "n_overlap", "n_overlap_ne"];
 
 fn graph(name: &str) -> FunctionGraph {
     graph_in(FORMS, name)
@@ -208,9 +210,9 @@ fn predicated_vfp_transfers_have_no_unmodeled_effect() {
 }
 
 /// Code without one of the forms, a predicated return, the UNPREDICTABLE
-/// write-back forms and Thumb code keep their IR, and all but the predicated
-/// return and the Thumb code their text. `ldrd_base` stores the word it leaves
-/// in R0, and the assumptions say so.
+/// write-back forms keep their IR, and all but the predicated
+/// return their text. `ldrd_base` stores the word it leaves in R0, and the
+/// assumptions say so.
 #[test]
 fn other_code_keeps_its_ir_and_text() {
     for name in UNTOUCHED {
@@ -232,16 +234,6 @@ fn other_code_keeps_its_ir_and_text() {
             assert!(old.decompilation.text().contains("void "), "{name}");
             let text = output.decompilation.text();
             assert!(text.contains("return arm_r0;") && text.contains("return arm_r2;"));
-            continue;
-        }
-        // `mov r0, r2` is a result, also where R2 is not known behind the
-        // predicated load. It was dropped without a word until 0.2.7.
-        if name == "n_thumb" {
-            let expected = (old.decompilation.text())
-                .replace("void ", "uint32_t ")
-                .replace("\n}", "\n    return unknown_arm_r2_10300;\n}");
-            assert_eq!(output.decompilation.text(), expected, "{name}");
-            assert_eq!(output.decompilation.status, DecompilationStatus::Partial);
             continue;
         }
         let text = output.decompilation.text();
@@ -592,4 +584,31 @@ fn a_conditional_call_leaves_the_flags_to_its_callee() {
     );
     assert!(text.contains("unknown_nzcv"), "{text}");
     assert!(check_traces("c_after", &ir, &output) > 0);
+}
+
+#[test]
+fn thumb_it_load_is_guarded_and_the_earlier_lift_is_preserved() {
+    let body = graph("n_thumb");
+    let (ir, out) = decompile(&body, profile::current());
+    let (earlier, old) = decompile(&body, profile::before_outputs_027());
+    let (initial, _) = decompile(&body, profile::before_outputs_025());
+    assert_eq!(
+        serde_json::to_value(&earlier).unwrap(),
+        serde_json::to_value(&initial).unwrap()
+    );
+    assert_eq!(old.decompilation.status, DecompilationStatus::Partial);
+    assert!(earlier.partial_count + earlier.opaque_count > 0);
+    assert_eq!(ir.partial_count + ir.opaque_count, 0);
+    assert_eq!(out.decompilation.status, DecompilationStatus::Complete);
+    let text = out.decompilation.text();
+    assert!(
+        text.contains("arm_r0") && text.contains("arm_r1") && text.contains("arm_r2"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("__opaque") && !text.contains("unknown_"),
+        "{text}"
+    );
+    check_citations("n_thumb", &out);
+    assert_eq!(check_traces("n_thumb", &ir, &out), 6);
 }

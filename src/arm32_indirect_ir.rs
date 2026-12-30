@@ -140,6 +140,25 @@ pub(super) fn lift(
             if !indirect_branch(record, decoded) {
                 return None;
             }
+            // A dominating T16 literal load to a low register or an
+            // immutable MOVW/MOVT veneer using IP supplied this sole
+            // successor. Dynamic BX and unresolved modes stay open.
+            if mode == ArmMode::Thumb
+                && (rm < 8 || rm == 12)
+                && record.thumb_it.is_none()
+                && record.jump_table.is_none()
+                && let [address] = &record.successors[..]
+                && *address <= u64::from(u32::MAX)
+                && *address & 1 == 0
+            {
+                return Some((
+                    LiftStatus::Exact,
+                    vec![Effect::Branch {
+                        target: ControlTarget::Direct { address: *address },
+                        condition: None,
+                    }],
+                ));
+            }
             Some(partial(
                 Effect::Branch {
                     target: ControlTarget::Indirect { value: read(rm) },
@@ -184,6 +203,53 @@ pub(super) fn lift(
                 }],
             ))
         }
+    }
+}
+
+/// Share the eligibility check between profile selection and lifting.
+pub(in crate::ir) fn unresolved_thumb_bx(record: &InstructionRecord) -> Option<u32> {
+    if record.flow != "indirect_branch"
+        || record.size != 2
+        || record.thumb_it.is_some()
+        || record.jump_table.is_some()
+        || !record.successors.is_empty()
+    {
+        return None;
+    }
+    let &[lo, hi] = record.bytes.as_slice() else {
+        return None;
+    };
+    match decode_t16(u16::from_le_bytes([lo, hi]))? {
+        Transfer::Branch(rm) if rm < SP => Some(rm),
+        _ => None,
+    }
+}
+
+/// An IT return can make LR visible to SSA on the adjacent path. A BX
+/// there leaves LR, SP and the arguments intact (DDI 0403E.e A7.7.20).
+/// Keep the interworking diagnostic and the unresolved branch. Only the
+/// unknown writes are bounded, so normal tail-call checks still apply.
+pub(in crate::ir) fn bound_thumb_bx(record: &InstructionRecord, insn: &mut super::InstructionIr) {
+    if insn.status == LiftStatus::Partial
+        && let Some(rm) = unresolved_thumb_bx(record)
+        && let [
+            Effect::Branch {
+                target: ControlTarget::Indirect { value },
+                condition: None,
+            },
+            Effect::Opaque { reason },
+        ] = insn.effects.as_slice()
+        && *value == read(rm)
+        && reason == BRANCH_REASON
+    {
+        insn.effects[1] = Effect::BoundedOpaque {
+            reason: BRANCH_REASON.to_owned(),
+            registers: vec![],
+            segment_bases: vec![],
+            flags: false,
+            direction_flag: false,
+            memory: false,
+        };
     }
 }
 
