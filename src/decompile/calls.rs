@@ -41,6 +41,8 @@ use super::stack_arguments::StackWidths;
 pub(crate) mod arm;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+#[path = "calls_stack_words.rs"]
+mod stack_words;
 #[path = "calls_x64.rs"]
 pub(crate) mod x64;
 
