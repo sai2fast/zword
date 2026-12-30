@@ -1397,7 +1397,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
         let name = path.rsplit('/').next().unwrap();
         assert!(
             name == "function-index-v6.zwi"
-                || name == "quick-references-v5.zwi"
+                || name == "quick-references-v6.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
                 || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
@@ -1436,7 +1436,7 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
     let other = cold.store("store-again");
     ok(&other, &["prepare", &cold.path, "--wait"]);
     let repeated = tree_digests(&other);
-    for name in ["function-index-v6.zwi", "quick-references-v5.zwi"] {
+    for name in ["function-index-v6.zwi", "quick-references-v6.zwi"] {
         let find = |tree: &std::collections::BTreeMap<String, String>| {
             tree.iter()
                 .find(|(path, _)| path.ends_with(name))
