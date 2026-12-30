@@ -7159,8 +7159,7 @@ impl Sink for Builder<'_> {
             .get(self.current as usize)
             .map_or(0, |insn| insn.address);
         let declared = match convention {
-            CallConvention::MicrosoftX64 => self.float_sites.declared(site),
-            CallConvention::SysvAmd64 => {
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64 => {
                 self.float_sites.declared(site) | u16::from(self.float_sites.read_by_callee(site))
             }
             _ => u16::from(self.float_sites.read_by_callee(site)),

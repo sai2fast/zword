@@ -2651,6 +2651,10 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
 /// `this` on in RCX) or a leftover, it is shown instead and the position
 /// is ambiguous ([`ambiguous_floats`]).
 ///
+/// A register that the callee's own code reads (`x64::win64_callee_sites`) is
+/// the argument of its position, also where it still holds what the function
+/// received.
+///
 /// Each entry is the register's argument record, the value shown, its
 /// lane, and whether it is uncertain.
 fn float_arguments<'a>(
@@ -2672,10 +2676,22 @@ fn float_arguments<'a>(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             // Listed for a declaration that turned out not to apply.
-            if arg.declared == Declared::Only || float_held(function, arg) != Held::Set {
+            if arg.declared == Declared::Only {
+                return None;
+            }
+            // The callee's code reads the register before it writes it, so
+            // what the function received there is the argument as well, and a
+            // value it read itself is no mere temporary.
+            let read =
+                arg.declared == Declared::Also && matches!(site.target, Target::Direct { .. });
+            let held = float_held(function, arg);
+            if held != Held::Set && !(read && held == Held::Entry) {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)?;
+            if read {
+                return Some((arg, value, lane, false));
+            }
             // A register that may be a temporary gives way to an integer
             // register the position has at all, also one that still holds
             // the function's entry value (`this` handed on to a method).
@@ -5706,6 +5722,8 @@ fn arguments(
     let pointer = pointer_position(function, site, convention);
     // Up to where the registers the function set may be arguments.
     let mut set_to = 0;
+    // The integer registers the callee reads, where they gave the count.
+    let mut handed = None;
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             (usize::from(prototype.parameters), Source::Prototype)
@@ -5742,7 +5760,25 @@ fn arguments(
                 set_to = set_to.max(open_to);
             }
             let popped = popped_and_read(function, &state, set, site, convention, callees);
-            let count = set.max(float).max(declared).max(popped).max(read_to);
+            let mut count = set.max(float).max(declared).max(popped).max(read_to);
+            // The function set no argument and hands on an XMM register that the
+            // callee's code reads: that code says as well which integer
+            // registers it takes, as below for a call without any argument.
+            if set == 0
+                && convention == CallConvention::MicrosoftX64
+                && let Target::Direct { address } = site.target
+                && floats.iter().flatten().count() != 0
+                && floats
+                    .iter()
+                    .flatten()
+                    .all(|(arg, ..)| float_held(function, arg) == Held::Entry)
+                && let Some(read) = callees.argument_reads(address, convention)
+            {
+                let held = |at: &usize| read & (1 << at) != 0 && state[*at].is_some();
+                let last = (0..state.len()).rfind(held).map_or(0, |last| last + 1);
+                count = count.max(last);
+                handed = Some(read);
+            }
             (count, Source::Heuristic)
         }
     };
@@ -6097,6 +6133,9 @@ fn arguments(
             return (args, source);
         };
         let ArgLoc::Register(var) = arg.loc;
+        // In front of one the callee reads, and not read itself.
+        let passed_over = handed.is_some_and(|read: u32| read & (1 << index) == 0);
+        stack.marked |= passed_over;
         args.push(RecoveredArg {
             unknown: false,
             place: ArgPlace::Register(var),
@@ -6104,6 +6143,7 @@ fn arguments(
             value: narrow_argument(function, arg.value, calls_at),
             confidence: match source {
                 Source::Prototype => Confidence::High,
+                _ if passed_over => Confidence::Low,
                 _ => Confidence::Medium,
             },
         });

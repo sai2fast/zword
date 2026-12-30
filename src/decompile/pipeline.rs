@@ -2292,6 +2292,13 @@ fn native_forked(
             .then(|| calls::x64::callee_sites(ir, direct, callees, sites))
             .flatten()
     };
+    // The same of the functions a Microsoft x64 function calls, in XMM0 to
+    // XMM3 (`calls::x64::win64_callee_sites`).
+    let win64_callees = declares_floats == Some(crate::ir::CallConvention::MicrosoftX64)
+        && profile.has_outputs_027();
+    if win64_callees {
+        calls::x64::win64_callee_sites(&direct, callees, &mut sites);
+    }
     // The vector argument registers of an AArch64 (Go's included) or
     // hard-float ARM32 function's calls (`calls::arm`).
     let arm_abi = (calls_pass && profile.has_outputs_025_later())
@@ -2556,6 +2563,9 @@ fn native_forked(
                         &mut retry_sites.uncounted,
                         &mut direct,
                     );
+                }
+                if win64_callees {
+                    calls::x64::win64_callee_sites(&direct, callees, &mut retry_sites);
                 }
                 let retry_arm = arm_abi
                     .and_then(|abi| calls::arm::sites(&again, abi, callees, &mut retry_sites))

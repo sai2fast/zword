@@ -612,10 +612,15 @@ fn pe_zeroed_arguments_preserve_floating_and_stack_positions_at_the_call() {
             assert!(line.contains("r9)"), "{leaf:x?} {text}");
             line.to_owned()
         };
-        assert_eq!(
-            call(profile::current()),
-            call(profile::before_pe_zeroed_arguments())
-        );
+        let before = call(profile::before_pe_zeroed_arguments());
+        let now = call(profile::current());
+        if leaf.starts_with(&[0x66, 0x0f, 0x7e, 0xc8]) {
+            // The leaf takes its second argument in XMM1, not in RDX. `call`
+            // has checked that the list still reaches R9.
+            assert!(now.contains(", /*xmm1*/ xmm1, "), "{now}");
+        } else {
+            assert_eq!(now, before);
+        }
         let _new = pe_zeroed_arguments(true);
         assert_eq!(
             names.closed_argument_reads(0x1_4000_1020, CallConvention::MicrosoftX64),

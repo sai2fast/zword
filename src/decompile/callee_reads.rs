@@ -118,11 +118,11 @@ pub struct BodyReads {
     /// The maximum byte extent observed per incoming slot. Exactness
     /// depends on traversal and forwarding, decided when queried.
     pub stack_widths: super::stack_arguments::StackWidths,
-    /// Under System V AMD64, the XMM argument registers (bit `i` for XMM
-    /// `i`) whose entry value the body itself reads, a register only a
-    /// scalar conversion's lane-preserving destination reads aside
-    /// (`summary::only_lane_preserved`). Only the floats-and-saves layer
-    /// reads them.
+    /// The XMM argument registers of System V AMD64 or Microsoft x64 (bit `i`
+    /// for XMM `i`) whose entry value the body itself reads, a register only
+    /// a scalar conversion's lane-preserving destination reads aside
+    /// (`summary::only_lane_preserved`). The floats-and-saves layer reads
+    /// them, and `calls::x64::win64_callee_sites`.
     pub floats: u8,
     /// The reads of the same body lifted under the Thumb coprocessor layer
     /// (semantic profile bit 85), when they differ: the lift before the
@@ -399,6 +399,27 @@ fn moved_aside(ir: &crate::ir::FunctionIr, convention: CallConvention) -> u32 {
         written |= writes;
     }
     moved
+}
+
+/// Whether an instruction reads the number that the entry value `live` of an
+/// XMM register holds. `movsd xmm1, xmm0` writes that number and leaves what
+/// stands above, which is no part of a floating-point argument. A join of it
+/// with what another path wrote may stand on a path the function never takes
+/// with it: `log1p` divides by XMM2 where two tests agree, and sets it under
+/// the first.
+fn read_directly(function: &Function, live: ValueId) -> bool {
+    function.values.iter().any(|value| {
+        let mut reads = false;
+        match value.op {
+            Op::Phi { .. } => {}
+            Op::Insert { lo: 0, into, v }
+                if into == live && v != live && function.value(v).bits >= 32 => {}
+            _ => value
+                .op
+                .for_each_operand(|operand| reads |= operand == live),
+        }
+        reads
+    })
 }
 
 /// The stores of `stored` that keep an argument register of 32-bit ARM code
@@ -836,10 +857,16 @@ fn body_reads_beside(
     }
     follow(&mut used, &mut work);
     result.direct = entries(&used);
-    if sysv {
+    if let Some(registers) = matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+    )
+    .then(|| ssa_build::float_argument_registers(convention))
+    .flatten()
+    {
         // The XMM argument registers by variable, then one pass over the
         // entry values the body uses.
-        let vector: Vec<(usize, usize, &str)> = super::calls::SYSV_VECTOR_ARGUMENTS
+        let vector: Vec<(usize, usize, &str)> = registers
             .iter()
             .enumerate()
             .filter_map(|(index, root)| Some((var_of(root)?, index, *root)))
@@ -857,6 +884,7 @@ fn body_reads_beside(
                     .find(|&&(known, ..)| known == usize::from(var))
                     && result.floats & (1 << index) == 0
                     && !super::summary::only_lane_preserved(function, id as ValueId, root, false)
+                    && (sysv || read_directly(function, id as ValueId))
                 {
                     result.floats |= 1 << index;
                 }
@@ -3529,7 +3557,10 @@ impl StoredReads {
     /// A PLT stub of one of the image's own exports is read as the image's
     /// definition of the symbol.
     pub fn float_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u8> {
-        if convention != CallConvention::SysvAmd64 {
+        if !matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        ) {
             return None;
         }
         let image = self.image()?;

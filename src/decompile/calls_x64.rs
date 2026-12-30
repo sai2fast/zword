@@ -439,6 +439,40 @@ pub(crate) fn callee_sites(
     })
 }
 
+/// The XMM registers that the functions of the image which a Microsoft x64
+/// function calls read, whatever stands there: `caller(double x) { return
+/// positive(x); }` hands XMM0 on without an instruction that names it.
+/// `direct` as in [`callee_sites`]. A declaration decides where there is one.
+/// A position whose integer register the callee reads is left as it is.
+pub(crate) fn win64_callee_sites(
+    direct: &[(u64, u64)],
+    callees: &dyn CalleeSource,
+    sites: &mut super::super::xmm_results::Sites,
+) {
+    let convention = CallConvention::MicrosoftX64;
+    for &(site, to) in direct {
+        let callee = Callee::Address(to);
+        if sites.declared(site) != 0
+            || callees.prototype(&callee).is_some()
+            || callees.fixed_prototype(&callee, None).is_some()
+        {
+            continue;
+        }
+        let read = u32::from(callees.float_argument_reads(to, convention).unwrap_or(0));
+        if read == 0 {
+            continue;
+        }
+        // An argument is in one of the two registers of its position. A
+        // function that reads both takes the integer one: an instruction that
+        // writes the low lane of an XMM register names the rest of it as well.
+        let read = read & !callees.argument_reads(to, convention).unwrap_or(u32::MAX);
+        if read != 0 {
+            let read = read as u16;
+            sites.needed.insert(site, read | read << 8);
+        }
+    }
+}
+
 /// Add the floating-point arguments of a System V call to `args`, which has
 /// the integer ones and those on the stack: the registers the callee
 /// `reads`, in order, behind the integer registers. Returns what the text
