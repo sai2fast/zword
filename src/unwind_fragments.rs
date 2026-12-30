@@ -93,6 +93,16 @@ pub(crate) struct UnwindFacts {
     pub ranges: BTreeMap<u64, u64>,
 }
 
+impl UnwindFacts {
+    /// Whether `address` lies in a part entered in another function's frame.
+    pub(crate) fn in_fragment(&self, address: u64) -> bool {
+        self.fragments
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(_, &end)| address < end)
+    }
+}
+
 /// The facts of `rows` (function start, FDE address). `read(address,
 /// limit)` returns up to `limit` mapped bytes at a virtual address.
 pub(crate) fn facts(

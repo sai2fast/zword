@@ -1482,6 +1482,54 @@ fn a_thumb_it_block_does_not_hide_the_use_of_the_limits() {
     assert_eq!((conditional, repaired), (5, 1));
 }
 
+/// The code at a landing pad is read with the `Current` of the release that
+/// made the plan, whatever analyzer the plan itself has: 0.2.6 and 0.2.5 read
+/// the table a mask bounds there, and none of the tables only 0.2.7 reads.
+#[test]
+fn landing_pads_of_earlier_plans_keep_their_analyzer() {
+    use crate::analysis::AnalysisProfile;
+    let of = |elf: Vec<u8>| Image::open_snapshot_bytes("pad.elf".as_ref(), elf.into()).unwrap();
+    let masked = of(crate::jump_table::unguarded_elf_fixture());
+    let open = of(crate::jump_table::open_elf_fixture());
+    let tables = |image: &Image| {
+        let graph = pad_graph(image, 0x40_1000).unwrap();
+        let records = graph.blocks.iter().flat_map(|block| &block.instructions);
+        records.filter(|record| record.jump_table.is_some()).count()
+    };
+    assert_eq!((tables(&masked), tables(&open)), (1, 1));
+    for (analysis, plan) in [
+        (AnalysisProfile::PreOutputs027, "0.2.6"),
+        (AnalysisProfile::PreOutputs026, "0.2.5"),
+        (AnalysisProfile::PreSignedDispatch, "v144"),
+    ] {
+        let earlier = plan_analysis(analysis).made_with_outputs_025(true);
+        assert_eq!((tables(&masked), tables(&open)), (1, 0), "{plan}");
+        let earlier = earlier.made_with_outputs_026(true);
+        assert!(landing_pad_analysis_profile() == AnalysisProfile::PreOutputs027);
+        assert_eq!((tables(&masked), tables(&open)), (1, 0), "{plan}");
+        let _newest = earlier.made_with_outputs_027(true);
+        assert_eq!((tables(&masked), tables(&open)), (1, 1), "{plan}");
+    }
+}
+
+/// 600 blocks fit the current analyzer's bounds for a landing pad, not those
+/// of the plans before it.
+#[test]
+fn only_the_current_analyzer_reads_large_landing_pads() {
+    use crate::analysis::AnalysisProfile;
+    // `test edi, edi; je` to the next instruction, 600 times, then `ret`.
+    let mut code = [0x85_u8, 0xff, 0x74, 0x00].repeat(600);
+    code.push(0xc3);
+    let elf = crate::jump_table::unguarded_elf_of(&code);
+    let image = Image::open_snapshot_bytes("pad.elf".as_ref(), elf.into()).unwrap();
+    let blocks = || pad_graph(&image, 0x40_1000).unwrap().blocks.len();
+    assert_eq!(blocks(), 601);
+    let _plan = plan_analysis(AnalysisProfile::PreOutputs027)
+        .made_with_outputs_025(true)
+        .made_with_outputs_026(true);
+    assert_eq!(blocks(), 512);
+}
+
 /// A Thumb callee whose body holds a coprocessor word, and its caller.
 ///
 /// `distance` of the Cortex-M fixture (0x08000040, called by the reset

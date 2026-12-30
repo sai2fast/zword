@@ -268,6 +268,7 @@ fn clamped_dispatch(image: &Image, suffix: &ClampedSuffix) -> Option<Dispatch> {
         jump_address: suffix.jump_address,
         protected_start: suffix.clamp_address,
         compare_address: suffix.compare_address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: CLAMPED_ENCODING.to_owned(),
             selector: "x16".to_owned(),
@@ -338,6 +339,7 @@ pub(crate) fn infer_bounded_absolute(
                 jump_address: proof.jump_address,
                 protected_start: proof.bounds_address.checked_add(4)?,
                 compare_address: proof.bounds_address,
+                protected_end: None,
                 evidence: JumpTableEvidence {
                     encoding: "aarch64_absolute_u64".to_owned(),
                     selector: format!("x{}", proof.selector),
@@ -779,6 +781,7 @@ fn infer_general(
         jump_address,
         protected_start: compare_address.checked_add(4)?,
         compare_address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: encoding_name.to_owned(),
             selector: format!("{}{selector}", if wide { "x" } else { "w" }),
@@ -995,6 +998,7 @@ fn infer_guarded(
         jump_address,
         protected_start: guarded_start.checked_add(4)?,
         compare_address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: encoding_name.to_owned(),
             selector: format!("w{selector}"),

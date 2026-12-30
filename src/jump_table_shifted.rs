@@ -36,11 +36,12 @@ use crate::image::Image;
 
 use super::{
     Dispatch, ENTRY_BYTES, JumpTableEntry, JumpTableEvidence, MAX_ENTRIES, SelectorProof, decode,
-    decode_any, decode_jump,
+    decode_any, decode_jump, register_name,
 };
 
 /// Most values of the compared register one table is checked for, value by
-/// value: the decompiler's limit for one switch (`decompile::switch::MAX_CASES`).
+/// value: the decompiler's limit for one switch it tries value by value
+/// (`decompile::switch::MAX_CASES`).
 const MAX_VALUES: u64 = 1024;
 /// Most instructions of the guard's block, before the comparison, read for
 /// the copy and what changes it.
@@ -405,6 +406,7 @@ pub(super) fn infer(
         jump_address: jump.ip(),
         protected_start: guarded_start.checked_add(1)?,
         compare_address: compare.ip(),
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
             selector: register_name(index),
@@ -456,10 +458,6 @@ fn writes(instruction: &Instruction, register: Register) -> bool {
             used.register().full_register() == register.full_register()
                 && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
         })
-}
-
-fn register_name(register: Register) -> String {
-    format!("{register:?}").to_ascii_lowercase()
 }
 
 #[cfg(test)]

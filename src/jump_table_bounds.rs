@@ -14,7 +14,9 @@ use crate::{
     image::Image,
 };
 
-use super::{Dispatch, JumpTableEntry, JumpTableEvidence, SelectorProof, decode, decode_any};
+use super::{
+    Dispatch, JumpTableEntry, JumpTableEvidence, SelectorProof, decode, decode_any, register_name,
+};
 
 const ROW_BYTES: u64 = 4;
 const MAX_INPUTS: u64 = 512;
@@ -267,6 +269,7 @@ fn finish(
         compare_address: setup.compare.ip(),
         protected_start: protected.start,
         jump_address: setup.jump.ip(),
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: "x86_64_pe_rounded_rva_u32".to_owned(),
             selector: register_name(setup.index),
@@ -505,10 +508,6 @@ fn register_pair(instruction: &Instruction, destination: Register, source: Regis
         && instruction.op1_kind() == OpKind::Register
         && instruction.op0_register() == destination
         && instruction.op1_register() == source
-}
-
-fn register_name(register: Register) -> String {
-    format!("{register:?}").to_ascii_lowercase()
 }
 
 #[cfg(test)]

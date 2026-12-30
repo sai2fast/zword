@@ -299,6 +299,7 @@ mod tests {
             jump_address: DISPATCH,
             compare_address: PRIMARY,
             protected_start: PRIMARY + 1,
+            protected_end: None,
             evidence: JumpTableEvidence {
                 encoding: "x86_64_base_relative_u32".to_owned(),
                 selector: "ecx".to_owned(),

@@ -6,11 +6,12 @@ use crate::decompile::emit_text::case_labels;
 use crate::decompile::eval::{self, Exit, Machine, V};
 use crate::decompile::pipeline::{GraphSideInfo, Output};
 use crate::decompile::ssa_build::tests::{
-    add, based, block, branch, compare, constant, function, read, slice, store, write,
+    absolute, add, based, block, branch, compare, constant, function, read, read_bits, slice,
+    store, write,
 };
 use crate::ir::{
-    BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FunctionIr, IrBlock,
-    Location, Value,
+    BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule, FunctionIr,
+    IrBlock, Location, Value,
 };
 use crate::jump_table::{IndexRemapEvidence, JumpTableEntry, JumpTableEvidence, SelectorProof};
 use crate::ssa::Variable;
@@ -553,6 +554,159 @@ fn the_default_of_a_folded_guard_takes_values_past_the_table_and_entries_that_go
     assert!(reached[3..].iter().any(|&seen| seen), "{reached:?}");
 }
 
+/// A guard and a jump that hand values to the join both can go to.
+///
+/// ```text
+/// 0x00: rcx &= 7; [guard]; if (rcx > 2) goto 0x100      (taken for 3 ..= 7)
+/// 0x0n: [jump]; jmp [0x5000 + rcx * 8]                  by the rows
+/// 0x10: rax = 1; rbx = 2; goto 0x100
+/// 0x20: [0x6010] = 2; return
+/// 0x100: rdi = rdx; [0x6000] = rax; [0x6008] = rbx; return
+/// ```
+fn two_ways_to_the_default(guard: &[Effect], jump: &[Effect]) -> (FunctionIr, u64) {
+    let mut first = vec![write("rcx", and(read("rcx"), constant(7)))];
+    first.extend_from_slice(guard);
+    first.extend([compare(read("rcx"), constant(2)), branch(0x100, Some("a"))]);
+    let start = first.len() as u64;
+    let mut second = jump.to_vec();
+    second.push(dispatch("rcx"));
+    let end = start + jump.len() as u64;
+    let ir = function(vec![
+        block(0, &[0x100, start], first),
+        block(start, &[0x10, 0x20, 0x100], second),
+        block(
+            0x10,
+            &[0x100],
+            vec![
+                write("rax", constant(1)),
+                write("rbx", constant(2)),
+                branch(0x100, None),
+            ],
+        ),
+        block(0x20, &[], vec![store(absolute(0x6010), constant(2)), ret()]),
+        block(
+            0x100,
+            &[],
+            vec![
+                write("rdi", read("rdx")),
+                store(absolute(0x6000), read("rax")),
+                store(absolute(0x6008), read("rbx")),
+                ret(),
+            ],
+        ),
+    ]);
+    (ir, end)
+}
+
+/// The tree of [`two_ways_to_the_default`] with `keeps` in its switch, and
+/// the number of 64 seeds on which it does what the code does. The seeds
+/// reach each of the eight selectors.
+fn with_default_rows(
+    (ir, jump): &(FunctionIr, u64),
+    targets: &[u64],
+    keeps: bool,
+) -> (crate::decompile::emit::Tree, usize) {
+    use crate::decompile::emit;
+    use crate::decompile::limits::Budget;
+    let output = run(ir, Some(pe_side(*jump, evidence(targets))));
+    let function = output.ssa.hir().expect("native HIR");
+    let calls = &output.emitted.as_ref().expect("the emitter ran").calls;
+    let mut switches = crate::decompile::switch::recover(function, &[(*jump, evidence(targets))]);
+    assert_eq!(switches.len(), 1);
+    for switch in switches.values_mut() {
+        switch.keeps_default_rows = keeps;
+    }
+    let budget = Budget::new(1_000_000);
+    let tree = emit::build(function, calls, None, &switches, budget).unwrap();
+    let rcx = Variable::Register { root: "rcx".into() };
+    let mut reached = [false; 8];
+    let right = (1..=64).filter(|&seed| {
+        if let V::Int(Some(entry)) = Machine::new(seed).variable(&rcx) {
+            reached[(entry & 7) as usize] = true;
+        }
+        let expected = eval::run_ir_with_image(ir, seed, 64, &tree.image).unwrap();
+        eval::run_tree(function, &tree, calls, seed, 10_000)
+            .is_ok_and(|actual| eval::check_refines_tree(&expected, &actual).is_ok())
+    });
+    let right = right.count();
+    assert_eq!(reached, [true; 8]);
+    (tree, right)
+}
+
+/// Entry 1 goes where the guard goes, but the code between the guard and the
+/// jump wrote a register the default reads. The guard's edge has the old
+/// value and the jump's edge the new one, so entry 1 is not `default`.
+#[test]
+fn an_entry_at_the_default_with_other_values_is_a_case_of_its_own() {
+    let rax = |value: Value| write("rax", value);
+    let rbx = |value: Value| write("rbx", value);
+    let rdi = |by: u64| add(read("rdi"), constant(by));
+    for (guard, jump) in [
+        // Another constant, or a constant over an entry value.
+        (vec![rax(constant(7))], vec![rax(constant(9))]),
+        (vec![rax(read("rdi"))], vec![rax(constant(9))]),
+        // Sums that differ in one part.
+        (vec![rax(rdi(8))], vec![rax(rdi(9))]),
+        (vec![rax(rdi(8))], vec![rax(add(read("rsi"), constant(8)))]),
+        // One of two registers differs, the first or the second.
+        (
+            vec![rax(constant(7)), rbx(constant(8))],
+            vec![rax(constant(9))],
+        ),
+        (
+            vec![rax(constant(7)), rbx(constant(8))],
+            vec![rbx(constant(9))],
+        ),
+    ] {
+        let code = two_ways_to_the_default(&guard, &jump);
+        let (_, right) = with_default_rows(&code, &[0x10, 0x100, 0x20], false);
+        assert!(right < 64, "{guard:?} {jump:?}");
+        let (tree, right) = with_default_rows(&code, &[0x10, 0x100, 0x20], true);
+        assert_eq!(right, 64, "{guard:?} {jump:?}\n{:#?}", tree.nodes);
+        assert_eq!(tree.stats.switches, 1);
+    }
+}
+
+/// The tree stays as it is when both edges have the same values, when the
+/// value that differs is not read, and when no entry goes to the default.
+#[test]
+fn an_entry_at_the_default_with_the_same_values_stays_in_the_default() {
+    let to_default: &[u64] = &[0x10, 0x100, 0x20];
+    let rax = |value: Value| vec![write("rax", value)];
+    for (guard, jump, targets) in [
+        (rax(constant(7)), vec![], to_default),
+        // One value the code computes before the guard.
+        (rax(and(read("rdi"), read("rsi"))), vec![], to_default),
+        (rax(constant(7)), rax(constant(7)), to_default),
+        (
+            rax(add(read("rdi"), constant(8))),
+            rax(add(read("rdi"), constant(8))),
+            to_default,
+        ),
+        // The default copies this one to a register nothing reads.
+        (
+            vec![write("rdx", constant(7))],
+            vec![write("rdx", constant(9))],
+            to_default,
+        ),
+        (rax(constant(7)), rax(constant(9)), &[0x10, 0x20, 0x20][..]),
+    ] {
+        let mut code = two_ways_to_the_default(&guard, &jump);
+        if !targets.contains(&0x100) {
+            code.0.blocks[1].successors.retain(|&to| to != 0x100);
+        }
+        let (before, right) = with_default_rows(&code, targets, false);
+        assert_eq!(right, 64, "{guard:?} {jump:?}");
+        let (after, right) = with_default_rows(&code, targets, true);
+        assert_eq!(right, 64, "{guard:?} {jump:?}");
+        assert_eq!(
+            format!("{:?}", before.nodes),
+            format!("{:?}", after.nodes),
+            "{guard:?} {jump:?}"
+        );
+    }
+}
+
 /// The shape of a C `switch` without `default`: the guard skips to where the
 /// cases meet. With `phi`, the cases set RAX, which the join reads, so the
 /// guard's arm copies 0 into the join's variable; without, the cases store
@@ -942,6 +1096,462 @@ fn a_selector_read_again_behind_a_fence_is_not_the_compared_one() {
     assert!(source.contains("__jump_indirect"), "{source}");
 }
 
+/// The same dispatch with a table the x86-64 reader names. The reader's guard
+/// bounds that table, so without the layer no other rule may take it.
+#[test]
+fn a_table_is_read_by_its_rows_under_the_layer_only() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let mut ir = reloaded_dispatch();
+    let row = Value::Read {
+        location: Box::new(Location::Memory {
+            address: EffectiveAddress::from(EffectiveAddressParts {
+                segment: None,
+                linear_bits: None,
+                base: None,
+                index: Some(slice("rax", 0, 64)),
+                index_signed: false,
+                scale: 4,
+                displacement: TABLE as i64,
+                address_bits: 64,
+                absolute: None,
+            }),
+            bits: 32,
+        }),
+    };
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![
+            write("rax", frame_variable()),
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: Value::Extend {
+                        value: Box::new(row),
+                        signed: false,
+                        bits: 64,
+                    },
+                },
+                condition: None,
+            },
+        ],
+    );
+    let mut table = rip_relative_evidence(&[0x10, 0x20, 0x10, 0x30]);
+    for (name, profile, is_switch) in [
+        ("native", profile::native(), false),
+        (
+            "before the layer",
+            profile::before_unoptimized_switches(),
+            false,
+        ),
+        (
+            "with the layer",
+            profile::with_unoptimized_switches(profile::native()),
+            true,
+        ),
+        // The guarded rows layer reads the row number, and here nothing
+        // shows that the memory still holds the value the guard compared.
+        (
+            "with the guarded rows",
+            profile::with_unguarded_tables(),
+            false,
+        ),
+    ] {
+        let source = text(&run_profile(&ir, Some(pe_side(4, table.clone())), profile));
+        assert_eq!(source.contains("switch ("), is_switch, "{name}: {source}");
+        assert_eq!(
+            source.contains("__jump_indirect"),
+            !is_switch,
+            "{name}: {source}"
+        );
+    }
+    // Without a default the rows are all the index can name.
+    table.default_address = None;
+    let unguarded = |table, profile| {
+        let side = Some(pe_side(4, table));
+        text(&run_profile(&ir, side, profile))
+    };
+    let layer = profile::with_unguarded_tables();
+    let source = unguarded(table.clone(), layer);
+    assert!(source.contains("switch ("), "{source}");
+    let source = unguarded(table.clone(), profile::native());
+    assert!(source.contains("__jump_indirect"), "{source}");
+    // The masked reader's tables have other encodings and their own rule.
+    table.encoding = "x86_64_base_relative_i32".to_owned();
+    let source = unguarded(table, layer);
+    assert!(source.contains("__jump_indirect"), "{source}");
+}
+
+/// ```text
+/// 0x00: if (ecx > high) goto 0x100
+/// 0x03: rax = sext(dword [0x5000 + rcx * 4]) + base; jmp rax
+/// ```
+///
+/// with the ELF x86-64 reader's table of `targets`: the guard compares
+/// `bits` bits of `root` from `low_bit`, the dispatch indexes with the whole of RCX.
+fn guarded_rows((root, low_bit, bits): (&str, u8, u8), high: u64) -> FunctionIr {
+    let mut ir = table_dispatch();
+    let row = Value::Read {
+        location: Box::new(Location::Memory {
+            address: EffectiveAddress::from(EffectiveAddressParts {
+                segment: None,
+                linear_bits: None,
+                base: None,
+                index: Some(slice("rcx", 0, 64)),
+                index_signed: false,
+                scale: 4,
+                displacement: TABLE as i64,
+                address_bits: 64,
+                absolute: None,
+            }),
+            bits: 32,
+        }),
+    };
+    let compared = Value::Read {
+        location: Box::new(Location::Register {
+            slice: slice(root, low_bit, bits),
+        }),
+    };
+    let bits = u16::from(bits);
+    let guard = Effect::Flags {
+        op: BinaryOp::Subtract,
+        rule: FlagRule::X86Subtract,
+        left: compared,
+        right: Value::Constant { value: high, bits },
+        bits,
+    };
+    // The write fills the block up to the dispatch at 3.
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![guard, write("rbx", read("rcx")), branch(0x100, Some("a"))],
+    );
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![Effect::Branch {
+            target: ControlTarget::Indirect {
+                value: Value::Extend {
+                    value: Box::new(row),
+                    signed: false,
+                    bits: 64,
+                },
+            },
+            condition: None,
+        }],
+    );
+    ir
+}
+
+/// The ELF x86-64 reader's evidence for a table of 4-byte rows at `TABLE`.
+fn rip_relative_evidence(targets: &[u64]) -> JumpTableEvidence {
+    let mut table = evidence(targets);
+    table.encoding = "x86_64_rip_relative_i32".to_owned();
+    for (i, e) in table.entries.iter_mut().enumerate() {
+        e.entry_address = TABLE + 4 * i as u64;
+        e.file_offset = e.entry_address;
+        e.bytes.truncate(8);
+    }
+    table
+}
+
+/// An ELF x86-64 graph of one jump with `table` as its evidence: what a
+/// profile is chosen by, not code to decompile.
+fn x86_graph_with_table(table: JumpTableEvidence) -> crate::analysis::FunctionGraph {
+    let mut graph = clamped_graph("absolute64", 0xaa11_03f0);
+    graph.architecture = "x86_64".to_owned();
+    graph.format = "elf".to_owned();
+    let jump = graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| instruction.jump_table.is_some())
+        .expect("the clamped graph has a table");
+    jump.jump_table = Some(Box::new(table));
+    graph
+}
+
+/// The rule is for graphs of ELF x86-64 code from 0.2.7 on; the readers of the
+/// other formats do not say what it takes from theirs.
+#[test]
+fn only_elf_x64_graphs_of_0_2_7_show_a_row_number_as_the_selector() {
+    use crate::decompile::profile;
+    let mut graph = x86_graph_with_table(rip_relative_evidence(&[0x10, 0x20]));
+    let current = profile::for_graph(profile::current(), &graph);
+    assert!(current.has_outputs_027() && current.has_unguarded_tables());
+    assert!(profile::callee_reader(current).has_unguarded_tables());
+    let released = profile::for_graph(profile::before_outputs_027(), &graph);
+    assert!(!released.has_unguarded_tables());
+    for format in ["pe", "macho"] {
+        graph.format = format.to_owned();
+        let other = profile::for_graph(profile::current(), &graph);
+        assert!(other.has_outputs_027(), "{format}");
+        assert!(!other.has_unguarded_tables(), "{format}");
+    }
+}
+
+fn guarded_rows_text(ir: &FunctionIr, layer: bool) -> String {
+    guarded_rows_text_at(3, ir, layer)
+}
+
+/// The text of `ir`, whose dispatch is the instruction at `jump`.
+fn guarded_rows_text_at(jump: u64, ir: &FunctionIr, layer: bool) -> String {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let side = pe_side(jump, rip_relative_evidence(&[0x10, 0x20, 0x10, 0x30]));
+    let profile = if layer {
+        profile::with_unguarded_tables()
+    } else {
+        profile::native()
+    };
+    text(&run_profile(ir, Some(side), profile))
+}
+
+/// The guard compares ECX and the dispatch indexes with RCX: the compared
+/// value says nothing about the upper half, so only the row number itself
+/// can be the selector.
+#[test]
+fn a_guard_on_the_low_half_of_the_row_number_gives_a_switch_under_its_layer() {
+    let ir = guarded_rows(("rcx", 0, 32), 3);
+    let source = guarded_rows_text(&ir, true);
+    assert!(source.contains("switch ("), "{source}");
+    for case in ["case 0:", "case 1:", "case 2:", "case 3:"] {
+        assert!(source.contains(case), "{case}\n{source}");
+    }
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    // The values above the rows leave at the guard, which stays.
+    assert!(source.contains("if ("), "{source}");
+    let source = guarded_rows_text(&ir, false);
+    assert!(!source.contains("switch ("), "{source}");
+    assert!(source.contains("__jump_indirect"), "{source}");
+}
+
+/// Each form differs in one thing from the accepted one above: what the
+/// guard lets through is then not shown to be the rows of the table.
+#[test]
+fn a_guard_that_does_not_admit_exactly_the_rows_leaves_the_jump() {
+    let half = ("rcx", 0, 32);
+    let mut second_way_in = guarded_rows(half, 3);
+    second_way_in.blocks[3] = block(0x20, &[3], vec![branch(3, None)]);
+    let mut changed = guarded_rows(half, 3);
+    changed.blocks[0].instructions[1].effects = vec![write("rcx", add(read("rcx"), constant(1)))];
+    for (name, ir) in [
+        ("one value more", guarded_rows(half, 4)),
+        ("one value fewer", guarded_rows(half, 2)),
+        ("another register", guarded_rows(("rdx", 0, 32), 3)),
+        ("the upper half", guarded_rows(("rcx", 32, 32), 3)),
+        ("one byte", guarded_rows(("rcx", 0, 8), 3)),
+        ("a second way in", second_way_in),
+        ("a row changed after the guard", changed),
+    ] {
+        let source = guarded_rows_text(&ir, true);
+        assert!(!source.contains("switch ("), "{name}: {source}");
+        assert!(source.contains("__jump_indirect"), "{name}: {source}");
+    }
+}
+
+/// ```text
+/// 0x00: if (edi == 0) goto 0x40
+/// 0x02: rcx = near; goto 0x50
+/// 0x40: rcx = far
+/// 0x50: if (cx > high) goto 0x100              cx: the low `bits` bits of rcx
+/// 0x52: rax = zext(dword [0x5000 + rcx * 4]); jmp rax
+/// 0x20: goto 0x50 when `again`, with rcx as it is
+/// ```
+///
+/// The compilers' form of a selector narrower than a doubleword: each way
+/// into the guard widens its own value, so the row number is a join.
+fn joined_rows(bits: u8, high: u64, [near, far]: [Value; 2], again: bool) -> FunctionIr {
+    let mut ir = guarded_rows(("rcx", 0, bits), high);
+    let guard = ir.blocks[0].instructions[0].effects.clone();
+    let dispatch = ir.blocks[1].instructions[0].effects.clone();
+    ir.blocks[0] = block(
+        0,
+        &[0x40, 2],
+        vec![compare(read("rdi"), constant(0)), branch(0x40, Some("e"))],
+    );
+    ir.blocks[1] = block(2, &[0x50], vec![write("rcx", near), branch(0x50, None)]);
+    ir.blocks.push(block(
+        0x40,
+        &[0x50],
+        vec![write("rcx", far), branch(0x50, None)],
+    ));
+    ir.blocks.push(block(
+        0x50,
+        &[0x100, 0x52],
+        [guard, vec![branch(0x100, Some("a"))]].concat(),
+    ));
+    ir.blocks.push(block(0x52, &[0x10, 0x20, 0x30], dispatch));
+    if again {
+        let round = ir.blocks.iter_mut().find(|block| block.start == 0x20);
+        *round.expect("the fixture's block") = block(0x20, &[0x50], vec![branch(0x50, None)]);
+    }
+    ir.blocks.sort_by_key(|block| block.start);
+    ir
+}
+
+fn extended(value: Value, signed: bool) -> Value {
+    Value::Extend {
+        value: Box::new(value),
+        signed,
+        bits: 64,
+    }
+}
+
+/// A load of `bits` bits through `root`.
+fn narrow_load(root: &str, bits: u16) -> Value {
+    Value::Read {
+        location: Box::new(Location::Memory {
+            address: based(root, 0),
+            bits,
+        }),
+    }
+}
+
+/// The guard compares one or two bytes of a row number whose other bits the
+/// code cleared on every way into it: what the guard lets through is the
+/// whole row number.
+#[test]
+fn a_guard_on_the_low_bytes_of_a_widened_row_number_gives_a_switch_under_its_layer() {
+    let low = |bits: u8| extended(read_bits("rsi", bits), false);
+    let loaded = |bits: u16| extended(narrow_load("rdx", bits), false);
+    // `mov ecx, ecx` on the way back around the loop.
+    let mut copied = joined_rows(16, 3, [low(16), loaded(16)], true);
+    let round = copied.blocks.iter_mut().find(|block| block.start == 0x20);
+    *round.expect("the fixture's block") = block(
+        0x20,
+        &[0x50],
+        vec![
+            write("rcx", extended(read_bits("rcx", 32), false)),
+            branch(0x50, None),
+        ],
+    );
+    for (name, ir) in [
+        ("a row copied around a loop", copied),
+        ("a word", joined_rows(16, 3, [low(16), loaded(16)], false)),
+        ("a byte", joined_rows(8, 3, [low(8), loaded(8)], false)),
+        (
+            "two loads",
+            joined_rows(
+                16,
+                3,
+                [loaded(16), extended(narrow_load("rsi", 16), false)],
+                false,
+            ),
+        ),
+        (
+            "a byte under a word's guard",
+            joined_rows(16, 3, [low(8), loaded(16)], false),
+        ),
+        (
+            "a row kept around a loop",
+            joined_rows(8, 3, [low(8), loaded(8)], true),
+        ),
+        (
+            "a constant that fits",
+            joined_rows(16, 3, [low(16), constant(0xffff)], false),
+        ),
+    ] {
+        let source = guarded_rows_text_at(0x52, &ir, true);
+        for part in [
+            "switch (", "case 0:", "case 1:", "case 2:", "case 3:", "if (",
+        ] {
+            assert!(source.contains(part), "{name}: {part}\n{source}");
+        }
+        assert!(!source.contains("__jump_indirect"), "{name}: {source}");
+        let source = guarded_rows_text_at(0x52, &ir, false);
+        assert!(!source.contains("switch ("), "{name}: {source}");
+        assert!(source.contains("__jump_indirect"), "{name}: {source}");
+    }
+}
+
+/// A join and its inputs count against one limit of operations, so a file
+/// with many ways into a guard costs no more than one with few.
+#[test]
+fn a_row_number_joined_from_too_many_ways_leaves_the_jump() {
+    let ways = |count: u64| {
+        let near = extended(read_bits("rsi", 16), false);
+        let far = extended(narrow_load("rdx", 16), false);
+        let mut ir = joined_rows(16, 3, [near.clone(), far], false);
+        // The two ways of the fixture, and a chain of branches for the rest.
+        ir.blocks[0].successors[1] = 0x1000;
+        for step in 0..count - 2 {
+            let start = 0x1000 + step * 0x10;
+            let next = if step == count - 3 { 2 } else { start + 0x10 };
+            let way = 0x8000 + start;
+            ir.blocks.push(block(
+                start,
+                &[way, next],
+                vec![
+                    compare(read("rdi"), constant(step + 1)),
+                    branch(way, Some("e")),
+                    branch(next, None),
+                ],
+            ));
+            ir.blocks.push(block(
+                way,
+                &[0x50],
+                vec![write("rcx", near.clone()), branch(0x50, None)],
+            ));
+        }
+        ir.blocks.sort_by_key(|block| block.start);
+        guarded_rows_text_at(0x52, &ir, true)
+    };
+    let source = ways(63);
+    assert!(source.contains("case 3:"), "{source}");
+    let source = ways(64);
+    assert!(source.contains("__jump_indirect"), "{source}");
+}
+
+/// Each form differs in one thing from an accepted one above: the row
+/// number may then have bits the guard does not compare, or the guard does
+/// not let through exactly the rows.
+#[test]
+fn a_guard_on_the_low_bytes_of_an_unproved_row_number_leaves_the_jump() {
+    let low = |bits: u8| extended(read_bits("rsi", bits), false);
+    let loaded = |bits: u16| extended(narrow_load("rdx", bits), false);
+    let ways = |far: Value| [low(16), far];
+    for (name, ir) in [
+        (
+            "sign extension",
+            joined_rows(16, 3, ways(extended(narrow_load("rdx", 16), true)), false),
+        ),
+        (
+            "unknown upper bits",
+            joined_rows(16, 3, ways(read("rdx")), false),
+        ),
+        (
+            "unknown upper bits first",
+            joined_rows(16, 3, [read("rdx"), low(16)], false),
+        ),
+        ("a wider value", joined_rows(16, 3, ways(loaded(32)), false)),
+        (
+            "a word under a byte's guard",
+            joined_rows(8, 3, [low(8), loaded(16)], false),
+        ),
+        (
+            "arithmetic",
+            joined_rows(16, 3, ways(add(loaded(16), constant(1))), false),
+        ),
+        (
+            "a constant that does not fit",
+            joined_rows(16, 3, ways(constant(0x1_0001)), false),
+        ),
+        (
+            "one value more",
+            joined_rows(16, 4, ways(loaded(16)), false),
+        ),
+        (
+            "one value fewer",
+            joined_rows(16, 2, ways(loaded(16)), false),
+        ),
+    ] {
+        let source = guarded_rows_text_at(0x52, &ir, true);
+        assert!(!source.contains("switch ("), "{name}: {source}");
+        assert!(source.contains("__jump_indirect"), "{name}: {source}");
+    }
+}
+
 /// Clang's unoptimized form: the guard's block stores the selector to a
 /// frame slot, tests the register, and the dispatch reads the slot.
 ///
@@ -1241,6 +1851,116 @@ fn a_guarded_table_with_a_clamped_row_is_a_switch_under_bit_73() {
     // No default, no layer.
     let unguarded = clamped_graph("aarch64_pc_relative_i32", MOV_W16_W0);
     assert!(!profile::for_graph(profile::current(), &unguarded).has_guarded_clamps());
+}
+
+/// Row 2 of the AArch64 table leads where the guard leads, and returns X1,
+/// which the code before the jump sets to 9. New results print it as a case;
+/// results of 0.2.6 keep their text. With another register written there
+/// (X2), both ways return the caller's X1 and the text is the same.
+#[test]
+fn an_aarch64_row_at_the_default_with_another_value_is_a_case() {
+    use crate::decompile::pipeline::{Context, run_with};
+    use crate::decompile::{calls::NoCallees, profile};
+    const MOV_W16_W0: u32 = 0x2a00_03f0;
+    const MOV_X1_9: u32 = 0xd280_0121;
+    const MOV_X2_9: u32 = 0xd280_0122;
+    for (encoding, default) in [
+        ("aarch64_pc_relative_i32", Some(0x1044)),
+        (crate::aarch64_jump_table::CLAMPED_ENCODING, None),
+    ] {
+        let run = |write: u32, profile| {
+            let hex = |word: u32| {
+                crate::analysis::RecordBytes::from_hex(&format!("{:08x}", word.swap_bytes()))
+                    .unwrap()
+            };
+            let mut graph = clamped_graph(encoding, MOV_W16_W0);
+            // It takes the place of `add x17, x17, #0`.
+            graph.blocks[1].instructions[4].bytes = hex(write);
+            graph.blocks[5].instructions[0].bytes = hex(0xaa01_03e0);
+            graph.blocks[1].successors = [0x102c, 0x1034, 0x1044].as_slice().into();
+            let jump = graph.blocks[1].instructions.last_mut().unwrap();
+            jump.successors = [0x102c, 0x1034, 0x1044].as_slice().into();
+            let table = jump.jump_table.as_mut().unwrap();
+            table.default_address = default;
+            table.entries[2].target_address = 0x1044;
+            table.entries[2].bytes = crate::analysis::hex(&0x24_i32.to_le_bytes());
+            let output = run_with(&graph, &Context::for_profile(profile), &NoCallees);
+            output.decompilation.text()
+        };
+        let released = run(MOV_X1_9, profile::before_outputs_027());
+        assert!(released.contains("switch ("), "{released}");
+        assert!(!released.contains("case 2:"), "{released}");
+        let fresh = run(MOV_X1_9, profile::current());
+        assert!(fresh.contains("case 2:"), "{fresh}");
+        assert!(fresh.contains("return 9;"), "{fresh}");
+        assert!(!fresh.contains("__jump_indirect"), "{fresh}");
+        let released = run(MOV_X2_9, profile::before_outputs_027());
+        let fresh = run(MOV_X2_9, profile::current());
+        assert_eq!(released, fresh);
+    }
+}
+
+/// The same in code of an x86-64 ELF file, analyzed from its bytes: the
+/// default returns EAX, 7 for the guard and 9 for the jump.
+#[test]
+fn an_x86_64_entry_at_the_default_with_another_value_is_a_case() {
+    use crate::decompile::pipeline::{Context, run_with};
+    use crate::decompile::{calls::NoCallees, profile};
+    // The table lies at 0x1040, behind the function.
+    #[rustfmt::skip]
+    let code = |set: &[u8; 5]| {
+        [
+            &[
+                0xb8, 0x07, 0x00, 0x00, 0x00,             // 0x1000 mov eax,0x7
+                0x83, 0xff, 0x03,                         // 0x1005 cmp edi,0x3
+                0x77, 0x2d,                               // 0x1008 ja 1037
+            ],
+            &set[..],                                     // 0x100a
+            &[
+                0x48, 0x8d, 0x0d, 0x2a, 0x00, 0x00, 0x00, // 0x100f lea rcx,[rip+0x2a]
+                0x89, 0xff,                               // 0x1016 mov edi,edi
+                0x48, 0x63, 0x14, 0xb9,                   // 0x1018 movsxd rdx,[rcx+rdi*4]
+                0x48, 0x01, 0xca,                         // 0x101c add rdx,rcx
+                0xff, 0xe2,                               // 0x101f jmp rdx
+                0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3,       // 0x1021 mov eax,0x1; ret
+                0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3,       // 0x1027 mov eax,0x2; ret
+                0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3,       // 0x102d mov eax,0x3; ret
+                0x90, 0x90, 0x90, 0x90, 0xc3,             // 0x1037 ret
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                0xf7, 0xff, 0xff, 0xff,                   // 0x1040 1037 - 1040
+                0xe1, 0xff, 0xff, 0xff,                   // 0x1044 1021 - 1040
+                0xe7, 0xff, 0xff, 0xff,                   // 0x1048 1027 - 1040
+                0xed, 0xff, 0xff, 0xff,                   // 0x104c 102d - 1040
+            ],
+        ]
+        .concat()
+    };
+    const NINE: &[u8; 5] = &[0xb8, 0x09, 0x00, 0x00, 0x00]; // mov eax,0x9
+    const UNREAD: &[u8; 5] = &[0xba, 0x09, 0x00, 0x00, 0x00]; // mov edx,0x9
+    let run = |set, profile| {
+        let code = code(set);
+        let image = crate::decompile::float_look::tests::program(&code, 62, &[(0x1000, 0x38)]);
+        let limits = crate::analysis::Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let graph = crate::analysis::analyze_function(&image, 0x1000, limits).unwrap();
+        let output = run_with(&graph, &Context::for_profile(profile), &NoCallees);
+        output.decompilation.text()
+    };
+    let released = profile::before_outputs_027();
+    let wrong = run(NINE, released);
+    assert!(wrong.contains("switch ("), "{wrong}");
+    assert!(!wrong.contains("case 0:"), "{wrong}");
+    assert!(!wrong.contains("= 9;"), "{wrong}");
+    let right = run(NINE, profile::current());
+    assert!(right.contains("case 0:"), "{right}");
+    assert!(right.contains("9;"), "{right}");
+    assert!(right.contains("return 7;"), "{right}");
+    // EDX is not read there, so nothing is lost.
+    let same = run(UNREAD, profile::current());
+    assert!(!same.contains("case 0:"), "{same}");
+    assert_eq!(same, run(UNREAD, released));
 }
 
 /// A clamped table (`cmp x16, #2; csel x16, x16, xzr, ls`) behind a guard

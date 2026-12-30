@@ -189,7 +189,7 @@ fn case_values(text: &str) -> Option<Vec<u64>> {
         match label.split_once(" ... ") {
             Some((low, high)) => {
                 let (low, high) = (number(low.trim())?, number(high.trim())?);
-                if high < low || high - low > super::switch::MAX_CASES {
+                if high < low || high - low > crate::jump_table::MAX_GUARDED_ROWS as u64 {
                     return None;
                 }
                 values.extend(low..=high);

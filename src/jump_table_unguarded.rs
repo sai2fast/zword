@@ -34,9 +34,9 @@ use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 
 /// Most rows a table without a guard is read for.
-const MAX_ROWS: usize = 512;
+pub(super) const MAX_ROWS: usize = 512;
 /// Longest setup, in instructions, before the jump.
-const MAX_SETUP: usize = 12;
+pub(super) const MAX_SETUP: usize = 12;
 /// Largest function, by its declared extent, whose tables are read.
 const MAX_EXTENT: u64 = 256 * 1024;
 
@@ -172,6 +172,7 @@ pub(super) fn infer(
         // mask bounds.
         protected_start: mask_address.checked_add(1)?,
         compare_address: mask_address,
+        protected_end: None,
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
             selector: format!("{selector:?}").to_ascii_lowercase(),
@@ -232,7 +233,7 @@ fn masked_selector_rows(
 /// part of it: an instruction its graph decodes starts there, or the unwind
 /// table describes a range holding it as code entered in another function's
 /// frame (a compiler-split cold part, [`crate::unwind_fragments`]).
-fn in_function_part(image: &Image, graph: &FunctionGraph, address: u64) -> bool {
+pub(super) fn in_function_part(image: &Image, graph: &FunctionGraph, address: u64) -> bool {
     let after = graph.blocks.partition_point(|block| block.start <= address);
     graph.blocks[..after].iter().rev().take(4).any(|block| {
         block
@@ -250,7 +251,7 @@ fn in_function_part(image: &Image, graph: &FunctionGraph, address: u64) -> bool 
 /// Whether `address` lies inside, not at the start of, an instruction of
 /// the graph. Blocks are sorted by start; the instruction holding the
 /// address starts in one of the last blocks that start at or below it.
-fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
+pub(super) fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
     let after = graph.blocks.partition_point(|block| block.start <= address);
     graph.blocks[..after].iter().rev().take(4).any(|block| {
         let at = block
@@ -265,7 +266,7 @@ fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
 /// The function's extent as the image's function table declares it (up to the
 /// next function when no size is given, as in `LC_FUNCTION_STARTS`), within
 /// the executable segment.
-fn function_extent(image: &Image, entry: u64) -> Option<std::ops::Range<u64>> {
+pub(super) fn function_extent(image: &Image, entry: u64) -> Option<std::ops::Range<u64>> {
     let extents = image.function_extents();
     let declared_end = *extents.get(&entry)?;
     let segment_end = image
@@ -289,7 +290,7 @@ fn function_extent(image: &Image, entry: u64) -> Option<std::ops::Range<u64>> {
     (end > entry && end - entry <= MAX_EXTENT).then_some(entry..end)
 }
 
-fn is_add(instruction: &Instruction, destination: Register) -> bool {
+pub(super) fn is_add(instruction: &Instruction, destination: Register) -> bool {
     matches!(instruction.code(), Code::Add_rm64_r64 | Code::Add_r64_rm64)
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register
@@ -297,7 +298,11 @@ fn is_add(instruction: &Instruction, destination: Register) -> bool {
         && instruction.op1_register().full_register() != destination
 }
 
-fn is_row_load(instruction: &Instruction, destination: Register, base: Register) -> bool {
+pub(super) fn is_row_load(
+    instruction: &Instruction,
+    destination: Register,
+    base: Register,
+) -> bool {
     instruction.code() == Code::Movsxd_r64_rm32
         && instruction.op0_register().full_register() == destination
         && instruction.op1_kind() == OpKind::Memory
@@ -328,17 +333,31 @@ pub(super) mod tests {
     use crate::image::Image;
     use crate::jump_table::JumpTableEvidence;
 
-    const TEXT: u64 = 0x40_1000;
-    const RODATA: u64 = 0x40_2000;
+    pub(crate) const TEXT: u64 = 0x40_1000;
+    pub(crate) const RODATA: u64 = 0x40_2000;
+
+    /// For functions that [`analyzed`] cuts off.
+    pub(crate) const ROOMY: Limits = Limits {
+        max_instructions: 1024,
+        max_blocks: 256,
+    };
 
     /// The graph of the function at `TEXT` of the image `bytes` under
     /// `profile`, and the table of its jump at `jump`, if one was read.
-    fn analyzed(
+    pub(crate) fn analyzed(
         bytes: &[u8],
         jump: u64,
         profile: AnalysisProfile,
         name: &str,
     ) -> anyhow::Result<(FunctionGraph, Option<JumpTableEvidence>)> {
+        let limits = Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        analyzed_within(bytes, jump, profile, name, limits)
+    }
+
+    pub(crate) fn image_of(bytes: &[u8], name: &str) -> anyhow::Result<Image> {
         let path = std::env::temp_dir().join(format!(
             "zword-unguarded-{name}-{:?}-{}",
             std::thread::current().id(),
@@ -347,11 +366,19 @@ pub(super) mod tests {
         std::fs::write(&path, bytes)?;
         let image = Image::open(&path);
         std::fs::remove_file(&path)?;
-        let limits = Limits {
-            max_instructions: 256,
-            max_blocks: 64,
-        };
-        let graph = analyze_function_with_profile(&image?, TEXT, limits, profile, None)?;
+        image
+    }
+
+    /// [`analyzed`] within `limits`.
+    pub(crate) fn analyzed_within(
+        bytes: &[u8],
+        jump: u64,
+        profile: AnalysisProfile,
+        name: &str,
+        limits: Limits,
+    ) -> anyhow::Result<(FunctionGraph, Option<JumpTableEvidence>)> {
+        let image = image_of(bytes, name)?;
+        let graph = analyze_function_with_profile(&image, TEXT, limits, profile, None)?;
         let table = graph
             .blocks
             .iter()
@@ -361,22 +388,36 @@ pub(super) mod tests {
         Ok((graph, table))
     }
 
-    fn targets(table: &JumpTableEvidence) -> Vec<u64> {
+    /// The destinations of the rows of `table`.
+    pub(crate) fn targets(table: &JumpTableEvidence) -> Vec<u64> {
         table.entries.iter().map(|row| row.target_address).collect()
     }
 
     /// An ELF x86-64 executable with `code` at `TEXT`, one function symbol
     /// over its first `function_size` bytes, and `rodata` at `RODATA`.
-    fn build_elf(code: &[u8], function_size: u64, rodata: &[u8]) -> Vec<u8> {
+    pub(crate) fn build_elf(code: &[u8], function_size: u64, rodata: &[u8]) -> Vec<u8> {
+        build_elf_of(code, &[(TEXT, function_size)], rodata)
+    }
+
+    /// An image whose one function at `TEXT` is `code`, without a table.
+    pub(crate) fn code_elf(code: &[u8]) -> Vec<u8> {
+        build_elf(code, code.len() as u64, &[])
+    }
+
+    /// [`build_elf`] with a symbol for each of `functions`, an address and a
+    /// size.
+    pub(crate) fn build_elf_of(code: &[u8], functions: &[(u64, u64)], rodata: &[u8]) -> Vec<u8> {
         const TEXT_OFFSET: usize = 0x1000;
         const RODATA_OFFSET: usize = 0x2000;
-        const SYMTAB: usize = 0x2100;
-        const STRTAB: usize = 0x2140;
-        const SHSTRTAB: usize = 0x2160;
-        const HEADERS: usize = 0x2200;
+        // Behind the data, which has at least this much room.
+        let strtab_at = RODATA_OFFSET + rodata.len().next_multiple_of(64).max(0x1140);
+        let shstrtab_at = strtab_at + 0x20;
+        let headers_at = strtab_at + 0xc0;
+        let symtab_at = headers_at + 6 * 64;
+        let symbols = (functions.len() + 1) * 24;
         let strtab = b"\0switch_fn\0";
         let shstrtab = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
-        let mut elf = vec![0_u8; HEADERS + 6 * 64];
+        let mut elf = vec![0_u8; symtab_at + symbols];
         let put = |elf: &mut [u8], at: usize, value: &[u8]| {
             elf[at..at + value.len()].copy_from_slice(value);
         };
@@ -386,7 +427,7 @@ pub(super) mod tests {
         put(&mut elf, 20, &1_u32.to_le_bytes());
         put(&mut elf, 24, &TEXT.to_le_bytes());
         put(&mut elf, 32, &64_u64.to_le_bytes());
-        put(&mut elf, 40, &(HEADERS as u64).to_le_bytes());
+        put(&mut elf, 40, &(headers_at as u64).to_le_bytes());
         for (at, value) in [(52, 64_u16), (54, 56), (56, 2), (58, 64), (60, 6), (62, 5)] {
             put(&mut elf, at, &value.to_le_bytes());
         }
@@ -405,17 +446,19 @@ pub(super) mod tests {
             put(&mut elf, at + 40, &(size as u64).to_le_bytes());
             put(&mut elf, at + 48, &0x1000_u64.to_le_bytes());
         }
-        let mut symbol = [0_u8; 24];
-        symbol[0..4].copy_from_slice(&1_u32.to_le_bytes());
-        symbol[4] = (1 << 4) | 2; // STB_GLOBAL, STT_FUNC
-        symbol[6..8].copy_from_slice(&1_u16.to_le_bytes());
-        symbol[8..16].copy_from_slice(&TEXT.to_le_bytes());
-        symbol[16..24].copy_from_slice(&function_size.to_le_bytes());
+        for (index, (address, size)) in functions.iter().enumerate() {
+            let mut symbol = [0_u8; 24];
+            symbol[0..4].copy_from_slice(&1_u32.to_le_bytes());
+            symbol[4] = (1 << 4) | 2; // STB_GLOBAL, STT_FUNC
+            symbol[6..8].copy_from_slice(&1_u16.to_le_bytes());
+            symbol[8..16].copy_from_slice(&address.to_le_bytes());
+            symbol[16..24].copy_from_slice(&size.to_le_bytes());
+            put(&mut elf, symtab_at + (index + 1) * 24, &symbol);
+        }
         put(&mut elf, TEXT_OFFSET, code);
         put(&mut elf, RODATA_OFFSET, rodata);
-        put(&mut elf, SYMTAB + 24, &symbol);
-        put(&mut elf, STRTAB, strtab);
-        put(&mut elf, SHSTRTAB, shstrtab);
+        put(&mut elf, strtab_at, strtab);
+        put(&mut elf, shstrtab_at, shstrtab);
         // Section headers: name, type, flags, address, offset, size, link,
         // info, entry size.
         let sections = [
@@ -441,14 +484,24 @@ pub(super) mod tests {
                 0,
                 0,
             ],
-            [15, 2, 0, 0, SYMTAB as u64, 48, 4, 1, 24],
-            [23, 3, 0, 0, STRTAB as u64, strtab.len() as u64, 0, 0, 0],
-            [31, 3, 0, 0, SHSTRTAB as u64, shstrtab.len() as u64, 0, 0, 0],
+            [15, 2, 0, 0, symtab_at as u64, symbols as u64, 4, 1, 24],
+            [23, 3, 0, 0, strtab_at as u64, strtab.len() as u64, 0, 0, 0],
+            [
+                31,
+                3,
+                0,
+                0,
+                shstrtab_at as u64,
+                shstrtab.len() as u64,
+                0,
+                0,
+                0,
+            ],
         ];
         for (index, [name, kind, flags, address, offset, size, link, info, entry]) in
             sections.into_iter().enumerate()
         {
-            let at = HEADERS + (index + 1) * 64;
+            let at = headers_at + (index + 1) * 64;
             put(&mut elf, at, &(name as u32).to_le_bytes());
             put(&mut elf, at + 4, &(kind as u32).to_le_bytes());
             put(&mut elf, at + 8, &flags.to_le_bytes());
@@ -463,18 +516,23 @@ pub(super) mod tests {
         elf
     }
 
-    /// Rows of an i32 table at `RODATA`, relative to it.
-    fn rows_to(targets: &[u64]) -> Vec<u8> {
+    /// Rows of an i32 table at `at`, relative to it.
+    pub(crate) fn rows(at: u64, targets: &[u64]) -> Vec<u8> {
         targets
             .iter()
-            .flat_map(|&target| ((target as i64 - RODATA as i64) as i32).to_le_bytes())
+            .flat_map(|&target| (target.wrapping_sub(at) as i32).to_le_bytes())
             .collect()
+    }
+
+    /// [`rows`] of the table at `RODATA`.
+    pub(crate) fn rows_to(targets: &[u64]) -> Vec<u8> {
+        rows(RODATA, targets)
     }
 
     /// `mov eax, edi`, then `mask` (three bytes), then the dispatch through
     /// the table at `RODATA` (jump at 0x401013) and four cases of six bytes
     /// from 0x401015.
-    fn masked_code(mask: [u8; 3]) -> Vec<u8> {
+    pub(crate) fn masked_code(mask: [u8; 3]) -> Vec<u8> {
         #[rustfmt::skip]
         let mut code = vec![
             0x89, 0xf8,                               // 0x401000 mov eax, edi
@@ -493,7 +551,7 @@ pub(super) mod tests {
     }
 
     /// The four cases of [`masked_code`].
-    const CASES: [u64; 4] = [0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027];
+    pub(crate) const CASES: [u64; 4] = [0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027];
 
     /// An image whose function at 0x401000 masks its selector with
     /// `and eax, 3` and jumps at 0x401013 through a table of the four rows
@@ -577,7 +635,7 @@ pub(super) mod tests {
         ];
         let cases: [u64; 8] = std::array::from_fn(|i| 0x40_101c + i as u64 * 6);
         let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
-        let (graph, table) = analyzed(&image, 0x40_101a, AnalysisProfile::Current, "lea")?;
+        let (graph, table) = analyzed(&image, 0x40_101a, AnalysisProfile::PreOutputs027, "lea")?;
         let table = table.expect("the table");
         assert_eq!(targets(&table), cases);
         assert!(table.assumptions.is_empty());

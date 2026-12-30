@@ -223,6 +223,8 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// See [`Image::lea_data_targets`].
+    lea_data_targets: OnceLock<Option<Vec<u64>>>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
     /// See [`Image::macho_handlers`].
@@ -6735,6 +6737,16 @@ impl Image {
         }))
     }
 
+    /// The addresses outside executable segments that a RIP-relative `lea`
+    /// of the image names, sorted. x86-64 only; None when the code was not
+    /// read in full. Read once.
+    pub(crate) fn lea_data_targets(&self) -> Option<&[u64]> {
+        self.function_evidence
+            .lea_data_targets
+            .get_or_init(|| crate::x86_code_scan::lea_data_targets(self))
+            .as_deref()
+    }
+
     /// What the ELF unwind index's frame descriptions say about the code at
     /// each row's start: the rows that run in a frame entered elsewhere (a
     /// compiler-split cold part), with the end of the range each covers, and
@@ -6804,6 +6816,18 @@ impl Image {
                 Some(crate::unwind_fragments::cover(&rows, layout, read))
             })
             .as_ref()
+    }
+
+    /// The range the ELF unwind index declares for the x86-64 function that
+    /// starts at exactly `address`. As with
+    /// [`Self::pe_x64_unwind_owner_extent`], a row that could not be read or
+    /// that another row overlaps gives no extent.
+    pub(crate) fn elf_x64_unwind_extent(&self, address: u64) -> Option<Range<u64>> {
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let (start, end) = self.unwind_cover()?.range(address)?;
+        (start == address).then_some(start..end)
     }
 
     /// What the exception directory of a PE32+ x64 image says about the

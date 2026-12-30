@@ -1419,6 +1419,28 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_027)
     }
 
+    /// Whether a table entry that goes to the guard's other destination with
+    /// other values is a `case` of its own
+    /// (`switch::Switch::keeps_default_rows`).
+    pub(crate) const fn keeps_default_rows(&self) -> bool {
+        self.has_outputs_027()
+    }
+
+    /// Whether a value printed in place of a returned variable states its
+    /// width where C would compute in a narrower type.
+    pub(crate) const fn states_returned_widths(&self) -> bool {
+        self.has_outputs_027()
+    }
+
+    /// Whether a jump table that a guard bounds is also a `switch` on the row
+    /// number the dispatch loads, where the guard compares the low bits of that
+    /// number (which ones: `switch::guard_admits_rows`). Only graphs of ELF
+    /// x86-64 code have the names of the Itanium ABI, and only their table
+    /// readers say what they know of the other bits.
+    pub(crate) const fn has_unguarded_tables(&self) -> bool {
+        self.has_outputs_027() && self.has_itanium_names()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -4684,6 +4706,14 @@ pub(crate) fn before_outputs_026() -> &'static SemanticProfile {
 /// The dispatcher before bits 109 and 88, the one 0.2.6 served.
 pub(crate) fn before_outputs_027() -> &'static SemanticProfile {
     without_outputs_027(before_aarch64_ldg())
+}
+
+/// The native profile with what [`SemanticProfile::has_unguarded_tables`] needs
+/// and nothing else over it.
+#[cfg(test)]
+pub(crate) fn with_unguarded_tables() -> &'static SemanticProfile {
+    let offsets = ITANIUM_NAMES_PROFILE_OFFSET | OUTPUTS_027_PROFILE_OFFSET;
+    with_offsets(native(), offsets, 0)
 }
 
 /// The twin of a native profile with the outputs of 0.2.5 (bit 60); any other

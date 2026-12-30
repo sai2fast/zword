@@ -505,7 +505,12 @@ fn a_function_whose_calls_are_not_settled_in_time_says_so() {
     let tabled = &TABLED[0];
     // Without `mov eax,5; ret` behind the call: a jump over the rest.
     let one = (tabled.code)(CODE, tabled.stub, true).len() as u64;
-    for (count, settled) in [(2, true), (12, false)] {
+    for (count, profile, rounds) in [
+        (2, NOW, None),
+        (12, NOW, None),
+        (20, NOW, Some(16)),
+        (12, AnalysisProfile::PreOutputs027, Some(8)),
+    ] {
         let mut code = Vec::new();
         for number in 0..count {
             let mut part = (tabled.code)(CODE + number * one, tabled.stub, true);
@@ -521,12 +526,14 @@ fn a_function_whose_calls_are_not_settled_in_time_says_so() {
             max_instructions: 1024,
             max_blocks: 256,
         };
-        let graph = analyze_function_with_profile(&image, CODE, limits, NOW, None).unwrap();
+        let graph = analyze_function_with_profile(&image, CODE, limits, profile, None).unwrap();
         let said = graph
             .warnings
             .iter()
-            .any(|warning| warning.contains("not settled in 8"));
-        assert_eq!(said, !settled, "{:?}", graph.warnings);
+            .find_map(|warning| warning.split_once("not settled in "))
+            .map(|(_, rest)| rest.split(' ').next().unwrap().parse().unwrap());
+        assert_eq!(said, rounds, "{:?}", graph.warnings);
+        let settled = rounds.is_none();
         assert_eq!(graph.status == AnalysisStatus::Complete, settled);
         // The last table was not looked at, and the call behind it ends.
         assert!(

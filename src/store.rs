@@ -316,7 +316,8 @@ const MACHO_STACK_FAILURE_ANALYZER: &str = concat!(
 );
 
 /// `AnalysisProfile::Current` from 0.2.7 on, for the images whose graphs the
-/// release changes (`analysis::takes_outputs_027`), with semantic bit 88 in the
+/// release changes (`analysis::takes_outputs_027`, and
+/// `analysis::takes_checked_rows` for ELF x86-64), with semantic bit 88 in the
 /// plans. Plans of 0.2.6 arrive as `AnalysisProfile::PreOutputs027`, and those of
 /// 0.2.5 as `AnalysisProfile::PreOutputs026`; both keep the name they had.
 const OUTPUTS_027_ANALYZER: &str =
@@ -743,7 +744,8 @@ fn analyzer_version(
     // Only `Current` itself has the graphs of 0.2.7, and `PreOutputs027` those
     // of 0.2.6; below them it is that of 0.2.5.
     if profile == AnalysisProfile::Current
-        && crate::analysis::takes_outputs_027(format, architecture)
+        && (crate::analysis::takes_outputs_027(format, architecture)
+            || crate::analysis::takes_checked_rows(format, architecture))
     {
         return OUTPUTS_027_ANALYZER;
     }
@@ -6570,8 +6572,9 @@ mod derived {
                 // plan without semantic bit 60 keep the name of their format
                 // (`PreOutputs025`).
                 | CALL_CYCLES_ANALYZER
-                // It names a Mach-O arm64 or x86-64 graph with the 0.2.7
-                // analyzer. That of an x86-64 plan with semantic bit 89 alone
+                // It names an ELF x86-64, Mach-O arm64 or Mach-O x86-64 graph with
+                // the 0.2.7 analyzer; an ELF graph of an earlier plan keeps the
+                // call-cycles name. That of an x86-64 plan with semantic bit 89 alone
                 // keeps the name of 0.2.6 (`PreOutputs027`; `MachoStackFailure`
                 // for a program that proves its stack failure), and that of a
                 // plan without either the name of 0.2.5 (`PreOutputs026`): on
@@ -8177,7 +8180,11 @@ mod tests {
                 "aarch64",
                 ["call-cycles-v1", "call-cycles-v1", NEW[1]],
             ),
-            ("elf", "x86_64", ["call-cycles-v1"; 3]),
+            (
+                "elf",
+                "x86_64",
+                ["call-cycles-v1", "call-cycles-v1", NEW[1]],
+            ),
             ("elf", "aarch64", ["call-cycles-v1"; 3]),
             ("pe", "x86_64", ["call-cycles-v1", "call-cycles-v1", NEW[1]]),
             ("pe", "aarch64", ["v49", "v49", NEW[1]]),
@@ -8204,7 +8211,8 @@ mod tests {
             assert_eq!(
                 [
                     crate::analysis::takes_outputs_026(format, architecture),
-                    crate::analysis::takes_outputs_027(format, architecture),
+                    crate::analysis::takes_outputs_027(format, architecture)
+                        || crate::analysis::takes_checked_rows(format, architecture),
                 ],
                 [names[0] != names[1], names[1] != names[2]],
                 "{at}"
@@ -8225,6 +8233,56 @@ mod tests {
             "macho",
             "aarch64_ilp32"
         ));
+    }
+
+    /// A stored graph of an ELF x86-64 function is found by the pin of a plan
+    /// of 0.2.6 and by that of a new one, each under its analyzer. Asked for
+    /// again without the file, neither is taken for the other.
+    #[test]
+    fn elf_graphs_of_0_2_6_and_0_2_7_are_kept_apart() -> Result<()> {
+        use crate::strings::{fixtures, import_fixture};
+        const ENTRY: u64 = 0x400100;
+        let mut bytes = fixtures::elf64();
+        // What is known of a file is kept per process: no other test has this one.
+        bytes.extend(b"kept apart");
+        let source = fixtures::Scratch::new("elf-with-file");
+        let binary_id = import_fixture(&source.0, &bytes);
+        let snapshot = open_snapshot(&source.0, &binary_id)?;
+        let image =
+            crate::native_view::ImageSource::resolve_in_store(&source.0, &snapshot)?.open()?;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let profiles = [
+            (AnalysisProfile::PreOutputs027, CALL_CYCLES_ANALYZER),
+            (AnalysisProfile::Current, OUTPUTS_027_ANALYZER),
+        ];
+        for (own, version) in profiles {
+            let graph =
+                crate::analysis::analyze_function_with_profile(&image, ENTRY, limits, own, None)?;
+            let (pin, staged) = stage_function_batch(&source.0, &binary_id, &graph, own)?;
+            let mut writer = batch_pack::BatchWriter::new(&source.0, &binary_id)?;
+            writer.append(staged.context("the graph is not stored compactly")?)?;
+            writer.commit()?;
+            batch_pack::clear_caches();
+            let page = read_function_page_artifact(&source.0, &binary_id, ENTRY, 0, 1, Some(&pin))?;
+            assert_eq!(page.artifact_id, pin);
+            assert_eq!(page.analyzer_version, version);
+
+            let root = fixtures::Scratch::new("elf-without-file");
+            let saved = stage_function(&root.0, &binary_id, &graph, own)?.publish()?;
+            assert!(open_snapshot(&root.0, &binary_id).is_err());
+            for (asked, _) in profiles {
+                let filter = GraphFilter::default();
+                let found = best_graph_under(&root.0, &binary_id, ENTRY, limits, asked, filter)?;
+                assert_eq!(
+                    found.map(|found| found.artifact_id),
+                    (asked == own).then(|| saved.artifact_id.clone())
+                );
+            }
+        }
+        Ok(())
     }
 
     /// ARM32 ELF graphs under `Current` (sweep v134, one-function commands),
@@ -8292,14 +8350,15 @@ mod tests {
             assert_ne!(current, ARM32_EXTRA_LOADS_ANALYZER);
             // Without semantic bit 60 the x86-64 and AArch64 formats above
             // keep the names they had before call cycles were settled, and
-            // PE i386 the one it had before jump tables were followed; PE
-            // and Mach-O graphs have the name of 0.2.7 today.
+            // PE i386 the one it had before jump tables were followed; PE,
+            // Mach-O and ELF x86-64 graphs have the name of 0.2.7 today.
             let earlier =
                 analyzer_version(AnalysisProfile::PreOutputs025, format, architecture, None);
             let cycles = matches!(architecture, "x86_64" | "aarch64");
             let tables = architecture == "i386";
             let later = OUTPUTS_027_ANALYZER;
-            let changed = matches!(format, "pe" | "macho") && (cycles || tables);
+            let changed = matches!(format, "pe" | "macho") && (cycles || tables)
+                || (format, architecture) == ("elf", "x86_64");
             assert_eq!(current == CALL_CYCLES_ANALYZER, cycles && !changed);
             assert_eq!(current == later, changed);
             assert_eq!(current == earlier, !cycles && !tables);
@@ -8423,7 +8482,7 @@ mod tests {
         // PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
-            CALL_CYCLES_ANALYZER
+            OUTPUTS_027_ANALYZER
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::PreOutputs025, "elf", "x86_64", None),

@@ -677,6 +677,7 @@ impl Bounded {
                 [_, second] => second.start,
             } + 1,
             compare_address: self.bound,
+            protected_end: None,
             evidence: JumpTableEvidence {
                 encoding: match self.base {
                     None => ABSOLUTE_ENCODING,
