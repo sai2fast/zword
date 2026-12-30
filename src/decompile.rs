@@ -93,6 +93,8 @@ pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
+#[cfg(test)]
+mod emit_text_returned_tests;
 pub(crate) mod entry_registers;
 #[cfg(test)]
 mod entry_registers_tests;

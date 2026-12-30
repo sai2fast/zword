@@ -78,6 +78,11 @@ pub struct Switch {
     /// and 88). The jump itself reads only the address or the row, which are
     /// often computed in the selector's register.
     pub read_at_jump: bool,
+    /// A table entry that goes to the guard's other destination is printed as
+    /// a `case` of its own when the jump and the guard hand different values
+    /// to the join there (`emit::Builder::folded_guard`). Without it such an
+    /// entry is always left to `default`, which prints the guard's values.
+    pub keeps_default_rows: bool,
 }
 
 /// The switches of a function, by dispatch block.
@@ -634,6 +639,7 @@ fn recover_one(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        keeps_default_rows: false,
     })
 }
 
@@ -718,6 +724,7 @@ fn recover_masked(
         image: read.into_iter().collect(),
         assumed: !evidence.assumptions.is_empty(),
         read_at_jump: false,
+        keeps_default_rows: false,
     })
 }
 

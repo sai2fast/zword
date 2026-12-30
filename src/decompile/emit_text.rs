@@ -660,6 +660,9 @@ struct Printer<'a> {
     unknown_seen: Vec<bool>,
     /// A variable printed as the value a dropped statement put into it.
     substitute: Option<Returned>,
+    /// Such a value states its width where C reads it in a narrower or a
+    /// signed type.
+    substitute_widths: bool,
     stats: EmitStats,
     /// Record what each line runs, for the check of the printed text.
     record: bool,
@@ -1375,6 +1378,21 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether C reads `returned`, printed in place of the variable read as
+    /// `value`, in a narrower or a signed type: `*p + 0x1e471` adds in 32 bits
+    /// where the variable made it add in 64. A narrower variable is promoted
+    /// to the `int` a literal is, and a pointer has its own cast.
+    fn reads_narrower(&self, value: ValueId, returned: Returned) -> bool {
+        let bits = self.bits(value);
+        let operation = matches!(returned, Returned::Operation(..));
+        matches!(bits, 32 | 64)
+            && match self.printed_type(returned.source(), operation) {
+                inferred::CTy::U(width) => width < bits,
+                inferred::CTy::S(_) | inferred::CTy::I(_) => true,
+                inferred::CTy::Other => false,
+            }
+    }
+
     /// A read of a variable, citing the value read through it.
     fn var_read(&mut self, line: &mut Line, var: VarIx, value: ValueId, min: u8) {
         if self.folds_here(line, FoldTarget::Var(var), &[value]) {
@@ -1391,6 +1409,17 @@ impl Printer<'_> {
         {
             // The value just put into the variable, printed in its place.
             self.substitute = None;
+            // A cast to 32 bits right in front takes the same bits either way.
+            let cast = self.substitute_widths
+                && self.reads_narrower(value, returned)
+                && !line.text.ends_with("(uint32_t)");
+            let parens = cast && UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            if cast {
+                self.cast(line, value, &type_name(self.bits(value)));
+            }
             match returned {
                 // A name or a constant needs no brackets.
                 Returned::Operand(_, source) if !self.is_inline(source) => {
@@ -1406,6 +1435,9 @@ impl Printer<'_> {
                     self.operation(line, source, TOP);
                     line.text.push(')');
                 }
+            }
+            if parens {
+                line.text.push(')');
             }
             return;
         }
@@ -11012,6 +11044,7 @@ fn emit_with(
     for switch in switches.values_mut() {
         // 0.2.6 has it for x86-64 code only.
         switch.read_at_jump = profile.has_outputs_026() || profile.has_outputs_027();
+        switch.keeps_default_rows = profile.keeps_default_rows();
     }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
@@ -11598,6 +11631,7 @@ fn emit_with(
             // is no gap of the text.
             unknown_seen: super::void_callees::only_returned(function),
             substitute: None,
+            substitute_widths: profile.states_returned_widths(),
             stats: EmitStats {
                 tree: tree.stats,
                 undecided_value: function.undecided_value,
