@@ -72,11 +72,44 @@ const PREDICATED_FLOAT: &str =
 const SP: u32 = 13;
 const PC: u32 = 15;
 
+/// Only T32 scalar VSELEQ.F32 and VMINNM.F32. Ignore the register
+/// fields D:Vd, N:Vn and M:Vm and no other bits. The FPv5 operations
+/// assume enabled floating-point execution and scalar mode.
+fn thumb_fpv5(word: u32) -> Option<Vec<Effect>> {
+    let v = Vfp {
+        word,
+        thumb: true,
+        pc: 0,
+    };
+    match word & 0xffb0_0f50 {
+        // Select on APSR.Z. Both inputs are raw bits, including NaNs.
+        0xfe00_0a00 => Some(vec![write(
+            v.d(false),
+            Value::Select {
+                condition: SelectCondition::Arm32 { code: 0 },
+                when_true: Box::new(read_slice(v.n(false))),
+                when_false: Box::new(read_slice(v.m(false))),
+                bits: 32,
+            },
+        )]),
+        0xfe80_0a40 => Some(float(
+            Arm32FloatOp::MinimumNumber,
+            32,
+            vec![read_slice(v.n(false)), read_slice(v.m(false))],
+            Some(v.d(false)),
+        )),
+        _ => None,
+    }
+}
+
 /// Whether `word` (the A32 word, or a T32 one with its first halfword
 /// high) is a VFP instruction this module lifts to exact effects. The
 /// current ARM32 ELF analysis (`DecodeProfile::System`) gives exactly
 /// these a fall-through flow where the instruction decoder has none.
 pub(super) fn modeled(mode: ArmMode, word: u32) -> bool {
+    if mode == ArmMode::Thumb && word >> 28 == 0xf {
+        return thumb_fpv5(word).is_some();
+    }
     let condition = word >> 28;
     let encoding = match mode {
         ArmMode::Arm => condition != 15,
@@ -117,6 +150,14 @@ pub(super) fn lift(
             let second = u16::from_le_bytes([b2, b3]);
             // T32 VFP encodings are the A32 ones with condition 1110; the
             // 1111 forms are the unconditional ones.
+            if first >> 12 == 0xf {
+                let effects = thumb_fpv5(u32::from(first) << 16 | u32::from(second))?;
+                return Some(if slot.is_some() {
+                    unsupported("Thumb FPv5 select or minimum in IT block")
+                } else {
+                    (LiftStatus::Exact, effects)
+                });
+            }
             if first >> 12 != 0xe {
                 return None;
             }
@@ -1359,6 +1400,65 @@ mod tests {
         destination: Option<RegisterSlice>,
     ) -> Vec<Effect> {
         float(op, bits, operands, destination)
+    }
+
+    #[test]
+    fn thumb_fpv5_minimum_number_and_select_are_distinct_effects() {
+        let expected_min = float(
+            Arm32FloatOp::MinimumNumber,
+            32,
+            vec![read_slice(s(2)), read_slice(s(0))],
+            Some(s(0)),
+        );
+        let expected_sel = vec![write(
+            s(0),
+            Value::Select {
+                condition: SelectCondition::Arm32 { code: 0 },
+                when_true: Box::new(read_slice(s(2))),
+                when_false: Box::new(read_slice(s(4))),
+                bits: 32,
+            },
+        )];
+        for (hex, effects) in [("81fe400a", expected_min), ("01fe020a", expected_sel)] {
+            assert_eq!(
+                lifted_in(ArmMode::Thumb, hex, SCHEMA, None),
+                (LiftStatus::Exact, effects.clone())
+            );
+            assert_ne!(lifted_in(ArmMode::Thumb, hex, SCHEMA - 1, None).1, effects);
+            assert_ne!(
+                lifted_in(ArmMode::Thumb, hex, SCHEMA, Some(1)).0,
+                LiftStatus::Exact
+            );
+        }
+        // D, N and M all set, touching S1, S3 and S5.
+        assert_eq!(
+            thumb_fpv5(0xfec1_0ae2),
+            Some(float(
+                Arm32FloatOp::MinimumNumber,
+                32,
+                vec![read_slice(s(3)), read_slice(s(5))],
+                Some(s(1)),
+            ))
+        );
+        for word in [
+            0xfe81_0a00,
+            0xfe81_0b40,
+            0xfe11_0a02,
+            0xfe01_0b02,
+            0xfe01_0a12,
+        ] {
+            assert!(thumb_fpv5(word).is_none());
+        }
+        assert!(!modeled(ArmMode::Arm, 0xfe81_0a40));
+        assert!(!modeled(ArmMode::Arm, 0xfe01_0a02));
+        assert!(!crate::ir::arm32_float_valid(
+            Arm32FloatOp::MinimumNumber,
+            64,
+            None,
+            None,
+            &[read_slice(d(1)), read_slice(d(0))],
+            Some(&d(0))
+        ));
     }
 
     /// The GCC fixtures' arithmetic (`fmix`, `store_float`, `load_float`

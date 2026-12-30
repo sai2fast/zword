@@ -7515,6 +7515,37 @@ fn decompile_function(
             );
         }
     }
+    // An observation of the recorded Thumb caller, separate from typing
+    // any callee. Never enlarge a compact or byte-budgeted page for it.
+    if options.with_evidence
+        && !options.compact_evidence
+        && options.offset == 0
+        && session.reply_bytes.is_none()
+        && let Ok((graph, _)) = store::load_function_graph(
+            session.root,
+            session.binary_id,
+            entry,
+            Some(&quick.graph.artifact_id),
+            8192,
+            1024,
+        )
+        && let Some(evidence) = crate::decompile::arm_vfp_uses::for_graph(&graph)
+    {
+        result["decompilation"]["arm_vfp_call_results"] = json!({
+            "scope": "Thumb normal continuations in the recorded graph, one bit per S0-S7 lane. A call or return can forward a live value. Each listed store copied the same S0 bits that survive through the indicated return. No callee signature is inferred.",
+            "sites": evidence.sites,
+            "stores_at_returns": evidence.stores_at_returns,
+        });
+        if !session.budget.spent()
+            && let Ok(Ok((_, image))) = session.image()
+            && let Some(paths) = crate::decompile::arm_vfp_uses::paths::check(image, &graph)
+        {
+            result["decompilation"]["arm_vfp_call_results"]["interprocedural"] = json!({
+                "scope": "Masks for S0-S7 on ordinary returning paths through fixed Thumb calls. Bits require agreement. Mixed, unknown or bounded-out cases remain open. Argument definitions are local to a contiguous caller block. A register write need not change its value. No declaration, physical effect or termination is inferred.",
+                "observations": paths,
+            });
+        }
+    }
     // Paths that end at the function's end without proof that the call
     // there does not return (issue #24): the reply names the reason the
     // function is partial, beside the statement the text carries.

@@ -2378,6 +2378,51 @@ mod tests {
             for &second in &seconds {
                 let lifted = wide_lift(first, second, true);
                 let earlier = wide_lift(first, second, false);
+                // Check every sampled scalar FPv5 word against the full
+                // extension-register operation, including both lane indices.
+                // An integer write, an opaque lift or a wrong input fails.
+                let pair = (first & 0xffb0, second & 0x0f50);
+                if matches!(pair, (0xfe00, 0x0a00) | (0xfe80, 0x0a40)) {
+                    let lane = |reg: u16, bit: u16| RegisterSlice {
+                        root: format!("arm_d{}", reg & 15).into(),
+                        bits: 32,
+                        low_bit: ((bit & 1) * 32) as u8,
+                    };
+                    let d = lane(second >> 12, first >> 6);
+                    let read = |slice| read_location(Location::Register { slice });
+                    let n = read(lane(first, second >> 7));
+                    let m = read(lane(second, second >> 5));
+                    let expected = if pair.0 == 0xfe80 {
+                        Effect::Arm32Float {
+                            op: crate::ir::Arm32FloatOp::MinimumNumber,
+                            bits: 32,
+                            fixed_bits: None,
+                            fraction_bits: None,
+                            operands: vec![n, m],
+                            destination: Some(d),
+                        }
+                    } else {
+                        Effect::Write {
+                            destination: Location::Register { slice: d },
+                            value: Value::Select {
+                                condition: SelectCondition::Arm32 { code: 0 },
+                                when_true: Box::new(n),
+                                when_false: Box::new(m),
+                                bits: 32,
+                            },
+                            zero_extend_upper: false,
+                        }
+                    };
+                    for item in [&earlier, &lifted] {
+                        assert_eq!(item.status, LiftStatus::Exact);
+                        assert_eq!(
+                            item.effects.as_slice(),
+                            std::slice::from_ref(&expected),
+                            "{first:04x} {second:04x}"
+                        );
+                    }
+                    continue;
+                }
                 // Coprocessors 10 and 11 are the floating-point and SIMD
                 // registers; 0xEF00 and 0xFC00 up have no such field.
                 let float = first & 0xff00 <= 0xee00 && (second >> 8) & 0xe == 0xa;

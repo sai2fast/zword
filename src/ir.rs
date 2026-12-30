@@ -3086,6 +3086,9 @@ pub enum Arm32FloatOp {
     Multiply,
     /// VDIV: FPDiv(n, m).
     Divide,
+    /// VMINNM.F32 (FPv5). Arm FPMinNum(n, m, FPSCR) with its signed
+    /// zeros, NaN handling and cumulative floating-point exceptions.
+    MinimumNumber,
     /// VNMUL: FPNeg(FPMul(n, m)).
     NegatedMultiply,
     /// VMLA: FPAdd(d, FPMul(n, m)), the product rounded first.
@@ -3169,6 +3172,7 @@ impl Arm32FloatOp {
             | Self::Subtract
             | Self::Multiply
             | Self::Divide
+            | Self::MinimumNumber
             | Self::NegatedMultiply
             | Self::Compare
             | Self::CompareSignaling => 2,
@@ -3254,6 +3258,9 @@ pub(crate) fn arm32_float_valid(
             && fraction_bits.is_none()
             && operands.is_empty()
             && destination.is_none();
+    }
+    if op == Arm32FloatOp::MinimumNumber && bits != 32 {
+        return false;
     }
     if !matches!(bits, 32 | 64) || operands.len() != op.operand_count() {
         return false;

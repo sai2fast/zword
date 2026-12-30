@@ -248,6 +248,9 @@ pub enum IssueKind {
     /// made, and another with the result register as the function received it
     /// (`one_path_results`).
     ResultOnOnePath,
+    /// ARM VFP live-outs have explicit machine expressions. Their role in
+    /// the source signature is still undecided, even with full rendering.
+    ArmVfpExitState,
 }
 
 impl IssueKind {

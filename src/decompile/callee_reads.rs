@@ -1735,6 +1735,9 @@ pub(crate) fn signature_of_text(
             .as_ref()
             .and_then(|types| types.returns.as_ref())
             .is_some_and(|returns| returns.ty == "void");
+    // A machine-state exit is printable even when neither a typed result
+    // nor a void declaration is justified. Applies to the signature fork too.
+    let float_result = float_result || function.has_issue(IssueKind::ArmVfpExitState);
     let typed = typed.filter(|_| !float_result);
     let void = void && !float_result;
     signature_of_types(&emitted.summary, params, typed, void, profile, entry)

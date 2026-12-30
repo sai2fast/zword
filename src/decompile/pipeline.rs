@@ -2965,6 +2965,7 @@ fn native_forked(
                         side.as_ref().is_some_and(|side| side.landing_pad),
                         own_registers,
                         callees,
+                        profile.has_outputs_027(),
                     );
                 }
                 if profile.has_outputs_025_later()
@@ -3990,7 +3991,11 @@ fn typed_text(
             // The status of the function is the status of what
             // was emitted: an assumed convention alone does not
             // make it partial, and is counted instead.
+            let vfp_exit = function.has_issue(IssueKind::ArmVfpExitState);
             function.status = match decompilation.status {
+                // Showing every register expression resolves a rendering
+                // question only. Keep the unresolved ABI on the SSA axis.
+                DecompilationStatus::Complete if vfp_exit => Status::Partial,
                 DecompilationStatus::Complete => Status::Complete,
                 DecompilationStatus::Partial => Status::Partial,
                 DecompilationStatus::Unsupported => Status::Unsupported,
@@ -4005,6 +4010,7 @@ fn typed_text(
             if stack_words {
                 assumed.min = Confidence::Low;
             }
+            assumed.undecided_result |= vfp_exit;
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(
