@@ -297,7 +297,7 @@ fn a_floating_point_result_is_not_shown_as_an_integer() {
                     };
                     // `int` passes two words, `plus` those and the two of 1.0.
                     let arguments = text.split(taker).nth(1).expect("the call");
-                    let arguments = &arguments[..arguments.find(" /*").unwrap()];
+                    let arguments = &arguments[..=arguments.find(')').unwrap()];
                     let one = arguments.ends_with(", 0, 0x3ff00000)");
                     assert_eq!(one, case == "plus", "{what}");
                     let list = if one { 4 } else { 2 };

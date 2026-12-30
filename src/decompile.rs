@@ -30,6 +30,9 @@ mod arm32_carry_text_tests;
 mod arm32_float_results;
 #[cfg(test)]
 mod arm32_float_results_tests;
+mod arm32_helpers;
+#[cfg(test)]
+mod arm32_helpers_tests;
 #[cfg(test)]
 mod arm32_predicated_tests;
 #[cfg(test)]

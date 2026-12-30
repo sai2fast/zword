@@ -1164,12 +1164,14 @@ fn two_registers(row: protos::Prototype, convention: PairConvention) -> Option<b
 /// function hands the whole value on, or cuts it to its low half, which looks
 /// the same. A caller that reads the function's own second register decides
 /// that too, whatever is known of the callee; the text has no name for the
-/// half a call left, so the function is partial then as well.
+/// half a call left, so the function is partial then as well. `joins`: the second
+/// half alone is returned, too, where that of several calls meets.
 pub(crate) fn name_handed_on(
     function: &mut Function,
     calls: &CallTable,
     convention: PairConvention,
     callees: &dyn CalleeSource,
+    joins: bool,
 ) {
     if convention.word().0 != 4 || function.issues.iter().any(|one| is_second_result(one.kind)) {
         return;
@@ -1199,8 +1201,7 @@ pub(crate) fn name_handed_on(
             Terminator::Return { values, .. }
                 if values.iter().any(|&(loc, value)| {
                     matches!(loc, RetLoc::Integer(_))
-                        && matches!(function.value(value).op, Op::CallResult { loc, .. }
-                            if function.var_is(loc.var(), convention.second_register()))
+                        && second_half_alone(function, value, convention, joins)
                 }) =>
             {
                 continue;
@@ -1223,6 +1224,34 @@ pub(crate) fn name_handed_on(
     for at in open {
         super::m68k_results::add_issue(function, convention.issue(), at);
     }
+}
+
+/// Whether `value` is what a call left in the second register; with `joins`, also
+/// one that each path has from such a call.
+fn second_half_alone(
+    function: &Function,
+    value: ValueId,
+    convention: PairConvention,
+    joins: bool,
+) -> bool {
+    let mut seen = vec![value];
+    let mut next = 0;
+    while let Some(&id) = seen.get(next) {
+        next += 1;
+        match &function.value(id).op {
+            Op::CallResult { loc, .. }
+                if function.var_is(loc.var(), convention.second_register()) => {}
+            Op::Phi { inputs, .. } if joins && seen.len() < 64 => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// What the evidence says (see the module documentation); `None` where it
@@ -1545,8 +1574,10 @@ fn without_unsettled(answer: std::sync::Arc<SecondResult>) -> Option<std::sync::
 /// shows no integer value beside it, shows a floating-point value instead,
 /// or a value of the register no instruction of the function made (what a
 /// call left there). Each return the register reaches with a value the
-/// function wrote gets the issue.
-pub(crate) fn settle(function: &mut Function, plan: &Plan) {
+/// function wrote gets the issue. `moved`: what a call left in another register,
+/// and the function moved to this one, is a value of the function.
+pub(crate) fn settle(function: &mut Function, plan: &Plan, moved: bool) {
+    let register = moved.then(|| plan.convention.second_register());
     // A function that leaves nothing in its first register (it never names
     // it) hands its callers a register, as a machine outliner's fragment
     // hands on an argument, but returns no pair: nothing is claimed.
@@ -1577,7 +1608,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             continue;
         };
         if super::emit::pair_returned(function, values).is_none()
-            || unknown_on_a_path(function, high)
+            || unknown_on_a_path(function, high, register)
         {
             proven = false;
         }
@@ -1605,7 +1636,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             .map(|insn| insn.address)
             .filter(|address| plan.written.contains(address));
         let known = values.iter().all(|&(loc, value)| {
-            !matches!(loc, RetLoc::Second(_)) || !unknown_on_a_path(function, value)
+            !matches!(loc, RetLoc::Second(_)) || !unknown_on_a_path(function, value, register)
         });
         let second = values
             .iter()
@@ -1754,8 +1785,10 @@ fn keeps_argument(
 /// Whether some path brings to `value`, through joins, an unknown or what
 /// a call left in a register after its first result: a call's further
 /// result (`call_results::name_extra_results`, printed `__result_rdx()`),
-/// which a reader of the text cannot run past either.
-fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
+/// which a reader of the text cannot run past either. Where `register` is given,
+/// that is a result the call left in this register: one of another register
+/// is there because the function moved it (the remainder of `__aeabi_uldivmod`).
+fn unknown_on_a_path(function: &Function, value: ValueId, register: Option<&str>) -> bool {
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
@@ -1766,7 +1799,8 @@ fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
         match &function.value(id).op {
             Op::Unknown { .. } => return true,
             Op::CallResult { loc, .. }
-                if !matches!(loc, RetLoc::Integer(_) | RetLoc::Memory(_)) =>
+                if !matches!(loc, RetLoc::Integer(_) | RetLoc::Memory(_))
+                    && register.is_none_or(|register| function.var_is(loc.var(), register)) =>
             {
                 return true;
             }

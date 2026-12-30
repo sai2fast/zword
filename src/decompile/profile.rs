@@ -635,8 +635,10 @@ impl PassSet {
     ///
     /// ARM32 graphs, which did not take the bit until 0.2.7, take it for the
     /// Thumb forms under an `IT` block of `arm32_predicated_ir` as well
-    /// ([`SemanticProfile::has_thumb_predicated_effects`]), and for what hides no
-    /// second half of a result ([`SemanticProfile::has_arm32_by_products`]).
+    /// ([`SemanticProfile::has_thumb_predicated_effects`]), for what hides no
+    /// second half of a result ([`SemanticProfile::has_arm32_by_products`]), and
+    /// for the names of the run-time helpers
+    /// ([`SemanticProfile::has_arm32_helpers`]).
     pub const OUTPUTS_026: Self = Self(1 << 91);
 
     pub const fn contains(self, other: Self) -> bool {
@@ -1436,6 +1438,12 @@ impl SemanticProfile {
     /// keeps, hide no second half of a result (`pair_results::unused_returns`),
     /// in the ARM32 graphs that take bit 89 ([`with_outputs_026_for_graph`]).
     pub(crate) const fn has_arm32_by_products(&self) -> bool {
+        self.has_outputs_026()
+    }
+
+    /// Whether the name of a run-time helper of 32-bit ARM code says what it
+    /// takes and returns (`arm32_helpers`), in the same graphs.
+    pub(crate) const fn has_arm32_helpers(&self) -> bool {
         self.has_outputs_026()
     }
 
