@@ -20,8 +20,10 @@ pub(super) enum WordCount {
 
 /// The leading stack arguments of the call at `site` that are found: words
 /// of `word_bytes` bytes, the first of them `base` bytes above the stack
-/// pointer at the call, each shown with `confidence`. None without a `frame`
-/// or a known stack pointer at the call.
+/// pointer at the call, each shown with `confidence`. A word counts as found
+/// only where `accepts` takes the store that wrote it, by the memory state it
+/// made and the states from the call's back to that one. None without a `frame` or a known stack pointer at the call.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn arguments(
     function: &Function,
     site: &CallSite,
@@ -30,6 +32,7 @@ pub(super) fn arguments(
     base: u32,
     count: WordCount,
     confidence: Confidence,
+    accepts: &dyn Fn(ValueId, &[ValueId]) -> bool,
 ) -> Vec<RecoveredArg> {
     let (wanted, fixed) = match count {
         WordCount::Fixed(words) => (words, true),
@@ -55,7 +58,9 @@ pub(super) fn arguments(
     // unknown.
     let mut slots: Vec<Option<Option<ValueId>>> = vec![None; wanted];
     let mut memory = site.mem;
+    let mut states = Vec::new();
     for _ in 0..MAX_STORE_WALK {
+        states.push(memory);
         if let Some(store) = string_store(function, memory, frame.sp) {
             // `rep movsd` into an argument that is a structure: its words
             // are not what an earlier store left there.
@@ -85,7 +90,9 @@ pub(super) fn arguments(
                 if found.is_some() || relative >= start + width || relative + bytes <= start {
                     continue;
                 }
-                *found = Some((relative == start && bytes == width).then_some(*v));
+                *found = Some(
+                    (relative == start && bytes == width && accepts(memory, &states)).then_some(*v),
+                );
             }
         } else if fixed {
             // A store to an address not known to be outside the words may

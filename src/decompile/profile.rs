@@ -4717,10 +4717,12 @@ fn without_outputs_026(base: &'static SemanticProfile) -> &'static SemanticProfi
 /// Whether a layer of 0.2.7 is for code of this kind. The other kinds are those
 /// of 32-bit ARM firmware and Game Boy Advance images, of the Xbox, of 32-bit
 /// PowerPC, RISC-V and SPARC, of the processors of the PlayStation 2 and 3, of
-/// AVR, Xtensa and 16-bit x86 code, and 68000 code without a known convention.
+/// AVR and Xtensa code, of 16-bit x86 code but a DOS program's, and 68000 code
+/// without a known convention.
 fn takes_outputs_027(format: &str, architecture: &str) -> bool {
     match (format, architecture) {
         (_, "x86_64") | ("elf" | "pe", "i386") | ("elf", "arm") => true,
+        (crate::mz::FORMAT, "x86_16") => true,
         ("elf" | crate::psx::FORMAT, "mipsel") => true,
         (
             "elf",
@@ -7396,6 +7398,8 @@ mod tests {
             ("raw_firmware", crate::m68k::M68000_ARCHITECTURE, false),
             ("raw_firmware", crate::m68k::M68020_ARCHITECTURE, false),
             ("elf", "avr", false),
+            (crate::mz::FORMAT, crate::ne::ARCHITECTURE, true),
+            (crate::ne::FORMAT, crate::ne::ARCHITECTURE, false),
         ] {
             let words: [&[u8]; 1] = [&[0xc3]];
             let body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);

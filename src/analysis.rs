@@ -5782,7 +5782,7 @@ fn annotate_dos_program(program: &crate::mz::Program, graph: &mut FunctionGraph)
                 instruction.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                let pushed = after(Mnemonic::Push, Register::CS);
+                let pushed = previous.as_ref().is_some_and(crate::mz::pushes_cs);
                 if let Some((change, near_to_far)) = program.call_change(record.address, pushed) {
                     facts.call = Some(change);
                     facts.near_to_far = near_to_far;

@@ -24,8 +24,8 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess,
-    OpKind, Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 use serde::Serialize;
 
@@ -277,6 +277,12 @@ type Code16 = (Vec<crate::mz_frame::Block>, Vec<(usize, bool)>, Returns);
 pub(crate) fn pushes_own_address(address: u64, instruction: &Instruction) -> bool {
     instruction.code() == Code::Call_rel16
         && instruction.near_branch16() == (address + instruction.len() as u64) as u16
+}
+
+/// Whether an instruction pushes CS, by which a near call of a far function
+/// sets up the return the function takes.
+pub(crate) fn pushes_cs(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Push && instruction.op0_register() == Register::CS
 }
 
 /// The address of `offset` in the segment the file calls `paragraph`.

@@ -1259,6 +1259,9 @@ struct Lower<'s, S: Sink> {
     authenticated: Option<(String, Val)>,
     objc_arc_call: Option<ObjcArcRegister>,
     darwin_stack_check: Option<u64>,
+    /// This instruction is a call of a DOS program that passes stack words
+    /// its code counts (`dos_arguments`).
+    passes_stack: bool,
     /// `BuildOptions::aarch64_ccmp_flags`.
     ccmp_flags: bool,
     /// `BuildOptions::arm32_svc_registers`.
@@ -2263,13 +2266,17 @@ impl<S: Sink> Lower<'_, S> {
                 }
             }
         };
-        let args = match (
-            convention,
-            self.darwin_stack_check
+        // A register the call is handed though no convention passes it.
+        let handed = match convention {
+            Some(CallConvention::Aapcs64) => self
+                .darwin_stack_check
                 .map(|_| "x9")
                 .or_else(|| self.objc_arc_call.and_then(ObjcArcRegister::register)),
-        ) {
-            (Some(CallConvention::Aapcs64), Some(root)) => {
+            None => self.passes_stack.then_some("dos_sp"),
+            Some(_) => None,
+        };
+        let args = match (handed, convention) {
+            (Some(root), _) => {
                 let var = self.sink.register(root)?;
                 vec![Arg {
                     declared: Declared::No,
@@ -2280,8 +2287,8 @@ impl<S: Sink> Lower<'_, S> {
                     pointer: false,
                 }]
             }
-            (Some(convention), _) => self.sink.call_args(convention, through)?,
-            (None, _) => Vec::new(),
+            (None, Some(convention)) => self.sink.call_args(convention, through)?,
+            (None, None) => Vec::new(),
         };
         let memory = if convention == Some(CallConvention::MipsO32) {
             self.sink.flush_stores()?;
@@ -4745,6 +4752,7 @@ impl<'a> Builder<'a> {
                 joined_lanes: false,
                 copied_unknowns: false,
                 dos_program: false,
+                dos_arguments: Default::default(),
                 one_path_result: None,
                 void_leftovers: Vec::new(),
                 device_memory: false,
@@ -4967,6 +4975,7 @@ impl<'a> Builder<'a> {
                         authenticated: None,
                         objc_arc_call: self.objc_arc_calls.get(&instruction.address).copied(),
                         darwin_stack_check: plan.darwin_stack_check,
+                        passes_stack: self.float_sites.passes_stack.contains(&instruction.address),
                         ccmp_flags: self.options.aarch64_ccmp_flags,
                         svc_registers: self.options.arm32_svc_registers,
                         x86_memory_operands: self.options.x86_memory_operands,
@@ -4998,6 +5007,7 @@ impl<'a> Builder<'a> {
                         authenticated: None,
                         objc_arc_call: None,
                         darwin_stack_check: None,
+                        passes_stack: false,
                         ccmp_flags: false,
                         svc_registers: false,
                         x86_memory_operands: false,
@@ -5990,6 +6000,7 @@ impl<'a> Builder<'a> {
                     ..
                 }]
             );
+            let passes_stack = self.float_sites.passes_stack.contains(&instruction.address);
             let ccmp_flags = self.options.aarch64_ccmp_flags;
             let svc_registers = self.options.arm32_svc_registers;
             let x86_memory_operands = self.options.x86_memory_operands;
@@ -6002,6 +6013,7 @@ impl<'a> Builder<'a> {
                     authenticated: None,
                     objc_arc_call,
                     darwin_stack_check,
+                    passes_stack,
                     ccmp_flags,
                     svc_registers,
                     x86_memory_operands,
@@ -6016,6 +6028,7 @@ impl<'a> Builder<'a> {
                     authenticated: None,
                     objc_arc_call: None,
                     darwin_stack_check: None,
+                    passes_stack: false,
                     ccmp_flags: false,
                     svc_registers: false,
                     x86_memory_operands: false,
@@ -6031,6 +6044,7 @@ impl<'a> Builder<'a> {
                     authenticated: None,
                     objc_arc_call: None,
                     darwin_stack_check: None,
+                    passes_stack: false,
                     ccmp_flags: false,
                     svc_registers: false,
                     x86_memory_operands: false,

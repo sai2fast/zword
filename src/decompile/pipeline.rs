@@ -51,6 +51,13 @@ pub struct GraphSideInfo {
     /// (`dos_results`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dos_returns: super::dos_results::Left,
+    /// The calls of a DOS program whose code counts the stack words they
+    /// pass (`dos_arguments`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::dos_arguments::Counted::is_empty"
+    )]
+    pub(crate) dos_arguments: super::dos_arguments::Counted,
     /// Jump-table evidence by the address of its indirect jump.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump_tables: Vec<(u64, JumpTableEvidence)>,
@@ -263,6 +270,11 @@ impl GraphSideInfo {
                         Some((record.address, crate::ir::dos_return_note(record)?))
                     })
                     .collect()
+            } else {
+                Default::default()
+            },
+            dos_arguments: if graph.format == crate::mz::FORMAT {
+                super::dos_arguments::counted(graph)
             } else {
                 Default::default()
             },
@@ -2364,6 +2376,14 @@ fn native_forked(
         sites.sixteen_bit_result = true;
         sites.left_returns = super::dos_results::observed(left);
     }
+    // And the stack words of the calls whose code counts them
+    // (`dos_arguments`), an output of 0.2.7 bit 88 alone selects.
+    let dos_arguments = side
+        .as_ref()
+        .filter(|_| dos_left.is_some() && profile.has_outputs_027())
+        .map(|side| side.dos_arguments.clone())
+        .unwrap_or_default();
+    sites.passes_stack = dos_arguments.calls.keys().copied().collect();
     // The registers beside the arguments that this function makes for its
     // caller. What the functions called do with them is asked for behind the
     // build (`build_asking`).
@@ -2588,6 +2608,7 @@ fn native_forked(
                     retry_sites.sixteen_bit_result = true;
                     retry_sites.left_returns = super::dos_results::observed(left);
                 }
+                retry_sites.passes_stack = dos_arguments.calls.keys().copied().collect();
                 side_registers_of(&again, Some(&trimmed_side), &mut retry_sites);
                 trimmed_side.float_sites = retry_sites.clone();
                 let (retried, asked) = build_asking(
@@ -2661,7 +2682,11 @@ fn native_forked(
                 profile.has_outputs_027() && side.as_ref().is_some_and(|side| side.landing_pad);
             function.joined_lanes = profile.has_outputs_025_later();
             function.dos_program = dos_left.is_some();
+            function.dos_arguments = dos_arguments.clone();
+            // DOS programs keep out of this: after a call every register
+            // is unknown, and copies of them made results of many functions.
             function.copied_unknowns = profile.has_outputs_027()
+                && dos_left.is_none()
                 && side
                     .as_ref()
                     .is_none_or(|side| super::summary::returns_copies(&side.architecture));

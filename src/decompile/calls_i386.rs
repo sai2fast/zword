@@ -19,17 +19,15 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{
-    BinaryOp, CallConvention, I386Basis, I386Call, I386Kind,
-};
+use crate::ir::{BinaryOp, CallConvention, I386Basis, I386Call, I386Kind};
 use crate::ssa::Variable;
 use crate::x86_32_abi::import_evidence;
 
 use super::super::abi::{DataModel, ParamKind};
 use super::super::emit::writes_memory;
 use super::super::hir::{
-    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Class, Declared, Function,
-    Issue, IssueKind, Op, RetLoc, Target, Terminator, Value, ValueId, VarId,
+    Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Class, Declared, Function, Issue, IssueKind,
+    Op, RetLoc, Target, Terminator, Value, ValueId, VarId,
 };
 use super::super::origin::{AssumptionId, Basis, InsnIx};
 use super::super::protos;
@@ -125,7 +123,14 @@ pub(super) fn arguments(
         None => (WordCount::Guess(wanted), Confidence::Low),
     };
     args.extend(stack_words::arguments(
-        function, site, frame, 4, 0, count, confidence,
+        function,
+        site,
+        frame,
+        4,
+        0,
+        count,
+        confidence,
+        &|_, _| true,
     ));
     (args, source)
 }

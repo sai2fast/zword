@@ -52,6 +52,24 @@ A function can be `complete` although it stores through a pointer: such a store 
 
 A call is taken to change every register but BP, SP and SS, the flags and all memory. So a function with a call is always `partial`, and the text states what was assumed. After a documented service of DOS only AX, the registers the service returns something in, the flags and memory count as changed.
 
+A call shows the 16-bit words it passes on the stack where the code says how many there are and every one of them is found:
+
+- The function called takes them off the stack itself (`ret N` in it), as Pascal code does. The call reads `f(2, 1 /* , more arguments unknown */)`, because a function may take arguments in registers as well, as Watcom code does.
+- Or the caller takes them off right behind the call, by `add sp, N` (N even, up to 128) or by `pop cx`, as C code does. These words are taken to be all of the arguments. Each of them must have been written by a push, and not be read by the function before the call, so that room made for locals is not read as arguments (a load whose value nothing uses is not seen), and for `pop cx` not by `push cx`, which saves CX around the call. `pop cx` also fetches saved values, so a run of them counts nothing where a pop into AX, BX or DX follows it, or where CX may be read behind it: by an instruction on any way there, or by an interrupt, before it is written and before the next call or return. The code behind a call is read for at most 128 instructions, and where that does not settle it, the run counts nothing. It remains assumed that all of the pops of a counted run remove arguments.
+
+A list the caller's cleanup counts is followed by `/* arguments inferred */`. The words are listed as they lie on the stack: the first argument is the word at the lowest address, the one pushed last, which is the order of C. Pascal code pushes from left to right, so there the order is reversed. A far pointer or a long is two words, the low word first. A far function reached by `push cs` and a near call has that CS below its words, and it is not an argument.
+
+Every other call reads `f(/* unknown arguments */)`, among them:
+
+- one that nothing is taken off behind, which is not shown as `f()`;
+- one where the place of the stack pointer at the call is not followed, most often because paths that pushed have met in front of it;
+- one with a word pushed before an earlier call, as in `f(a, g(b))`, or written on some paths only;
+- one with an interrupt, or a string instruction that writes memory, between a push and the call;
+- one with a store between a push and the call to a place not known to be off the stack, such as a store through DS;
+- one where both the function called and `add sp` take words off, which is only noticed where the returns of the function called are known.
+
+The pushes stay in the text. None of this changes a function's parameters, its status, or what is said about the result of a call.
+
 A register nobody knows the value of has the name of the place that left it so, such as `unknown_ax_10002fdd` behind the call at that address. Where paths with different unknown values meet, the name lists the places: `unknown_ax_10002fdd_or_10002ffa`.
 
 ## Refused or only named
@@ -71,6 +89,6 @@ A register nobody knows the value of has the name of the place that left it so, 
 - In a file whose near calls lead to more than 32,768 different places, which no real program has, the called places are not listed as functions, and a warning says so. One can still be analyzed by its address.
 - `switch` tables are not resolved.
 - A `ret` in the entry function of an `.EXE` is shown as a return, although DOS leaves no address there. In a `.COM` file it ends the program.
-- Calls show no arguments, and the result of a call is not followed into the caller.
+- Calls show only the stack arguments described under Results and calls: no arguments in registers, and no words whose count the code does not say. The result of a call is not followed into the caller.
 - Named, but not translated: access to I/O ports, `cli` and `sti`, decimal arithmetic, the flags as a word (`pushf`, `popf`, `lahf`), `iret`, x87 instructions and 32-bit registers.
 - Other packers are not recognized. The code found is then that of the unpacker.

@@ -41,6 +41,7 @@ pub(crate) use mz_ir::{
 };
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
+pub(crate) use x86_16_ir::decode_record as dos_instruction;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]
