@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::analysis::Limits;
-use crate::mz::tests::{open, program};
+use crate::mz::tests::Dos;
 
 /// Where the switch tables of these programs start.
 const TABLE: usize = 0x40;
@@ -12,7 +12,7 @@ const CASES: [u16; 3] = [0x30, 0x32, 0x34];
 
 /// A program of one segment: `code`, a `ret` at 0x2e for the default, three
 /// two-byte case bodies from 0x30, and `rows` at [`TABLE`].
-fn switch_program(code: &[u8], rows: &[u16]) -> Vec<u8> {
+fn switch_program(code: &[u8], rows: &[u16]) -> Dos {
     let mut image = vec![0x90; 0x60];
     image[..code.len()].copy_from_slice(code);
     image[0x2e] = 0xc3;
@@ -26,13 +26,13 @@ fn switch_program(code: &[u8], rows: &[u16]) -> Vec<u8> {
         image[at..at + 2].copy_from_slice(&row.to_le_bytes());
     }
 
-    program(&image, &[], (0, 0))
+    Dos::new(&image, &[])
 }
 
 /// The recovered switch of the entry function, and whether its graph is
 /// complete.
-fn recovered(file: &[u8]) -> (Option<JumpTableEvidence>, bool) {
-    let image = open(file).unwrap();
+fn recovered(program: &Dos) -> (Option<JumpTableEvidence>, bool) {
+    let image = program.open();
     let limits = Limits {
         max_instructions: 1000,
         max_blocks: 100,
@@ -51,13 +51,12 @@ fn recovered(file: &[u8]) -> (Option<JumpTableEvidence>, bool) {
 }
 
 /// The pseudocode of the entry function.
-fn pseudocode(file: &[u8]) -> String {
+fn pseudocode(program: &Dos) -> String {
     let limits = Limits {
         max_instructions: 1000,
         max_blocks: 100,
     };
-    let graph =
-        crate::analysis::analyze_function(&open(file).unwrap(), 0x1000_0000, limits).unwrap();
+    let graph = crate::analysis::analyze_function(&program.open(), 0x1000_0000, limits).unwrap();
     let context = crate::decompile::pipeline::Context::current();
 
     crate::decompile::pipeline::run(&graph, &context)
@@ -171,12 +170,11 @@ fn a_loop_entered_past_its_setup_stays_unresolved() {
 #[test]
 fn discovery_follows_the_cases() {
     // The second case calls 0x50, which nothing else reaches.
-    let mut file = switch_program(&DENSE_SHORT, &[CASES[0], 0x38, CASES[2]]);
-    let image = file.len() - 0x60;
-    file[image + 0x38..image + 0x3c].copy_from_slice(&[0xe8, 0x15, 0x00, 0xc3]);
-    file[image + 0x50] = 0xc3;
+    let mut program = switch_program(&DENSE_SHORT, &[CASES[0], 0x38, CASES[2]]);
+    program.image[0x38..0x3c].copy_from_slice(&[0xe8, 0x15, 0x00, 0xc3]);
+    program.image[0x50] = 0xc3;
     let found = crate::discovery::discover(
-        &open(&file).unwrap(),
+        &program.open(),
         crate::discovery::DiscoveryLimits::default(),
     );
     let starts: Vec<_> = found.candidates.iter().map(|found| found.address).collect();
@@ -197,7 +195,7 @@ fn a_table_may_end_in_the_next_segment_s_first_paragraph() {
         image[TABLE + index * 2..][..2].copy_from_slice(&row.to_le_bytes());
     }
     image[0x50] = 0xcb;
-    let (table, _) = recovered(&program(&image, &[(0, 0x33)], (0, 0)));
+    let (table, _) = recovered(&Dos::new(&image, &[0x33]));
 
     assert_eq!(
         destinations(&table.expect("a table")),

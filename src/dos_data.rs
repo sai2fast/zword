@@ -20,55 +20,57 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    Code, Decoder, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register,
 };
 
-use crate::image::Image;
-use crate::mz;
+use crate::mz::{self, Program};
 use crate::quick_refs::RefKind;
-
-/// Instructions read from the entry point for the first load of `ds`.
-const STARTUP_INSTRUCTIONS: usize = 64;
 
 /// Instructions between a segment number and the load of `ds` it is for.
 const LOAD_INSTRUCTIONS: usize = 6;
 
-/// The most bytes of one instruction.
-const MAX_INSTRUCTION_BYTES: usize = 15;
-
-/// What is known of a DOS program's segments.
+/// What is known of a DOS program's segments. All are the paragraphs that the
+/// upper halves of addresses hold.
 pub(crate) struct Segments {
-    /// The segment number at each code address where the loader adjusts one
-    /// that belongs to no far call or jump.
+    /// The segment at each code address where a relocation patches a word.
     words: BTreeMap<u64, u16>,
     /// The segment `ds` holds in most of the program.
     data: Option<u16>,
 }
 
 impl Segments {
-    /// Read the segments of `program`, which `image` was opened from.
-    pub(crate) fn new(image: &Image, program: mz::Program) -> Self {
-        let code: Vec<u16> = program
-            .segments
-            .iter()
-            .filter(|segment| segment.is_code)
-            .map(|segment| segment.paragraph)
+    /// Read the segments of `program`.
+    pub(crate) fn new(program: &Program) -> Self {
+        let is_code = |paragraph: u16| {
+            let mut code = program.segments.iter().filter(|segment| segment.code);
+            code.any(|segment| paragraph_of(segment.address()) == paragraph)
+        };
+        let words: BTreeMap<u64, u16> = program
+            .segment_words()
+            .filter(|&(word, _)| is_code(paragraph_of(word)))
+            .map(|(word, segment)| (word, paragraph_of(segment)))
             .collect();
-        let words = program.segment_words;
         let load = |address, limit| {
-            loaded_data_segment(image, &words, address, limit)
-                .filter(|segment| !code.contains(segment))
+            let loaded = *program.first_loads(address, limit).get(&Register::DS)?;
+            loaded
+                .map(|paragraph| paragraph_of(mz::address(paragraph, 0)))
+                .filter(|&segment| !is_code(segment))
         };
 
-        let data = load(program.entry, STARTUP_INSTRUCTIONS).or_else(|| {
+        let at_entry = program
+            .entry()
+            .and_then(|entry| load(entry, mz::STARTUP_INSTRUCTIONS));
+        let data = at_entry.or_else(|| {
             let mut counts = BTreeMap::<u16, usize>::new();
-            // The opcode of `mov reg, imm16` is one byte before its word.
-            for segment in words
-                .keys()
-                .filter_map(|word| load(word.checked_sub(1)?, LOAD_INSTRUCTIONS))
-            {
-                *counts.entry(segment).or_default() += 1;
+            for &word in words.keys() {
+                // The one-byte opcode of `mov reg, imm16`.
+                let opcode = word - 1;
+                if matches!(program.bytes(opcode, 1), [0xb8..=0xbf])
+                    && let Some(segment) = load(opcode, LOAD_INSTRUCTIONS)
+                {
+                    *counts.entry(segment).or_default() += 1;
+                }
             }
             counts
                 .into_iter()
@@ -80,37 +82,14 @@ impl Segments {
     }
 }
 
-/// The segment the first load of `ds` takes, within `limit` instructions
-/// from `address`.
-fn loaded_data_segment(
-    image: &Image,
-    words: &BTreeMap<u64, u16>,
-    address: u64,
-    limit: usize,
-) -> Option<u16> {
-    let bytes = (1..=limit * MAX_INSTRUCTION_BYTES)
-        .rev()
-        .step_by(MAX_INSTRUCTION_BYTES)
-        .find_map(|size| image.read_code(address, size).ok())?;
-    let mut decoder = Decoder::with_ip(16, &bytes, address, DecoderOptions::NONE);
-    let mut registers = [None; 8];
-    for _ in 0..limit {
-        let instruction = decoder.decode();
-        if instruction.is_invalid() {
-            return None;
-        }
-        if instruction.mnemonic() != Mnemonic::Mov {
-            continue;
-        }
-        if instruction.op0_register() == Register::DS {
-            return registers[general(instruction.op1_register())?];
-        }
-        if let Some(register) = general(instruction.op0_register()) {
-            registers[register] = immediate_segment(words, &decoder, &instruction);
-        }
-    }
+/// The segment of an address.
+const fn paragraph_of(address: u64) -> u16 {
+    (address >> 16) as u16
+}
 
-    None
+/// The address of `segment:offset`.
+fn linear(segment: u16, offset: u16) -> u64 {
+    (u64::from(segment) << 16) | u64::from(offset)
 }
 
 /// The number of a 16-bit general register.
@@ -231,7 +210,7 @@ impl<'a> Reader<'a> {
             _ => RefKind::DataAddress,
         };
 
-        Some((kind, mz::linear(segment, offset)))
+        Some((kind, linear(segment, offset)))
     }
 
     /// The far pointer this instruction completes.
@@ -259,7 +238,7 @@ impl<'a> Reader<'a> {
             }
         };
 
-        Some((RefKind::DataAddress, mz::linear(segment, offset)))
+        Some((RefKind::DataAddress, linear(segment, offset)))
     }
 
     /// The place and value of a `mov` that may set half of a far pointer.

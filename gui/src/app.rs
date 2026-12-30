@@ -35,6 +35,7 @@ use crate::worker::{Event, ServerSettings, Worker};
 mod agents;
 mod commands;
 mod dialogs;
+mod firmware;
 mod frame;
 mod interop;
 mod lifecycle;
@@ -106,6 +107,8 @@ struct SavedTab {
     session: Option<String>,
     /// The session tab's title when saved, shown until it attaches.
     label: Option<String>,
+    /// The file opens as this view of a raw firmware image.
+    firmware: Option<crate::mcp::firmware::Choice>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -164,6 +167,8 @@ pub struct ZwordApp {
     groups: Groups,
     /// Recently closed tabs, newest last.
     closed: Vec<SavedTab>,
+    /// The Open Firmware Image dialog, while it is open.
+    firmware: Option<firmware::FirmwareDialog>,
 }
 
 /// A short notice at the bottom right, with a button to show a tab.
@@ -265,6 +270,7 @@ impl ZwordApp {
             files: FilesState::default(),
             groups: Groups::default(),
             closed: Vec::new(),
+            firmware: None,
         }
     }
 

@@ -3,8 +3,8 @@
 
 use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory};
 
-use super::Reader;
-use crate::mz::tests::{open, program};
+use super::{Reader, Segments};
+use crate::mz::tests::Dos;
 use crate::onecall::{self, Session, StringSearch};
 use crate::quick_refs::RefKind;
 use crate::strings::{fixtures, import_fixture};
@@ -24,7 +24,7 @@ const TEXT: &[u8] = b"level.dat\0";
 /// A program whose startup loads `ds` with its data segment and calls a
 /// function made of `code`. `words` are the offsets in `code` of the segment
 /// numbers the loader adjusts.
-fn with_code(code: &[u8], words: &[u16]) -> Vec<u8> {
+fn with_code(code: &[u8], words: &[u16]) -> Dos {
     let mut image = vec![0; 0x140];
     // mov dx, DATA; mov ds, dx; call FUNCTION; ret
     image[..9].copy_from_slice(&[0xba, DATA, 0x00, 0x8e, 0xda, 0xe8, 0x18, 0x00, 0xc3]);
@@ -32,15 +32,15 @@ fn with_code(code: &[u8], words: &[u16]) -> Vec<u8> {
     image[0x110..0x110 + TEXT.len()].copy_from_slice(TEXT);
 
     let first = u16::try_from(FUNCTION).unwrap();
-    let mut relocations = vec![(0, 1)];
-    relocations.extend(words.iter().map(|word| (0, first + word)));
-    program(&image, &relocations, (0, 0))
+    let mut places = vec![1];
+    places.extend(words.iter().map(|word| first + word));
+    Dos::new(&image, &places)
 }
 
 /// What the function made of `code` does with data addresses.
 fn references(code: &[u8], words: &[u16]) -> Vec<(RefKind, u64)> {
-    let image = open(&with_code(code, words)).unwrap();
-    let segments = image.dos_segments().unwrap();
+    let image = with_code(code, words).open();
+    let segments = Segments::new(image.mz().unwrap());
     let mut reader = Reader::new(&segments);
     let mut info = InstructionInfoFactory::new();
     let mut decoder = Decoder::with_ip(16, code, 0x1000_0020, DecoderOptions::NONE);
@@ -133,7 +133,7 @@ fn a_string_leads_to_the_function_that_uses_it() {
     let root = &scratch.0;
     // push ds; push 0x10; add sp, 4; ret
     let file = with_code(&[0x1e, 0x6a, 0x10, 0x83, 0xc4, 0x04, 0xc3], &[]);
-    let binary_id = import_fixture(root, &file);
+    let binary_id = import_fixture(root, &file.file());
     let opener = || {
         let snapshot = crate::store::open_snapshot(root, &binary_id)?;
         let image = crate::lookup::open_image(&snapshot, |path| {

@@ -176,7 +176,7 @@ pub fn image_facts(
                 .unwrap_or(0)
                 & !0xfff
         }
-        Details::Gba => loaded
+        Details::Gba | Details::Dos => loaded
             .iter()
             .filter_map(|region| region.address)
             .min()
@@ -187,11 +187,6 @@ pub fn image_facts(
             .find(|segment| segment.name == "__TEXT")
             .and_then(|segment| segment.address)
             .or_else(|| loaded.iter().filter_map(|region| region.address).min())
-            .unwrap_or(0),
-        Details::Dos => loaded
-            .iter()
-            .filter_map(|region| region.address)
-            .min()
             .unwrap_or(0),
     };
     let sections = layout

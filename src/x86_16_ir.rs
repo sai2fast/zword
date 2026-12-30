@@ -1,4 +1,5 @@
-//! Scalar effects for 16-bit x86, the code of a 16-bit NE module.
+//! Scalar effects for 16-bit x86, the code of a 16-bit NE module and, with
+//! what [`super::mz_ir`] adds, of a DOS program.
 //!
 //! The module mirrors [`super::x86_32_ir`] for the real-addressed 16-bit
 //! decoder: the same operand model over iced-x86's `Instruction`, with
@@ -19,26 +20,29 @@ use super::{
 };
 use crate::analysis::InstructionRecord;
 
-pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> InstructionIr {
+/// The instruction of a record, or why its bytes are not one.
+pub(super) fn decode_record(record: &InstructionRecord) -> Result<Instruction, &'static str> {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-        return opaque(record, "invalid source byte encoding");
+        return Err("invalid source byte encoding");
     };
     if length == 0 || length > bytes.len() || length != record.size as usize {
-        return opaque(
-            record,
-            "source byte length does not match instruction record",
-        );
+        return Err("source byte length does not match instruction record");
     }
     let instruction =
         Decoder::with_ip(16, &bytes[..length], record.address, DecoderOptions::NONE).decode();
     if instruction.is_invalid() || instruction.len() != length {
-        return opaque(
-            record,
-            "source bytes do not decode to the recorded 16-bit instruction",
-        );
+        return Err("source bytes do not decode to the recorded 16-bit instruction");
     }
-    let (status, effects) = lift(record, &instruction);
+    Ok(instruction)
+}
+
+pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> InstructionIr {
+    let instruction = match decode_record(record) {
+        Ok(instruction) => instruction,
+        Err(reason) => return opaque(record, reason),
+    };
+    let (status, effects) = lift(record, &instruction, false);
     InstructionIr {
         address: record.address,
         size: record.size,
@@ -49,15 +53,29 @@ pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> I
     }
 }
 
-fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
+/// The effects of one instruction. With `dos`, a memory operand names the
+/// segment it goes through also where that is DS by default, because DOS
+/// code loads DS as it runs; only the stack has none. A constant offset in
+/// CS is the address it has in the instruction's own window.
+pub(super) fn lift(
+    record: &InstructionRecord,
+    instruction: &Instruction,
+    dos: bool,
+) -> (LiftStatus, Vec<Effect>) {
     if instruction.has_lock_prefix()
         || instruction.has_rep_prefix()
         || instruction.has_repne_prefix()
     {
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
-    let operands = Operands { instruction };
+    let operands = Operands { instruction, dos };
     match instruction.flow_control() {
+        // These also count in CX (`super::mz_forms`).
+        FlowControl::ConditionalBranch
+            if dos && matches!(instruction.mnemonic(), Mnemonic::Loope | Mnemonic::Loopne) =>
+        {
+            return unsupported("a counted branch");
+        }
         // A far call or far jump whose inline 4-byte pointer a relocation
         // record patches: the transfer names the target — an internal
         // address, or an import the decompiler names.
@@ -112,14 +130,14 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             return (
                 LiftStatus::Exact,
                 vec![Effect::Branch {
-                    target: direct_target(record, instruction),
+                    target: near_target(record.address, instruction),
                     condition: Some(format!("{:?}", instruction.condition_code())),
                 }],
             );
         }
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
             let target = match (instruction.code(), instruction.op0_kind()) {
-                (_, OpKind::NearBranch16) => Some(direct_target(record, instruction)),
+                (_, OpKind::NearBranch16) => Some(near_target(record.address, instruction)),
                 (Code::Jmp_rm16, OpKind::Register | OpKind::Memory) => operands
                     .value(0, 16)
                     .map(|value| ControlTarget::Indirect { value }),
@@ -141,7 +159,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
                 LiftStatus::Partial,
                 vec![
                     Effect::Call {
-                        target: direct_target(record, instruction),
+                        target: near_target(record.address, instruction),
                     },
                     Effect::Opaque {
                         reason: "16-bit call stack and ABI effects are not modeled".to_owned(),
@@ -187,7 +205,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         Mnemonic::Lea => lift_lea(operands),
         Mnemonic::Push => lift_push(operands),
         Mnemonic::Pop => lift_pop(operands),
-        Mnemonic::Leave if instruction.code() == Code::Leavew => Some(lift_leave()),
+        Mnemonic::Leave if instruction.code() == Code::Leavew => Some(lift_leave(operands)),
         Mnemonic::Add => lift_binary(operands, BinaryOp::Add, FlagRule::X86Add, true),
         Mnemonic::Sub => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, true),
         Mnemonic::Cmp => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, false),
@@ -216,8 +234,8 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Imul => lift_imul(operands),
         Xchg => lift_xchg(operands),
         Bsf | Bsr => lift_bit_scan(operands),
-        Cbw => lift_sign_extension(Register::AL, Register::AX),
-        Cwd => lift_sign_extension(Register::AX, Register::DX),
+        Cbw => lift_sign_extension(operands, Register::AL, Register::AX),
+        Cwd => lift_sign_extension(operands, Register::AX, Register::DX),
         Seto | Setno | Setb | Setae | Sete | Setne | Setbe | Seta | Sets | Setns | Setp | Setnp
         | Setl | Setge | Setle | Setg => lift_conditional(operands, true),
         Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
@@ -337,10 +355,14 @@ fn lift_bit_scan(operands: Operands<'_>) -> Option<Vec<Effect>> {
     }])
 }
 
-fn lift_sign_extension(low: Register, high: Register) -> Option<Vec<Effect>> {
+fn lift_sign_extension(
+    operands: Operands<'_>,
+    low: Register,
+    high: Register,
+) -> Option<Vec<Effect>> {
     Some(x86_core::sign_extend_register(
-        register_slice(low)?,
-        register_slice(high)?,
+        operands.slice(low)?,
+        operands.slice(high)?,
     ))
 }
 
@@ -391,9 +413,8 @@ fn lift_extend(operands: Operands<'_>) -> Option<Vec<Effect>> {
 }
 
 fn lift_lea(operands: Operands<'_>) -> Option<Vec<Effect>> {
-    let instruction = operands.instruction;
     let destination = operands.location(0)?;
-    let address = effective_address(instruction, None)?;
+    let address = operands.effective_address(None)?;
     let bits = location_bits(&destination);
     Some(vec![write(destination, Value::Address { address, bits })])
 }
@@ -459,8 +480,11 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let bits = (bytes * 8) as u16;
     let value = operands.value(0, bits)?;
     Some(vec![
-        write(stack_memory("sp", bits, -i64::from(bytes)), value),
-        adjust_stack_pointer(BinaryOp::Subtract, bytes as u64),
+        write(
+            stack_memory(operands.full("sp"), bits, -i64::from(bytes)),
+            value,
+        ),
+        adjust_stack_pointer(operands, BinaryOp::Subtract, bytes as u64),
     ])
 }
 
@@ -477,7 +501,7 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
     }
     let mut effects = Vec::with_capacity(2);
     match &mut destination {
-        Location::Register { slice } if slice.root == "sp" => {
+        Location::Register { slice } if slice.root == operands.root("sp") => {
             if slice.bits != 16 {
                 return None;
             }
@@ -485,26 +509,33 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
         }
         Location::Memory { address, .. } => {
             // POP addresses its destination using the incremented SP.
-            if address.base.as_ref().is_some_and(|base| base.root == "sp") {
+            if address
+                .base
+                .as_ref()
+                .is_some_and(|base| base.root == operands.root("sp"))
+            {
                 address.displacement += i64::from(bytes);
             }
-            effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
+            effects.push(adjust_stack_pointer(operands, BinaryOp::Add, bytes as u64));
         }
         Location::Register { .. } => {
-            effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
+            effects.push(adjust_stack_pointer(operands, BinaryOp::Add, bytes as u64));
         }
     }
-    effects.push(write(destination, read(stack_memory("sp", bits, 0))));
+    effects.push(write(
+        destination,
+        read(stack_memory(operands.full("sp"), bits, 0)),
+    ));
     Some(effects)
 }
 
-fn lift_leave() -> Vec<Effect> {
-    x86_core::leave(full_register("bp"), full_register("sp"))
+fn lift_leave(operands: Operands<'_>) -> Vec<Effect> {
+    x86_core::leave(operands.full("bp"), operands.full("sp"))
 }
 
-fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
+fn adjust_stack_pointer(operands: Operands<'_>, op: BinaryOp, bytes: u64) -> Effect {
     let stack_pointer = Location::Register {
-        slice: full_register("sp"),
+        slice: operands.full("sp"),
     };
     write(
         stack_pointer.clone(),
@@ -512,11 +543,11 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
     )
 }
 
-fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
+pub(super) fn stack_memory(base: RegisterSlice, bits: u16, displacement: i64) -> Location {
     Location::Memory {
         address: EffectiveAddress::from(EffectiveAddressParts {
             segment: None,
-            base: Some(full_register(base)),
+            base: Some(base),
             index: None,
             index_signed: false,
             scale: 1,
@@ -529,7 +560,7 @@ fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
     }
 }
 
-fn write(destination: Location, value: Value) -> Effect {
+pub(super) fn write(destination: Location, value: Value) -> Effect {
     Effect::Write {
         destination,
         value,
@@ -540,8 +571,8 @@ fn write(destination: Location, value: Value) -> Effect {
 /// The direct target of a 16-bit near branch. The analysis traversal wraps
 /// the same target into the instruction's 64 KiB segment window, so the
 /// graph and the IR agree on where the branch goes.
-fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> ControlTarget {
-    let base = record.address & !0xffff;
+pub(super) fn near_target(address: u64, instruction: &Instruction) -> ControlTarget {
+    let base = address & !0xffff;
     let target = instruction.near_branch_target();
     ControlTarget::Direct {
         address: base | (target.wrapping_sub(base) & 0xffff),
@@ -549,23 +580,48 @@ fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> Contr
 }
 
 #[derive(Clone, Copy)]
-struct Operands<'a> {
-    instruction: &'a Instruction,
+pub(super) struct Operands<'a> {
+    pub(super) instruction: &'a Instruction,
+    /// See [`lift`].
+    pub(super) dos: bool,
 }
 
 impl Operands<'_> {
-    fn value(self, operand: u32, bits: u16) -> Option<Value> {
+    /// The root of the register `name`.
+    fn root(self, name: &'static str) -> &'static str {
+        if self.dos { dos_root(name) } else { name }
+    }
+
+    /// All 16 bits of the register `name`.
+    pub(super) fn full(self, name: &'static str) -> RegisterSlice {
+        RegisterSlice {
+            root: self.root(name).into(),
+            low_bit: 0,
+            bits: 16,
+        }
+    }
+
+    pub(super) fn slice(self, register: Register) -> Option<RegisterSlice> {
+        let (name, low_bit, bits) = register_part(register)?;
+        Some(RegisterSlice {
+            root: self.root(name).into(),
+            low_bit,
+            bits,
+        })
+    }
+
+    pub(super) fn value(self, operand: u32, bits: u16) -> Option<Value> {
         match self.location(operand) {
             Some(location) => (location_bits(&location) == bits).then(|| read(location)),
             None => operand_immediate(self.instruction, operand, bits),
         }
     }
 
-    fn location(self, operand: u32) -> Option<Location> {
+    pub(super) fn location(self, operand: u32) -> Option<Location> {
         let instruction = self.instruction;
         match instruction.op_kind(operand) {
             OpKind::Register => Some(Location::Register {
-                slice: register_slice(instruction.op_register(operand))?,
+                slice: self.slice(instruction.op_register(operand))?,
             }),
             OpKind::Memory => {
                 // A segment override names the segment the access goes
@@ -582,78 +638,106 @@ impl Operands<'_> {
                     }
                     Register::ES => Some("es"),
                     Register::CS => Some("cs"),
+                    // The stack, which SP and BP reach without a segment.
+                    Register::SS if self.dos && instruction.memory_base() != Register::None => None,
                     Register::SS => Some("ss"),
                     Register::FS => Some("fs"),
                     Register::GS => Some("gs"),
+                    _ if self.dos && instruction.memory_segment() == Register::DS => Some("ds"),
                     _ => None,
                 };
                 let bits = instruction.memory_size().size().checked_mul(8)?;
                 if !matches!(bits, 8 | 16 | 32) {
                     return None;
                 }
+                let mut address = self.effective_address(segment)?;
+                if self.dos
+                    && segment == Some("cs")
+                    && let Some(offset) = address.absolute
+                {
+                    address = window_address(None, (instruction.ip() & !0xffff) | offset);
+                }
                 Some(Location::Memory {
-                    address: effective_address(instruction, segment)?,
+                    address,
                     bits: bits as u16,
                 })
             }
             _ => None,
         }
     }
+
+    fn effective_address(self, segment: Option<&str>) -> Option<EffectiveAddress> {
+        let instruction = self.instruction;
+        let base = match instruction.memory_base() {
+            Register::None => None,
+            register => Some(self.slice(register)?),
+        };
+        let index = match instruction.memory_index() {
+            Register::None => None,
+            register => Some(self.slice(register)?),
+        };
+        let raw_displacement = instruction.memory_displacement32();
+        let (address_bits, displacement, absolute) = match base.as_ref().or(index.as_ref()) {
+            Some(register) if register.bits == 16 => (16, i64::from(raw_displacement as i16), None),
+            Some(_) => return None,
+            None => match instruction.memory_displ_size() {
+                2 => (16, 0, Some(u64::from(raw_displacement as u16))),
+                _ => return None,
+            },
+        };
+        Some(EffectiveAddress::from(EffectiveAddressParts {
+            segment: segment.map(str::to_owned),
+            base,
+            index,
+            index_signed: false,
+            scale: instruction.memory_index_scale(),
+            displacement,
+            address_bits,
+            // The segment base is unknown and segment plus offset is a 24-bit
+            // (286) or 32-bit (386) linear address, not a 16-bit one.
+            linear_bits: segment.map(|_| 32),
+            absolute,
+        }))
+    }
 }
 
-fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option<EffectiveAddress> {
-    let base = match instruction.memory_base() {
-        Register::None => None,
-        register => Some(register_slice(register)?),
-    };
-    let index = match instruction.memory_index() {
-        Register::None => None,
-        register => Some(register_slice(register)?),
-    };
-    let raw_displacement = instruction.memory_displacement32();
-    let (address_bits, displacement, absolute) = match base.as_ref().or(index.as_ref()) {
-        Some(register) if register.bits == 16 => (16, i64::from(raw_displacement as i16), None),
-        Some(_) => return None,
-        None => match instruction.memory_displ_size() {
-            2 => (16, 0, Some(u64::from(raw_displacement as u16))),
-            _ => return None,
-        },
-    };
-    Some(EffectiveAddress::from(EffectiveAddressParts {
-        segment: segment.map(str::to_owned),
-        base,
-        index,
+/// `index`, zero extended, from an address of the linearized address space.
+pub(super) fn window_address(index: Option<RegisterSlice>, address: u64) -> EffectiveAddress {
+    EffectiveAddress::from(EffectiveAddressParts {
+        segment: None,
+        displacement: if index.is_some() { address as i64 } else { 0 },
+        absolute: index.is_none().then_some(address),
+        base: index,
+        index: None,
         index_signed: false,
-        scale: instruction.memory_index_scale(),
-        displacement,
-        address_bits,
-        // The segment base is unknown and segment plus offset is a 24-bit
-        // (286) or 32-bit (386) linear address, not a 16-bit one.
-        linear_bits: segment.map(|_| 32),
-        absolute,
-    }))
+        scale: 1,
+        address_bits: 32,
+        linear_bits: None,
+    })
 }
 
 /// The 4-byte far pointer inside a far call or far jump, which a relocation
 /// record patches at load time. Its address is the linearized place.
 fn patched_far_pointer(pointer: u64) -> Location {
     Location::Memory {
-        address: EffectiveAddress::from(EffectiveAddressParts {
-            segment: None,
-            base: None,
-            index: None,
-            index_signed: false,
-            scale: 1,
-            displacement: 0,
-            address_bits: 32,
-            linear_bits: None,
-            absolute: Some(pointer),
-        }),
+        address: window_address(None, pointer),
         bits: 32,
     }
 }
 
-fn register_slice(register: Register) -> Option<RegisterSlice> {
+/// [`Operands::slice`] of a DOS program.
+pub(super) fn dos_slice(register: Register) -> Option<RegisterSlice> {
+    let (name, low_bit, bits) = register_part(register)?;
+    Some(RegisterSlice {
+        root: dos_root(name).into(),
+        low_bit,
+        bits,
+    })
+}
+
+/// The register of 16 bits that `register` is or is a part of, the part's
+/// lowest bit and its width.
+fn register_part(register: Register) -> Option<(&'static str, u8, u8)> {
     let (root, low_bit) = match register {
         Register::AX => ("ax", 0),
         Register::CX => ("cx", 0),
@@ -691,18 +775,25 @@ fn register_slice(register: Register) -> Option<RegisterSlice> {
     if !matches!(bits, 8 | 16) {
         return None;
     }
-    Some(RegisterSlice {
-        root: root.into(),
-        low_bit,
-        bits,
-    })
+    Some((root, low_bit, bits))
 }
 
-fn full_register(root: &str) -> RegisterSlice {
-    RegisterSlice {
-        root: root.into(),
-        low_bit: 0,
-        bits: 16,
+/// The register `name` of a DOS program, with its own width.
+fn dos_root(name: &'static str) -> &'static str {
+    match name {
+        "ax" => "dos_ax",
+        "cx" => "dos_cx",
+        "dx" => "dos_dx",
+        "bx" => "dos_bx",
+        "sp" => "dos_sp",
+        "bp" => "dos_bp",
+        "si" => "dos_si",
+        "di" => "dos_di",
+        "ds" => "dos_ds",
+        "es" => "dos_es",
+        "ss" => "dos_ss",
+        "cs" => "dos_cs",
+        name => name,
     }
 }
 
