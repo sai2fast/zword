@@ -1654,8 +1654,8 @@ struct State {
 #[cfg(test)]
 #[derive(Default)]
 struct TestFaults {
-    /// Opens that fail before any is slow.
-    failed_opens: AtomicU32,
+    /// Runs in which every worker fails to open the image.
+    failed_runs: AtomicU32,
     /// Opens that sleep for `slow_open_ms` first.
     slow_opens: AtomicU32,
     slow_open_ms: std::sync::atomic::AtomicU64,
@@ -1675,8 +1675,10 @@ impl TestFaults {
         false
     }
 
-    fn before_open(&self) -> Result<()> {
-        if Self::take(&self.failed_opens) {
+    fn before_open(&self, fail_run: &std::sync::OnceLock<bool>) -> Result<()> {
+        // A worker can be replaced before the coordinator receives its
+        // open error. Consume at most one injected failure per run.
+        if *fail_run.get_or_init(|| Self::take(&self.failed_runs)) {
             bail!("injected failure opening the sweep image");
         }
         let gate = self
@@ -12517,9 +12519,11 @@ impl Zword {
                             let handle = handle.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _held = held;
+                                #[cfg(test)]
+                                let fail_run = std::sync::OnceLock::new();
                                 let open = move || {
                                     #[cfg(test)]
-                                    worker_state.faults.before_open()?;
+                                    worker_state.faults.before_open(&fail_run)?;
                                     input.open(&binary, &snapshot, |snapshot| {
                                         worker_state.image_source_on(&handle, snapshot)
                                     })
@@ -23362,6 +23366,17 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_replacement_worker_sees_the_same_injected_open_failure() {
+        let faults = TestFaults::default();
+        faults.failed_runs.store(1, Ordering::SeqCst);
+        let run = std::sync::OnceLock::new();
+        assert!(faults.before_open(&run).is_err());
+        assert!(faults.before_open(&run).is_err(), "replacement worker");
+        let retry = std::sync::OnceLock::new();
+        assert!(faults.before_open(&retry).is_ok(), "next run");
+    }
+
     /// A background sweep job that fails, and one whose every worker is
     /// abandoned at its deadline, start again and finish: failures are
     /// injected into the image opens of the job's workers.
@@ -23393,7 +23408,7 @@ mod tests {
         }
 
         // 1. The first run cannot open its image: the job runs again.
-        service.state.faults.failed_opens.store(1, Ordering::SeqCst);
+        service.state.faults.failed_runs.store(1, Ordering::SeqCst);
         let mut request = start_sweep_request(None, Some("fixture.bin"), None);
         request.0.workers = Some(1);
         let started = structured(service.start_sweep(request).await);
@@ -23419,7 +23434,7 @@ mod tests {
         );
         assert_eq!(done["report"]["progress"]["candidate_count"], count + 1);
         assert_eq!(done["report"]["published"], count + 1, "{done}");
-        assert_eq!(service.state.faults.failed_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(service.state.faults.failed_runs.load(Ordering::SeqCst), 0);
         assert_eq!(service.state.sweep_workers.available_permits(), 3);
         assert_eq!(service.state.workers.available_permits(), 4);
 
@@ -23429,7 +23444,7 @@ mod tests {
         service
             .state
             .faults
-            .failed_opens
+            .failed_runs
             .store(MAX_JOB_RECOVERIES + 1, Ordering::SeqCst);
         let mut request = start_sweep_request(None, Some("fixture.bin"), None);
         request.0.workers = Some(1);
@@ -23452,6 +23467,7 @@ mod tests {
             MAX_JOB_RECOVERIES as usize
         );
         assert!(failed["next"].as_str().unwrap().contains("retry"));
+        assert_eq!(service.state.faults.failed_runs.load(Ordering::SeqCst), 0);
         // Retrying after the fault cleared finishes the same sweep.
         let retried = structured(
             service
