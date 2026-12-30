@@ -363,6 +363,12 @@ impl QuickRefs {
         u32_at(self.loaded.section(2), position * 4) as usize
     }
 
+    /// Walk section 2 once, in function then source order. Rows without
+    /// a function (pointers in data) come last.
+    pub(crate) fn rows_by_function(&self) -> impl Iterator<Item = Row> {
+        (0..self.rows).map(|position| self.row(self.by_function(position)))
+    }
+
     /// Text read at the targets of address-computing references (`lea`,
     /// `adr`, `adrp` with `add`, an immediate address) where no terminator
     /// bounds it as an ordinary string: inside a longer run, or running on

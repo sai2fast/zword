@@ -8,7 +8,7 @@
 //! | extent coverage         | function index                                  |
 //! | decompile a function    | function index, then that one function          |
 //! | references to a target  | function index, quick reference index           |
-//! | callers and callees     | function index, quick reference index           |
+//! | callers, callees, edges | function index, quick reference index           |
 //! | find by string          | string index, function index, quick references  |
 //!
 //! Preparation is bounded by a wall-clock budget per call. When the budget
@@ -4563,6 +4563,113 @@ pub fn xrefs(
     Ok(result)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CalleeTarget {
+    Direct,
+    Slot,
+}
+
+/// The transfers listed by both `callees` and `call-edges`. A slot and
+/// a direct target at the same address are distinct destinations.
+fn callee_transfer(kind: RefKind) -> Option<(CalleeTarget, &'static str)> {
+    use CalleeTarget::{Direct, Slot};
+    Some(match kind {
+        RefKind::Call => (Direct, "call"),
+        RefKind::Jump => (Direct, "tail_jump"),
+        RefKind::ConditionalBranch => (Direct, "conditional_branch"),
+        RefKind::IndirectCallSlot => (Slot, "call_through_slot"),
+        RefKind::IndirectJumpSlot => (Slot, "jump_through_slot"),
+        _ => return None,
+    })
+}
+
+/// The edge array of a bulk export. Serialize from the same two indexes
+/// that supplied the coverage, even if the store changes during output.
+pub struct CallEdges {
+    index: Arc<FunctionIndex>,
+    refs: Arc<QuickRefs>,
+}
+
+impl Serialize for CallEdges {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+
+        let mut edges = serializer.serialize_seq(None)?;
+        let mut rows = self.refs.rows_by_function().peekable();
+        let mut sites = Vec::new();
+        while let Some(ordinal) = rows.peek().and_then(|row| row.function) {
+            if ordinal as usize >= self.index.len() {
+                return Err(S::Error::custom("reference has no indexed caller"));
+            }
+            sites.clear();
+            while let Some(row) = rows.next_if(|row| row.function == Some(ordinal)) {
+                if let Some((target, via)) = callee_transfer(row.kind) {
+                    sites.push(((row.target, target), via));
+                }
+            }
+            if sites.is_empty() {
+                continue;
+            }
+            let caller = hex(self.index.function(ordinal as usize).address);
+            // Hold only one caller's transfers. A stable sort keeps the
+            // first site's via, as in call_graph.
+            sites.sort_by_key(|site| site.0);
+            for group in sites.chunk_by(|a, b| a.0 == b.0) {
+                let ((address, target), via) = group[0];
+                let mut edge = json!({
+                    "caller": caller,
+                    "via": via,
+                    "call_site_count": group.len(),
+                });
+                let key = match target {
+                    CalleeTarget::Direct => "callee",
+                    CalleeTarget::Slot => "slot_address",
+                };
+                edge[key] = json!(hex(address));
+                if group.iter().any(|site| site.1 != via) {
+                    let mut counts = BTreeMap::new();
+                    for &(_, kind) in group {
+                        *counts.entry(kind).or_insert(0usize) += 1;
+                    }
+                    edge["via_counts"] = json!(counts);
+                }
+                edges.serialize_element(&edge)?;
+            }
+        }
+        edges.end()
+    }
+}
+
+/// Prepare the export's summary and pass the edges to the writer only
+/// when both indexes are ready. A preparing answer has no edge array.
+pub fn call_edges(session: &Session<'_>, ready: impl FnOnce(CallEdges)) -> Result<Value> {
+    let index = stage!(session.functions(0, 2));
+    let refs = stage!(session.references(&index, 1, 2, &|_| Value::Null));
+    let status = match (index.header.discovery_status, refs.header.status) {
+        (DiscoveryStatus::Failed, _) => "failed",
+        (DiscoveryStatus::Unsupported, _) | (_, quick_refs::RefStatus::Unsupported) => {
+            "unsupported"
+        }
+        _ => status_of(functions_complete(&index) && refs_complete(&refs)),
+    };
+    let mut summary = json!({
+        "status": status,
+        "binary_id": session.binary_id,
+        "function_index": index_summary(&index),
+        "reference_index": refs_summary(&refs),
+    });
+    if matches!(status, "complete" | "partial") {
+        summary["inferred"] = json!(["edges"]);
+        summary["note"] = json!(
+            "Edges come from a linear decode of indexed functions. A slot_address names the \
+             pointer slot used by a call or jump. Even a complete scan can miss indirect \
+             transfers."
+        );
+        ready(CallEdges { index, refs });
+    }
+    Ok(summary)
+}
+
 /// List the functions that call a function, or the functions it calls.
 pub fn call_graph(
     session: &Session<'_>,
@@ -4677,16 +4784,11 @@ pub fn call_graph(
                 || warning.starts_with(MISSING_IMPORTS_WARNING_PREFIX)
         });
         for row in refs.references_from(function.ordinal as u32) {
-            match row.kind {
+            match callee_transfer(row.kind) {
                 // A conditional branch that leaves the function enters a
                 // block split out of it, or another function's code.
-                RefKind::Call | RefKind::Jump | RefKind::ConditionalBranch => {
+                Some((CalleeTarget::Direct, via)) => {
                     let target = index.at_entry(row.target);
-                    let via = match row.kind {
-                        RefKind::Call => "call",
-                        RefKind::Jump => "tail_jump",
-                        _ => "conditional_branch",
-                    };
                     let own = plt_stubs
                         .binary_search_by_key(&row.target, |stub| stub.stub)
                         .ok()
@@ -4724,13 +4826,8 @@ pub fn call_graph(
                         row.source,
                     );
                 }
-                RefKind::IndirectCallSlot | RefKind::IndirectJumpSlot => {
+                Some((CalleeTarget::Slot, via)) => {
                     let import = slots.get(&row.target).map(|&ordinal| index.name(ordinal));
-                    let via = if row.kind == RefKind::IndirectCallSlot {
-                        "call_through_slot"
-                    } else {
-                        "jump_through_slot"
-                    };
                     add(
                         row.target,
                         1,

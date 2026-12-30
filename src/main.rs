@@ -686,6 +686,44 @@ impl OneCallTarget {
             Ok(false)
         })
     }
+
+    fn run_call_edges(&self) -> Result<()> {
+        use std::io::{BufWriter, Write};
+
+        #[derive(serde::Serialize)]
+        struct Export<'a> {
+            #[serde(flatten)]
+            summary: &'a serde_json::Value,
+            edges: onecall::CallEdges,
+        }
+
+        let write = |answer: Export<'_>| -> Result<()> {
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            serde_json::to_writer(&mut out, &answer)?;
+            writeln!(out)?;
+            out.flush()?;
+            Ok(())
+        };
+        // Let run_with add the usual input and image records, then stream
+        // the edges without building a JSON tree for the whole binary.
+        let export = std::cell::Cell::new(None);
+        self.run_with(
+            None,
+            |session| onecall::call_edges(session, |edges| export.set(Some(edges))),
+            None,
+            |_, summary| {
+                let Some(edges) = export.take() else {
+                    return Ok(true);
+                };
+                if let Err(error) = write(Export { summary, edges }) {
+                    // The stream may already contain part of the object.
+                    eprintln!("writing call edges to stdout: {error:#}");
+                    return Err(ReportedFailure.into());
+                }
+                Ok(false)
+            },
+        )
+    }
 }
 
 /// Finish validating and rendering the whole function before writing any C.
@@ -2081,6 +2119,15 @@ enum Command {
         #[command(flatten)]
         page: PageArguments,
     },
+    /// Export the caller and destination addresses of all indexed
+    /// functions as one JSON object. Uses the same transfers as callees.
+    CallEdges {
+        #[command(flatten)]
+        target: OneCallTarget,
+        /// Allow up to ten minutes for index preparation, ignoring --budget-ms.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Find strings and the functions that reference them. One call from a path.
     FindString {
         #[command(flatten)]
@@ -2817,7 +2864,7 @@ fn main() {
         if emit_c {
             c_export_error(error);
         }
-        // The reply is already printed and its status says why.
+        // The command already reported the failure.
         if error.is::<ReportedFailure>() {
             std::process::exit(1);
         }
@@ -4948,6 +4995,12 @@ fn run(command: Command) -> Result<()> {
                 })
             })?
         }
+        Command::CallEdges { mut target, wait } => {
+            if wait {
+                target.budget_ms = Some(onecall::MAX_BUDGET_MS);
+            }
+            target.run_call_edges()?
+        }
         Command::FindString {
             target,
             detail,
@@ -5808,15 +5861,14 @@ fn universal_slice(
     Ok((target, Some(serde_json::to_value(selection)?)))
 }
 
-/// A reply was printed whose top-level `status` says nothing was produced
-/// (`failed`, `unsupported` or `error`): the process exits 1 without
-/// printing a second document. See docs/cli-reference.md, Exit status.
+/// A failure was already reported. Exit 1 without printing a second
+/// document. See docs/cli-reference.md, Exit status.
 #[derive(Debug)]
 struct ReportedFailure;
 
 impl std::fmt::Display for ReportedFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("the printed reply reports that nothing was produced")
+        formatter.write_str("the command already reported the failure")
     }
 }
 

@@ -278,6 +278,7 @@ zword decompile <path-or-id> (<name-or-0xaddress> | --entry | --export NAME) [--
 zword xrefs <path-or-id> <name-or-0xaddress> [--detail brief|full]
 zword callers <path-or-id> <name-or-0xaddress> [--detail brief|full]
 zword callees <path-or-id> <name-or-0xaddress> [--detail brief|full]
+zword call-edges <path-or-id> [--store DIR] [--budget-ms N] [--wait]
 zword find-string <path-or-id> <text> [--exact] [--ignore-case] [--detail brief|full]
 zword prepare <path-or-id> [--wait] [--no-strings]
 ```
@@ -287,6 +288,12 @@ The seven question commands print a brief answer by default: the whole answer, i
 On a linked i386 ELF, `zword decompile sample.elf probe --text` can show `uint32_t stack_4` for the word four bytes above ESP at entry. If you saved a prototype, zword withholds it because the words may not correspond to its parameters, even when the counts match. A prototype from the file's DWARF is shown when the words match its parameters (see [the agent workflow](agent-workflow.md#types-and-debug-info)), and withheld otherwise. The JSON reply for the page containing the header then reports `status: "partial"` and gives the reason in `types.signature.withheld`. Use `--no-types` to see the underlying decompilation.
 
 Each command prepares what it needs inside the call: a function index from discovery and the image's name tables, a quick reference index from one linear decode of the indexed functions, and a string index. Preparation checks `--budget-ms` (default 2000) between stages; a stage already started can finish after the budget, so this is not a strict wall-clock deadline. A result with `status: "preparing"` carries a progress fraction and is continued by running the same command again. `decompile` returns the whole function, and pages only when it exceeds `--max-bytes`. Function starts found by decoding, extents without a declared size, and reference rows are inferred, and results say which is which. References lead to variables without a starting value (`.bss`) too, where an instruction reads, writes or computes the address; a constant in the code that only equals such an address is not listed. The MCP tools `find_function`, `function_at`, `decompile`, `xrefs`, `callers`, `callees`, and `find_string` are the same operations. On a kernelcache, `--kext BUNDLE_ID` answers for one kext; on a dyld shared cache path, `--image` answers for one cached image by index, install name or basename (the two cannot be combined). See [the agent workflow](agent-workflow.md#one-call-tools).
+
+To get the edges for all indexed functions in one process, run `zword call-edges <binary-id> --wait`. It streams one JSON object with an `edges` array ordered by caller and destination address. Each row groups the same sites as one row of `callees`, without a page limit. For example, `{"caller":"0x1000","callee":"0x1050","via":"call","call_site_count":2}` records two calls to the same address.
+
+For calls, tail jumps and conditional branches, `callee` gives the target address reported by the quick reference index, even if no indexed function starts there. When the index identifies a pointer slot instead, the row gives `slot_address`. The slot's contents at run time can vary. `via` describes the first site. A row with several kinds of transfer gives their counts in `via_counts`. Even a complete scan can miss indirect transfers. The export excludes the separate `virtual_callees` analysis.
+
+Check `status` before using the edges. On `partial`, `function_index.completeness` and `reference_index.completeness` explain the gaps. A finished scan with no edges returns `"edges":[]`. A `preparing` answer has no `edges` key. Repeat the command to continue. `--wait` allows up to ten minutes of preparation instead of the default two seconds.
 
 `find-function` prints its rows in `matches`, which was called `functions` before. Each row has a `kind`, a `section` (or `null` when the header tables name none), and `decompilable`, plus `decompilable_reason` when that is false. `kind` is one of four values:
 

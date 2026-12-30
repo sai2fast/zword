@@ -990,6 +990,98 @@ fn a_later_call_reuses_the_import_and_accepts_the_binary_id() {
 }
 
 #[test]
+fn call_edges_matches_callees_for_each_caller() {
+    let mut elf = onecall_fixtures::elf(fixtures::elf64());
+    // After helper's call to 0x400130, jump there too (0x400117 + 0x19).
+    elf[0x115..0x117].copy_from_slice(&[0xeb, 0x19]);
+    let cold = Cold::new("onecall-edges", &elf);
+    let store = cold.store("store");
+    let id = cold.binary_id.as_str();
+    ok(&store, &["import", &cold.path]);
+    let export = held_ok(&store, &["call-edges", id]);
+    assert_eq!(export["binary_id"], id);
+    assert_eq!(export["status"], "partial", "{export}");
+    assert_eq!(export["function_index"]["status"], "partial");
+    let edges = export["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 3, "{export}");
+    assert_eq!(edges[1]["via_counts"], json!({"call": 1, "tail_jump": 1}));
+    assert_eq!(edges[2]["slot_address"], "0x700290");
+    assert!(edges[2].get("callee").is_none());
+    for (edge, caller) in edges.iter().zip(["0x400100", "0x400110", "0x400130"]) {
+        let answer = held_ok(&store, &["callees", id, caller]);
+        assert_eq!(answer["total"], 1);
+        assert_eq!(answer["status"], export["status"]);
+        assert_eq!(
+            answer["reference_index"]["index_id"],
+            export["reference_index"]["index_id"]
+        );
+        let row = &answer["callees"][0];
+        assert_eq!(edge["caller"], caller);
+        assert_eq!(edge["callee"], row["address"]);
+        for key in ["slot_address", "via", "call_site_count", "via_counts"] {
+            assert_eq!(edge.get(key), row.get(key), "{key}: {edge} vs {row}");
+        }
+    }
+}
+
+#[test]
+fn call_edges_distinguishes_a_recursive_call_from_a_slot_at_the_same_address() {
+    let code = [
+        0xe8, 0xfb, 0xff, 0xff, 0xff, // call 0x1000
+        0xff, 0x15, 0xf5, 0xff, 0xff, 0xff, // call [0x1000]
+        0xc3,
+    ];
+    let cold = Cold::new("onecall-edges-slot", &fixtures::elf64_code(&code));
+    let answer = cold.cold("call-edges", &[]);
+    assert_eq!(
+        answer["edges"],
+        json!([
+            {"caller":"0x1000", "callee":"0x1000", "via":"call", "call_site_count":1},
+            {"caller":"0x1000", "slot_address":"0x1000", "via":"call_through_slot", "call_site_count":1},
+        ])
+    );
+}
+
+#[test]
+fn call_edges_excludes_a_jump_back_to_the_entry() {
+    let cold = Cold::new(
+        "onecall-edges-empty",
+        &fixtures::pe64_sections(&[0xeb, 0xfe], &[]),
+    );
+    let answer = cold.cold("call-edges", &[]);
+    assert_eq!(answer["status"], "complete", "{answer}");
+    assert_eq!(answer["reference_index"]["references"], 1);
+    assert_eq!(answer["edges"], json!([]));
+}
+
+#[test]
+fn call_edges_exports_more_than_one_callees_page_in_one_answer() {
+    let count = zword::onecall::MAX_PAGE + 1;
+    let cold = Cold::new(
+        "onecall-edges-many",
+        &fixtures::elf64_code(&onecall_fixtures::many_calls(count)),
+    );
+    let store = cold.store("store");
+    let pending = ok(&store, &["call-edges", &cold.path, "--budget-ms", "0"]);
+    assert_eq!(pending["status"], "preparing");
+    assert!(pending.get("edges").is_none());
+
+    let id = cold.binary_id.as_str();
+    let export = ok(&store, &["call-edges", id, "--wait"]);
+    settled(&export);
+    let edges = export["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), count);
+    for (i, edge) in edges.iter().enumerate() {
+        assert_eq!(edge["caller"], "0x1000");
+        assert_eq!(
+            edge["callee"],
+            format!("0x{:x}", 0x1000 + 5 * count + 1 + i)
+        );
+    }
+    assert_eq!(ok(&store, &["call-edges", id])["edges"], export["edges"]);
+}
+
+#[test]
 fn a_spent_budget_returns_preparing_and_repeating_the_call_completes() {
     // 600 calls to 600 one-byte functions. The reference scan decodes 256
     // functions per batch and a call with no budget stops after one batch.
@@ -1262,6 +1354,10 @@ fn hostile_paths_queries_and_inputs_fail_explicitly_and_stay_bounded() {
 
     // Bytes that are not a native image: an explicit unsupported state.
     let junk = fixtures::write(&cold.scratch.0, &[0x5a; 4096]);
+    let (success, result) = held_zword(&store, &["call-edges", junk.to_str().unwrap()]);
+    assert!(!success);
+    assert_eq!(result["status"], "unsupported", "{result}");
+    assert!(result.get("edges").is_none());
     for command in [
         "find-function",
         "xrefs",
