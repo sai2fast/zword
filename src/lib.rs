@@ -140,6 +140,7 @@ pub mod build_manifest;
 pub mod build_manifest_plist;
 pub mod devicetree;
 pub mod firmware_base;
+mod firmware_records;
 mod i386_jump_table;
 mod i386_plt;
 pub mod i64;
@@ -169,6 +170,7 @@ pub mod kernel_fixups;
 pub mod kernel_query;
 pub mod kernel_symbols;
 pub mod kernelcache;
+mod late_table;
 mod leb128;
 mod libid;
 mod line_codec;
@@ -204,6 +206,7 @@ mod gba_rom;
 mod gba_view;
 pub mod macho_meta;
 pub mod macho_meta_query;
+mod macho_section_names;
 pub mod macho_slice_view;
 pub mod native_preview;
 pub mod native_view;
@@ -310,7 +313,11 @@ mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
 // 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
-pub mod mz;
 pub mod ne;
+// Plain DOS programs (MZ) without a newer format after the stub.
+pub(crate) mod dos_view;
+pub mod mz;
+pub(crate) mod mz_frame;
+pub(crate) mod mz_services;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;
