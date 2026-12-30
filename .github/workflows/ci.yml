@@ -146,11 +146,13 @@ jobs:
           key: clippy
       - name: Clippy (denied lints fail, other warnings counted)
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -o pipefail
           cargo clippy --all-targets --locked --message-format=short 2>&1 | tee clippy.txt
           count=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: warning' clippy.txt || true)
-          echo "clippy warnings on ${{ matrix.os }}: $count" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "clippy warnings on $MATRIX_OS: $count" | tee -a "$GITHUB_STEP_SUMMARY"
       # The benchmark build (ZWORD_BENCH_* switches compiled in) must keep
       # compiling under the same denied lints; no other job builds it.
       - name: Clippy with the bench-switches feature
@@ -198,7 +200,9 @@ jobs:
           sudo swapon "$swap"
           free -m
       # `+` overrides rust-toolchain.toml, which names the release compiler.
-      - run: cargo +${{ steps.msrv.outputs.version }} check --all-targets --locked -j 1
+      - env:
+          MSRV_VERSION: ${{ steps.msrv.outputs.version }}
+        run: cargo +"$MSRV_VERSION" check --all-targets --locked -j 1
 
   other-unix:
     # Android reports target_os = "android", not "linux", and the BSDs take
@@ -493,8 +497,9 @@ jobs:
       - name: Version reports the commit
         shell: bash
         run: |
-          cargo run --release --locked --bin zword -- --version
-          cargo run --release --locked --bin zword -- --version | grep -q "commit ${GITHUB_SHA:0:12}"
+          version=$(cargo run --release --locked --bin zword -- --version)
+          echo "$version"
+          grep -q "commit ${GITHUB_SHA:0:12}" <<< "$version"
       - name: Exploit mitigations of the built executables
         shell: bash
         run: |

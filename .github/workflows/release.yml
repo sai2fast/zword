@@ -306,7 +306,8 @@ jobs:
               sysroot="$(cygpath -u "$(rustc --print sysroot)")"
               linker="$sysroot/lib/rustlib/$TARGET/bin/rust-lld.exe"
               test -x "$linker"
-              export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="$(cygpath -am "$linker")"
+              export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER
+              CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="$(cygpath -am "$linker")"
             fi
           fi
           if [[ -f scripts/release-build-paths.py ]]; then
@@ -904,7 +905,7 @@ jobs:
             exit 1
           fi
           files=(staged/SHA256SUMS)
-          while read -r checksum filename; do
+          while read -r _ filename; do
             files+=("staged/$filename")
           done < staged/SHA256SUMS
           gh release upload "$TAG" "${files[@]}"

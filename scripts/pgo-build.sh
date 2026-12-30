@@ -136,7 +136,13 @@ outdir=$profile
 [ "$profile" = dev ] && outdir=debug
 
 sysroot=$(rustc --print sysroot)
-profdata=$(ls "$sysroot"/lib/rustlib/*/bin/llvm-profdata"$exe" 2>/dev/null | head -n1 || true)
+profdata=
+for p in "$sysroot"/lib/rustlib/*/bin/llvm-profdata"$exe"; do
+  if [ -f "$p" ]; then
+    profdata=$p
+    break
+  fi
+done
 if [ -z "$profdata" ]; then
   echo "llvm-profdata not found under $sysroot; install it with: rustup component add llvm-tools" >&2
   exit 2
@@ -230,7 +236,7 @@ sweep() { # zword, input, store, extra prepare args...
   # import and discovery only.
   reply=$(zword_reply --sweep "$z" sweep-prepare "$id" --store "$store" "$@")
   sweep_id=$(printf '%s\n' "$reply" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
-  if [ -z "$sweep_id" ] || printf '%s\n' "$reply" | grep -Eq '"status": *"(unsupported|failed)"'; then
+  if [ -z "$sweep_id" ] || grep -Eq '"status": *"(unsupported|failed)"' <<< "$reply"; then
     # Inputs without native code to sweep train import and discovery only.
     echo "  $(basename "$input"): no sweep"
     return 0
