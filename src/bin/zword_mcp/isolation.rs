@@ -352,7 +352,6 @@ const LONG: &[&str] = &[
     "materialize_apfs_file",
     "materialize_hfs_file",
     "unpack_dos_program",
-    "wrap_com_program",
     "apple_firmware",
     "apple_platform",
     "dyld_cache",

@@ -11,8 +11,6 @@ Most container work needs no separate steps: add `image` to an analysis tool (se
 
 A DOS program packed with EXEPACK or PKLITE (`dos_packer` in the replies of `import_artifact` and `inspect_artifact`) holds only its unpacker: `unpack_dos_program {"binary_id":"…"}` returns the original program's `binary_id` to analyze.
 
-A DOS `.COM` program has no signature, so its kind is `unknown`. When its name or source says that it is one, `wrap_com_program {"binary_id":"…"}` returns the `binary_id` of an equivalent MZ program to analyze.
-
 An archive given by path with `image` is read in place: only the selected member is copied into the store.
 
 ## Kernelcaches
@@ -76,3 +74,5 @@ zword firmware select flash.bin --arch cortex-m --base 0x08000000
 `select` prints a view whose `binary_id` and `view.entry` go to `zword analyze-id` and `zword read`. For raw Motorola 68000-family images use `--arch m68k` (or `m68020`) with `--entry` or `--vectors`; a Sega Mega Drive ROM needs no options.
 
 A Game Boy Advance ROM (`.gba`) needs no selection: import it and use `decompile`, `find_function` and the sweep tools on it. When its pseudocode calls RAM addresses such as `sub_3000000`, find the copy in the start-up code (a loop, DMA or `CpuSet` with a ROM address, a RAM address and a size) and select a view that maps it: `apple_firmware` with `{"binary_id":"…","operation":"select","map":["0x8012340:0x3000000:0x1a0"]}`, or `zword firmware select game.gba --map …`. `"arch":"gba"` opens a ROM whose header is not recognized. An answer with `load_address_warning` is about a multiboot program mapped at the wrong address: select it with `"base":"0x2000000"`.
+
+A plain DOS `.EXE` needs no selection either. A DOS `.COM` file has no header: only when you know it is one, declare it with `apple_firmware` `operation: "select"`, `arch: "com"`, and use the returned `binary_id`. Addresses are `(segment << 16) | offset`, with segment 0 of the file at 0x1000. A function that calls something is always `partial`.
