@@ -165,11 +165,10 @@ fn register_calls_and_branches_are_indirect_transfers() {
     let o2 = Flash::select("register", "O2");
     let text = o2.decompile("0x0800013c");
     lacks(&text, CONTROL_GAP);
+    // cmp r1, #0; it eq; bxeq lr; bx r1
+    has(&text, "== 0) return;");
     has(&text, "/* tail call */");
-    has(
-        &text,
-        "ARM32 interworking branch target alignment and execution mode are unsupported",
-    );
+    lacks(&text, "__opaque");
 }
 
 /// Leaf functions at -O0 keep their locals at fixed offsets below the entry

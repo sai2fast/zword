@@ -702,8 +702,6 @@ fn a_function_is_not_complete_with_a_result_its_text_cannot_show() {
 }
 
 const DISAGREE: &str = "the callers do not agree";
-/// The lift leaves the way out of a Thumb jump through a register open.
-const NOT_MODELED: &str = "instruction is not modeled";
 /// Only some paths are known to return a floating-point value.
 const OPEN: &str = "floating-point return value is not rendered";
 
@@ -745,13 +743,7 @@ fn the_callers_tell_what_a_call_through_a_pointer_returned() {
         ("pointers.a32", WORD, "arm_r0", "arm_d0"),
         ("pointers.t32", WORD, "arm_r0", "arm_d0"),
     ] {
-        let mut functions = functions(word);
-        for (name, _, open) in &mut functions {
-            if file == "pointers.t32" && !name.starts_with("passes") && *name != "jumps" {
-                open.get_or_insert(NOT_MODELED);
-            }
-        }
-        wrong.extend(unlike(&[file], &functions));
+        wrong.extend(unlike(&[file], &functions(word)));
         let line = format!(
             "the result is what the call through a pointer left in {integer}; a floating-point result in {float} would not be shown"
         );

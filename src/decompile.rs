@@ -281,6 +281,8 @@ pub mod tailcall;
 mod target_order;
 #[cfg(test)]
 mod target_order_tests;
+#[cfg(test)]
+mod thumb_it_tests;
 pub mod tokens;
 pub mod unwind_parts;
 #[cfg(test)]

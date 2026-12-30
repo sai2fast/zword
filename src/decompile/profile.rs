@@ -632,6 +632,10 @@ impl PassSet {
     /// (`switch::Switch::read_at_jump`). The bit also stands for the graphs of
     /// the release (`analysis::takes_outputs_026`), which a sweep makes only
     /// for a plan that has it.
+    ///
+    /// ARM32 graphs, which did not take the bit until 0.2.7, take it for the
+    /// Thumb forms under an `IT` block of `arm32_predicated_ir` as well
+    /// ([`SemanticProfile::has_thumb_predicated_effects`]).
     pub const OUTPUTS_026: Self = Self(1 << 91);
 
     pub const fn contains(self, other: Self) -> bool {
@@ -1419,6 +1423,14 @@ impl SemanticProfile {
         self.passes.contains(PassSet::OUTPUTS_027)
     }
 
+    /// Whether the memory accesses, returns and register forms of a Thumb
+    /// `IT` block are lifted under their condition, and a Thumb `BX Rm` as the
+    /// branch it is, in the ARM32 graphs that take bit 89
+    /// ([`with_outputs_026_for_graph`]).
+    pub(crate) const fn has_thumb_predicated_effects(&self) -> bool {
+        self.has_outputs_026() && self.has_arm32_predicated_effects()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -1929,11 +1941,12 @@ const OUTPUTS_025_PASSES: PassSet = PassSet::ARM32_PREDICATED_EFFECTS
     .union(PassSet::OUTPUTS_025_LATER);
 /// Bit 89: every output change of 0.2.6, over bit 60 and like it one bit for
 /// the changes of one release. A new layer adds its own pass to
-/// [`OUTPUTS_026_PASSES`]. So far they are for x86-64 code, where they change
-/// the variables of a `switch` and the graphs of Mach-O images, and no other
-/// graph takes the bit ([`with_outputs_026_for_graph`]): its id and its saved
-/// text stay. A layer for other code adds its graphs there and its plans to
-/// `sweep::takes_outputs_026`.
+/// [`OUTPUTS_026_PASSES`]. In 0.2.6 they are for x86-64 code, where they change
+/// the variables of a `switch` and the graphs of Mach-O images. After 0.2.7, ARM32
+/// ELF and raw graphs take the bit for the Thumb `IT` forms: no text of such a
+/// graph was saved with the bit, so the text of 0.2.7 stays under its id. No
+/// other graph takes it ([`with_outputs_026_for_graph`]). A layer for other
+/// code adds its graphs there and its plans to `sweep::takes_outputs_026`.
 pub(crate) const OUTPUTS_026_PROFILE_OFFSET: ProfileId = 1 << 89;
 /// The passes bit 89 stands for.
 const OUTPUTS_026_PASSES: PassSet = PassSet::OUTPUTS_026;
@@ -4697,13 +4710,20 @@ fn without_later_outputs(base: &'static SemanticProfile) -> &'static SemanticPro
     with_offsets(base, 0, OUTPUTS_025_PROFILE_OFFSET)
 }
 
-/// The twin with the outputs of 0.2.6 (bit 89) for a graph of x86-64 code;
-/// every other graph keeps the profile it has.
+/// The twin with bit 89 for a graph of x86-64 code, or of ARM32 code in an ELF
+/// or raw image; every other graph keeps the profile it has. ARM32 graphs take
+/// it whatever their code: a caller reads its callees under its own profile,
+/// so one without an `IT` block can still call a function with one.
 fn with_outputs_026_for_graph(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if graph.architecture == "x86_64" && base.has_outputs_025_later() {
+    let taken = match graph.architecture.as_str() {
+        "x86_64" => true,
+        "arm" => matches!(graph.format.as_str(), "elf" | "raw_firmware"),
+        _ => false,
+    };
+    if taken && base.has_outputs_025_later() {
         with_offsets(base, OUTPUTS_026_PROFILE_OFFSET, 0)
     } else {
         base
@@ -4712,6 +4732,13 @@ fn with_outputs_026_for_graph(
 
 fn without_outputs_026(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, OUTPUTS_026_PROFILE_OFFSET)
+}
+
+/// A request that gives ARM32 code the text of 0.2.7, whose ARM32 graphs did
+/// not take bit 89.
+#[cfg(test)]
+pub(crate) fn arm32_outputs_027() -> &'static SemanticProfile {
+    without_outputs_026(current())
 }
 
 /// Whether a layer of 0.2.7 is for code of this kind. The other kinds are those
@@ -7282,10 +7309,10 @@ mod tests {
     }
 
     /// Bit 89, the 0.2.6 outputs, stands over bit 60 on the graphs of x86-64
-    /// code. Every other graph keeps its profile, and a profile without the bit
-    /// selects what 0.2.5 did.
+    /// code and of ARM32 ELF and raw images. Every other graph keeps its
+    /// profile, and a profile without the bit selects what 0.2.5 did.
     #[test]
-    fn outputs_026_stand_over_those_of_025_on_x86_64_graphs() {
+    fn outputs_026_stand_over_those_of_025_on_x86_64_and_arm32_graphs() {
         use super::super::{calls::NoCallees, system_float_values_tests::graph};
 
         assert_eq!(OUTPUTS_026_PROFILE_OFFSET, 1 << 89);
@@ -7311,7 +7338,9 @@ mod tests {
             ("macho", "x86_64", true),
             ("pe", "aarch64", false),
             ("elf", "aarch64", false),
-            ("elf", "arm", false),
+            ("elf", "arm", true),
+            ("raw_firmware", "arm", true),
+            (crate::gba::FORMAT, "arm", false),
         ] {
             let words: [&[u8]; 1] = [&[0xc3]];
             let body = graph(format, architecture, 0x8000, &[(&words[..], &[])]);
@@ -7415,12 +7444,14 @@ mod tests {
             let with_callees = |request| for_graph_with_callees(request, &body, &NoCallees);
             assert_eq!(with_callees(current()), chosen, "{at}");
             assert_eq!(with_callees(prior), old, "{at}");
-            // It stands on every output bit the graph took before.
+            // It stands on every output bit the graph took before. ARM32
+            // graphs took bit 89 after it.
             for below in [OUTPUTS_025_PROFILE_OFFSET, OUTPUTS_026_PROFILE_OFFSET] {
                 let without = with_offsets(current(), 0, below);
+                let later = architecture == "arm" && below == OUTPUTS_026_PROFILE_OFFSET;
                 assert_eq!(
                     for_graph(without, &body).has_outputs_027(),
-                    taken && old.id & below == 0,
+                    taken && (later || old.id & below == 0),
                     "{at} {below:#x}"
                 );
             }

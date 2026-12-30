@@ -530,6 +530,43 @@ fn arm32_return_site(
         .map(|index| start + 4 * index as u64)
 }
 
+/// Thumb return in the last slot of an `IT` block, with a condition that can
+/// fail (`BXEQ LR`, `POPEQ {..., PC}`): the counterpart of
+/// [`arm32_return_site`], with the same bytes outside any `IT` block for the
+/// path that returns. The code behind the slot is walked by instruction, so
+/// that no slot of a later `IT` block is taken for one. Data between can put
+/// the walk out of step: an `IT` that it meets inside an instruction counts.
+fn thumb_return_site(
+    source: &impl CodeSource,
+    instruction: &[u8],
+    address: u64,
+    read_end: u64,
+) -> Option<u64> {
+    const MAX_SCAN: u64 = 16 * 1024;
+    let start = address.checked_add(instruction.len() as u64)?;
+    let length = read_end.saturating_sub(start).min(MAX_SCAN);
+    let bytes = source.read_code(start, length as usize).ok()?;
+    let slots_of = |code: &[u8]| {
+        crate::thumb_it::is_thumb_it_start(code).then(|| 4 - (code[0] & 0xf).trailing_zeros())
+    };
+    let (mut rest, mut slots) = (&bytes[..], 0_u32);
+    // Behind the last place where a slot of an `IT` inside an instruction can be.
+    let mut open = 0;
+    while let Some(&[_, high]) = rest.first_chunk::<2>() {
+        let position = bytes.len() - rest.len();
+        if slots == 0 && position >= open && rest.starts_with(instruction) {
+            return Some(start + position as u64);
+        }
+        slots = slots_of(rest).unwrap_or(slots.saturating_sub(1));
+        let wide = high >= 0xe8;
+        if let Some(inside) = rest.get(2..).filter(|_| wide).and_then(slots_of) {
+            open = open.max(position + 4 * inside as usize + 2);
+        }
+        rest = rest.get(if wide { 4 } else { 2 }..)?;
+    }
+    None
+}
+
 pub(crate) enum DecodedInstruction {
     X86(iced_x86::Instruction),
     Aarch64(Result<ArmInstruction, ArmDecodeError>, usize),
@@ -4344,6 +4381,9 @@ pub(crate) fn takes_outputs_026(format: &str, architecture: &str) -> bool {
 /// ARM32 ELF code are ([`arm32_elf_current`]). Those of Cortex-M flash, which
 /// is such a view too, did not change; its graphs only have the new name.
 ///
+/// ARM32 ELF images and raw views, after 0.2.7: a Thumb return under an `IT`
+/// condition has a block that returns ([`thumb_return_site`]).
+///
 /// PE images: a jump table is read whatever the size of the loader metadata
 /// ([`large_pe_metadata`]). The graphs of a smaller image only have the new
 /// name.
@@ -4351,7 +4391,7 @@ pub(crate) fn takes_outputs_027(format: &str, architecture: &str) -> bool {
     matches!(
         (format, architecture),
         ("macho", "aarch64" | "x86_64")
-            | ("raw_firmware", "arm")
+            | ("elf" | "raw_firmware", "arm")
             | ("pe", "x86_64" | "aarch64" | "i386")
     )
 }
@@ -9343,6 +9383,8 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 | AnalysisProfile::PreArm32Transfers
                 | AnalysisProfile::PreArm32Parallel
         );
+    // Only the rendered traversal, as `tindex_changes` above.
+    let thumb_it_returns = RENDER_TEXT && enable_thumb_it && outputs_027::active();
     let arm32_profile = match profile {
         // A frame return is trusted where the function's own frame push
         // is in sight (`arm32_apcs`).
@@ -9889,6 +9931,18 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                 .or_else(|| source.lazy_jump_site(&instruction, current))
                                 .or_else(|| {
                                     arm32_return_site(source, &instruction, current, read_end)
+                                })
+                                .or_else(|| {
+                                    (thumb_it_returns && original_flow == Some(FlowControl::Return))
+                                        .then(|| {
+                                            thumb_return_site(
+                                                source,
+                                                source_bytes,
+                                                current,
+                                                read_end,
+                                            )
+                                        })
+                                        .flatten()
                                 })
                             {
                                 successors.push(target);
@@ -12546,6 +12600,56 @@ mod tests {
             "_RNvXs_NtCs1234_4core9panickingNtB5_10AssertKindNtNtB7_3fmt5Debug3fmt",
             true
         ));
+    }
+
+    /// The path of a return under a condition is the next equal return
+    /// outside an `IT` block, not one in a slot or inside a wide instruction.
+    /// Without one the graph stays partial, as every graph did before.
+    #[test]
+    fn a_thumb_return_in_an_it_slot_has_a_block_that_returns() {
+        let run = |halfwords: &[u16], current| {
+            let _scope = outputs_027::enter(current);
+            let bytes = halfwords.iter().flat_map(|half| half.to_le_bytes());
+            analyze_with_isa(
+                &TestCode(bytes.collect()),
+                0x1000,
+                Limits {
+                    max_instructions: 32,
+                    max_blocks: 16,
+                },
+                InstructionSet::Arm32(ArmMode::Thumb),
+                None,
+                None,
+                AnalysisProfile::Current,
+            )
+            .unwrap()
+        };
+        let successors = |graph: &FunctionGraph| graph.blocks[0].successors.to_vec();
+        // it eq; bxeq lr; it ne; bxne lr; movw r7, #0x470 (f240 4770); bx lr
+        let code = [0xbf08, 0x4770, 0xbf18, 0x4770, 0xf240, 0x4770, 0x4770];
+        let graph = run(&code, true);
+        assert_eq!(graph.status, AnalysisStatus::Complete, "{graph:?}");
+        assert_eq!(successors(&graph), [0x100c, 0x1004]);
+        assert!(graph.warnings.is_empty());
+        let before = run(&code, false);
+        assert_eq!(before.status, AnalysisStatus::Partial);
+        assert_eq!(successors(&before), [0x1004]);
+        // it eq; popeq {r4, pc}; pop {r4, r5, pc}; its own list comes last.
+        let graph = run(&[0xbf08, 0xbd10, 0xbd30, 0xbd10], true);
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        assert_eq!(successors(&graph), [0x1006, 0x1004]);
+        // it eq; bxeq lr; b 1f; .word 0xf0001234; 1: it ne; bxne lr; movs r0, #1;
+        // bx lr: the word hides the second `it` from a walk through it.
+        let code = [
+            0xbf08, 0x4770, 0xe001, 0x1234, 0xf000, 0xbf18, 0x4770, 0x2001, 0x4770,
+        ];
+        let graph = run(&code, true);
+        assert_eq!(graph.status, AnalysisStatus::Complete, "{graph:?}");
+        assert_eq!(successors(&graph), [0x1010, 0x1004]);
+        // it eq; bxeq lr; b .
+        let graph = run(&[0xbf08, 0x4770, 0xe7fe], true);
+        assert_eq!(graph.status, AnalysisStatus::Partial);
+        assert_eq!(successors(&graph), [0x1004]);
     }
 
     #[test]
