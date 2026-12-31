@@ -402,7 +402,9 @@ pub trait CalleeSource {
     /// `entry_argument`, or `libid:<rule>` for a routine identified from
     /// its code. Bit 103 additionally asks for evidence of an observed,
     /// unaliased ELF export or its PLT slot (callees::EXACT_ELF_EXPORT
-    /// and callees::plt_slot_evidence).
+    /// and callees::plt_slot_evidence). Bit 89 of ARM32 graphs asks for a
+    /// name of the run-time ABI beside [`name`](Self::name)
+    /// (callees::RUN_TIME_NAME).
     fn name_evidence(&self, _address: u64) -> Option<String> {
         None
     }
@@ -1230,13 +1232,14 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
 /// The vector registers a jump out of the function hands to a callee known
 /// to read them. The builder names them also where no instruction of the
 /// function does: `return exp(g(x));` is `call g; jmp exp`, and the argument
-/// is what the first call left in the register.
+/// is what the first call left in the register. The same of the core registers
+/// that a run-time helper takes (`arm32_helpers`).
 pub(super) fn jump_inputs(
     ir: &FunctionIr,
     side: Option<&GraphSideInfo>,
     sites: &super::xmm_results::Sites,
 ) -> Vec<&'static str> {
-    if sites.declared.is_empty() && sites.needed.is_empty() {
+    if sites.declared.is_empty() && sites.needed.is_empty() && sites.helpers.is_empty() {
         return Vec::new();
     }
     let read = ir
@@ -1254,6 +1257,8 @@ pub(super) fn jump_inputs(
             let [declared, _] = sites.declared(last.address).to_le_bytes();
             read | declared | sites.needed(last.address)
         });
+    let words = sites.helpers.values().map(|helper| helper.parameters);
+    let words = words.max().unwrap_or(0);
     let names = side
         .and_then(|side| match side.architecture.as_str() {
             // `needed` is empty where the file is not hard-float.
@@ -1267,6 +1272,7 @@ pub(super) fn jump_inputs(
         .enumerate()
         .filter(|(index, _)| read & (1 << index) != 0)
         .map(|(_, root)| *root)
+        .chain(super::arm32_helpers::registers(words).iter().copied())
         .collect()
 }
 
@@ -3439,6 +3445,7 @@ pub fn prepare_with(
         if declared != 0 {
             x64::name_declared_inputs(function, index, declared, built, &mut values, &mut inputs);
         }
+        let helper = side.map_or(&[][..], |side| side.float_sites.helper(address));
         let needed = side.map_or(0, |side| side.float_sites.needed(address));
         if needed != 0 {
             arm::name_inputs(function, index, needed, convention, &mut values);
@@ -3513,7 +3520,7 @@ pub fn prepare_with(
                 let written = !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
                 Some(Arg {
                     declared: match side {
-                        Some(side) if declared != 0 || needed != 0 => side
+                        Some(side) if declared != 0 || needed != 0 || !helper.is_empty() => side
                             .float_sites
                             .declared_as(address, &function.var_name(var)),
                         _ => Declared::No,
@@ -5665,6 +5672,12 @@ fn arguments(
                     {
                         Held::Set
                     }
+                    Held::Unknown
+                        if index < stack.helper_words
+                            && !super::call_results::is_unknown(function, arg.value) =>
+                    {
+                        Held::Set
+                    }
                     held => held,
                 }
             };
@@ -6381,6 +6394,9 @@ struct StackEvidence<'a> {
     pair_open: bool,
     /// [`RecoveredCall::slot_unmet`].
     slot_open: bool,
+    /// The core registers a run-time helper of ARM32 code takes
+    /// (`arm32_helpers`); 0 for any other callee.
+    helper_words: usize,
     /// The answers the other calls of the function have got.
     closed: Option<&'a ClosedReads>,
 }
@@ -7147,6 +7163,7 @@ fn describe(
     riscv_slots: bool,
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
+    arm32_helpers: bool,
     closed: &ClosedReads,
 ) -> RecoveredCall {
     let import = function
@@ -7468,6 +7485,23 @@ fn describe(
             row: DECLARED_ROW,
         })
     });
+    // So with the run-time helpers of ARM32 code, which take core registers in
+    // hard-float code too.
+    let helper = name
+        .as_deref()
+        .filter(|_| arm32_helpers && callee.is_some() && inferred.is_none())
+        .filter(|_| prototype.is_none() && super::arm32_helpers::asked(site.convention))
+        .and_then(|name| {
+            super::arm32_helpers::named(name)
+                .or_else(|| super::arm32_helpers::called(site, callees))
+        });
+    let prototype = prototype.or_else(|| {
+        helper.map(|helper| Prototype {
+            parameters: helper.parameters,
+            variadic: false,
+            row: DECLARED_ROW,
+        })
+    });
     // The base AAPCS32 passes a number in core registers, a `double` in two.
     // The parameters are counted in words then, which nothing may take for
     // the places of the declared ones.
@@ -7503,6 +7537,7 @@ fn describe(
     let mut stack = StackEvidence {
         read_since,
         closed: Some(closed),
+        helper_words: helper.map_or(0, |helper| usize::from(helper.parameters)),
         ..StackEvidence::default()
     };
     if x64_call_evidence
@@ -7575,6 +7610,13 @@ fn describe(
         let (mut args, mut arity) = found.expect("set above");
         if prototype.is_none() && arity != Source::Prototype {
             go_on_by_reads(function, site, callees, calls_at, &mut args, &mut stack);
+        }
+        // The name says that it takes the next register, too.
+        if args.len() < stack.helper_words {
+            stack.incomplete = true;
+            stack.unmet = site
+                .convention
+                .and_then(|convention| argument_registers(convention).get(args.len()).copied());
         }
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
             callee_stack_arguments(
@@ -7781,6 +7823,7 @@ fn describe(
             .any(|arg| arg.float.is_some() && arg.confidence == Confidence::Low);
     let mut arm_outcome = sysv_outcome;
     if let Some(plan) = arm_floats.filter(|plan| plan.abi != super::abi::AbiId::SysvAmd64)
+        && helper.is_none()
         && contract_arg.is_none()
         && objc_arc.is_none()
         && !hide_arguments
@@ -8822,6 +8865,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         None,
         None,
+        false,
         &BTreeSet::new(),
     )
 }
@@ -8834,7 +8878,8 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// the profile has the 0.2.5 outputs, under which a RISC-V call through an
 /// import slot has the import's name ([`without_jump_mask`]). `read_since`:
 /// [`ReadSince`] in the lifted code of the function, under the same
-/// outputs. `uncounted`: `xmm_results::Sites::uncounted`.
+/// outputs. `arm32_helpers`: `SemanticProfile::has_arm32_helpers`. `uncounted`:
+/// `xmm_results::Sites::uncounted`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
@@ -8855,6 +8900,7 @@ pub(super) fn recover_with_objc_arc(
     riscv_slots: bool,
     read_since: Option<ReadSince<'_>>,
     arm_floats: Option<&arm::ArmFloats>,
+    arm32_helpers: bool,
     uncounted: &BTreeSet<u64>,
 ) -> CallTable {
     let mut table = CallTable {
@@ -8940,6 +8986,7 @@ pub(super) fn recover_with_objc_arc(
             riscv_slots,
             read_since,
             arm_floats,
+            arm32_helpers,
             &closed,
         );
         let mut call = call;

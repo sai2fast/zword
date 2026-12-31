@@ -11008,6 +11008,7 @@ fn emit_with(
         jump_tables,
         profile.has_unoptimized_switches(),
         profile.has_guarded_clamps(),
+        profile.has_thumb_predicated_effects(),
     );
     for switch in switches.values_mut() {
         // 0.2.6 has it for x86-64 code only.

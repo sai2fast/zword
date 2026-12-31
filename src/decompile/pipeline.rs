@@ -1871,6 +1871,7 @@ fn call_shapes(
     later: bool,
     schema: u32,
     import_tails: bool,
+    arm32_helpers: bool,
 ) {
     // The variables the builder named: `calls::prepare` names more.
     let built = mixed_tail_jumps.then_some(function.vars.len());
@@ -1928,6 +1929,7 @@ fn call_shapes(
         side,
         objc_arc_calls,
         later.then_some(callees),
+        arm32_helpers,
     );
     if arc_contracts {
         calls::forget_void_results(function, callees);
@@ -2046,6 +2048,14 @@ fn native_forked(
     // call of the image enters, in the function's own instruction set, may
     // be a tail call (`tailcall`).
     let arm_starts = arm_starts(profile, side.as_ref());
+    let names_helpers = calls_pass
+        && profile.has_arm32_helpers()
+        && side.as_ref().is_some_and(|side| side.architecture == "arm");
+    let helpers_of = |ir: &FunctionIr| match names_helpers {
+        true => super::arm32_helpers::sites(ir, callees),
+        false => Default::default(),
+    };
+    let helpers = helpers_of(&ir);
     if calls_pass {
         // Before construction, so that the stored IR is the one the HIR
         // was built from.
@@ -2073,7 +2083,8 @@ fn native_forked(
             && let Some(side) = side.as_mut()
             && side.architecture == "arm"
         {
-            side.second_registers = super::second_registers::keep(&mut ir, side.arm_mode, callees);
+            side.second_registers =
+                super::second_registers::keep(&mut ir, side.arm_mode, callees, &helpers);
         }
         if profile.has_use_types() {
             super::pe_stack_probe::keep_registers(&mut ir, callees);
@@ -2212,6 +2223,7 @@ fn native_forked(
             profile.has_a64_gaps(),
             profile.has_call_reads(),
             profile.unread_view(),
+            profile.has_arm32_by_products(),
         )
     };
     let results_i386 = calls_pass && profile.has_outputs_025_later();
@@ -2328,6 +2340,7 @@ fn native_forked(
         sites.received = plan.received;
     }
     let calls_through = calls_pass && profile.has_outputs_025_later();
+    sites.helpers = helpers;
     if calls_through {
         sites.pointers = true;
         sites.through = calls::jumps_through(&ir);
@@ -2452,6 +2465,7 @@ fn native_forked(
             profile.has_outputs_025_later(),
             ir.schema_version,
             profile.has_outputs_025_later(),
+            profile.has_arm32_helpers(),
         );
         if profile.has_outputs_025_later() {
             super::void_callees::forget(&mut build.function, &ir, side.as_ref(), profile, callees);
@@ -2514,9 +2528,14 @@ fn native_forked(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
+                let again_helpers = helpers_of(&again);
                 if profile.has_outputs_025_later() && trimmed_side.architecture == "arm" {
-                    trimmed_side.second_registers =
-                        super::second_registers::keep(&mut again, side.arm_mode, callees);
+                    trimmed_side.second_registers = super::second_registers::keep(
+                        &mut again,
+                        side.arm_mode,
+                        callees,
+                        &again_helpers,
+                    );
                 }
                 if profile.has_use_types() {
                     super::pe_stack_probe::keep_registers(&mut again, callees);
@@ -2570,6 +2589,7 @@ fn native_forked(
                     retry_sites.second_returns = plan.returns.clone();
                     retry_sites.received = plan.received;
                 }
+                retry_sites.helpers = again_helpers;
                 if calls_through {
                     retry_sites.pointers = true;
                     retry_sites.through = calls::jumps_through(&again);
@@ -2617,6 +2637,7 @@ fn native_forked(
                     profile.has_outputs_025_later(),
                     again.schema_version,
                     profile.has_outputs_025_later(),
+                    profile.has_arm32_helpers(),
                 );
                 if profile.has_outputs_025_later() {
                     super::void_callees::forget(
@@ -2688,7 +2709,7 @@ fn native_forked(
             // partial, at each return that leaves a value in the second
             // register.
             if let Some(plan) = &pair_plan {
-                super::pair_results::settle(&mut function, plan);
+                super::pair_results::settle(&mut function, plan, names_helpers);
             }
             // So does a floating-point result of a 32-bit x86 function.
             if let Some(side) = &side {
@@ -2933,6 +2954,7 @@ fn native_forked(
                     profile.has_outputs_025_later(),
                     profile.has_outputs_025_later().then_some(&read_since),
                     arm_floats.as_ref(),
+                    profile.has_arm32_helpers(),
                     side.as_ref()
                         .map_or(&std::collections::BTreeSet::new(), |side| {
                             &side.float_sites.uncounted
@@ -3002,7 +3024,13 @@ fn native_forked(
                         true,
                     )
                 {
-                    super::pair_results::name_handed_on(&mut function, &table, pair, callees);
+                    super::pair_results::name_handed_on(
+                        &mut function,
+                        &table,
+                        pair,
+                        callees,
+                        names_helpers,
+                    );
                 }
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.

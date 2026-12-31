@@ -917,6 +917,8 @@ pub struct CalleeNames {
     /// A malformed or unsupported table is an ordinary negative answer.
     elf_i386_symbols_unavailable: bool,
     functions: InputMap<u64, Entry>,
+    /// The names behind [`RUN_TIME_NAME`], by address.
+    run_time_names: BTreeMap<u64, Box<str>>,
     /// Selected definitions whose printed identifier is the exact table
     /// spelling and has just one address. Sorted for value lookups.
     exact_starts: Vec<u64>,
@@ -4210,6 +4212,11 @@ pub(super) fn plt_slot_evidence(definition: u64) -> String {
     format!("elf_jump_slot:{definition:x}")
 }
 
+/// In front of the name that the ARM run-time ABI gives the function, whose
+/// name in the text is another: libgcc has `__adddf3` and `__aeabi_dadd` at one
+/// address.
+pub(super) const RUN_TIME_NAME: &str = "arm_run_time:";
+
 /// Only a selected ARM32 graph can record or consume this answer.
 /// In particular, neither an AArch64 graph nor a dispatcher selects it.
 pub(crate) fn arm32_output_profile(p: &super::profile::SemanticProfile) -> bool {
@@ -4301,6 +4308,9 @@ impl CalleeSource for CalleeNames {
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
+        if let Some(name) = self.run_time_names.get(&address) {
+            return Some(format!("{RUN_TIME_NAME}{name}"));
+        }
         if !self.partial
             && !self.functions.contains_key(&address)
             && let Ok(index) = self.plt_slots.binary_search_by_key(&address, |pair| pair.0)
@@ -7899,6 +7909,16 @@ impl Builder {
                         .map(|(address, raw)| (*address, raw.as_str(), None)),
                 ),
         );
+        let run_time_names = self
+            .candidates
+            .windows(2)
+            .filter(|rows| {
+                image.info.architecture == "arm"
+                    && rows[0].0 == rows[1].0
+                    && rows[1].2.starts_with("__aeabi_")
+            })
+            .map(|rows| (rows[1].0, rows[1].2.as_str().into()))
+            .collect();
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.keep_exact_darwin_stack_checks();
         self.slots.dedup_by_key(|slot| slot.0);
@@ -7996,6 +8016,7 @@ impl Builder {
             vita: image.vita_layout().cloned(),
             elf_i386_symbols_unavailable: self.elf_i386_symbols_unavailable,
             functions,
+            run_time_names,
             exact_starts,
             plt_declarations: self.plt_declarations,
             plt_slots: self.plt_slots,

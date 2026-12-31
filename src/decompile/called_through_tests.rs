@@ -1318,8 +1318,9 @@ fn a_remainder_that_is_handed_on_is_missed_in_the_list() {
 /// Behind a pointer there is no code that says which registers it takes. The list
 /// ends in front of what an earlier call left in R1, and the function set R2
 /// behind it: the list says that it is not whole, and the function is partial.
-/// The helper that divides one integer by another takes both. Of another function
-/// without code the list says nothing.
+/// The helper that divides one integer by another takes both, and since bit 89
+/// what stands in R1 is read. Of another function without code the list says
+/// nothing.
 #[test]
 fn a_list_is_short_without_code_to_look_at_only_behind_a_pointer() {
     let pointer = [
@@ -1343,23 +1344,26 @@ fn a_list_is_short_without_code_to_look_at_only_behind_a_pointer() {
     ];
     let reason =
         "a value in an argument register that may be an argument of the call is not rendered";
-    for (code, helper, open) in [
-        (&pointer[..], "f", Some(reason)),
+    let (now, before) = (profile::current(), profile::before_outputs_026());
+    for (code, helper, profile, open) in [
+        (&pointer[..], "f", now, Some(reason)),
+        (&direct, "__aeabi_idiv", now, None),
         (
             &direct,
             "__aeabi_idiv",
+            before,
             Some(
                 "a register that the function called reads holds what an earlier call or instruction left there, which is not known",
             ),
         ),
-        (&direct, "lua_error", None),
+        (&direct, "lua_error", now, None),
     ] {
         let callee = Reads {
             helper: Some(helper),
             ..Reads::default()
         };
         let graph = body("elf", "arm", code);
-        let context = Context::for_profile(profile::current());
+        let context = Context::for_profile(profile);
         let found = pipeline::run_with(&graph, &context, &callee).decompilation;
         let text = found.text();
         let more = text.contains("(arm_r0 /* , more arguments unknown */)");
