@@ -1346,10 +1346,10 @@ pub struct Function {
     /// whether it returns a result, and the prototype its symbol names did.
     #[serde(default, skip_serializing_if = "is_false")]
     pub result_declared: bool,
-    /// The shared-results layer, for ARM32: the returns show a value, and no
-    /// instruction writes one for them alone. The text says that it takes the
-    /// value for the result. With `result_declared` the prototype the symbol
-    /// names has one.
+    /// The shared-results layer, for ARM32: the returns show a value, no
+    /// instruction writes one for them alone, and no caller is seen to read it.
+    /// The text says that it takes the value for the result. With
+    /// `result_declared` the prototype the symbol names has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_left: Option<LeftInteger>,
     /// A jump of another function that enters this one, where a return
@@ -1404,6 +1404,10 @@ pub struct Function {
     /// big-endian code returns a 64-bit integer that way (`pair_results`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair_high_first: bool,
+    /// Only the form of the code says that the function returns a pair
+    /// (`pair_results::leaves_a_sum`). The text says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair_by_sum: bool,
     /// The instruction that cleared the floating-point return register, where
     /// the register then only cleared memory and is taken for a leftover at
     /// the returns (`float_returns`, semantic profile bit 60). The text says

@@ -9316,6 +9316,13 @@ impl Printer<'_> {
                 ),
             });
         }
+        // GCC keeps the upper word of a sum only for a use, and none is seen.
+        if function.pair_by_sum {
+            parts.push(
+                "arm_r1 is taken for the second half of the result: the code adds or subtracts it with the carry of arm_r0 and does not read it"
+                    .to_owned(),
+            );
+        }
         // The result is a part of the register, and what stands above it is
         // taken for a leftover.
         if let Some(result) = function.narrow_result {
@@ -11008,6 +11015,7 @@ fn emit_with(
         jump_tables,
         profile.has_unoptimized_switches(),
         profile.has_guarded_clamps(),
+        profile.has_thumb_predicated_effects(),
     );
     for switch in switches.values_mut() {
         // 0.2.6 has it for x86-64 code only.

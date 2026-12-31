@@ -73,6 +73,7 @@ impl Sketch {
                 float_result_calls: None,
                 result_of_pointer: None,
                 pair_high_first: false,
+                pair_by_sum: false,
                 float_leftover: None,
                 integer_beside: false,
                 result_in_d0: None,

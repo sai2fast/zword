@@ -161,6 +161,9 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     // Bit 88: a question that 0.2.7 is the first to ask, whichever layer of it
     // does, is not answered by a log recorded without the bit.
     let outputs = semantic.has_outputs_027();
+    // Bit 89 asks `CalleeSource::result_read` of ARM32 images, and
+    // `CalleeSource::second_result` for their compiler.
+    let arm_results = semantic.has_arm32_result_reads();
     if !coverage
         && !evidence
         && !code_addresses
@@ -181,10 +184,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !fixed
         && !arm_stubs
         && !outputs
+        && !arm_results
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 23]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -216,6 +220,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 fixed,
                 arm_stubs,
                 outputs,
+                arm_results,
             ],
         ))
         .or_insert_with(|| {
@@ -264,6 +269,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
                 (outputs, "\0outputs-027/v1"),
+                (arm_results, "\0arm32-result-reads/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -917,6 +923,8 @@ pub struct CalleeNames {
     /// A malformed or unsupported table is an ordinary negative answer.
     elf_i386_symbols_unavailable: bool,
     functions: InputMap<u64, Entry>,
+    /// The names behind [`RUN_TIME_NAME`], by address.
+    run_time_names: BTreeMap<u64, Box<str>>,
     /// Selected definitions whose printed identifier is the exact table
     /// spelling and has just one address. Sorted for value lookups.
     exact_starts: Vec<u64>,
@@ -3595,6 +3603,11 @@ impl CalleeNames {
         if let Some(declared) = own_symbol_result(self, &self.format, wide, address) {
             return declared != OwnResult::Void;
         }
+        // ARM32 callers are asked for the function's own text alone, since semantic
+        // profile bit 89. The answer here stays what it was before.
+        if self.architecture == "arm" {
+            return false;
+        }
         let read = CalleeSource::result_read(self, address);
         read.is_some_and(|read| !read.kept && read.by != ResultUse::KeptWithOthers)
     }
@@ -4210,6 +4223,11 @@ pub(super) fn plt_slot_evidence(definition: u64) -> String {
     format!("elf_jump_slot:{definition:x}")
 }
 
+/// In front of the name that the ARM run-time ABI gives the function, whose
+/// name in the text is another: libgcc has `__adddf3` and `__aeabi_dadd` at one
+/// address.
+pub(super) const RUN_TIME_NAME: &str = "arm_run_time:";
+
 /// Only a selected ARM32 graph can record or consume this answer.
 /// In particular, neither an AArch64 graph nor a dispatcher selects it.
 pub(crate) fn arm32_output_profile(p: &super::profile::SemanticProfile) -> bool {
@@ -4301,6 +4319,9 @@ impl CalleeSource for CalleeNames {
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
+        if let Some(name) = self.run_time_names.get(&address) {
+            return Some(format!("{RUN_TIME_NAME}{name}"));
+        }
         if !self.partial
             && !self.functions.contains_key(&address)
             && let Ok(index) = self.plt_slots.binary_search_by_key(&address, |pair| pair.0)
@@ -4923,6 +4944,10 @@ impl CalleeSource for CalleeNames {
         } else {
             reads.unread_result(address)
         };
+        let answer = answer.or_else(|| {
+            let thumb = view.thumb_calls.then(|| reads.thumb_unread_result(address));
+            thumb.flatten()
+        });
         super::return_uses::visible_unread_result(answer, view)
     }
 
@@ -7899,6 +7924,16 @@ impl Builder {
                         .map(|(address, raw)| (*address, raw.as_str(), None)),
                 ),
         );
+        let run_time_names = self
+            .candidates
+            .windows(2)
+            .filter(|rows| {
+                image.info.architecture == "arm"
+                    && rows[0].0 == rows[1].0
+                    && rows[1].2.starts_with("__aeabi_")
+            })
+            .map(|rows| (rows[1].0, rows[1].2.as_str().into()))
+            .collect();
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.keep_exact_darwin_stack_checks();
         self.slots.dedup_by_key(|slot| slot.0);
@@ -7996,6 +8031,7 @@ impl Builder {
             vita: image.vita_layout().cloned(),
             elf_i386_symbols_unavailable: self.elf_i386_symbols_unavailable,
             functions,
+            run_time_names,
             exact_starts,
             plt_declarations: self.plt_declarations,
             plt_slots: self.plt_slots,

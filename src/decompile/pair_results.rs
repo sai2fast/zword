@@ -31,6 +31,9 @@
 //! - 32-bit ARM code that moves the 64 bits of a D register into R0 and R1 in
 //!   front of every return ([`every_return_moves_a_double`]) says yes, if
 //!   nothing here says no;
+//! - so does 32-bit ARM code of GCC 10 or later that leaves a 64-bit sum or
+//!   difference in R0 and R1 at one return, and an R1 made for the return alone at
+//!   every other ([`leaves_a_sum`]);
 //! - what the callers do with the second register after the call
 //!   (`CalleeSource::second_result`, [`SecondResult`]): a caller that reads
 //!   it before writing it says yes; every caller overwriting it, with
@@ -71,9 +74,11 @@
 //! and the function is partial, with the reason that a value is left in
 //! the register at the return and may be the second half of the result.
 //! A temporary the function consumes changes nothing.
-//! The function's own code is no evidence: a value computed and left in
+//! Other code of the function is no evidence: a value computed and left in
 //! the register is what a result looks like, and also what a temporary the
-//! compiler did not need again looks like.
+//! compiler did not need again looks like. The same goes for the sum in code of
+//! another compiler: `uint32_t f(uint64_t a, uint64_t b)` that returns the low half of
+//! `a + b` and a function that returns all of it can be the same bytes.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -86,7 +91,9 @@ use super::id_hash::{InputMap, InputSet};
 use super::protos::{self, DataModel, TypeKind};
 use super::second_registers::AfterCall;
 use crate::image::Image;
-use crate::ir::{BinaryOp, CallConvention, Effect, FunctionIr, Location, Value};
+use crate::ir::{
+    BinaryOp, CallConvention, Effect, FlagRule, FunctionIr, Location, SelectCondition, Value,
+};
 use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
 
 /// A convention that returns a result twice as wide as a register in a
@@ -229,7 +236,7 @@ pub(crate) fn is_second_result(kind: IssueKind) -> bool {
 /// What says whether the second register holds a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Evidence {
-    /// A prototype or a caller says it does.
+    /// A prototype, a caller or the form of the code says it does.
     Returned,
     /// Nothing says either.
     Unknown,
@@ -248,6 +255,8 @@ pub(crate) struct Plan {
     /// The first register, where it passes the first argument and no instruction
     /// names it (the 0.2.5 outputs): the builder observes it all the same.
     pub received: Option<&'static str>,
+    /// The evidence is a sum in both registers ([`leaves_a_sum`]).
+    pub sum: bool,
 }
 
 /// The plan for a function of `convention`, or `None` where nothing is to
@@ -255,6 +264,7 @@ pub(crate) struct Plan {
 /// value the function wrote, or the evidence says the register holds no
 /// result. `call_boundaries`: the call-boundaries layer, under which the
 /// callers of a function the image exports are not all in the image.
+/// `arm32_by_products`: [`unused_returns`]. `arm32_sums`: [`leaves_a_sum`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     ir: &FunctionIr,
@@ -266,8 +276,11 @@ pub(crate) fn plan(
     a64_gaps: bool,
     call_reads: bool,
     unread_view: super::return_uses::UnreadView,
+    arm32_by_products: bool,
+    arm32_sums: bool,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention, architecture, unread_view.entries)?;
+    let by_products = arm32_by_products && matches!(convention, PairConvention::Aapcs32 { .. });
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
@@ -284,11 +297,18 @@ pub(crate) fn plan(
         call_reads: call_reads && convention == PairConvention::Aapcs64,
         rdx_calls: unread_view.second_calls && convention == PairConvention::SysVAmd64,
         entries: unread_view.entries,
+        sums: false,
     };
     let mut evidence = evidence(ir, convention, callees, call_boundaries, view, unread_view)?;
     let received = convention.first_argument().filter(|first| {
         let names = |instruction| {
-            let found = instruction_use(instruction, ir.schema_version, first, convention);
+            let found = instruction_use(
+                instruction,
+                ir.schema_version,
+                first,
+                convention,
+                by_products,
+            );
             found.reads || found.ends
         };
         let mut instructions = ir.blocks.iter().flat_map(|block| &block.instructions);
@@ -304,14 +324,26 @@ pub(crate) fn plan(
             returns,
             evidence,
             received,
+            sum: false,
         });
     }
     // Without evidence either way, only a value made for the return alone
     // is reported (see [`unused_returns`]); the register is observed at
     // those returns only.
-    let unused = unused_returns(ir, convention);
+    let unused = unused_returns(ir, convention, by_products);
     if unused.is_empty() {
         return None;
+    }
+    let gcc_code = || {
+        let view = SecondResultView {
+            sums: true,
+            ..SecondResultView::default()
+        };
+        callees.second_result(ir.entry, view).as_deref() == Some(&SecondResult::GccCode)
+    };
+    let sum = arm32_sums && unused == returns && leaves_a_sum(ir, convention) && gcc_code();
+    if sum {
+        evidence = Evidence::Returned;
     }
     Some(Plan {
         convention,
@@ -319,6 +351,7 @@ pub(crate) fn plan(
         returns: unused,
         evidence,
         received,
+        sum,
     })
 }
 
@@ -345,6 +378,8 @@ struct Use {
     flags_read: bool,
     /// It writes the flags.
     flags_written: bool,
+    /// With `flags_written`: C and V stay what they were.
+    flags_kept: bool,
 }
 
 /// The returns at which, on every path, the second register holds a value
@@ -364,8 +399,18 @@ struct Use {
 /// jne`): a compiler writes such a dead register rather than spend a
 /// `test`. A call, a jump out of the function and an effect this pass
 /// cannot read count as reads; a return does not.
-pub(crate) fn unused_returns(ir: &FunctionIr, convention: PairConvention) -> BTreeSet<u64> {
-    let mut found = unused_at_returns(ir, convention, convention.second_register());
+///
+/// `by_products`, for ARM32 code: a `pop` of R2 or R3 without R1 leaves no
+/// argument (GCC pushes R3 only to align the stack), and a `MOVS` that leaves C
+/// and V alone reads no flags. A `pop` into R1 counts there, with it and
+/// without: libgcc divides by zero with `push {r0, lr}` and `pop {r1, pc}`,
+/// which leaves the remainder.
+pub(crate) fn unused_returns(
+    ir: &FunctionIr,
+    convention: PairConvention,
+    by_products: bool,
+) -> BTreeSet<u64> {
+    let mut found = unused_at_returns(ir, convention, convention.second_register(), by_products);
     if found.is_empty() {
         return found;
     }
@@ -375,7 +420,7 @@ pub(crate) fn unused_returns(ir: &FunctionIr, convention: PairConvention) -> BTr
     // `mov x4, sp; mov x1, x2; mov w2, #0x10; ret`): what it leaves in the
     // second register is one of those arguments, not half of a result.
     for root in convention.argument_only_registers() {
-        for address in unused_at_returns(ir, convention, root) {
+        for address in unused_at_returns(ir, convention, root, by_products) {
             found.remove(&address);
         }
         if found.is_empty() {
@@ -386,7 +431,12 @@ pub(crate) fn unused_returns(ir: &FunctionIr, convention: PairConvention) -> BTr
 }
 
 /// [`unused_returns`] for the register `root`.
-fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) -> BTreeSet<u64> {
+fn unused_at_returns(
+    ir: &FunctionIr,
+    convention: PairConvention,
+    root: &str,
+    by_products: bool,
+) -> BTreeSet<u64> {
     let schema = ir.schema_version;
     // Every block's steps in one list: block `b`'s are `starts[b]..starts[b + 1]`.
     let mut starts = Vec::with_capacity(ir.blocks.len() + 1);
@@ -399,7 +449,7 @@ fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) ->
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
-        .map(|instruction| instruction_use(instruction, schema, root, convention))
+        .map(|instruction| instruction_use(instruction, schema, root, convention, by_products))
         .collect();
     let uses = |position: usize| &all_uses[span(position)];
     let index: InputMap<u64, usize> = ir
@@ -425,7 +475,9 @@ fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) ->
         live || leaves
     };
     let register_back = |live: bool, step: &Use| step.reads || (live && !step.ends);
-    let flags_back = |live: bool, step: &Use| step.flags_read || (live && !step.flags_written);
+    let flags_back = |live: bool, step: &Use| {
+        step.flags_read || (live && (!step.flags_written || step.flags_kept))
+    };
     // Whether what each instruction leaves in the register (or in the
     // flags) is read after it; `None` when the liveness does not settle.
     let after = |step_back: &dyn Fn(bool, &Use) -> bool| -> Option<Vec<bool>> {
@@ -545,6 +597,7 @@ fn instruction_use(
     schema: u32,
     root: &str,
     convention: PairConvention,
+    by_products: bool,
 ) -> Use {
     let mut found = Use::default();
     let mut written = false;
@@ -572,10 +625,19 @@ fn instruction_use(
             _ if keeps(effect, root) => identity = true,
             _ => {
                 let (mut reads, mut writes) = (false, false);
-                let (mut flags_read, mut flags_written) = (false, false);
+                let (mut flag_reads, mut flags_written) = (0, false);
+                // The rule itself passes one read, of the flags it keeps.
+                let keeps = by_products
+                    && matches!(
+                        effect,
+                        Effect::Flags {
+                            rule: FlagRule::Arm32LogicKeepCv,
+                            ..
+                        }
+                    );
                 let mut on_read = |variable: Read<'_>| {
                     reads |= names(&variable, root);
-                    flags_read |= flags(&variable);
+                    flag_reads += usize::from(flags(&variable));
                 };
                 let mut on_write = |variable: Read<'_>| {
                     writes |= names(&variable, root);
@@ -603,8 +665,9 @@ fn instruction_use(
                     found.flags_read = true;
                 }
                 found.reads |= reads;
-                found.flags_read |= flags_read;
+                found.flags_read |= flag_reads > usize::from(keeps);
                 found.flags_written |= flags_written;
+                found.flags_kept |= keeps;
                 written |= writes;
             }
         }
@@ -619,7 +682,11 @@ fn instruction_use(
             && root == convention.second_register()
             && leaves_both_halves(instruction);
         found.defines = found.beside
-            || !identity && explicit_destination(instruction, convention, root, schema);
+            || !identity
+                && !(by_products
+                    && pops(instruction, root)
+                    && !pops(instruction, convention.second_register()))
+                && explicit_destination(instruction, convention, root, schema);
     }
     if convention == PairConvention::I386 {
         found.first = instruction
@@ -628,6 +695,23 @@ fn instruction_use(
             .any(|effect| writes_root(effect, schema, "eax"));
     }
     found
+}
+
+/// Whether an ARM32 instruction loads the register from the stack and moves SP
+/// (`pop {r3, pc}`, `ldr r1, [sp], #4`).
+pub(super) fn pops(instruction: &crate::ir::InstructionIr, root: &str) -> bool {
+    let writes = |name: &str, loaded: bool| {
+        instruction.effects.iter().any(|effect| {
+            matches!(effect, Effect::Write {
+                destination: Location::Register { slice },
+                value,
+                ..
+            } if slice.root == name
+                && (!loaded || matches!(value, Value::Read { location }
+                    if matches!(**location, Location::Memory { .. }))))
+        })
+    };
+    writes("arm_r13", false) && writes(root, true)
 }
 
 fn names(variable: &Read<'_>, root: &str) -> bool {
@@ -954,6 +1038,184 @@ fn moves_a_double(instruction: &crate::ir::InstructionIr) -> bool {
         })
 }
 
+/// R0 has the low word of a sum, and C its carry ([`leaves_a_sum`]).
+const LOW_OF_SUM: u8 = 1;
+/// R0 has the low word of a difference, and C is clear for its borrow.
+const LOW_OF_DIFFERENCE: u8 = 2;
+/// R0 and R1 have both words of one of them.
+const BOTH_WORDS: u8 = 4;
+
+/// Whether some path of ARM32 code brings a 64-bit sum or difference in R0 and R1
+/// to a return, as `adds r0, r0, r2; adc r1, r1, r3` leaves it: R1 takes the carry
+/// of the very instruction that wrote R0, nothing sets the flags between the two,
+/// and neither register is written again. A structure of two words is returned in
+/// memory, so an R1 that nothing reads is the upper half of a result there, or one
+/// that the compiler made for nothing.
+///
+/// The second is what [`SecondResult::GccCode`] and the form of the `ADC`
+/// ([`carried_word`]) rule out together. GCC makes the two words of a sum apart
+/// since version 10, and drops the one that nothing uses at every level of
+/// optimization. It keeps both in Thumb-1 code, whose `ADC` always sets the flags,
+/// and so do Clang with `-Og` and IAR's compiler at its low levels in any code.
+///
+/// A function has one type, so one such return speaks for all of them: the
+/// `return -1;` in front of a sum shows nothing by itself. The caller has made
+/// sure that each has an R1 of the function's own ([`unused_returns`]), and
+/// whether that is a constant, a sum or a load makes no difference. What a call
+/// left there is not the function's own, and the text has no name for it: so the
+/// answer is no as well where the function ends in a jump to another one.
+///
+/// An `asm` statement whose operands are both words of a sum leaves the upper one
+/// whether the source uses it or not, and an object of Clang that names no compiler
+/// (`-fno-ident`) looks like GCC's in the image: so the text states what it takes
+/// for granted (`Function::pair_by_sum`).
+fn leaves_a_sum(ir: &FunctionIr, convention: PairConvention) -> bool {
+    if !matches!(convention, PairConvention::Aapcs32 { .. }) {
+        return false;
+    }
+    let step = |held: u8, instruction: &crate::ir::InstructionIr| {
+        let [first, second] = ["arm_r0", "arm_r1"]
+            .map(|root| instruction_use(instruction, ir.schema_version, root, convention, true));
+        let unknown = |effect: &Effect| matches!(effect, Effect::BoundedOpaque { .. });
+        if first.ends || instruction.effects.iter().any(unknown) {
+            return low_word(instruction);
+        }
+        if held & carried_word(instruction) != 0 {
+            return BOTH_WORDS;
+        }
+        let mut kept = held;
+        if second.ends {
+            kept &= !BOTH_WORDS;
+        }
+        if first.flags_written {
+            kept &= BOTH_WORDS;
+        }
+        kept
+    };
+    let index: InputMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let Some(&first) = index.get(&ir.entry) else {
+        return false;
+    };
+    // What some path brings to each block; `None` where none leads.
+    let mut state: Vec<Option<u8>> = vec![None; ir.blocks.len()];
+    state[first] = Some(0);
+    let mut work = vec![first];
+    let mut found = false;
+    while let Some(position) = work.pop() {
+        let block = &ir.blocks[position];
+        let held = block
+            .instructions
+            .iter()
+            .fold(state[position].unwrap_or(0), step);
+        let last = block.instructions.last();
+        let returns = last.is_some_and(is_return);
+        found |= returns && held & BOTH_WORDS != 0;
+        // A call without a successor does not come back.
+        let calls = last.is_some_and(|last| {
+            let call =
+                |effect: &Effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. });
+            last.effects.iter().any(call)
+        });
+        if block.successors.is_empty() && !returns && !calls {
+            return false;
+        }
+        for successor in &block.successors {
+            let Some(&next) = index.get(successor) else {
+                return false;
+            };
+            let joined = state[next].unwrap_or(0) | held;
+            if state[next] != Some(joined) {
+                state[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    found
+}
+
+/// What an instruction that puts the low word of a sum or a difference in R0, and
+/// its carry in the flags, leaves for [`leaves_a_sum`]; 0 for any other.
+fn low_word(instruction: &crate::ir::InstructionIr) -> u8 {
+    match &instruction.effects[..] {
+        [
+            Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Binary { left, right, .. },
+                ..
+            },
+            Effect::Flags {
+                rule,
+                left: flags_left,
+                right: flags_right,
+                ..
+            },
+        ] if slice.root == "arm_r0" && **left == *flags_left && **right == *flags_right => {
+            match rule {
+                FlagRule::Arm32Add => LOW_OF_SUM,
+                FlagRule::Arm32Subtract => LOW_OF_DIFFERENCE,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The low word that the high one goes with which an `ADC`, `SBC` or `RSC` puts
+/// in R1 (`arm32_carry_ir`); 0 for any other instruction, and for one of them that
+/// sets the flags: all of Thumb-1 code do, and GCC has no use for those of a sum.
+/// `adc r1, r1, r1` shifts a bit in, of a quotient behind a `SUBS`; behind `adds r0,
+/// r0, r0` it is a shift by one, which GCC can keep whole.
+fn carried_word(instruction: &crate::ir::InstructionIr) -> u8 {
+    // The values for C set and for C clear.
+    let by_carry = |value: &Value| match value {
+        Value::Select {
+            condition: SelectCondition::Arm32 { code: 2 },
+            when_true,
+            when_false,
+            ..
+        } => match (&**when_true, &**when_false) {
+            (Value::Constant { value: set, .. }, Value::Constant { value: clear, .. }) => {
+                Some((*set, *clear))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let [
+        Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            ..
+        },
+    ] = &instruction.effects[..]
+    else {
+        return 0;
+    };
+    if slice.root != "arm_r1" {
+        return 0;
+    }
+    match value {
+        Value::Binary {
+            op, left, right, ..
+        } => match (op, by_carry(right)) {
+            (BinaryOp::Add, Some((1, 0))) => match &**left {
+                Value::Binary { left, right, .. } if left == right => 0,
+                _ => LOW_OF_SUM,
+            },
+            (BinaryOp::Subtract, Some((0, 1))) => LOW_OF_DIFFERENCE,
+            _ => 0,
+        },
+        // `sbc r1, r1, r1`: the upper words are the same.
+        _ if by_carry(value) == Some((0, 0xffff_ffff)) => LOW_OF_DIFFERENCE,
+        _ => 0,
+    }
+}
+
 /// Whether the last instruction for which `step` has an answer says yes on
 /// every path from the entry to every return, and there is such a return.
 fn before_every_return(
@@ -1104,12 +1366,14 @@ fn two_registers(row: protos::Prototype, convention: PairConvention) -> Option<b
 /// function hands the whole value on, or cuts it to its low half, which looks
 /// the same. A caller that reads the function's own second register decides
 /// that too, whatever is known of the callee; the text has no name for the
-/// half a call left, so the function is partial then as well.
+/// half a call left, so the function is partial then as well. `joins`: the second
+/// half alone is returned, too, where that of several calls meets.
 pub(crate) fn name_handed_on(
     function: &mut Function,
     calls: &CallTable,
     convention: PairConvention,
     callees: &dyn CalleeSource,
+    joins: bool,
 ) {
     if convention.word().0 != 4 || function.issues.iter().any(|one| is_second_result(one.kind)) {
         return;
@@ -1139,8 +1403,7 @@ pub(crate) fn name_handed_on(
             Terminator::Return { values, .. }
                 if values.iter().any(|&(loc, value)| {
                     matches!(loc, RetLoc::Integer(_))
-                        && matches!(function.value(value).op, Op::CallResult { loc, .. }
-                            if function.var_is(loc.var(), convention.second_register()))
+                        && second_half_alone(function, value, convention, joins)
                 }) =>
             {
                 continue;
@@ -1163,6 +1426,34 @@ pub(crate) fn name_handed_on(
     for at in open {
         super::m68k_results::add_issue(function, convention.issue(), at);
     }
+}
+
+/// Whether `value` is what a call left in the second register; with `joins`, also
+/// one that each path has from such a call.
+fn second_half_alone(
+    function: &Function,
+    value: ValueId,
+    convention: PairConvention,
+    joins: bool,
+) -> bool {
+    let mut seen = vec![value];
+    let mut next = 0;
+    while let Some(&id) = seen.get(next) {
+        next += 1;
+        match &function.value(id).op {
+            Op::CallResult { loc, .. }
+                if function.var_is(loc.var(), convention.second_register()) => {}
+            Op::Phi { inputs, .. } if joins && seen.len() < 64 => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// What the evidence says (see the module documentation); `None` where it
@@ -1210,8 +1501,12 @@ fn evidence(
     let outside = || call_boundaries && callees.exported_entry(entry);
     // Only `ReachedCalls::second` is read here.
     let unread_view = unread_view.without_float_calls();
+    // Of ARM32 code only the handlers are asked for here. A log of the run
+    // gives back what the text asked, too (`UnreadView::thumb_calls`).
+    let arm32 = matches!(convention, PairConvention::Aapcs32 { .. });
     if super::return_uses::unread_result_for(callees, entry, unread_view).is_some_and(|unread| {
         own_jumps(&unread.jumps)
+            && !(arm32 && unread.vector.is_none())
             // RDX that reaches a call is not known to be unread: the
             // second-register evidence below says what the callee does.
             && !(view.rdx_calls && unread.reached_calls.visible(unread_view).second)
@@ -1409,6 +1704,9 @@ pub struct SecondResultView {
     pub rdx_calls: bool,
     /// `unsettled` of [`SecondResult::Forwarded`] (semantic profile bit 60).
     pub entries: bool,
+    /// [`SecondResult::GccCode`] (semantic profile bit 89 of ARM32 graphs, for
+    /// a function that [`leaves_a_sum`]).
+    pub sums: bool,
 }
 
 /// What a callee source answers for `second_result`: `answer`, but no
@@ -1416,7 +1714,8 @@ pub struct SecondResultView {
 /// [`SecondResult::ReadPastBranch`] without `view.past_branches` (semantic
 /// profile bit 67) and no [`SecondResult::ReadThroughExtension`] without
 /// `view.extensions` (bit 69), and no [`SecondResult::CallReaches`] or
-/// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), so a
+/// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), and no
+/// [`SecondResult::GccCode`] without `view.sums` (bit 89), so a
 /// profile before the bit reads, and records, what it read before the
 /// answer existed. A [`SecondResult::RdxReachesCalls`] without
 /// `view.rdx_calls` (bit 92) is the answer it wraps, seen by the same
@@ -1442,6 +1741,7 @@ pub(crate) fn visible_second_result(
         SecondResult::ReadPastBranch { .. } => view.past_branches,
         SecondResult::ReadThroughExtension { .. } => view.extensions,
         SecondResult::CallReaches { .. } | SecondResult::Overwritten { .. } => view.call_reads,
+        SecondResult::GccCode => view.sums,
         _ => true,
     })
 }
@@ -1485,8 +1785,10 @@ fn without_unsettled(answer: std::sync::Arc<SecondResult>) -> Option<std::sync::
 /// shows no integer value beside it, shows a floating-point value instead,
 /// or a value of the register no instruction of the function made (what a
 /// call left there). Each return the register reaches with a value the
-/// function wrote gets the issue.
-pub(crate) fn settle(function: &mut Function, plan: &Plan) {
+/// function wrote gets the issue. `moved`: what a call left in another register,
+/// and the function moved to this one, is a value of the function.
+pub(crate) fn settle(function: &mut Function, plan: &Plan, moved: bool) {
+    let register = moved.then(|| plan.convention.second_register());
     // A function that leaves nothing in its first register (it never names
     // it) hands its callers a register, as a machine outliner's fragment
     // hands on an argument, but returns no pair: nothing is claimed.
@@ -1517,13 +1819,14 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             continue;
         };
         if super::emit::pair_returned(function, values).is_none()
-            || unknown_on_a_path(function, high)
+            || unknown_on_a_path(function, high, register)
         {
             proven = false;
         }
     }
     if proven {
         function.pair_high_first = plan.convention.high_first();
+        function.pair_by_sum = plan.sum;
         return;
     }
     // No pair is claimed: only a return the register reaches with a value
@@ -1545,7 +1848,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             .map(|insn| insn.address)
             .filter(|address| plan.written.contains(address));
         let known = values.iter().all(|&(loc, value)| {
-            !matches!(loc, RetLoc::Second(_)) || !unknown_on_a_path(function, value)
+            !matches!(loc, RetLoc::Second(_)) || !unknown_on_a_path(function, value, register)
         });
         let second = values
             .iter()
@@ -1694,8 +1997,10 @@ fn keeps_argument(
 /// Whether some path brings to `value`, through joins, an unknown or what
 /// a call left in a register after its first result: a call's further
 /// result (`call_results::name_extra_results`, printed `__result_rdx()`),
-/// which a reader of the text cannot run past either.
-fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
+/// which a reader of the text cannot run past either. Where `register` is given,
+/// that is a result the call left in this register: one of another register
+/// is there because the function moved it (the remainder of `__aeabi_uldivmod`).
+fn unknown_on_a_path(function: &Function, value: ValueId, register: Option<&str>) -> bool {
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
@@ -1706,7 +2011,8 @@ fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
         match &function.value(id).op {
             Op::Unknown { .. } => return true,
             Op::CallResult { loc, .. }
-                if !matches!(loc, RetLoc::Integer(_) | RetLoc::Memory(_)) =>
+                if !matches!(loc, RetLoc::Integer(_) | RetLoc::Memory(_))
+                    && register.is_none_or(|register| function.var_is(loc.var(), register)) =>
             {
                 return true;
             }
@@ -1795,6 +2101,12 @@ pub enum SecondResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         otherwise: Option<Box<SecondResult>>,
     },
+    /// No caller's code reads the register, and the image is code of GCC 10 or
+    /// later alone (`Image::is_arm32_gcc_code`). That says nothing of the
+    /// function by itself: it counts with a sum that the function leaves in both
+    /// registers ([`leaves_a_sum`], ARM32 only). Seen only under semantic profile
+    /// bit 89.
+    GccCode,
 }
 
 /// A call that the code after a call of a function reaches while RDX is
@@ -1821,7 +2133,9 @@ pub struct ReachedCall {
 /// What the straight code after some direct call (`bl`) of an AArch64
 /// function does first with the X0 the function left there
 /// ([`CalleeSource::result_read`]): evidence that the function returns a
-/// result, where its own code does not decide it (`shared_results`).
+/// result, where its own code does not decide it (`shared_results`). Of an
+/// ARM32 function the code after it reads R0 (`return_uses::second_half`): no
+/// other use is told apart there.
 ///
 /// [`CalleeSource::result_read`]: super::calls::CalleeSource::result_read
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1833,7 +2147,8 @@ pub struct ResultRead {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub low_half: bool,
     /// The function's code nowhere sets X0, its direct callees included
-    /// ([`sets_x0`]). A compiler that allocates registers across functions
+    /// ([`sets_x0`]), or is not known to set R0 (`second_registers::resolve`).
+    /// A compiler that allocates registers across functions
     /// (GCC's `-fipa-ra`, on at `-O2`) may keep the caller's own value there
     /// over such a call, so what the caller uses is no evidence of a result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

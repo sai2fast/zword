@@ -182,6 +182,7 @@ fn texts(code: &[(&[u8], &str)], answer: u16) -> (String, String) {
         old.profile.id ^ new.profile.id,
         profile::ARM32_CALLER_WIDTHS_PROFILE_OFFSET
             | profile::OUTPUTS_025_PROFILE_OFFSET
+            | profile::OUTPUTS_026_PROFILE_OFFSET
             | profile::OUTPUTS_027_PROFILE_OFFSET
     );
     assert!(new.profile.has_arm32_caller_widths());

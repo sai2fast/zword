@@ -4736,6 +4736,7 @@ impl<'a> Builder<'a> {
                 float_result_calls: None,
                 result_of_pointer: None,
                 pair_high_first: false,
+                pair_by_sum: false,
                 float_leftover: None,
                 integer_beside: false,
                 result_in_d0: None,
@@ -6384,7 +6385,8 @@ impl<'a> Builder<'a> {
         // A join of another register may hold a copy of XMM0; in a function
         // that never names XMM0 none does.
         let floats = self.options.win64_xmm0_joins && self.vars.lookup_register("xmm0").is_some();
-        if floats || !self.float_sites.left_behind.is_empty() {
+        let sites = &self.float_sites;
+        if floats || !sites.left_behind.is_empty() || !sites.helpers.is_empty() {
             self.keep_result_joins(&phis, &open, &mut merged)?;
         } else if self.options.win64_xmm0_joins {
             // What it spends to find that there is none.
@@ -6498,13 +6500,13 @@ impl<'a> Builder<'a> {
     /// Take back from `merged` every join that something reads and in which
     /// each path brings a known value, at least two of them what different
     /// Microsoft x64 calls left in XMM0, or what two functions called set for
-    /// their caller in another register (`left_registers`). A call result is named after
-    /// construction (`call_results`), so until then it is an unknown of one
-    /// cause; one unknown of several causes is no call's. The path of each
-    /// value stays with its input, so no value is credited to another
-    /// call, and a path that wrote the register brings what it wrote. A
-    /// join with an unknown on some path is still one unknown. `open` are
-    /// the phis of `phis` that `merged` holds.
+    /// their caller in another register (`left_registers`, `arm32_helpers`). A
+    /// call result is named after construction (`call_results`), so until then
+    /// it is an unknown of one cause; one unknown of several causes is no
+    /// call's. The path of each value stays with its input, so no value is
+    /// credited to another call, and a path that wrote the register brings
+    /// what it wrote. A join with an unknown on some path is still one
+    /// unknown. `open` are the phis of `phis` that `merged` holds.
     fn keep_result_joins(
         &mut self,
         phis: &[ValueId],
@@ -6526,9 +6528,11 @@ impl<'a> Builder<'a> {
                 && builder.plans[cause as usize].unknowns
                     == Some(Unknowns::Call(CallConvention::MicrosoftX64));
             let left = || {
-                let insn = builder.function.insns.get(cause as usize)?;
-                let left = builder.float_sites.left_behind.get(&insn.address)?;
-                left.iter()
+                let address = builder.function.insns.get(cause as usize)?.address;
+                let sites = &builder.float_sites;
+                let further = sites.helpers.get(&address).map(|helper| helper.further());
+                let left = sites.left_behind.get(&address).into_iter().flatten();
+                left.chain(further.into_iter().flatten())
                     .any(|root| builder.function.var_is(var, root))
                     .then_some(cause)
             };
@@ -7165,6 +7169,7 @@ impl Sink for Builder<'_> {
             }
             _ => u16::from(self.float_sites.read_by_callee(site)),
         };
+        let helper = self.float_sites.helper(site);
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
             Some(insn) if !float_registers.is_empty() => (
                 self.float_sites.listed(insn.address),
@@ -7230,7 +7235,7 @@ impl Sink for Builder<'_> {
                     .position(|name| name == root)
                     .is_some_and(|index| float_spare & (1 << index) != 0);
             let declared = match declared {
-                0 => Declared::No,
+                0 if helper.is_empty() => Declared::No,
                 _ => self.float_sites.declared_as(site, root),
             };
             // What the declaration or the body of the callee reads is read,

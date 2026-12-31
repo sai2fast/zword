@@ -14,7 +14,10 @@
 //! - a Thumb jump further than `B` reaches (2 KiB): `BL` to a label of the
 //!   same function, which saved LR ([`FarBranches`]).
 //!
-//! The rules apply to images of format `gba` only.
+//! The rules apply to images of format `gba` only, but for the `switch` and the
+//! far jump: code for ARMv6-M has no table branch and no longer `B` either, so
+//! Thumb code of ARM32 ELF images and raw views has the same forms
+//! ([`infer_all`], [`call_flow`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -103,8 +106,8 @@ impl Drop for Guard {
 
 /// Apply [`refine`] to the graphs this thread builds while the guard lives.
 pub(crate) fn enter(active: bool) -> Guard {
+    FAR.set(Some(FarBranches::new(MAX_FAR_STEPS)));
     if active {
-        FAR.set(Some(FarBranches::new(MAX_FAR_STEPS)));
         SHARED.set(Shared::new());
     }
     Guard(ACTIVE.with(|cell| cell.replace(active)))
@@ -225,7 +228,33 @@ impl CaseHelper {
 }
 
 /// `encoding` of a table of absolute Thumb addresses, read by `MOV PC, Rn`.
-const ABSOLUTE: &str = "thumb_absolute_u32";
+pub(crate) const ABSOLUTE: &str = "thumb_absolute_u32";
+
+/// Whether `encoding` is that of a table [`infer_all`] reads.
+pub(crate) fn is_table(encoding: &str) -> bool {
+    encoding == ABSOLUTE || CaseHelper::of_encoding(encoding).is_some()
+}
+
+/// What the Thumb `BL` at `address` to `target` does in an image that is no ROM.
+/// A case routine goes on through the table behind the call. `far_jumps`: the
+/// core has no `B` that reaches further than 2 KiB. What shows no jump is a call.
+pub(crate) fn call_flow(
+    address: u64,
+    target: u64,
+    far_jumps: bool,
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+) -> FlowControl {
+    let routine = read(target, CaseHelper::BYTES).and_then(|code| CaseHelper::of(&code));
+    if routine.is_some() {
+        return FlowControl::IndirectBranch;
+    }
+    let jumps = || with_far(|far| far.classify(address, target, read)) == Some(FarBranch::Jump);
+    if far_jumps && jumps() {
+        FlowControl::UnconditionalBranch
+    } else {
+        FlowControl::Call
+    }
+}
 
 /// A32 `MOV LR, PC` and the same `ADD LR, PC, #0`: the return address of
 /// the branch after it. The condition it runs under.
@@ -1279,9 +1308,6 @@ pub(crate) fn literal_pool(ir: &FunctionIr, mode: ArmMode) -> BTreeSet<u64> {
 /// that jumps is entered only from the bounds check, both blocks load every
 /// address the jump uses, and every row is code.
 pub(crate) fn infer_all(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
-    if image.info.format != gba::FORMAT {
-        return Vec::new();
-    }
     graph
         .blocks
         .iter()
@@ -1295,7 +1321,7 @@ fn infer_block(
     block: &crate::analysis::Block,
 ) -> Option<Dispatch> {
     let (jump, setup) = block.instructions.split_last()?;
-    if jump.flow != "indirect_branch" {
+    if jump.flow != "indirect_branch" || jump.thumb_it.is_some() {
         return None;
     }
     let mut code = [0; 4];
@@ -1330,9 +1356,14 @@ fn infer_block(
     let word = |at: u64| Some(u32::from_le_bytes(read(at, 4)?.try_into().ok()?));
     let mut simulation = Simulation::new();
     for record in checks.iter().chain(setup) {
-        match halfword(record) {
+        // The simulation knows the ARM7TDMI's instructions, each of which runs.
+        let known = |half: &u16| {
+            record.thumb_it.is_none() && on_arm7tdmi(ArmMode::Thumb, &half.to_le_bytes())
+        };
+        match halfword(record).filter(known) {
             Some(half) => simulation.step(half, record.address, &word),
-            // A call or another wide instruction: nothing before it holds.
+            // A call or another wide or later instruction: nothing before it
+            // holds.
             None => {
                 let fresh = simulation.fresh;
                 simulation = Simulation::new();

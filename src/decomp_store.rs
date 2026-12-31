@@ -3727,10 +3727,10 @@ mod callee_log {
         /// `true`. Written after the float results, which are then
         /// written even when empty.
         vector_reads: BTreeMap<u64, u64>,
-        /// `CalleeSource::result_read` answers (bit 60, AArch64), by function
-        /// entry: the call, relative to it, and [`ResultRead::code`]. Written
-        /// after the vector reads, which are then written even when
-        /// empty.
+        /// `CalleeSource::result_read` answers (bit 60, AArch64, and bit 89,
+        /// ARM32), by function entry: the call, relative to it, and
+        /// [`ResultRead::code`]. Written after the vector reads, which are
+        /// then written even when empty.
         result_reads: BTreeMap<u64, ResultRead>,
         /// `CalleeSource::argument_reads_at_most` answers (bit 60), by
         /// function entry. Written after the result reads, which are
@@ -5562,10 +5562,15 @@ mod callee_log {
             );
             ensure!(
                 log.extension.result_reads.is_empty()
-                    || (architecture == "aarch64"
-                        && crate::decompile::profile::profile(profile)
-                            .is_some_and(|p| p.has_shared_results())),
-                "result use answers require an AArch64 profile with bit 60"
+                    || crate::decompile::profile::profile(profile).is_some_and(|p| {
+                        match architecture {
+                            "aarch64" => p.has_shared_results(),
+                            "arm" => p.has_arm32_result_reads(),
+                            _ => false,
+                        }
+                    }),
+                "result use answers require an AArch64 profile with bit 60 \
+                 or an ARM32 profile with bit 89"
             );
             ensure!(
                 log.extension.second_registers.is_empty()
@@ -8577,6 +8582,46 @@ mod callee_log_tests {
         let mut empty = bytes[..last - 5].to_vec();
         *empty.last_mut().unwrap() = 0;
         assert!(CalleeLog::decode(&empty, 0x1000).is_err());
+
+        // Only a profile that asks can have recorded one, and what it saved is
+        // not found for the profile before it.
+        use crate::decompile::callees::source_digest_for_profile;
+        let id = |format: &str, architecture: &str, dispatcher: &'static SemanticProfile| {
+            let mut graph = crate::analysis::test_x64_graph(&[0xc3], 0x8000, 0x8000);
+            graph.format = format.into();
+            graph.architecture = architecture.into();
+            graph.arm_mode = (architecture == "arm").then_some(crate::arm32::ArmMode::Thumb);
+            profile::for_graph(dispatcher, &graph).id
+        };
+        let (now, before) = (profile::current(), profile::arm32_outputs_027());
+        for (format, architecture, dispatcher, asks) in [
+            ("elf", "aarch64", now, true),
+            ("elf", "aarch64", before, true),
+            ("elf", "arm", now, true),
+            ("elf", "arm", before, false),
+            ("raw_firmware", "arm", now, true),
+            ("raw_firmware", "arm", before, false),
+            ("elf", "x86_64", now, false),
+        ] {
+            let id = id(format, architecture, dispatcher);
+            let log = CalleeLog::decode_for_profile(&bytes, 0x1000, id, architecture, format);
+            assert_eq!(log.is_ok(), asks, "{format} {architecture}");
+        }
+        // Bit 88 of x86-64 code stands over bit 89, which it has since 0.2.6.
+        let (x64, x64_before) = (profile::before_outputs_027(), profile::before_outputs_026());
+        for (architecture, now, before, same) in [
+            ("arm", now, before, false),
+            ("aarch64", now, before, true),
+            ("x86_64", x64, x64_before, true),
+        ] {
+            let (now, before) = (
+                id("elf", architecture, now),
+                id("elf", architecture, before),
+            );
+            assert_eq!(now == before, architecture == "aarch64");
+            let digest = source_digest_for_profile;
+            assert_eq!(digest(now) == digest(before), same, "{architecture}");
+        }
         Ok(())
     }
 

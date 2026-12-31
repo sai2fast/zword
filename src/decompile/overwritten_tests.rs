@@ -89,9 +89,10 @@ fn outputs(graph: &FunctionGraph) -> u128 {
     let outputs = profile::OUTPUTS_025_PROFILE_OFFSET;
     let latest = outputs | profile::OUTPUTS_027_PROFILE_OFFSET;
     match (graph.format.as_str(), graph.architecture.as_str()) {
-        (_, "x86_64") => latest | profile::OUTPUTS_026_PROFILE_OFFSET,
+        (_, "x86_64") | ("elf", "arm") => latest | profile::OUTPUTS_026_PROFILE_OFFSET,
+        ("raw_firmware", "arm") => outputs | profile::OUTPUTS_026_PROFILE_OFFSET,
         (_, "aarch64" | "m68k_gcc") | ("pe", "i386") => latest,
-        ("elf", "arm" | "i386" | "mips32" | "riscv64") => latest,
+        ("elf", "i386" | "mips32" | "riscv64") => latest,
         _ => outputs,
     }
 }

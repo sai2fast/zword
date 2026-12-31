@@ -19,10 +19,11 @@ use super::hir::{Function, Op, RetLoc, Terminator, ValueId, VarId};
 /// Whether some return leaves a callee-saved register or the stack pointer
 /// with another value than the caller's, or with one these rules do not
 /// know. The link register is not asked about: no caller expects it back.
-/// `go`: the function follows one of Go's conventions.
-pub(super) fn hands_back(function: &Function, go: bool) -> bool {
+/// `go`: the function follows one of Go's conventions. `sp` names the stack
+/// pointer.
+pub(super) fn hands_back(function: &Function, go: bool, sp: &str) -> bool {
     // No register of the function when no instruction names it.
-    let sp = (0..function.vars.len() as VarId).find(|&var| function.var_is(var, "sp"));
+    let sp = (0..function.vars.len() as VarId).find(|&var| function.var_is(var, sp));
     function.blocks.iter().any(|block| {
         let Terminator::Return { values, .. } = &block.term else {
             return false;
@@ -74,7 +75,7 @@ mod tests {
 
     fn handed_back(ir: &FunctionIr, go: bool) -> bool {
         let built = build(ir, &options(false)).unwrap().function;
-        hands_back(&built, go)
+        hands_back(&built, go, "sp")
     }
 
     fn straight(mut effects: Vec<Effect>) -> FunctionIr {

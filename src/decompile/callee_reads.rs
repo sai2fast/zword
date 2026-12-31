@@ -2787,9 +2787,15 @@ pub struct StoredReads {
     /// The direct calls of a 32-bit image, for what a caller does with the
     /// second half of a result.
     direct_calls: OnceLock<Option<super::return_uses::second_half::DirectCalls>>,
+    /// The calls of a Thumb image, for what follows them.
+    thumb_calls: OnceLock<Option<super::return_uses::thumb_calls::ThumbCalls>>,
+    /// The answers of [`Self::thumb_unread_result`].
+    thumb_unread: Mutex<HashMap<ThumbKey, Option<Arc<UnreadResult>>>>,
     /// Whether the image holds no code of the Go compiler
     /// (`Image::holds_no_go`).
     no_go: OnceLock<bool>,
+    /// Whether an ARM32 image is code of GCC alone, from [`WHOLE_SUMS_SINCE`] on.
+    gcc_code: OnceLock<bool>,
     /// The answers of [`Self::left_by`] and of the bodies it reads.
     left_answers: Mutex<HashMap<LeftKey, Left>>,
     /// Whether a function is known not to leave the register of its result as it
@@ -2822,6 +2828,13 @@ pub struct StoredReads {
 /// the entry, the analyzer, and whether the functions that the headers of a
 /// runtime declare without a result count as such.
 type LeftKey = (u64, crate::analysis::AnalysisProfile, bool);
+
+/// The key of [`StoredReads::thumb_unread_result`].
+type ThumbKey = (u64, crate::analysis::AnalysisProfile);
+
+/// The first version of GCC that makes the two words of a 64-bit ARM32 sum apart
+/// before it looks for code without a use (`pair_results::leaves_a_sum`).
+const WHOLE_SUMS_SINCE: u32 = 10;
 
 /// The key of [`StoredReads::x8_code`].
 type X8CodeKey = (u64, crate::analysis::AnalysisProfile, bool);
@@ -3028,7 +3041,10 @@ impl StoredReads {
             lifted: Default::default(),
             branches: OnceLock::new(),
             direct_calls: OnceLock::new(),
+            thumb_calls: OnceLock::new(),
+            thumb_unread: Mutex::new(HashMap::new()),
             no_go: OnceLock::new(),
+            gcc_code: OnceLock::new(),
             left_answers: Mutex::new(HashMap::new()),
             never_kept: Mutex::new(HashMap::new()),
             register_answers: Mutex::new(HashMap::new()),
@@ -3953,6 +3969,19 @@ impl StoredReads {
         found
     }
 
+    /// As `unread_result` for a Thumb function of a linked ELF executable
+    /// (`return_uses::thumb_calls`), which the caller index says nothing of.
+    pub(crate) fn thumb_unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        use super::return_uses::thumb_calls::ThumbCalls;
+        let image = self.image()?;
+        let analysis = question_analysis_profile();
+        self.keep(&self.thumb_unread, (entry, analysis), || {
+            let calls = self.thumb_calls.get_or_init(|| ThumbCalls::build(image));
+            let found = calls.as_ref()?.unread_result(image, analysis, entry);
+            found.map(Arc::new)
+        })
+    }
+
     /// As `unread_result` with the calls a floating-point result register
     /// reaches (`ReachedCalls::float`, `float_read`, `float_callees`), which
     /// a profile from semantic bit 91 on asks for a function that leaves a
@@ -4002,13 +4031,13 @@ impl StoredReads {
                 }),
             // Only a profile with semantic bit 60 asks for 32-bit code
             // (`PairConvention::of`).
-            _ => {
-                let build = || super::return_uses::second_half::DirectCalls::build(image);
-                self.direct_calls
-                    .get_or_init(build)
-                    .as_ref()?
-                    .second_result(image, question_analysis_profile(), entry)
-            }
+            _ => self
+                .direct_calls(image)
+                .and_then(|calls| calls.second_result(image, question_analysis_profile(), entry))
+                .or_else(|| {
+                    let gcc = || image.is_arm32_gcc_code(WHOLE_SUMS_SINCE);
+                    (*self.gcc_code.get_or_init(gcc)).then_some(SecondResult::GccCode)
+                }),
         }
         .map(Arc::new);
         if self.capture_failed() {
@@ -4024,13 +4053,41 @@ impl StoredReads {
         found
     }
 
+    fn direct_calls(&self, image: &Image) -> Option<&super::return_uses::second_half::DirectCalls> {
+        let build = || super::return_uses::second_half::DirectCalls::build(image);
+        self.direct_calls.get_or_init(build).as_ref()
+    }
+
     /// What the code after a direct call of the AArch64 function at `entry`
-    /// does first with X0 (the shared-results layer, see `pair_results`).
+    /// does first with X0 (the shared-results layer, see `pair_results`), or
+    /// that of the ARM32 one with R0.
     pub fn result_read(&self, entry: u64) -> Option<super::pair_results::ResultRead> {
-        let mut read = self.a64_callers()?.result_read(entry)?;
         let image = self.image()?;
+        if image.info.architecture == "arm" {
+            return self.arm32_result_read(image, entry);
+        }
+        let mut read = self.a64_callers()?.result_read(entry)?;
         read.kept = !super::pair_results::sets_x0(&a64_word(image), entry);
         Some(read)
+    }
+
+    /// Not remembered: a function asks for itself, where its own code leaves the
+    /// question open.
+    fn arm32_result_read(
+        &self,
+        image: &Image,
+        entry: u64,
+    ) -> Option<super::pair_results::ResultRead> {
+        let analysis = question_analysis_profile();
+        let calls = self.direct_calls(image)?;
+        let (call, mode) = calls.result_read(image, analysis, entry)?;
+        let first = |start| self.second_register_body(image, start, analysis).first;
+        Some(super::pair_results::ResultRead {
+            call,
+            by: super::pair_results::ResultUse::Read,
+            low_half: false,
+            kept: second_registers::resolve((entry, mode), first) != AfterCall::GivenUp,
+        })
     }
 
     /// As `unread_result`, where a caller that hands the result on to
@@ -4655,29 +4712,7 @@ impl StoredReads {
         }
         let image = self.image()?;
         let analysis = question_analysis_profile();
-        let own = |start: ArmEntry| {
-            let key = (start, analysis);
-            if let Some(known) = self
-                .second_registers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&key)
-            {
-                return known.clone();
-            }
-            let found = second_register_code(image, start, analysis, |(address, mode)| {
-                image.arm32_symbol_mode(address) == Some(mode) || self.called_start(address, mode)
-            });
-            // As for `body`: what a failed read cut short is not kept.
-            if image.capture_failure().is_none() {
-                let mut known = self
-                    .second_registers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                keep(&mut known, MAX_CACHED, key, found.clone());
-            }
-            found
-        };
+        let own = |start: ArmEntry| self.second_register_body(image, start, analysis);
         let key = ((entry, analysis), std::mem::discriminant(&convention));
         Some(self.keep(&self.second_answers, key, || SecondRegister {
             after: second_registers::resolve(entry, |start| own(start).code),
@@ -4690,6 +4725,36 @@ impl StoredReads {
                 _ => AfterCall::Unsettled,
             },
         }))
+    }
+
+    /// What the body at `start` alone does with the two result registers.
+    fn second_register_body(
+        &self,
+        image: &Image,
+        start: ArmEntry,
+        analysis: crate::analysis::AnalysisProfile,
+    ) -> Own {
+        let key = (start, analysis);
+        if let Some(known) = self
+            .second_registers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let found = second_register_code(image, start, analysis, |(address, mode)| {
+            image.arm32_symbol_mode(address) == Some(mode) || self.called_start(address, mode)
+        });
+        // As for `body`: what a failed read cut short is not kept.
+        if image.capture_failure().is_none() {
+            let mut known = self
+                .second_registers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            keep(&mut known, MAX_CACHED, key, found.clone());
+        }
+        found
     }
 
     /// Whether a read of the image's verified capture failed.

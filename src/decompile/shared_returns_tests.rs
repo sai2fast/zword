@@ -237,13 +237,9 @@ fn a_thumb_result_joined_with_the_first_argument_is_returned() {
     // cmp r0, r1; bne out; mov r0, r2; out: bx lr
     let branch = halves(&[0x4288, 0xd100, 0x4610, 0x4770]);
     assert_result("branch", Cpu::Thumb, &branch, &["arm_r0", "arm_r2"]);
-    // cmp r0, r1; it ne; bxne lr; mov r0, r2; bx lr: a return in an IT block
-    // is not modeled, and the function says so.
+    // cmp r0, r1; it ne; bxne lr; mov r0, r2; bx lr
     let it = halves(&[0x4288, 0xbf18, 0x4770, 0x4610, 0x4770]);
-    assert_eq!(
-        decompile(Cpu::Thumb, &it).decompilation.status,
-        DecompilationStatus::Partial
-    );
+    assert_result("it", Cpu::Thumb, &it, &["arm_r0", "arm_r2"]);
     // cbz r0, out; ldr r0, [r0]; out: bx lr
     let load = halves(&[0xb100, 0x6800, 0x4770]);
     assert_result("cbz", Cpu::Thumb, &load, &["arm_r0", "*(uint32_t*)"]);
@@ -1349,14 +1345,19 @@ fn elf_with_symbol(code: &[u8], symbol: &str) -> Vec<u8> {
 /// The output for the function at the entry of an AArch64 image in a store,
 /// with the answers the image itself gives.
 fn from_image(code: &[u32], symbol: Option<&str>) -> Output {
-    use crate::strings::fixtures;
-    let root = fixtures::Scratch::new("shared-results");
     let code = words(code);
     let file = symbol.map_or_else(
         || elf(Cpu::Aarch64, &code),
         |symbol| elf_with_symbol(&code, symbol),
     );
-    let path = fixtures::write(&root.0, &file);
+    from_file(&file, profile::current())
+}
+
+/// The same for the image `file`, under what `dispatcher` selects for it.
+fn from_file(file: &[u8], dispatcher: &'static profile::SemanticProfile) -> Output {
+    use crate::strings::fixtures;
+    let root = fixtures::Scratch::new("shared-results");
+    let path = fixtures::write(&root.0, file);
     let snapshot = crate::store::snapshot_input(&path, &root.0, 1 << 16).unwrap();
     let image = Image::open(&snapshot.path).unwrap();
     let names = crate::decompile::callees::for_binary(&root.0, &snapshot.binary_id, Some(&image));
@@ -1368,7 +1369,7 @@ fn from_image(code: &[u32], symbol: Option<&str>) -> Output {
     let graph =
         analyze_function_with_profile(&image, entry, limits, AnalysisProfile::Current, None)
             .unwrap();
-    let profile = profile::for_graph(profile::current(), &graph);
+    let profile = profile::for_graph(dispatcher, &graph);
     let ir = lift_function_for_profile(&graph, profile);
     let side = GraphSideInfo::for_semantics(&graph, profile, names.as_ref());
     native(ir, side, profile, &build_options(profile), names.as_ref())
@@ -1566,8 +1567,8 @@ fn a_function_that_leaves_its_argument_alone_says_what_is_known() {
     }
 }
 
-/// The prototype decides for 32-bit ARM code as well, whose callers are not
-/// asked, and for a result the function's own code leaves open.
+/// The prototype decides for 32-bit ARM code as well, also of a function with a
+/// frame, and for a result the function's own code leaves open.
 #[test]
 fn the_name_of_a_function_decides_its_result() {
     struct Named(&'static str);
@@ -1578,7 +1579,13 @@ fn the_name_of_a_function_decides_its_result() {
     }
     // str r1, [r0]; bx lr
     let a32 = [0xe580_1000, 0xe12f_ff1e];
-    for (cpu, code) in [(Cpu::Arm, &a32[..]), (Cpu::Aarch64, &GCD)] {
+    // push {r4, lr}; str r1, [r0]; pop {r4, pc}
+    let framed = [0xe92d_4010, 0xe580_1000, 0xe8bd_8010];
+    for (cpu, code) in [
+        (Cpu::Arm, &a32[..]),
+        (Cpu::Arm, &framed),
+        (Cpu::Aarch64, &GCD),
+    ] {
         for (symbol, result) in [("memset", true), ("free", false), ("fill", false)] {
             let current = profile::current();
             let output = decompile_as(cpu, &words(code), None, current, &Named(symbol));
@@ -1626,4 +1633,561 @@ fn callers_make_no_result_of_what_is_none() {
     let output = decompile_as(Cpu::Aarch64, &words(&saving), None, current, &callees);
     let text = output.decompilation.text();
     assert!(text.contains(BY_CALLER), "{text}");
+}
+
+/// `while (p) { n = p->next; p->next = last; last = p; p = n; } return last;` as
+/// GCC compiles it: the path of an empty list returns R0 as received.
+const REVERSE_A32: [u32; 11] = [
+    0xe350_0000, // cmp r0, #0
+    0x0a00_0007, // beq out
+    0xe3a0_2000, // mov r2, #0
+    0xea00_0000, // b enter
+    0xe1a0_0003, // loop: mov r0, r3
+    0xe590_3004, // enter: ldr r3, [r0, #4]
+    0xe580_2004, // str r2, [r0, #4]
+    0xe1a0_2000, // mov r2, r0
+    0xe353_0000, // cmp r3, #0
+    0x1aff_fff9, // bne loop
+    0xe12f_ff1e, // out: bx lr
+];
+const REVERSE_T32: [u16; 12] = [
+    0x2800, 0xd007, 0x2200, 0xe000, 0x0018, 0x6843, 0x6042, 0x0002, 0x2b00, 0xd1f9, 0x4770, 0xbf00,
+];
+
+/// `GCD` with a division that is a call: push {r4, lr}; loop: subs r4, r1, #0;
+/// beq out; bl divide; mov r0, r4; b loop; out: pop {r4, pc}; divide: bx lr
+const GCD_A32: [u32; 8] = [
+    0xe92d_4010,
+    0xe251_4000,
+    0x0a00_0002,
+    0xeb00_0002,
+    0xe1a0_0004,
+    0xeaff_fffa,
+    0xe8bd_8010,
+    0xe12f_ff1e,
+];
+const GCD_T32: [u16; 10] = [
+    0xb510, 0x1e0c, 0xd003, 0xf000, 0xf803, 0x0020, 0xe7f9, 0xbd10, 0x4770, 0xbf00,
+];
+
+/// The code of `function` and behind it that of a caller: `front`, a call of the
+/// function, and `behind`. The address of the call comes with it.
+fn called(cpu: Cpu, function: &[u8], front: &[u8], behind: &[u8]) -> (Vec<u8>, u64) {
+    let mut code = [function, front].concat();
+    let at = code.len() as u32;
+    let call = if cpu == Cpu::Arm {
+        words(&[0xeb00_0000 | ((at + 8) / 4).wrapping_neg() & 0x00ff_ffff])
+    } else {
+        let back = (at + 4).wrapping_neg();
+        let (high, low) = (back >> 12 & 0x3ff, back >> 1 & 0x7ff);
+        halves(&[0xf400 | high as u16, 0xf800 | low as u16])
+    };
+    code.extend(call);
+    code.extend(behind);
+    (code, u64::from(BASE + CODE + at))
+}
+
+fn arm32_by_caller(call: u64) -> String {
+    format!(
+        "arm_r0 is its result although a path leaves it as received: the code after the call at 0x{call:x} uses it"
+    )
+}
+
+/// ARM32 code as well has a result where a caller reads R0 behind a call,
+/// whatever the registers of floating-point arguments, and with a frame. The
+/// text of 0.2.7 does not ask.
+#[test]
+fn a_caller_of_arm32_code_decides_an_undecided_result() {
+    let thumb = |code: &[u16]| (Cpu::Thumb, halves(code), halves(&[0xb510]));
+    let arm = |code: &[u32]| (Cpu::Arm, words(code), words(&[0xe92d_4010]));
+    for (name, (cpu, function, push)) in [
+        ("reverse", arm(&REVERSE_A32)),
+        ("reverse, Thumb", thumb(&REVERSE_T32)),
+        ("gcd", arm(&GCD_A32)),
+        ("gcd, Thumb", thumb(&GCD_T32)),
+    ] {
+        // str r0, [r4]; pop {r4, pc}, and the same behind mov r0, #5
+        let (reads, writes) = if cpu == Cpu::Arm {
+            let reads = [0xe584_0000, 0xe8bd_8010];
+            (words(&reads), words(&[&[0xe3a0_0005], &reads[..]].concat()))
+        } else {
+            (halves(&[0x6020, 0xbd10]), halves(&[0x2005, 0x6020, 0xbd10]))
+        };
+        let (reads, call) = called(cpu, &function, &push, &reads);
+        let (writes, _) = called(cpu, &function, &push, &writes);
+        // EABI version 5: hard float, soft float, neither.
+        for flags in [0x0500_0400u32, 0x0500_0200, 0x0500_0000] {
+            let run = |code: &[u8], dispatcher| {
+                let mut file = elf(cpu, code);
+                file[0x24..0x28].copy_from_slice(&flags.to_le_bytes());
+                from_file(&file, dispatcher)
+            };
+            let output = run(&reads, profile::current());
+            let text = output.decompilation.text();
+            let at = format!("{name} {flags:x}: {text}");
+            let status = output.decompilation.status;
+            assert_eq!(status, DecompilationStatus::Complete, "{at}");
+            assert!(text.contains(&arm32_by_caller(call)), "{at}");
+            assert!(!undecided(&output), "{at}");
+            let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+            assert!(header.starts_with("uint32_t "), "{at}");
+            assert!(
+                text.contains("return ") && !text.contains("return;"),
+                "{at}"
+            );
+
+            let unread = run(&writes, profile::current());
+            let text = unread.decompilation.text();
+            assert!(undecided(&unread) && text.contains("void "), "{text}");
+            let before = profile::arm32_outputs_027();
+            let (one, other) = (run(&reads, before), run(&writes, before));
+            assert_eq!(one.decompilation.text(), other.decompilation.text());
+            assert!(undecided(&one), "{}", one.decompilation.text());
+        }
+    }
+}
+
+/// Code behind a call reads R0 only where the call comes back, and where the
+/// register is not saved, not written first and not handed on.
+#[test]
+fn code_that_only_stands_behind_an_arm32_call_shows_no_result() {
+    let a32 = words(&REVERSE_A32);
+    let t32 = halves(&REVERSE_T32);
+    let (again, _) = called(Cpu::Arm, &a32, &words(&[0xe92d_4010, 0]), &[]);
+    let again = u32::from_le_bytes(again[again.len() - 4..].try_into().unwrap());
+    let long = |count| [&vec![0xe284_4001; count][..], &[0xe584_0000, 0xe8bd_8010]].concat();
+    // Each is behind push {r4, lr}; bl f.
+    let arm: [(&str, &[u32], bool); 21] = [
+        ("str r0, [r4]", &[0xe584_0000, 0xe8bd_8010], true),
+        ("mov r3, r0", &[0xe1a0_3000, 0xe8bd_8010], true),
+        ("ldr r1, [r0]", &[0xe590_1000, 0xe8bd_8010], true),
+        ("another call", &[again, 0xe3a0_0005, 0xe8bd_8010], false),
+        // Clang has such a use of a value that the source did not set.
+        (
+            "b next; str r0, [r4]",
+            &[0xeaff_ffff, 0xe584_0000, 0xe8bd_8010],
+            false,
+        ),
+        (
+            "beq out; str r0, [r4]",
+            &[0x0a00_0000, 0xe584_0000, 0xe8bd_8010],
+            false,
+        ),
+        ("strne r0, [r4]", &[0x1584_0000, 0xe8bd_8010], false),
+        ("movne r3, r0", &[0x11a0_3000, 0xe8bd_8010], false),
+        (
+            "movne r3, r0; str r0, [r4]",
+            &[0x11a0_3000, 0xe584_0000, 0xe8bd_8010],
+            true,
+        ),
+        ("nothing", &[0xe8bd_8010], false),
+        ("push {r0, r4}", &[0xe92d_0011, 0xe8bd_8010], false),
+        ("str r0, [sp, #-4]!", &[0xe52d_0004, 0xe8bd_8010], false),
+        (
+            "sub sp, sp, #8; str r0, [sp]",
+            &[0xe24d_d008, 0xe58d_0000, 0xe8bd_8010],
+            false,
+        ),
+        ("str r0, [sp]", &[0xe58d_0000, 0xe8bd_8010], true),
+        // mov r0, r0 is a no-operation.
+        (
+            "mov r0, r0; mov r0, #5",
+            &[0xe1a0_0000, 0xe3a0_0005, 0xe8bd_8010],
+            false,
+        ),
+        (
+            "mov r0, r0; str r0, [r4]",
+            &[0xe1a0_0000, 0xe584_0000, 0xe8bd_8010],
+            true,
+        ),
+        // The next function, which returns by itself or saves LR later.
+        ("ldr r0, [r0]; bx lr", &[0xe590_0000, 0xe12f_ff1e], false),
+        (
+            "ldr r1, [r0]; push {r4, lr}",
+            &[0xe590_1000, 0xe92d_4010, 0xe8bd_8010],
+            false,
+        ),
+        // The next function, which its caller behind it names: bl to the first word.
+        (
+            "a function that is called",
+            &[
+                0xe584_0000,
+                0xe8bd_8010,
+                0xe92d_4010,
+                0xebff_fffb,
+                0xe8bd_8010,
+            ],
+            false,
+        ),
+        ("a read far behind it", &long(60), false),
+        ("a read behind it", &long(10), true),
+    ];
+    let thumb: [(&str, &[u16], bool); 9] = [
+        ("str r0, [r4]", &[0x6020, 0xbd10], true),
+        ("push {r0, r4}", &[0xb411, 0xbd10], false),
+        ("sub sp, #8; str r0, [sp]", &[0xb082, 0x9000, 0xbd10], false),
+        ("mov r0, r0; movs r0, #5", &[0x4600, 0x2005, 0xbd10], false),
+        ("mov r0, r0; str r0, [r4]", &[0x4600, 0x6020, 0xbd10], true),
+        ("zeros", &[0, 0xbd10], false),
+        ("cbz r0", &[0xb100, 0xbf00, 0xbd10], true),
+        ("ldr r0, [r0]; bx lr", &[0x6800, 0x4770], false),
+        (
+            "ldr r1, [r0]; push {r4, lr}",
+            &[0x6801, 0xb510, 0xbd10],
+            false,
+        ),
+    ];
+    let arm = arm.map(|(name, behind, read)| {
+        let push = words(&[0xe92d_4010]);
+        let code = called(Cpu::Arm, &a32, &push, &words(behind));
+        (name, Cpu::Arm, code, read)
+    });
+    let thumb = thumb.map(|(name, behind, read)| {
+        let push = halves(&[0xb510]);
+        let code = called(Cpu::Thumb, &t32, &push, &halves(behind));
+        (name, Cpu::Thumb, code, read)
+    });
+    for (name, cpu, (code, call), read) in arm.into_iter().chain(thumb) {
+        let output = from_file(&elf(cpu, &code), profile::current());
+        let text = output.decompilation.text();
+        assert_eq!(
+            text.contains(&arm32_by_caller(call)),
+            read,
+            "{name}: {text}"
+        );
+        assert_eq!(undecided(&output), !read, "{name}: {text}");
+        assert_eq!(text.contains("void "), !read, "{name}: {text}");
+    }
+}
+
+/// The constants of a function stand behind its last instruction, here a call that
+/// does not come back. By chance they are code that reads R0.
+#[test]
+fn constants_behind_an_arm32_call_show_no_result() {
+    let (a32, t32) = (words(&REVERSE_A32), halves(&REVERSE_T32));
+    // The word 0x00011234 is asrs r4, r6, #8; movs r1, r0. Behind it pop {r4, pc}.
+    let address = [0x1234, 0x0001, 0xbd10];
+    let filled = [0x46c0, 0x1234, 0x0001, 0xbd10];
+    for (name, cpu, function, front, behind, read) in [
+        // push {r4, lr}; ldr r1, [pc, #4]
+        (
+            "Thumb",
+            Cpu::Thumb,
+            &t32,
+            halves(&[0xb510, 0x4901]),
+            halves(&address),
+            false,
+        ),
+        (
+            "Thumb, not loaded",
+            Cpu::Thumb,
+            &t32,
+            halves(&[0xb510, 0xbf00]),
+            halves(&address),
+            true,
+        ),
+        // push {r4, lr}; nop; ldr r1, [pc, #4], and a halfword behind the call
+        (
+            "a halfword between",
+            Cpu::Thumb,
+            &t32,
+            halves(&[0xb510, 0xbf00, 0x4901]),
+            halves(&filled),
+            false,
+        ),
+        // push {r4, lr}; ldr.w r1, [pc, #4]
+        (
+            "ldr.w",
+            Cpu::Thumb,
+            &t32,
+            halves(&[0xb510, 0xbf00, 0xf8df, 0x1004]),
+            halves(&address),
+            false,
+        ),
+        // push {r4, lr}; ldr r1, [pc]
+        (
+            "A32",
+            Cpu::Arm,
+            &a32,
+            words(&[0xe92d_4010, 0xe59f_1000]),
+            words(&[0xe584_0000, 0xe8bd_8010]),
+            false,
+        ),
+        // push {r4, lr}; ldr r1, [pc, #4]
+        (
+            "A32, a later word",
+            Cpu::Arm,
+            &a32,
+            words(&[0xe92d_4010, 0xe59f_1004]),
+            words(&[0xe584_0000, 0xe8bd_8010]),
+            true,
+        ),
+    ] {
+        let (code, _) = called(cpu, function, &front, &behind);
+        let output = from_file(&elf(cpu, &code), profile::current());
+        let text = output.decompilation.text();
+        assert_eq!(undecided(&output), !read, "{name}: {text}");
+    }
+}
+
+/// A read behind a call under a condition may stand under the opposite one.
+#[test]
+fn an_arm32_call_under_a_condition_shows_no_result() {
+    // push {r4, lr}; blne f; str r0, [r4]; pop {r4, pc}
+    let (function, push) = (words(&REVERSE_A32), words(&[0xe92d_4010]));
+    let behind = words(&[0xe584_0000, 0xe8bd_8010]);
+    let (mut a32, call) = called(Cpu::Arm, &function, &push, &behind);
+    let top = (call - u64::from(BASE + CODE)) as usize + 3;
+    assert_eq!(a32[top], 0xeb);
+    a32[top] = 0x1b;
+    // The same with it ne, and with itt ne; movne r4, #1.
+    let function = halves(&REVERSE_T32);
+    let behind = halves(&[0x6020, 0xbd10]);
+    let thumb = |front: &[u16]| called(Cpu::Thumb, &function, &halves(front), &behind).0;
+    for (name, cpu, code, read) in [
+        ("blne", Cpu::Arm, a32, false),
+        ("it", Cpu::Thumb, thumb(&[0xb510, 0xbf18]), false),
+        ("itt", Cpu::Thumb, thumb(&[0xb510, 0xbf1c, 0x2401]), false),
+        (
+            "behind it",
+            Cpu::Thumb,
+            thumb(&[0xb510, 0xbf18, 0x2401]),
+            true,
+        ),
+    ] {
+        let output = from_file(&elf(cpu, &code), profile::current());
+        assert_eq!(
+            undecided(&output),
+            !read,
+            "{name}: {}",
+            output.decompilation.text()
+        );
+    }
+}
+
+/// As on AArch64, a caller of `f: if (p) g(p);` may know its own `p` to be in R0
+/// still where nothing under `f` writes the register.
+#[test]
+fn an_arm32_caller_shows_no_result_where_nothing_writes_r0() {
+    for (name, g, decided) in [
+        (
+            "str r1, [r0]; bx lr",
+            &[0xe580_1000, 0xe12f_ff1e][..],
+            false,
+        ),
+        ("cmp r0, #0; bx lr", &[0xe350_0000, 0xe12f_ff1e], false),
+        // b +4; str r1, [r0]; bx lr
+        (
+            "a jump to such code",
+            &[0xeaff_ffff, 0xe580_1000, 0xe12f_ff1e],
+            false,
+        ),
+        ("ldr r0, [r0]; bx lr", &[0xe590_0000, 0xe12f_ff1e], true),
+        ("mov r0, #1; bx lr", &[0xe3a0_0001, 0xe12f_ff1e], true),
+        ("bx r2", &[0xe12f_ff12], true),
+        // push {r4, lr}; blx r1; pop {r4, pc}
+        (
+            "a call through a register",
+            &[0xe92d_4010, 0xe12f_ff31, 0xe8bd_8010],
+            true,
+        ),
+    ] {
+        // cmp r0, #0; beq out; push {r4, lr}; bl g; pop {r4, pc}; out: bx lr
+        let f = [
+            0xe350_0000,
+            0x0a00_0002,
+            0xe92d_4010,
+            0xeb00_0001,
+            0xe8bd_8010,
+            0xe12f_ff1e,
+        ];
+        let function = words(&[&f[..], g].concat());
+        // push {r4, lr}; bl f; str r0, [r4]; pop {r4, pc}
+        let behind = words(&[0xe584_0000, 0xe8bd_8010]);
+        let (code, call) = called(Cpu::Arm, &function, &words(&[0xe92d_4010]), &behind);
+        for flags in [0x0500_0400u32, 0x0500_0200] {
+            let mut file = elf(Cpu::Arm, &code);
+            file[0x24..0x28].copy_from_slice(&flags.to_le_bytes());
+            let output = from_file(&file, profile::current());
+            let text = output.decompilation.text();
+            let found = text.contains(&arm32_by_caller(call));
+            assert_eq!(found, decided, "{name}: {text}");
+            assert_eq!(undecided(&output), !decided, "{name}: {text}");
+        }
+    }
+    // str r1, [r0]; bx lr leaves its argument alone, and the text says who reads it.
+    let function = words(&[0xe580_1000, 0xe12f_ff1e]);
+    let behind = words(&[0xe584_0000, 0xe8bd_8010]);
+    let (code, call) = called(Cpu::Arm, &function, &words(&[0xe92d_4010]), &behind);
+    let output = from_file(&elf(Cpu::Arm, &code), profile::current());
+    let text = output.decompilation.text();
+    let open = format!(
+        "whether it returns its argument is not decided: arm_r0 is left as received, and the code after the call at 0x{call:x} uses it"
+    );
+    assert!(text.contains(&open) && undecided(&output), "{text}");
+    assert!(text.contains("void "), "{text}");
+}
+
+/// A value the text shows and does not know the use of is the result where a
+/// caller reads it. One that may have its own value there says nothing, and
+/// neither does any caller of a function without a result.
+#[test]
+fn a_caller_says_for_whom_an_arm32_value_is() {
+    /// The text of 0.2.7 asks no caller.
+    struct Unasked;
+    impl CalleeSource for Unasked {
+        fn result_read(&self, _: u64) -> Option<ResultRead> {
+            panic!("asked for the callers")
+        }
+    }
+    const LEFT: &str = "nothing shows that it is for the caller";
+    const OPEN: &str = "whether it returns a result is not decided: a path leaves arm_r0 as received, and nothing shows whether the value another path leaves there is for the caller";
+    let shapes: [(&[u32], &str); 3] = [
+        // push {r4, lr}; mov r4, r0; bl g; str r0, [r4]; pop {r4, pc}; g: bx lr
+        (
+            &[
+                0xe92d_4010,
+                0xe1a0_4000,
+                0xeb00_0001,
+                0xe584_0000,
+                0xe8bd_8010,
+                0xe12f_ff1e,
+            ],
+            LEFT,
+        ),
+        // ldr r0, [r1]; add r0, r0, #1; str r0, [r1]; bx lr
+        (&[0xe591_0000, 0xe280_0001, 0xe581_0000, 0xe12f_ff1e], LEFT),
+        // cmp r1, #0; beq out; ldr r0, [r2]; str r0, [r3]; bx lr; out: bx lr
+        (
+            &[
+                0xe351_0000,
+                0x0a00_0002,
+                0xe592_0000,
+                0xe583_0000,
+                0xe12f_ff1e,
+                0xe12f_ff1e,
+            ],
+            OPEN,
+        ),
+    ];
+    for (code, line) in shapes {
+        let code = words(code);
+        let run = |callees: &dyn CalleeSource| {
+            let output = decompile_as(Cpu::Arm, &code, None, profile::current(), callees);
+            (output.decompilation.text(), undecided(&output))
+        };
+        let (open, undecided_alone) = run(&NoCallees);
+        assert!(open.contains(line) && undecided_alone, "{open}");
+
+        let mut callers = used(ResultUse::Read, false);
+        let (text, undecided_still) = run(&callers);
+        assert!(!text.contains(line) && !undecided_still, "{text}");
+        let by_caller = text.contains(&arm32_by_caller(0x1_2344));
+        assert_eq!(by_caller, line == OPEN, "{text}");
+        let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+        assert!(header.starts_with("uint32_t "), "{text}");
+        assert!(!text.contains("return;"), "{text}");
+
+        callers.read.as_mut().unwrap().kept = true;
+        assert_eq!(run(&callers).0, open);
+        callers.read.as_mut().unwrap().kept = false;
+        callers.void = true;
+        let (void, _) = run(&callers);
+        callers.read = None;
+        assert_eq!(void, run(&callers).0);
+
+        let before = profile::arm32_outputs_027();
+        let before = decompile_as(Cpu::Arm, &code, None, before, &Unasked);
+        let text = before.decompilation.text();
+        assert!(text.contains(line), "{text}");
+    }
+}
+
+/// `mcount` is called in the middle of a function, whose value in R0 it saves and
+/// gives back: the caller reads its own.
+#[test]
+fn an_arm32_function_that_gives_r0_back_has_no_result_for_its_caller() {
+    let rows: [(&str, Cpu, Vec<u8>, bool); 5] = [
+        // push {r0, r1, r2, r3, lr}; pop {r0, r1, r2, r3, pc}
+        (
+            "mcount",
+            Cpu::Arm,
+            words(&[0xe92d_400f, 0xe8bd_800f]),
+            false,
+        ),
+        // push {r0, lr}; bl g; pop {r0, pc}; g: bx lr
+        (
+            "around a call",
+            Cpu::Arm,
+            words(&[0xe92d_4001, 0xeb00_0000, 0xe8bd_8001, 0xe12f_ff1e]),
+            false,
+        ),
+        // cmp r1, #0; bxeq lr; push {r0, lr}; bl g; pop {r0, pc}; g: bx lr
+        (
+            "on one path",
+            Cpu::Arm,
+            words(&[
+                0xe351_0000,
+                0x012f_ff1e,
+                0xe92d_4001,
+                0xeb00_0000,
+                0xe8bd_8001,
+                0xe12f_ff1e,
+            ]),
+            false,
+        ),
+        // push {r0, lr}; bl g; pop {r0, pc}; g: bx lr
+        (
+            "Thumb",
+            Cpu::Thumb,
+            halves(&[0xb501, 0xf000, 0xf801, 0xbd01, 0x4770]),
+            false,
+        ),
+        // push {r4, lr}; bl g; pop {r4, pc}; g: bx lr
+        (
+            "gives r4 back",
+            Cpu::Arm,
+            words(&[0xe92d_4010, 0xeb00_0000, 0xe8bd_8010, 0xe12f_ff1e]),
+            true,
+        ),
+    ];
+    for (name, cpu, code, read) in rows {
+        let run = |callees: &dyn CalleeSource| {
+            let output = decompile_as(cpu, &code, None, profile::current(), callees);
+            (undecided(&output), output.decompilation.text())
+        };
+        let (alone, text) = run(&NoCallees);
+        assert!(alone, "{name}: {text}");
+        let (still, called) = run(&used(ResultUse::Read, false));
+        assert_eq!(still, !read, "{name}: {called}");
+        assert_eq!(called == text, !read, "{name}: {called}");
+    }
+}
+
+/// The pieces of `callers_make_no_result_of_what_is_none` in ARM32 code, whose
+/// stack pointer has another name.
+#[test]
+fn callers_make_no_result_of_an_arm32_piece() {
+    let ending = |words: &[u32]| {
+        let mut code = REVERSE_A32.to_vec();
+        code.splice(10..10, words.iter().copied());
+        code
+    };
+    // push {r5, lr}; ...; pop {r5, lr}; bx lr
+    let mut saving = ending(&[0xe8bd_4020]);
+    saving.insert(0, 0xe92d_4020);
+    for (name, code, result) in [
+        ("sets r5", ending(&[0xe3a0_5000]), false),
+        ("loads r5", ending(&[0xe59d_5010]), false),
+        ("frees a frame", ending(&[0xe28d_d020]), false),
+        ("saves r5", saving, true),
+    ] {
+        let callees = used(ResultUse::Read, false);
+        let current = profile::current();
+        let output = decompile_as(Cpu::Arm, &words(&code), None, current, &callees);
+        let text = output.decompilation.text();
+        assert_eq!(text.contains("void "), !result, "{name}: {text}");
+        let by_caller = text.contains(&arm32_by_caller(0x1_2344));
+        assert_eq!(by_caller, result, "{name}: {text}");
+    }
 }

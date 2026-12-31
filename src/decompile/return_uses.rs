@@ -101,6 +101,7 @@ use crate::ir::FunctionIr;
 pub(super) mod call_pointers;
 pub(crate) mod float_results;
 pub(super) mod second_half;
+pub(super) mod thumb_calls;
 mod written;
 
 /// Executable bytes one index reads.
@@ -427,6 +428,9 @@ pub struct UnreadView {
     /// What the body of the function says about its result
     /// ([`written::makes_a_result`], semantic profile bit 60).
     pub body: bool,
+    /// What the callers of a Thumb function do ([`thumb_calls`]). Asked for
+    /// the text alone, under `SemanticProfile::has_arm32_unread_results`.
+    pub thumb_calls: bool,
 }
 
 impl UnreadView {
@@ -4083,6 +4087,11 @@ pub(crate) fn forget_unread_result(
     if unread.vector.is_some() && ir.schema_version < crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION {
         return None;
     }
+    // The checks below read the bytes of the function as x86 code.
+    if view.thumb_calls && unread.vector.is_none() {
+        thumb_calls::forget(ir, function, &unread)?;
+        return Some(UnreadResult::clone(&unread));
+    }
     // A caller that returns while XMM0 or ST0 still hold what the function
     // left there would hand on a floating-point result the function made.
     // From semantic profile bit 91, so would a caller that reaches a call
@@ -4250,6 +4259,7 @@ const RDX_FORWARDING: SecondResultView = SecondResultView {
     call_reads: false,
     rdx_calls: false,
     entries: false,
+    sums: false,
 };
 
 /// The ordinary unread-result walk follows RAX. A caller can replace

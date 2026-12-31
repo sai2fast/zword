@@ -152,10 +152,10 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
             DecompilationStatus::Partial,
             "{name}"
         );
-        // The later outputs of bit 88 stand over the layer.
+        // The later outputs of bits 88 and 89 stand over the layer.
         assert_eq!(
             output.profile.id ^ before.profile.id,
-            (1 << 60) | (1 << 88),
+            (1 << 60) | (1 << 88) | (1 << 89),
             "{name}"
         );
         assert_eq!(
@@ -171,6 +171,7 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
                 .union(PassSet::FRAMEWORK_IMPORTS)
                 .union(PassSet::ARM32_IMPORT_STUBS)
                 .union(PassSet::OUTPUTS_025_LATER)
+                .union(PassSet::OUTPUTS_026)
                 .union(PassSet::OUTPUTS_027),
             "{name}"
         );
@@ -215,7 +216,18 @@ fn predicated_vfp_transfers_have_no_unmodeled_effect() {
 fn other_code_keeps_its_ir_and_text() {
     for name in UNTOUCHED {
         let graph = graph(name);
-        let (ir, output) = decompile(&graph, profile::current());
+        let (ir, output) = decompile(&graph, profile::arm32_outputs_027());
+        // The Thumb `IT` block of `n_thumb` is bit 89's (`thumb_it_tests`).
+        if name != "n_thumb" {
+            let (new_ir, new) = decompile(&graph, profile::current());
+            assert_eq!(
+                serde_json::to_value(&new_ir).unwrap(),
+                serde_json::to_value(&ir).unwrap(),
+                "{name}"
+            );
+            let text = output.decompilation.text();
+            assert_eq!(new.decompilation.text(), text, "{name}");
+        }
         let (old_ir, old) = decompile(&graph, profile::before_outputs_025());
         assert_eq!(
             *output.profile,
@@ -401,6 +413,44 @@ fn a_predicated_load_is_behind_a_branch() {
         &["if (arm_r1 != 0) *(uint32_t*)(arm_r0 + 4) = arm_r2;"],
         &[],
     );
+}
+
+/// The equal return that the graph names may be the whole of another function,
+/// which a jump there would call, as the text of 0.2.7 does.
+#[test]
+fn a_return_behind_a_run_on_its_condition_is_no_jump() {
+    let graph = graph_in(WAYS, "b_return");
+    let last = |dispatcher| {
+        let (ir, _) = decompile(&graph, dispatcher);
+        // cmp r1, r2; strgt r3, [r0]; bxgt lr
+        let block = ir.blocks.iter().find(|block| {
+            let last = block.instructions.last();
+            last.is_some_and(|last| last.address == graph.entry + 8)
+        });
+        let block = block.unwrap();
+        let effects = block.instructions.last().unwrap().effects.clone();
+        (effects, block.successors.is_empty())
+    };
+    let (effects, ends) = last(profile::current());
+    assert!(matches!(effects[..], [Effect::Arm32Return { .. }]) && ends);
+    let (effects, ends) = last(profile::arm32_outputs_027());
+    assert!(matches!(effects[..], [Effect::Branch { .. }]) && !ends);
+
+    // With `b .` in place of the last `bx lr`, the next one is in `n_flags`,
+    // and nothing of it is left here.
+    let elf = Image::open_snapshot_bytes("ways.elf".as_ref(), WAYS.into()).unwrap();
+    let code = elf.info.segments.iter().find(|segment| segment.executable);
+    let code = code.unwrap();
+    let mut file = WAYS.to_vec();
+    let at = (graph.entry + 16 - code.address + code.file_offset) as usize;
+    assert_eq!(file[at..at + 4], [0x1e, 0xff, 0x2f, 0xe1]);
+    file[at..at + 4].copy_from_slice(&[0xfe, 0xff, 0xff, 0xea]);
+    let graph = graph_in(file.leak(), "b_return");
+    let (ir, output) = decompile(&graph, profile::current());
+    let text = output.decompilation.text();
+    let status = output.decompilation.status;
+    assert_eq!(status, DecompilationStatus::Complete, "{text}");
+    assert!(ir.blocks.iter().all(|block| block.start < graph.entry + 20));
 }
 
 /// A branch right behind a run asks the same question, or the inverse one:

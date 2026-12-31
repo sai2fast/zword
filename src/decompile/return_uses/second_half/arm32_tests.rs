@@ -1,11 +1,11 @@
-use super::super::{Cpu, DirectCalls};
+use super::super::{Cpu, DirectCalls, FIRST};
 use super::*;
 use crate::analysis::AnalysisProfile;
 
-/// Where the encodings say that R1 is not read behind a call, the analysis of
-/// that code says so as well.
+/// Where the encodings say that R0 or R1 is not read behind a call, the analysis
+/// of that code says so as well.
 #[test]
-fn no_call_whose_second_register_is_read_is_ruled_out() {
+fn no_call_whose_result_register_is_read_is_ruled_out() {
     let files: [&[u8]; 8] = [
         include_bytes!("../../../../tests/fixtures/arm_float_arguments/a32-O0.elf"),
         include_bytes!("../../../../tests/fixtures/arm_float_arguments/a32-O2.elf"),
@@ -16,7 +16,8 @@ fn no_call_whose_second_register_is_read_is_ruled_out() {
         include_bytes!("../../../../tests/fixtures/float_results/nested.t32"),
         include_bytes!("../../../../tests/fixtures/float_results/pointers.t32"),
     ];
-    let (mut without, mut asked) = (0, 0);
+    // By the register: calls ruled out, calls looked at and calls it is read behind.
+    let mut counts = [[0; 3]; 2];
     for bytes in files {
         let image = Image::open_snapshot_bytes("second".as_ref(), bytes.into()).unwrap();
         let calls = DirectCalls::build(&image).unwrap();
@@ -25,16 +26,22 @@ fn no_call_whose_second_register_is_read_is_ruled_out() {
             for place in [entry, entry | 1] {
                 for row in calls.calls.targeting(place).iter() {
                     let next = row.1;
-                    let may = may_be_read(&image, next);
-                    let full = calls.reads_by_graph(&image, AnalysisProfile::Current, next);
-                    assert!(may || !full, "0x{next:x}");
-                    without += usize::from(!may);
-                    asked += usize::from(may);
+                    for (register, root) in [(0, FIRST), (1, Cpu::Arm32.register())] {
+                        let may = may_be_read(&image, next, register);
+                        let current = AnalysisProfile::Current;
+                        let full = calls.reads_by_graph(&image, current, next, root);
+                        assert!(may || !full, "0x{next:x} {root}");
+                        let counts = &mut counts[register as usize];
+                        counts[usize::from(may)] += 1;
+                        counts[2] += usize::from(full);
+                    }
                 }
             }
         }
     }
-    assert!(without > 20 && without > asked, "{without} {asked}");
+    let [first, second] = counts;
+    assert!(first[0] > 20 && first[2] > 10, "{first:?}");
+    assert!(second[0] > 20 && second[0] > second[1], "{second:?}");
 }
 
 #[test]
@@ -55,7 +62,7 @@ fn the_encodings_say_what_is_done_with_r1() {
     ];
     for (expected, words) in cases {
         for &word in words {
-            assert_eq!(a32(word), expected, "{word:08x}");
+            assert_eq!(a32(word, 1), expected, "{word:08x}");
         }
     }
     let cases = [
@@ -72,7 +79,7 @@ fn the_encodings_say_what_is_done_with_r1() {
     ];
     for (expected, words) in cases {
         for &word in words {
-            assert_eq!(t16(word), expected, "{word:04x}");
+            assert_eq!(t16(word, 1), expected, "{word:04x}");
         }
     }
     let cases = [
@@ -95,7 +102,70 @@ fn the_encodings_say_what_is_done_with_r1() {
     ];
     for (expected, words) in cases {
         for &word in words {
-            assert_eq!(t32(word), expected, "{word:08x}");
+            assert_eq!(t32(word, 1), expected, "{word:08x}");
+        }
+    }
+}
+
+#[test]
+fn the_encodings_say_what_is_done_with_r0() {
+    let cases = [
+        // mov r0, #5; mov r0, r3; ldr r0, [r4]; movw r0, #1; mvn r0, r2
+        (Use::Write, &[0xe3a0_0005, 0xe1a0_0003, 0xe594_0000][..]),
+        (Use::Write, &[0xe300_0001, 0xe1e0_0002, 0xe8bd_0001]),
+        // mov r3, r0; str r0, [r4]; ldr r1, [r0]; cmp r1, r0; movt r0, #1
+        (Use::Read, &[0xe1a0_3000, 0xe584_0000, 0xe590_1000]),
+        (Use::Read, &[0xe151_0000, 0xe340_0001, 0xe92d_0001]),
+        // strd r0, [r4]; umull r2, r3, r1, r0; svc #0; vmov d0, r1, r0
+        (Use::Read, &[0xe1c4_00f0, 0xe083_2091, 0xef00_0000]),
+        (Use::Read, &[0xec40_1b10, 0xe6ef_0070]),
+        // mov r1, #1; add r1, r1, #0x1000; ldr r1, [r4, #0x100]; str r2, [r4]
+        (Use::None, &[0xe3a0_1001, 0xe281_1a01, 0xe594_1100]),
+        (Use::None, &[0xe584_2000, 0xea00_0000, 0xe12f_ff1e]),
+    ];
+    for (expected, words) in cases {
+        for &word in words {
+            assert_eq!(a32(word, 0), expected, "{word:08x}");
+        }
+    }
+    let cases = [
+        // movs r0, #5; mov r0, r8; adds r0, r2, #1; ldr r0, [r2]; pop {r0}
+        (Use::Write, &[0x2005, 0x4640, 0x1c50, 0x6810, 0xbc01][..]),
+        // ldr r0, [pc, #4]; add r0, sp, #4; uxtb r0, r2; mvns r0, r2
+        (Use::Write, &[0x4801, 0xa801, 0xb2d0, 0x43d0]),
+        // cmp r0, #0; adds r0, #1; mov r8, r0; str r0, [r2]; ldr r1, [r0]
+        (Use::Read, &[0x2800, 0x3001, 0x4680, 0x6010, 0x6801]),
+        // orrs r0, r1; stm r0!, {r1}; push {r0}; str r0, [sp]; svc #0
+        (Use::Read, &[0x4308, 0xc002, 0xb401, 0x9000, 0xdf00]),
+        // movs r1, #1; adds r1, r2, #1; ldr r1, [r2, #4]; nop; bx lr
+        (Use::None, &[0x2101, 0x1c51, 0x6851, 0xbf00, 0x4770]),
+    ];
+    for (expected, words) in cases {
+        for &word in words {
+            assert_eq!(t16(word, 0), expected, "{word:04x}");
+        }
+    }
+    let cases = [
+        // mov.w r0, #1; movw r0, #1; ldr.w r0, [r4, #4]; ldrd r1, r0, [r4]
+        (
+            Use::Write,
+            &[0xf04f_0001, 0xf240_0001, 0xf8d4_0004, 0xe9d4_1000][..],
+        ),
+        // add.w r0, r2, r3
+        (Use::Write, &[0xeb02_0003]),
+        // movt r0, #1; strd r1, r0, [r4]; add.w r2, r0, r3; str.w r0, [r4, #4]
+        (
+            Use::Read,
+            &[0xf2c0_0001, 0xe9c4_1000, 0xeb00_0203, 0xf8c4_0004],
+        ),
+        // umull r2, r3, r1, r0
+        (Use::Read, &[0xfba1_2300]),
+        // mov.w r1, #1; add.w r2, r3, #1
+        (Use::None, &[0xf04f_0101, 0xf103_0201]),
+    ];
+    for (expected, words) in cases {
+        for &word in words {
+            assert_eq!(t32(word, 0), expected, "{word:08x}");
         }
     }
 }

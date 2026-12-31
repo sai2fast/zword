@@ -138,6 +138,7 @@ pub(super) fn read(
                 returns: results.returns.clone(),
                 evidence: Evidence::Returned,
                 received: None,
+                sum: false,
             };
             (returned.then(every), false)
         }
@@ -148,6 +149,7 @@ pub(super) fn read(
                 returns: results.returns.clone(),
                 evidence: Evidence::Returned,
                 received: None,
+                sum: false,
             };
             (Some(proven), false)
         }
@@ -158,6 +160,7 @@ pub(super) fn read(
                 returns: results.second.clone(),
                 evidence: Evidence::Unknown,
                 received: None,
+                sum: false,
             });
             (named, true)
         }
