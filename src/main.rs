@@ -1041,6 +1041,19 @@ enum Command {
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
     },
+    /// What a program is made with and relies on (engine, runtime, packer,
+    /// installer, media interfaces), each with the bytes or files it rests on.
+    Traits {
+        /// A program, another file, or a folder.
+        #[arg(required_unless_present = "list")]
+        path: Option<PathBuf>,
+        /// Run only this criterion (repeatable).
+        #[arg(long)]
+        only: Vec<String>,
+        /// Name every criterion and stop.
+        #[arg(long)]
+        list: bool,
+    },
     /// Page the resources of a PE file (.exe, .dll, .sys, .mui, ...): the
     /// type/name/language tree, decoded string and message tables, version
     /// info, manifests, dialogs, menus, the MUI configuration, and string or
@@ -3277,6 +3290,17 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let page = pe_metadata::read_exports(&path, offset, limit)?;
             println!("{}", serde_json::to_string(&page)?);
+        }
+        Command::Traits { path, only, list } => {
+            if list {
+                for criterion in zword::traits::CRITERIA {
+                    println!("{}\t{}", criterion.id, criterion.title);
+                }
+                return Ok(());
+            }
+            let path = path.ok_or_else(|| anyhow::anyhow!("a path is needed"))?;
+            let report = zword::traits::examine(&path, &only)?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         Command::Resources {
             path,

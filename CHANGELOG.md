@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`zword traits` says what a program is made with.** One JSON answer names what was found and the bytes, import or neighbouring file each finding rests on. What does not apply and what could not be checked are listed apart from what was checked without a finding. The first criterion names the graphics interfaces (Direct3D, DirectDraw, OpenGL, Vulkan, Metal, Glide).
+- **`zword traits` says whether a UPX program can be recovered in full.** `upx-check` unpacks the data in memory (NRV2B, NRV2D, NRV2E, LZMA) and compares lengths and both Adler-32 sums, in PE, ELF and Mach-O files. A header or byte that was changed is named, and such a file is never called intact.
+
 ## 0.2.7 · 2026-12-29
 
 ### Added

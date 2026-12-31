@@ -363,6 +363,23 @@ fn lzma2(input: &[u8], output: &mut Vec<u8>, limit: usize) -> Result<usize, XzEr
     }
 }
 
+/// Decode LZMA data without any header, whose parameters and unpacked length
+/// another format has written down. Bytes behind the data are not looked at.
+pub(crate) fn raw_lzma(
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    packed: &[u8],
+    unpacked: usize,
+) -> Result<Vec<u8>, XzError> {
+    if lc > 8 || lp > 4 || pb > 4 {
+        return Err(invalid("invalid LZMA properties"));
+    }
+    let mut output = Vec::new();
+    LzmaDecoder::new(lc, lp, pb).decode_chunk(packed, &mut output, 0, unpacked)?;
+    Ok(output)
+}
+
 const NUM_STATES: usize = 12;
 const POS_STATES_MAX: usize = 16;
 const PROB_INIT: u16 = 1024;
