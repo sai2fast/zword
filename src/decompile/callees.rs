@@ -4943,6 +4943,10 @@ impl CalleeSource for CalleeNames {
         } else {
             reads.unread_result(address)
         };
+        let answer = answer.or_else(|| {
+            let thumb = view.thumb_calls.then(|| reads.thumb_unread_result(address));
+            thumb.flatten()
+        });
         super::return_uses::visible_unread_result(answer, view)
     }
 

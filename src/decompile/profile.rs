@@ -637,7 +637,8 @@ impl PassSet {
     /// Thumb forms under an `IT` block of `arm32_predicated_ir` as well
     /// ([`SemanticProfile::has_thumb_predicated_effects`]), for what hides no
     /// second half of a result ([`SemanticProfile::has_arm32_by_products`]), for
-    /// a result that a caller reads ([`SemanticProfile::has_arm32_result_reads`]),
+    /// a result that a caller reads ([`SemanticProfile::has_arm32_result_reads`])
+    /// or that none does ([`SemanticProfile::has_arm32_unread_results`]),
     /// and for the names of the run-time helpers
     /// ([`SemanticProfile::has_arm32_helpers`]).
     pub const OUTPUTS_026: Self = Self(1 << 91);
@@ -1248,6 +1249,7 @@ impl SemanticProfile {
             second_calls: self.has_pair_result_calls(),
             entries: self.has_outputs_025_later(),
             body: self.has_outputs_025_later(),
+            thumb_calls: false,
         }
     }
 
@@ -1458,6 +1460,13 @@ impl SemanticProfile {
     /// layers of both.
     pub(crate) const fn has_arm32_result_reads(&self) -> bool {
         self.has_outputs_026() && self.has_thumb_coprocessors() && !self.has_x64_call_evidence()
+    }
+
+    /// Whether the callers of a Thumb function of a linked ELF executable say
+    /// that nobody uses what it leaves in R0 (`return_uses::thumb_calls`), in
+    /// the same graphs.
+    pub(crate) const fn has_arm32_unread_results(&self) -> bool {
+        self.has_outputs_026()
     }
 
     pub(crate) const fn has_shown_stores(&self) -> bool {

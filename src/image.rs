@@ -797,6 +797,9 @@ pub(crate) struct ArmModeIndex {
     vfp_arguments: bool,
     /// What the file says of floating-point parameters ([`arm32_float_abi`]).
     float_abi: Option<bool>,
+    /// Whether the sections in memory have the names a linker gives them that
+    /// packs no initial data (`Image::arm32_has_plain_sections`).
+    plain_sections: bool,
     /// The executable sections, sorted and disjoint. Read by v134 discovery
     /// only (`Image::arm32_code_section`).
     code_sections: Vec<Range<u64>>,
@@ -4509,6 +4512,15 @@ impl Image {
     pub(crate) fn arm32_float_abi(&self) -> Option<bool> {
         (self.info.format == "elf" && self.elf_metadata.arm32)
             .then(|| self.arm32_mode_index().ok()?.float_abi)?
+    }
+
+    /// Whether every section in memory has a name that starts with a dot, as in
+    /// what GNU ld and LLD link. The linkers of Arm and IAR name them otherwise,
+    /// and can store the initial data packed, as that of TI does in `.cinit`:
+    /// the file then does not show the addresses it holds.
+    pub(crate) fn arm32_has_plain_sections(&self) -> bool {
+        self.arm32_mode_index()
+            .is_ok_and(|index| index.plain_sections)
     }
 
     pub(crate) fn arm32_elf_core_mode(&self, address: u64) -> Option<ArmMode> {
@@ -9128,6 +9140,14 @@ fn arm32_mode_index<'data, R: ReadRef<'data>>(
         attributes,
         vfp_arguments,
         float_abi: arm32_float_abi(e_flags, attributes),
+        plain_sections: object.sections().all(|section| {
+            let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+                return false;
+            };
+            let name = section.name_bytes().unwrap_or_default();
+            !sh_flags.contains(elf::SHF_ALLOC)
+                || name.starts_with(b".") && !name.starts_with(b".cinit")
+        }),
         code_sections: extents.iter().map(|extent| (*extent).clone()).collect(),
         ..ArmModeIndex::default()
     };

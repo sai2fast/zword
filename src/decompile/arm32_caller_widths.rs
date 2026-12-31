@@ -180,7 +180,7 @@ impl CallerWidths {
 
 /// What the straight line knows of a register.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Class {
+pub(super) enum Class {
     #[default]
     Other,
     Load8,
@@ -221,7 +221,7 @@ impl Class {
 
 /// What one instruction does, as far as the sweep follows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Effect {
+pub(super) enum Effect {
     /// Writes none of R0 to R12.
     Nothing,
     /// A push of LR: the prologue of a function, reached through some call.
@@ -655,7 +655,7 @@ fn level(flags: u8) -> u8 {
 
 /// Visit each Thumb instruction of `bytes` at `address` in order, with its
 /// address, length, effect and, for a table, the addresses it enters.
-fn walk(
+pub(super) fn walk(
     address: u64,
     bytes: &[u8],
     boundary: &dyn Fn(u64) -> bool,
@@ -748,7 +748,7 @@ fn write(reg: u32, class: Class) -> Effect {
     }
 }
 
-fn t16(h: u32, bytes: &[u8], pc: u64) -> Effect {
+pub(super) fn t16(h: u32, bytes: &[u8], pc: u64) -> Effect {
     let d = h & 7;
     let high = h >> 8 & 7;
     if let Some((target, _, flow)) = direct(ArmMode::Thumb, bytes, pc) {
@@ -860,7 +860,7 @@ fn expand(imm: u32) -> u32 {
     }
 }
 
-fn t32(a: u32, b: u32, bytes: &[u8], pc: u64) -> Effect {
+pub(super) fn t32(a: u32, b: u32, bytes: &[u8], pc: u64) -> Effect {
     let n = a & 15;
     let t = b >> 12 & 15;
     let d = b >> 8 & 15;

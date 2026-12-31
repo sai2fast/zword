@@ -3497,6 +3497,14 @@ fn typed_text(
     }
     // The return-types layer: a result every caller in the
     // image ignores is no result.
+    let thumb = side.is_some_and(|side| {
+        let elf = side.format == "elf" && side.architecture == "arm";
+        elf && side.arm_mode == Some(ArmMode::Thumb)
+    });
+    let view = super::return_uses::UnreadView {
+        thumb_calls: thumb && profile.has_arm32_unread_results(),
+        ..profile.unread_view()
+    };
     let unread = (profile.has_return_types() && profile.has_library_types())
         .then(|| {
             super::return_uses::forget_unread_result(
@@ -3505,7 +3513,7 @@ fn typed_text(
                 callees,
                 profile.has_source_structure(),
                 profile.has_call_boundaries(),
-                profile.unread_view(),
+                view,
                 float_kept,
             )
         })

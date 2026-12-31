@@ -1299,8 +1299,12 @@ fn evidence(
     let outside = || call_boundaries && callees.exported_entry(entry);
     // Only `ReachedCalls::second` is read here.
     let unread_view = unread_view.without_float_calls();
+    // Of ARM32 code only the handlers are asked for here. A log of the run
+    // gives back what the text asked, too (`UnreadView::thumb_calls`).
+    let arm32 = matches!(convention, PairConvention::Aapcs32 { .. });
     if super::return_uses::unread_result_for(callees, entry, unread_view).is_some_and(|unread| {
         own_jumps(&unread.jumps)
+            && !(arm32 && unread.vector.is_none())
             // RDX that reaches a call is not known to be unread: the
             // second-register evidence below says what the callee does.
             && !(view.rdx_calls && unread.reached_calls.visible(unread_view).second)

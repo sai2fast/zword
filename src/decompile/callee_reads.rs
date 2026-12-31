@@ -2787,6 +2787,10 @@ pub struct StoredReads {
     /// The direct calls of a 32-bit image, for what a caller does with the
     /// second half of a result.
     direct_calls: OnceLock<Option<super::return_uses::second_half::DirectCalls>>,
+    /// The calls of a Thumb image, for what follows them.
+    thumb_calls: OnceLock<Option<super::return_uses::thumb_calls::ThumbCalls>>,
+    /// The answers of [`Self::thumb_unread_result`].
+    thumb_unread: Mutex<HashMap<ThumbKey, Option<Arc<UnreadResult>>>>,
     /// Whether the image holds no code of the Go compiler
     /// (`Image::holds_no_go`).
     no_go: OnceLock<bool>,
@@ -2822,6 +2826,9 @@ pub struct StoredReads {
 /// the entry, the analyzer, and whether the functions that the headers of a
 /// runtime declare without a result count as such.
 type LeftKey = (u64, crate::analysis::AnalysisProfile, bool);
+
+/// The key of [`StoredReads::thumb_unread_result`].
+type ThumbKey = (u64, crate::analysis::AnalysisProfile);
 
 /// The key of [`StoredReads::x8_code`].
 type X8CodeKey = (u64, crate::analysis::AnalysisProfile, bool);
@@ -3028,6 +3035,8 @@ impl StoredReads {
             lifted: Default::default(),
             branches: OnceLock::new(),
             direct_calls: OnceLock::new(),
+            thumb_calls: OnceLock::new(),
+            thumb_unread: Mutex::new(HashMap::new()),
             no_go: OnceLock::new(),
             left_answers: Mutex::new(HashMap::new()),
             never_kept: Mutex::new(HashMap::new()),
@@ -3951,6 +3960,19 @@ impl StoredReads {
             .unwrap_or_else(|error| error.into_inner());
         keep(&mut unread, MAX_CACHED, entry, found.clone());
         found
+    }
+
+    /// As `unread_result` for a Thumb function of a linked ELF executable
+    /// (`return_uses::thumb_calls`), which the caller index says nothing of.
+    pub(crate) fn thumb_unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        use super::return_uses::thumb_calls::ThumbCalls;
+        let image = self.image()?;
+        let analysis = question_analysis_profile();
+        self.keep(&self.thumb_unread, (entry, analysis), || {
+            let calls = self.thumb_calls.get_or_init(|| ThumbCalls::build(image));
+            let found = calls.as_ref()?.unread_result(image, analysis, entry);
+            found.map(Arc::new)
+        })
     }
 
     /// As `unread_result` with the calls a floating-point result register

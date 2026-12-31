@@ -1138,6 +1138,7 @@ fn a_float_register_that_reaches_a_call_is_recorded() {
         second_calls: true,
         entries: false,
         body: false,
+        thumb_calls: false,
     };
     let newest = visible_unread_result(unread, both).unwrap();
     assert_eq!(
@@ -2085,6 +2086,7 @@ fn the_answer_without_float_calls_is_the_rest_of_the_answer() {
                 second_calls: true,
                 entries: true,
                 body: true,
+                thumb_calls: false,
             };
             let full = index.unread_result(entry);
             let plain = index.unread_result_without_float_calls(entry);
