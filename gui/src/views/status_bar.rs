@@ -677,11 +677,12 @@ fn hms(seconds_of_day: u32) -> String {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn local_seconds_of_day(secs: i64) -> u32 {
     let time = secs as libc::time_t;
-    // SAFETY: `tm` is plain data (a null zone pointer is valid), and
-    // localtime_r writes only into it.
+    // SAFETY: `tm` is plain C data (a null zone pointer is valid when zeroed).
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `time` and `tm` are valid, exclusively borrowed stack locals.
     let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
     if ok {
         (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) as u32

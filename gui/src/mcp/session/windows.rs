@@ -62,6 +62,7 @@ pub(crate) fn check_staging_path(path: &Path) -> io::Result<()> {
         .encode_wide()
         .chain([0])
         .collect::<Vec<_>>();
+    // SAFETY: `drive` is NUL-terminated UTF-16 and lives for the call.
     // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK
     if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6) {
         return Err(refused());
@@ -87,7 +88,9 @@ pub(crate) fn create_staging_dir(path: &Path) -> io::Result<()> {
     };
     use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS};
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-    let user = User::read(unsafe { GetCurrentProcess() })?;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle and has no preconditions.
+    let current = unsafe { GetCurrentProcess() };
+    let user = User::read(current)?;
     let mut buffer = [0_u32; 64]; // ACL header and one ACE with a SID of at most 68 bytes
     let acl = buffer.as_mut_ptr().cast::<ACL>();
     let mut descriptor = SECURITY_DESCRIPTOR::default();
@@ -103,19 +106,46 @@ pub(crate) fn create_staging_dir(path: &Path) -> io::Result<()> {
         .chain([0])
         .collect::<Vec<_>>();
     // The absolute descriptor, ACL and user token storage all outlive CreateDirectoryW.
-    let created = unsafe {
-        InitializeAcl(acl, std::mem::size_of_val(&buffer) as u32, ACL_REVISION) != 0
-            && AddAccessAllowedAceEx(
+    // SAFETY: `buffer` is aligned for `ACL`, exclusively borrowed, and valid for its size.
+    let ok =
+        unsafe { InitializeAcl(acl, std::mem::size_of_val(&buffer) as u32, ACL_REVISION) } != 0;
+    let ok = ok && {
+        // SAFETY: `acl` was just initialized in `buffer`; `user.sid()` is a
+        // valid SID whose storage outlives this call.
+        let added = unsafe {
+            AddAccessAllowedAceEx(
                 acl,
                 ACL_REVISION,
                 OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                 FILE_ALL_ACCESS,
                 user.sid(),
-            ) != 0
-            && InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) != 0
-            && SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0
-            && SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
-            && CreateDirectoryW(name.as_ptr(), &attributes) != 0
+            )
+        };
+        added != 0
+    };
+    let ok = ok && {
+        // SAFETY: `sd` points to the exclusively borrowed local `descriptor`.
+        let initialized = unsafe { InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) };
+        initialized != 0
+    };
+    let ok = ok && {
+        // SAFETY: `sd` and `acl` are initialized and outlive this call and
+        // the `CreateDirectoryW` call below.
+        let dacl_set = unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) };
+        dacl_set != 0
+    };
+    let ok = ok && {
+        // SAFETY: `sd` is an initialized security descriptor borrowed exclusively.
+        let control_set =
+            unsafe { SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) };
+        control_set != 0
+    };
+    let created = ok && {
+        // SAFETY: `name` is NUL-terminated UTF-16; `attributes` points to
+        // the initialized `descriptor`, `acl`, and `user` SID storage, all
+        // alive for the duration of the call.
+        let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
+        created != 0
     };
     if !created {
         return Err(io::Error::last_os_error());
@@ -165,10 +195,14 @@ fn check_file(file: &File, directory: bool) -> io::Result<()> {
             "Zword session metadata is not at its expected private file type.",
         ));
     }
-    let user = User::read(unsafe { GetCurrentProcess() })?;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle and has no preconditions.
+    let current = unsafe { GetCurrentProcess() };
+    let user = User::read(current)?;
     let mut owner: PSID = null_mut();
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `file` owns a live handle; the out-pointers are valid locals.
+    // The returned `descriptor` is immediately wrapped for `LocalFree` on drop.
     let status = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
@@ -192,6 +226,8 @@ fn check_file(file: &File, directory: bool) -> io::Result<()> {
     }
     let mut control = 0;
     let mut revision = 0;
+    // SAFETY: `descriptor.0` is non-null and kept alive by `descriptor`;
+    // `control` and `revision` are valid stack out-pointers.
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -204,16 +240,23 @@ fn check_file(file: &File, directory: bool) -> io::Result<()> {
 }
 
 fn private_acl(dacl: *const ACL, user: PSID) -> io::Result<bool> {
+    // SAFETY: `check_file` ensures `dacl` is non-null and points into a live
+    // security descriptor returned by `GetSecurityInfo`.
     if unsafe { IsValidAcl(dacl) } == 0 {
         return Ok(false);
     }
     // Zword creates ordinary allow ACEs for the current user, SYSTEM, and
     // Administrators. An unrecognized ACE is outside that contract.
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+    // SAFETY: `IsValidAcl(dacl)` succeeded, so `dacl` points to a readable ACL header.
+    let ace_count = u32::from(unsafe { (*dacl).AceCount });
+    for index in 0..ace_count {
         let mut ace: *mut c_void = null_mut();
+        // SAFETY: `dacl` is valid, `index < ace_count`, and `ace` is a valid out-pointer.
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `GetAce` succeeded, so `ace` points to a valid, aligned ACE
+        // header inside the live ACL buffer.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
         if header.AceType == 1 {
             // ACCESS_DENIED_ACE_TYPE
@@ -224,6 +267,8 @@ fn private_acl(dacl: *const ACL, user: PSID) -> io::Result<bool> {
         {
             return Ok(false);
         }
+        // SAFETY: `header.AceType` is `ACCESS_ALLOWED_ACE_TYPE` and `AceSize`
+        // covers `ACCESS_ALLOWED_ACE`, so `SidStart` marks the start of its SID.
         let sid = unsafe { addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast() };
         if !trusted_sid(sid, user) {
             return Ok(false);
@@ -233,13 +278,25 @@ fn private_acl(dacl: *const ACL, user: PSID) -> io::Result<bool> {
 }
 
 fn trusted_sid(sid: PSID, current: PSID) -> bool {
-    !sid.is_null()
-        && unsafe {
-            IsValidSid(sid) != 0
-                && (EqualSid(sid, current) != 0
-                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
-        }
+    if sid.is_null() {
+        return false;
+    }
+    // SAFETY: `sid` is non-null and points into a live security descriptor or
+    // ACL entry owned by the caller.
+    if unsafe { IsValidSid(sid) } == 0 {
+        return false;
+    }
+    // SAFETY: `IsValidSid(sid)` succeeded; `current` comes from a live `User` buffer.
+    if unsafe { EqualSid(sid, current) } != 0 {
+        return true;
+    }
+    // SAFETY: `IsValidSid(sid)` succeeded.
+    if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0 {
+        return true;
+    }
+    // SAFETY: `IsValidSid(sid)` succeeded.
+    let is_admins = unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) };
+    is_admins != 0
 }
 
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
@@ -247,6 +304,8 @@ struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is non-null, allocated by `GetSecurityInfo`, and
+            // freed exactly once here.
             unsafe { LocalFree(self.0) };
         }
     }
@@ -257,16 +316,21 @@ struct User(Vec<usize>);
 impl User {
     fn read(process: HANDLE) -> io::Result<Self> {
         let mut token = null_mut();
+        // SAFETY: `process` is a valid process handle and `token` is a valid out-pointer.
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `OpenProcessToken` succeeded and returned a newly opened handle.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         let mut size = 0;
+        // SAFETY: `token` is live; a null buffer with length 0 queries the required size.
         unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size) };
         if size < std::mem::size_of::<TOKEN_USER>() as u32 || size > 65536 {
             return Err(invalid("Invalid Zword session process token."));
         }
         let mut bytes = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: `token` is live and `bytes` is a `usize`-aligned buffer of at
+        // least `size` writable bytes, exclusively borrowed for the call.
         if unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -283,22 +347,29 @@ impl User {
     }
 
     fn sid(&self) -> PSID {
+        // SAFETY: `User::read` allocated `self.0` with `usize` alignment and
+        // length at least `size_of::<TOKEN_USER>()`, initialized by `GetTokenInformation`.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 }
 
 pub(super) fn process_is_current_user(pid: u32) -> bool {
+    // SAFETY: `OpenProcess` takes no pointers and returns a new handle or null.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return false;
     }
+    // SAFETY: `OpenProcess` succeeded and returned a non-null handle owned here.
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     let Ok(peer) = User::read(process.as_raw_handle()) else {
         return false;
     };
-    let Ok(current) = User::read(unsafe { GetCurrentProcess() }) else {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle and has no preconditions.
+    let current_process = unsafe { GetCurrentProcess() };
+    let Ok(current) = User::read(current_process) else {
         return false;
     };
+    // SAFETY: both `User` values hold valid SIDs populated by `GetTokenInformation`.
     unsafe { EqualSid(peer.sid(), current.sid()) != 0 }
 }
 
@@ -310,6 +381,8 @@ pub(super) fn connect(entry: &SessionEntry) -> io::Result<Streams> {
         .collect::<Vec<_>>();
     let started = Instant::now();
     let handle = loop {
+        // SAFETY: `path` is NUL-terminated UTF-16 and live for the call; all
+        // other pointer arguments are null.
         let value = unsafe {
             CreateFileW(
                 path.as_ptr(),
@@ -322,6 +395,7 @@ pub(super) fn connect(entry: &SessionEntry) -> io::Result<Streams> {
             )
         };
         if value != INVALID_HANDLE_VALUE {
+            // SAFETY: `CreateFileW` succeeded and returned a handle owned here.
             break unsafe { OwnedHandle::from_raw_handle(value) };
         }
         let error = io::Error::last_os_error();
@@ -329,11 +403,13 @@ pub(super) fn connect(entry: &SessionEntry) -> io::Result<Streams> {
         if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) || remaining.is_zero() {
             return Err(error);
         }
+        // SAFETY: `path` is NUL-terminated UTF-16 and live for the call.
         if unsafe { WaitNamedPipeW(path.as_ptr(), millis(remaining)) } == 0 {
             return Err(io::Error::last_os_error());
         }
     };
     let mut pid = 0;
+    // SAFETY: `handle` is a live named-pipe handle; `pid` is a valid out-pointer.
     if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -378,7 +454,8 @@ impl Pipe {
         let mut closed = self.closed.lock().unwrap();
         if !*closed {
             *closed = true;
-            // No new operations can be submitted after this lock is acquired.
+            // SAFETY: `self.handle` is live and holding `self.closed` guarantees
+            // no new overlapped operations can be submitted while cancelling.
             unsafe { CancelIoEx(self.handle.as_raw_handle(), null()) };
         }
     }
@@ -393,10 +470,12 @@ impl PipeStream {
     fn transfer(&self, initiate: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> io::Result<usize> {
         // Keep this operation's event and OVERLAPPED alive through completion
         // or cancellation. The caller also keeps its buffer alive in this scope.
+        // SAFETY: all pointer arguments are null; creates a manual-reset event.
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `CreateEventW` succeeded and returned a non-null handle owned here.
         let event = unsafe { OwnedHandle::from_raw_handle(event) };
         let mut operation = OVERLAPPED {
             hEvent: event.as_raw_handle(),
@@ -420,15 +499,18 @@ impl PipeStream {
         }
         let mut transferred = 0;
         let wait = self.timeout.map_or(INFINITE, millis);
+        // SAFETY: `handle` is live; `operation` and `transferred` stay on the
+        // stack through completion or cancellation, and `event` owns `hEvent`.
         if unsafe { GetOverlappedResultEx(handle, &operation, &mut transferred, wait, 0) } == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
                 // Cancellation is asynchronous. Wait until the OS no longer
                 // references our stack operation or the caller's buffer.
-                unsafe {
-                    CancelIoEx(handle, &operation);
-                    GetOverlappedResult(handle, &operation, &mut transferred, 1);
-                }
+                // SAFETY: `handle` is live and `operation` is the pending stack `OVERLAPPED`.
+                unsafe { CancelIoEx(handle, &operation) };
+                // SAFETY: waiting (`bWait = 1`) ensures the OS finishes touching
+                // `operation` and the caller's buffer before this frame returns.
+                unsafe { GetOverlappedResult(handle, &operation, &mut transferred, 1) };
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Zword session I/O timed out.",
@@ -446,8 +528,11 @@ impl Read for PipeStream {
             return Ok(0);
         }
         let size = buffer.len().min(u32::MAX as usize) as u32;
-        match self.transfer(|handle, operation| unsafe {
-            ReadFile(handle, buffer.as_mut_ptr(), size, null_mut(), operation)
+        match self.transfer(|handle, operation| {
+            // SAFETY: `handle` is a live overlapped pipe handle; `buffer` has
+            // `size` writable bytes and `self.transfer` keeps both `buffer` and
+            // `operation` alive until the I/O completes or is cancelled.
+            unsafe { ReadFile(handle, buffer.as_mut_ptr(), size, null_mut(), operation) }
         }) {
             Err(error)
                 if matches!(
@@ -468,8 +553,11 @@ impl Write for PipeStream {
             return Ok(0);
         }
         let size = buffer.len().min(u32::MAX as usize) as u32;
-        self.transfer(|handle, operation| unsafe {
-            WriteFile(handle, buffer.as_ptr(), size, null_mut(), operation)
+        self.transfer(|handle, operation| {
+            // SAFETY: `handle` is a live overlapped pipe handle; `buffer` has
+            // `size` readable bytes and `self.transfer` keeps both `buffer` and
+            // `operation` alive until the I/O completes or is cancelled.
+            unsafe { WriteFile(handle, buffer.as_ptr(), size, null_mut(), operation) }
         })
     }
 
@@ -510,6 +598,8 @@ mod tests {
             .encode_wide()
             .chain([0])
             .collect::<Vec<_>>();
+        // SAFETY: `path` is NUL-terminated UTF-16 and live for the call; security
+        // attributes pointer is null.
         let server = unsafe {
             CreateNamedPipeW(
                 path.as_ptr(),
@@ -528,7 +618,10 @@ mod tests {
             "{}",
             io::Error::last_os_error()
         );
+        // SAFETY: `CreateNamedPipeW` returned a valid handle owned exclusively here.
         let mut server = File::from(unsafe { OwnedHandle::from_raw_handle(server) });
+        // SAFETY: `path` is NUL-terminated UTF-16 and live for the call; other
+        // pointer arguments are null.
         let client = unsafe {
             CreateFileW(
                 path.as_ptr(),
@@ -547,6 +640,7 @@ mod tests {
             io::Error::last_os_error()
         );
         let pipe = Arc::new(Pipe {
+            // SAFETY: `CreateFileW` returned a valid handle owned exclusively here.
             handle: unsafe { OwnedHandle::from_raw_handle(client) },
             closed: Mutex::new(false),
         });

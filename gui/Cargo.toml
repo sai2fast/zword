@@ -87,3 +87,31 @@ windows-sys = { version = "0.61", features = [
 
 [profile.release]
 opt-level = 3
+
+# Match the root package's safety lints. `unsafe` is denied except where an
+# `allow(unsafe_code)` opts out for foreign calls the standard library does
+# not cover:
+# - modules in mcp::session: `unix`, `windows`;
+# - single functions: file_dialog (two), import_stage::identity (Windows),
+#   paths::ensure_private_dir (Unix), mcp::client::wait_at_exit (Unix),
+#   mcp::client::watch_exit (Unix), views::status_bar::local_seconds_of_day
+#   (Unix), and four Unix tests (mcp::client: three, tab::health: one).
+# `undocumented_unsafe_blocks` requires a `// SAFETY:` comment at every unsafe
+# block and `unsafe impl`. It cannot tell whether the comment is true; a review
+# must.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+non_ascii_idents = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+transmute_undefined_repr = "deny"
+cast_ptr_alignment = "deny"
+as_ptr_cast_mut = "deny"
+fn_to_numeric_cast_any = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

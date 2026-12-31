@@ -148,6 +148,7 @@ pub fn create_private_dir_if_missing(path: &Path) -> io::Result<()> {
 
 /// Create `path` (and missing parents) and require the final directory to be
 /// a real directory that only the current user can use.
+#[cfg_attr(unix, allow(unsafe_code))]
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -180,6 +181,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             ));
         }
         use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
         if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
             return Err(io::Error::new(

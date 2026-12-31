@@ -187,6 +187,7 @@ pub(super) fn open_private_file(path: &Path) -> io::Result<File> {
 }
 
 fn private(metadata: &Metadata) -> bool {
+    // SAFETY: `geteuid` takes no pointers or preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
@@ -195,6 +196,8 @@ pub(super) fn process_is_current_user(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
+    // SAFETY: with signal 0 and a positive `pid`, `kill` sends no signal and
+    // only checks process existence and permission.
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
@@ -241,6 +244,8 @@ fn check_peer(socket: &UnixStream, pid: u32) -> io::Result<()> {
         gid: 0,
     };
     let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `socket` owns a live Unix stream fd; `peer` and `size` are
+    // initialized, exclusively borrowed locals matching `SO_PEERCRED`.
     let status = unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),
@@ -253,7 +258,9 @@ fn check_peer(socket: &UnixStream, pid: u32) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    if peer.uid != unsafe { libc::geteuid() } || u32::try_from(peer.pid) != Ok(pid) {
+    // SAFETY: `geteuid` takes no pointers or preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if peer.uid != euid || u32::try_from(peer.pid) != Ok(pid) {
         return Err(invalid(
             "Zword session socket peer did not match the registry.",
         ));
@@ -265,10 +272,14 @@ fn check_peer(socket: &UnixStream, pid: u32) -> io::Result<()> {
 fn check_peer(socket: &UnixStream, _pid: u32) -> io::Result<()> {
     let mut uid = 0;
     let mut gid = 0;
+    // SAFETY: `socket` owns a live Unix stream fd; `uid` and `gid` are
+    // exclusively borrowed locals of the types `getpeereid` expects.
     if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if uid != unsafe { libc::geteuid() } {
+    // SAFETY: `geteuid` takes no pointers or preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if uid != euid {
         return Err(invalid(
             "Zword session socket peer is owned by a different user.",
         ));
