@@ -4811,6 +4811,7 @@ pub(crate) fn lift_function_for_schema_x1(
         false,
         false,
         false,
+        false,
         None,
     )
 }
@@ -4834,6 +4835,7 @@ pub(crate) fn lift_function_with_apcs_frames(
         true,
         false,
         false,
+        false,
         None,
     )
 }
@@ -4855,6 +4857,7 @@ pub(crate) fn lift_function_for_schema_thumb_coprocessors(
         false,
         false,
         true,
+        false,
         false,
         false,
         false,
@@ -5010,6 +5013,7 @@ pub(crate) fn lift_function_for_profile(
         profile.has_thumb_coprocessors(),
         profile.has_arm32_apcs_frames(),
         profile.has_arm32_predicated_effects(),
+        profile.has_thumb_predicated_effects(),
         profile.has_outputs_025_later(),
         tag_schema,
     );
@@ -5209,6 +5213,7 @@ fn lift_function_with_leavew(
         false,
         false,
         false,
+        false,
         None,
     )
 }
@@ -5224,6 +5229,7 @@ fn lift_function_with_layers(
     thumb_coprocessors: bool,
     apcs_frames: bool,
     predicated_effects: bool,
+    thumb_predicated_effects: bool,
     outputs_025: bool,
     ldg_schema: Option<u32>,
 ) -> FunctionIr {
@@ -5254,6 +5260,15 @@ fn lift_function_with_layers(
         );
     let predicated_effects = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Arm);
     let thumb_carry = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb);
+    // Thumb code of the formats that take bit 89, which a GBA ROM does not.
+    let thumb_effects =
+        thumb_carry && thumb_predicated_effects && graph.format != crate::gba::FORMAT;
+    let layer = |mode| arm32_ir::predicated::Layer {
+        mode,
+        schema: schema_version,
+        thumb_coprocessors,
+        apcs_frames,
+    };
     // Per block, the instructions whose effects run under a branch on their
     // condition (`arm32_ir::predicated`).
     let mut guarded_effects = vec![Vec::new(); graph.blocks.len()];
@@ -5573,10 +5588,30 @@ fn lift_function_with_layers(
                                     guarded = predicated.guarded;
                                     predicated.ir
                                 }
-                                None => thumb_carry
-                                    .then(|| arm32_ir::carry::lift(record, mode, &lifted))
-                                    .flatten()
-                                    .unwrap_or(lifted),
+                                None => {
+                                    let thumb = thumb_effects
+                                        .then(|| {
+                                            arm32_ir::predicated::lift_thumb(
+                                                graph,
+                                                record,
+                                                &lifted,
+                                                last.then_some(&block.successors[..]),
+                                                layer(mode),
+                                            )
+                                        })
+                                        .flatten();
+                                    guarded = thumb.as_ref().is_some_and(|thumb| thumb.guarded);
+                                    thumb
+                                        .map(|thumb| thumb.ir)
+                                        .or_else(|| {
+                                            thumb_carry
+                                                .then(|| {
+                                                    arm32_ir::carry::lift(record, mode, &lifted)
+                                                })
+                                                .flatten()
+                                        })
+                                        .unwrap_or(lifted)
+                                }
                             }
                         }
                     } else {
@@ -5641,7 +5676,7 @@ fn lift_function_with_layers(
                             LiftStatus::Opaque => 2,
                         }] += 1;
                     }
-                    if predicated_effects {
+                    if predicated_effects || thumb_effects {
                         guarded_effects.push(guarded);
                     }
                     lifted
@@ -5660,7 +5695,9 @@ fn lift_function_with_layers(
             *count += more;
         }
     }
-    if predicated_effects {
+    if (predicated_effects || thumb_effects)
+        && let Some(mode) = graph.arm_mode
+    {
         blocks = blocks
             .into_iter()
             .zip(&graph.blocks)
@@ -5671,14 +5708,16 @@ fn lift_function_with_layers(
                         &source.instructions,
                         block,
                         guarded,
-                        schema_version,
-                        apcs_frames,
+                        layer(mode),
                     )
                 } else {
                     vec![block]
                 }
             })
             .collect();
+        if thumb_effects {
+            arm32_ir::predicated::drop_borrowed_returns(graph, &mut blocks);
+        }
     }
     if schema_version >= I386_ABI_IR_SCHEMA_VERSION && graph.architecture == "i386" {
         // Calls to frame helpers become exact composed effects.

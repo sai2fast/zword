@@ -171,12 +171,14 @@ pub(super) fn program_32(
     let mut names = vec![0_u8];
     let mut symbols = vec![0_u8; 16];
     for number in 0..functions.len() as u64 {
-        // A global function of the first section.
+        // A global function of the first section. `a=b` gives it two names.
         let info = 0x12 | 1 << 16;
         let start = TEXT + number * SLOT;
-        symbols.extend_from_slice(&words(&[names.len() as u64, start, SLOT, info]));
-        names.extend_from_slice(name(number).as_bytes());
-        names.push(0);
+        for name in name(number).split('=') {
+            symbols.extend_from_slice(&words(&[names.len() as u64, start, SLOT, info]));
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
     }
     let sections = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
     let mut file = vec![0_u8; 0x100];

@@ -102,30 +102,29 @@ fn a_value_that_only_the_next_call_could_take_is_not_shown() {
     }
 }
 
-/// A call under a condition. In A32 code the value behind it is the caller's
-/// own where the call does not run, and what the callee says where it does. A
-/// Thumb IT block with a call is not modeled: no result is named.
+/// A call under a condition, in A32 code or a Thumb `IT` block. The value
+/// behind it is the caller's own where the call does not run, and what the
+/// callee says where it does.
 #[test]
 fn a_call_under_a_condition_is_asked_about_as_well() {
     let names = ["by_if_round", "by_if_loads_two", "by_if_unknown"];
-    let answers = both_answers::answers("second_registers/second.arm", &names);
-    for ((name, results), (answer, reasons)) in names.iter().zip([0, 1, 1]).zip(&answers) {
-        let text = answer["pseudocode"].as_str().unwrap();
-        let context = format!("{name}: {reasons:?} {text}");
-        assert_eq!(text.matches(RESULT).count(), results, "{context}");
-        assert!(
-            text.contains("(uint32_t arm_r0, uint32_t arm_r1)"),
-            "{context}"
-        );
-        assert!(text.contains("if (arm_r1 == 0)"), "{context}");
-        let open = reasons.iter().any(|reason| reason.contains(REASON));
-        assert_eq!(open, *name == "by_if_unknown", "{context}");
-    }
-    for (answer, reasons) in both_answers::answers("second_registers/second.thumb", &names) {
-        let text = answer["pseudocode"].as_str().unwrap();
-        assert!(!text.contains(RESULT), "{reasons:?} {text}");
-        assert!(text.contains("unknown_arm_r1_"), "{reasons:?} {text}");
-        assert_eq!(answer["status"], "partial", "{reasons:?} {text}");
+    for file in [
+        "second_registers/second.arm",
+        "second_registers/second.thumb",
+    ] {
+        let answers = both_answers::answers(file, &names);
+        for ((name, results), (answer, reasons)) in names.iter().zip([0, 1, 1]).zip(&answers) {
+            let text = answer["pseudocode"].as_str().unwrap();
+            let context = format!("{file} {name}: {reasons:?} {text}");
+            assert_eq!(text.matches(RESULT).count(), results, "{context}");
+            assert!(
+                text.contains("(uint32_t arm_r0, uint32_t arm_r1)"),
+                "{context}"
+            );
+            assert!(text.contains("if (arm_r1 == 0)"), "{context}");
+            let open = reasons.iter().any(|reason| reason.contains(REASON));
+            assert_eq!(open, *name == "by_if_unknown", "{context}");
+        }
     }
 }
 

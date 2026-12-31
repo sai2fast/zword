@@ -30,6 +30,9 @@ mod arm32_carry_text_tests;
 mod arm32_float_results;
 #[cfg(test)]
 mod arm32_float_results_tests;
+mod arm32_helpers;
+#[cfg(test)]
+mod arm32_helpers_tests;
 #[cfg(test)]
 mod arm32_predicated_tests;
 #[cfg(test)]
@@ -281,6 +284,8 @@ pub mod tailcall;
 mod target_order;
 #[cfg(test)]
 mod target_order_tests;
+#[cfg(test)]
+mod thumb_it_tests;
 pub mod tokens;
 pub mod unwind_parts;
 #[cfg(test)]

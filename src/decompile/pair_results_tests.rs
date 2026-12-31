@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::*;
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph};
 use crate::decompile::DecompilationStatus;
+use crate::decompile::arm32_predicated_tests;
 use crate::decompile::calls::{CalleeSource, NoCallees};
 use crate::decompile::hir::{Function, IssueKind};
 use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
@@ -1135,6 +1136,60 @@ fn a_pop_or_an_implicit_output_changes_nothing() {
     unchanged(&sysv(&[&[0x89, 0xf8], &[0x99], &[0xf7, 0xfe], X86_RET]));
     // ldr x2, [x1], #8; mov x0, x2; ret: X1 is written back as a base.
     unchanged(&aapcs(&[0xf840_8422, 0xaa02_03e0, 0xd65f_03c0]));
+}
+
+/// GCC pushes and pops R3 to align the stack, and a 16-bit `MOVS` writes flags
+/// that nothing asks for: R1 may be the second half of a result beside both. It
+/// is none where R2 is popped with it, or where its carry is read behind a
+/// `MOVS`, which leaves it as it was.
+#[test]
+fn a_popped_r3_or_the_flags_of_a_move_hide_no_second_half() {
+    let rows: [(&[&[u8]], bool, bool); 5] = [
+        // push {r3, lr}; mov.w r1, #5; mov.w r0, #1; pop {r3, pc}
+        (
+            &[
+                &[0x08, 0xb5],
+                &[0x4f, 0xf0, 0x05, 0x01],
+                &[0x4f, 0xf0, 0x01, 0x00],
+                &[0x08, 0xbd],
+            ],
+            false,
+            true,
+        ),
+        // movs r1, #5; movs r0, #1; bx lr
+        (&[&[0x05, 0x21], &[0x01, 0x20], &[0x70, 0x47]], false, true),
+        // push {r0, lr}; movs r0, #1; pop {r1, pc}
+        (&[&[0x01, 0xb5], &[0x01, 0x20], &[0x02, 0xbd]], true, true),
+        // push {r0, r1, lr}; movs r0, #1; pop {r1, r2, pc}
+        (&[&[0x03, 0xb5], &[0x01, 0x20], &[0x06, 0xbd]], false, false),
+        // adds r1, r2, #1; movs r0, #1; adcs r0, r0; bx lr
+        (
+            &[&[0x51, 0x1c], &[0x01, 0x20], &[0x40, 0x41], &[0x70, 0x47]],
+            false,
+            false,
+        ),
+    ];
+    for (code, in_027, now) in rows {
+        let bytes: Vec<Vec<u8>> = code.iter().map(|bytes| bytes.to_vec()).collect();
+        let mut graph = graph("elf", "arm", &bytes);
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        let (last, others) = graph.blocks[0].instructions.split_last_mut().unwrap();
+        last.flow = "return".into();
+        for record in others {
+            let next = record.address + u64::from(record.size);
+            record.successors = [next].into_iter().collect();
+        }
+        for (profile, shown) in [
+            (profile::arm32_outputs_027(), in_027),
+            (profile::current(), now),
+        ] {
+            let (_, output) = arm32_predicated_tests::decompile(&graph, profile);
+            let text = output.decompilation.text();
+            assert_eq!(text.contains("/* arm_r1 = "), shown, "{text}");
+            let partial = output.decompilation.status == DecompilationStatus::Partial;
+            assert_eq!(partial, shown, "{text}");
+        }
+    }
 }
 
 /// The image's name for a datum at 0x5000.

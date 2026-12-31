@@ -29,7 +29,8 @@
 //! completely (see `crate::callee_effects`) defines every register it
 //! writes on its way to a return; the graph lists those. A read of one of
 //! them after a call to it is the callee's output and is named the same
-//! way. Any other register the call leaves unknown stays unknown.
+//! way. So are the result registers of a run-time helper of 32-bit ARM code
+//! (`arm32_helpers`). Any other register the call leaves unknown stays unknown.
 //!
 //! A compiler that has seen the code of the callee may keep a value of the
 //! caller in a register that this code does not touch (GCC's `-fipa-ra`). So a
@@ -117,7 +118,7 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
 /// Name every read of a further result register after a call as that
 /// call's result. Returns how many unknowns became results.
 pub fn name_extra_results(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    name_extra_results_with_objc_arc(function, side, &BTreeMap::new(), None)
+    name_extra_results_with_objc_arc(function, side, &BTreeMap::new(), None, false)
 }
 
 /// Whether the code of the function called, or its declaration, shows that the
@@ -153,7 +154,7 @@ fn no_result(function: &Function, call: ValueId, var: VarId, callees: &dyn Calle
 }
 
 /// Whether nothing is known of `id`, or of a value that comes together in it.
-fn is_unknown(function: &Function, id: ValueId) -> bool {
+pub(super) fn is_unknown(function: &Function, id: ValueId) -> bool {
     const MOST: usize = 32;
     let mut seen: smallvec::SmallVec<[ValueId; 8]> = smallvec::smallvec![id];
     let mut next = 0;
@@ -230,6 +231,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     side: Option<&GraphSideInfo>,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
     callees: Option<&dyn CalleeSource>,
+    arm32_helpers: bool,
 ) -> u32 {
     // The outputs of 0.2.5 alone have the callees.
     if callees.is_some() {
@@ -239,6 +241,8 @@ pub(super) fn name_extra_results_with_objc_arc(
     // By call instruction: the call, its block and the registers it
     // returns results in after the first, those its code is seen to leave last.
     let mut calls: IdMap<InsnIx, (ValueId, usize, Vec<&str>, usize)> = IdMap::default();
+    // The calls of a run-time helper, and the registers of its further results.
+    let mut helpers: IdMap<InsnIx, &[&str]> = IdMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let value = function.value(id);
@@ -265,6 +269,12 @@ pub(super) fn name_extra_results_with_objc_arc(
                 && let Some((_, written)) = outputs.iter().find(|(callee, _)| *callee == address)
             {
                 registers.extend(written.iter().map(String::as_str));
+            }
+            if let Some(callees) = callees.filter(|_| arm32_helpers)
+                && let Some(helper) = super::arm32_helpers::called(site, callees)
+            {
+                registers.extend(helper.further());
+                helpers.insert(*instruction, helper.further());
             }
             if registers.is_empty() {
                 continue;
@@ -299,9 +309,16 @@ pub(super) fn name_extra_results_with_objc_arc(
         let result = registers
             .iter()
             .any(|register| function.var_is(var, register));
+        let stated = helpers
+            .get(&cause)
+            .is_some_and(|further| further.iter().any(|root| function.var_is(var, root)));
         // One that only a later call's candidate argument list holds is not
         // read by the function's code: the list ends at it.
-        if !whole || !result || !read.get_or_init(|| really_read(function, moved))[id] {
+        if !whole
+            || !result
+            || !read.get_or_init(|| really_read(function, moved))[id]
+                && !(stated && handed_back(function, id as ValueId))
+        {
             continue;
         }
         let left = || {
@@ -316,7 +333,9 @@ pub(super) fn name_extra_results_with_objc_arc(
         // value (`second_registers`): named as before where only the
         // callee's code is not known, left unknown where the callee's
         // declaration has no second half.
-        if let (Some(unproven), Some(insn)) = (unproven, function.insns.get(cause as usize)) {
+        if let (false, Some(unproven), Some(insn)) =
+            (stated, unproven, function.insns.get(cause as usize))
+        {
             let undeclared = unproven.undeclared.binary_search(&insn.address).is_ok();
             if undeclared || unproven.unsettled.binary_search(&insn.address).is_ok() {
                 not_proven.push(insn.address);
@@ -340,6 +359,38 @@ pub(super) fn name_extra_results_with_objc_arc(
         function.recount();
     }
     count
+}
+
+/// Whether a return hands on what a call left in the register of `id`, in the
+/// second register of the function's own result: an instruction moved it there
+/// (`mov r1, r3` behind `__aeabi_uldivmod`, for `a % b`).
+fn handed_back(function: &Function, id: ValueId) -> bool {
+    let Op::Unknown { var, .. } = function.value(id).op else {
+        return false;
+    };
+    let mut seen: smallvec::SmallVec<[ValueId; MAX_MOVED]> = smallvec::SmallVec::new();
+    let returned = function.blocks.iter().flat_map(|block| match &block.term {
+        Terminator::Return { values, .. } => &values[..],
+        _ => &[],
+    });
+    seen.extend(returned.filter_map(|&(loc, value)| {
+        matches!(loc, RetLoc::Second(second) if second != var).then_some(value)
+    }));
+    let mut next = 0;
+    while let Some(&value) = seen.get(next) {
+        if value == id {
+            return true;
+        }
+        next += 1;
+        if let Op::Phi { inputs, .. } = &function.value(value).op {
+            for &(_, input) in inputs {
+                if seen.len() < MAX_MOVED && !seen.contains(&input) {
+                    seen.push(input);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Which values something other than a call's candidate argument list

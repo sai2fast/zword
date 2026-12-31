@@ -6620,8 +6620,10 @@ mod derived {
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
-                // `Current` names an ARM32 graph with the extra-loads
-                // analyzer; an ELF graph of a v134 plan without semantic bit
+                // `Current` names an ARM32 graph with the 0.2.7 analyzer;
+                // that of a plan without semantic bit 88 keeps the extra-loads
+                // analyzer's name (`PreOutputs027`).
+                // An ELF graph of a v134 plan without semantic bit
                 // 60 keeps the APCS analyzer's name, and a raw one the
                 // function-bounds name (`PreOutputs025`). An ELF graph
                 // of a v134 plan without semantic bit 97 keeps the core
@@ -8170,8 +8172,11 @@ mod tests {
             known.split_once("+reachable-disassembly-").unwrap().1
         };
         const NEW: [&str; 2] = ["outputs-026-v1", "outputs-027-v1"];
+        const ARM: &str = "arm32-extra-loads-v1";
         for (format, architecture, names) in [
             ("macho", "x86_64", ["outputs-025-v1", NEW[0], NEW[1]]),
+            ("elf", "arm", [ARM, ARM, NEW[1]]),
+            ("raw_firmware", "arm", [ARM, ARM, NEW[1]]),
             (
                 "macho",
                 "aarch64",
@@ -8239,13 +8244,19 @@ mod tests {
         use crate::strings::{fixtures, import_fixture};
         const ENTRY: u64 = 0x0800_0038;
         for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
-            // The extra-loads analyzer is the current one since 0.2.5; the
-            // two analyses before it keep the names their graphs were
-            // stored under.
-            assert_eq!(
-                analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
-                ARM32_EXTRA_LOADS_ANALYZER
-            );
+            // The extra-loads analyzer is that of 0.2.5 and 0.2.6; the two
+            // analyses before it keep the names their graphs were stored
+            // under.
+            for format in ["elf", "raw_firmware"] {
+                assert_eq!(
+                    analyzer_version(AnalysisProfile::Current, format, "arm", mode),
+                    OUTPUTS_027_ANALYZER
+                );
+                assert_eq!(
+                    analyzer_version(AnalysisProfile::PreOutputs027, format, "arm", mode),
+                    ARM32_EXTRA_LOADS_ANALYZER
+                );
+            }
             assert_eq!(
                 analyzer_version(AnalysisProfile::PreOutputs025, "elf", "arm", mode),
                 ARM32_ELF_APCS_ANALYZER
@@ -8265,14 +8276,6 @@ mod tests {
                     FUNCTION_BOUNDS_ANALYZER
                 );
             }
-            assert_eq!(
-                analyzer_version(AnalysisProfile::Current, "raw_firmware", "arm", mode),
-                OUTPUTS_027_ANALYZER
-            );
-            assert_eq!(
-                analyzer_version(AnalysisProfile::PreOutputs027, "raw_firmware", "arm", mode),
-                ARM32_EXTRA_LOADS_ANALYZER
-            );
             assert_eq!(
                 analyzer_version(AnalysisProfile::PreOutputs025, "raw_firmware", "arm", mode),
                 FUNCTION_BOUNDS_ANALYZER
@@ -8339,7 +8342,8 @@ mod tests {
         drop(image);
         let mut rows = Vec::new();
         for (profile, version) in [
-            (AnalysisProfile::Current, ARM32_EXTRA_LOADS_ANALYZER),
+            (AnalysisProfile::Current, OUTPUTS_027_ANALYZER),
+            (AnalysisProfile::PreOutputs027, ARM32_EXTRA_LOADS_ANALYZER),
             (AnalysisProfile::PreOutputs025, ARM32_ELF_APCS_ANALYZER),
             (AnalysisProfile::PreArm32ApcsFrames, ARM32_ELF_CORE_ANALYZER),
             (

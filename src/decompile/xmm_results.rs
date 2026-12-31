@@ -613,6 +613,11 @@ pub struct Sites {
     /// The calls that leave a `double` in R0 and R1, by address
     /// (`arm32_float_results::word_calls`): R1 is a result of theirs, too.
     pub words: BTreeSet<u64>,
+    /// The run-time helpers of 32-bit ARM code, by the address of the call or
+    /// jump (`arm32_helpers::sites`). The builder lists the core registers one
+    /// takes there whatever they hold, and its further results may meet in a
+    /// join.
+    pub helpers: BTreeMap<u64, super::arm32_helpers::Helper>,
 }
 
 impl Sites {
@@ -648,6 +653,7 @@ impl Sites {
         left_behind: BTreeMap::new(),
         entry_jumps: false,
         words: BTreeSet::new(),
+        helpers: BTreeMap::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -668,6 +674,7 @@ impl Sites {
             && self.entry_inputs.is_empty()
             && self.left_behind.is_empty()
             && self.words.is_empty()
+            && self.helpers.is_empty()
     }
 
     /// The registers of [`Self::needed`] at `address`.
@@ -688,6 +695,13 @@ impl Sites {
         self.declared.get(&address).copied().unwrap_or(0)
     }
 
+    /// The registers the helper of [`Self::helpers`] at `address` takes.
+    pub fn helper(&self, address: u64) -> &'static [&'static str] {
+        self.helpers.get(&address).map_or(&[], |helper| {
+            super::arm32_helpers::registers(helper.parameters)
+        })
+    }
+
     /// The XMM registers listed for the call or jump at `address`: those
     /// [`Self::shown`] gives and those a declaration reads.
     pub fn listed(&self, address: u64) -> u8 {
@@ -696,6 +710,9 @@ impl Sites {
 
     /// How the register `root` is listed at `address` for a declaration.
     pub fn declared_as(&self, address: u64, root: &str) -> Declared {
+        if self.helper(address).contains(&root) {
+            return Declared::Also;
+        }
         let read = self.read_by_callee(address);
         if read != 0 {
             let read = |names: &[&str]| {

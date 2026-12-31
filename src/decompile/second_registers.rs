@@ -49,6 +49,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::abi::DataModel;
+use super::arm32_helpers::Helper;
 use super::calls::{
     ArgPlace, CallTable, Callee, CalleeSource, RecoveredArg, RecoveredCall, Source,
 };
@@ -671,25 +672,33 @@ enum Step {
 }
 
 /// The instructions of a block that do anything with the register, by
-/// position.
+/// position. One that hands it to a run-time helper stands twice where it is a
+/// call.
 type Steps = Vec<(usize, Step)>;
 
-fn steps(ir: &FunctionIr, block: usize) -> Steps {
+fn steps(ir: &FunctionIr, block: usize, helpers: &BTreeMap<u64, Helper>) -> Steps {
     let instructions = ir.blocks[block].instructions.iter().enumerate();
     instructions
-        .filter_map(|(position, instruction)| {
+        .flat_map(|(position, instruction)| {
             let access = access(instruction, ir.schema_version, REGISTER);
             let mut effects = instruction.effects.iter();
             let step = if access.as_ref().is_some_and(|access| access.reads) {
-                Step::Reads
+                Some(Step::Reads)
             } else if effects.any(|effect| matches!(effect, Effect::AbiCall { .. })) {
-                Step::Calls
+                Some(Step::Calls)
             } else if access.is_none_or(|access| access.writes) {
-                Step::Writes
+                Some(Step::Writes)
             } else {
-                return None;
+                None
             };
-            Some((position, step))
+            let taken = helpers
+                .get(&instruction.address)
+                .is_some_and(|helper| helper.parameters > 1);
+            let steps = [taken.then_some(Step::Reads), step];
+            steps
+                .into_iter()
+                .flatten()
+                .map(move |step| (position, step))
         })
         .collect()
 }
@@ -766,7 +775,8 @@ pub(crate) struct Calls {
 ///
 /// The question starts at a read ([`ask_from_reads`]). What only another call
 /// could take is not asked: nothing shows that it does, and the value would
-/// print as an argument that the callee may not have.
+/// print as an argument that the callee may not have. `helpers` are the calls
+/// that do take it (`arm32_helpers::sites`).
 ///
 /// A call under a condition is a block of its own with a way around it in A32
 /// code (`arm32_ir::predicated`), and no call but an effect that is not
@@ -775,6 +785,7 @@ pub(crate) fn keep(
     ir: &mut FunctionIr,
     mode: Option<ArmMode>,
     callees: &dyn CalleeSource,
+    helpers: &BTreeMap<u64, Helper>,
 ) -> Calls {
     let mut calls = Calls::default();
     // The call must be the only effect. `callee_effects::keep_across_calls`,
@@ -795,7 +806,9 @@ pub(crate) fn keep(
     if !instructions.any(|instruction| direct(instruction).is_some()) {
         return calls;
     }
-    let mut blocks: Vec<Steps> = (0..ir.blocks.len()).map(|block| steps(ir, block)).collect();
+    let mut blocks: Vec<Steps> = (0..ir.blocks.len())
+        .map(|block| steps(ir, block, helpers))
+        .collect();
     ask_from_reads(&mut blocks, &edges(ir), |block, position| {
         let instruction = &ir.blocks[block].instructions[position];
         let Some((callee, convention)) = direct(instruction) else {

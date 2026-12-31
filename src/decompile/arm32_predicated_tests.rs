@@ -152,10 +152,10 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
             DecompilationStatus::Partial,
             "{name}"
         );
-        // The later outputs of bit 88 stand over the layer.
+        // The later outputs of bits 88 and 89 stand over the layer.
         assert_eq!(
             output.profile.id ^ before.profile.id,
-            (1 << 60) | (1 << 88),
+            (1 << 60) | (1 << 88) | (1 << 89),
             "{name}"
         );
         assert_eq!(
@@ -171,6 +171,7 @@ fn the_forms_are_whole_under_the_layer_and_partial_before_it() {
                 .union(PassSet::FRAMEWORK_IMPORTS)
                 .union(PassSet::ARM32_IMPORT_STUBS)
                 .union(PassSet::OUTPUTS_025_LATER)
+                .union(PassSet::OUTPUTS_026)
                 .union(PassSet::OUTPUTS_027),
             "{name}"
         );
@@ -215,7 +216,18 @@ fn predicated_vfp_transfers_have_no_unmodeled_effect() {
 fn other_code_keeps_its_ir_and_text() {
     for name in UNTOUCHED {
         let graph = graph(name);
-        let (ir, output) = decompile(&graph, profile::current());
+        let (ir, output) = decompile(&graph, profile::arm32_outputs_027());
+        // The Thumb `IT` block of `n_thumb` is bit 89's (`thumb_it_tests`).
+        if name != "n_thumb" {
+            let (new_ir, new) = decompile(&graph, profile::current());
+            assert_eq!(
+                serde_json::to_value(&new_ir).unwrap(),
+                serde_json::to_value(&ir).unwrap(),
+                "{name}"
+            );
+            let text = output.decompilation.text();
+            assert_eq!(new.decompilation.text(), text, "{name}");
+        }
         let (old_ir, old) = decompile(&graph, profile::before_outputs_025());
         assert_eq!(
             *output.profile,
