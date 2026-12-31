@@ -675,7 +675,7 @@ fn instruction_use(
 
 /// Whether an ARM32 instruction loads the register from the stack and moves SP
 /// (`pop {r3, pc}`, `ldr r1, [sp], #4`).
-fn pops(instruction: &crate::ir::InstructionIr, root: &str) -> bool {
+pub(super) fn pops(instruction: &crate::ir::InstructionIr, root: &str) -> bool {
     let writes = |name: &str, loaded: bool| {
         instruction.effects.iter().any(|effect| {
             matches!(effect, Effect::Write {
@@ -1915,7 +1915,9 @@ pub struct ReachedCall {
 /// What the straight code after some direct call (`bl`) of an AArch64
 /// function does first with the X0 the function left there
 /// ([`CalleeSource::result_read`]): evidence that the function returns a
-/// result, where its own code does not decide it (`shared_results`).
+/// result, where its own code does not decide it (`shared_results`). Of an
+/// ARM32 function the code after it reads R0 (`return_uses::second_half`): no
+/// other use is told apart there.
 ///
 /// [`CalleeSource::result_read`]: super::calls::CalleeSource::result_read
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1927,7 +1929,8 @@ pub struct ResultRead {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub low_half: bool,
     /// The function's code nowhere sets X0, its direct callees included
-    /// ([`sets_x0`]). A compiler that allocates registers across functions
+    /// ([`sets_x0`]), or is not known to set R0 (`second_registers::resolve`).
+    /// A compiler that allocates registers across functions
     /// (GCC's `-fipa-ra`, on at `-O2`) may keep the caller's own value there
     /// over such a call, so what the caller uses is no evidence of a result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

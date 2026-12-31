@@ -1346,10 +1346,10 @@ pub struct Function {
     /// whether it returns a result, and the prototype its symbol names did.
     #[serde(default, skip_serializing_if = "is_false")]
     pub result_declared: bool,
-    /// The shared-results layer, for ARM32: the returns show a value, and no
-    /// instruction writes one for them alone. The text says that it takes the
-    /// value for the result. With `result_declared` the prototype the symbol
-    /// names has one.
+    /// The shared-results layer, for ARM32: the returns show a value, no
+    /// instruction writes one for them alone, and no caller is seen to read it.
+    /// The text says that it takes the value for the result. With
+    /// `result_declared` the prototype the symbol names has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_left: Option<LeftInteger>,
     /// A jump of another function that enters this one, where a return

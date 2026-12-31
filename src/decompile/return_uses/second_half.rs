@@ -8,6 +8,12 @@
 //! in a delay slot counts where it runs. A caller that reads the register
 //! before anything writes it says that the function returns something in it.
 //!
+//! Of ARM code the same is asked of R0, the first register of a result and of the
+//! arguments (`shared_results`, semantic profile bit 89). There only the straight
+//! code behind a call counts, as on AArch64: Clang leaves R0 as it is for a value
+//! that the source did not set, and a use of that stands behind a branch, or in the
+//! function that gets it.
+//!
 //! Nothing says no here. That takes a proof that the image names the function
 //! nowhere else, and position-independent code forms such an address from
 //! parts.
@@ -16,12 +22,16 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory};
 
 mod arm32;
 
+use super::super::float_look::arm32::split;
 use super::super::pair_results::SecondResult;
+use super::super::second_registers::FIRST;
 use super::{MAX_CALL_SITES, RdxAccess, Sites, rdx_access};
 use crate::analysis::{AnalysisProfile, Limits};
 use crate::arm32::ArmMode;
 use crate::image::Image;
-use crate::ir::{Effect, InstructionIr, IrBlock, LiftStatus, Location, Value};
+use crate::ir::{
+    BinaryOp, Effect, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location, Value,
+};
 use crate::ssa::{Read, Variable, effect_variables, native_arm_effect_variables};
 use crate::{mips64, power};
 
@@ -63,7 +73,7 @@ impl Cpu {
         }
     }
 
-    /// The register, by its name in the lift.
+    /// The second register of a result, by its name in the lift.
     const fn register(self) -> &'static str {
         match self {
             Self::I386 => "edx",
@@ -132,31 +142,64 @@ impl DirectCalls {
         analysis: AnalysisProfile,
         entry: u64,
     ) -> Option<SecondResult> {
-        let sites = |place: u64| {
-            let rows = self.calls.targeting(place);
-            let next: Vec<u64> = rows.iter().take(MAX_CALL_SITES).map(|row| row.1).collect();
-            next
-        };
-        let sites = if self.cpu == Cpu::Arm32 {
-            // A branch to the same address in the other instruction set is
-            // data, or code read in the wrong one.
-            match crate::analysis::observed_arm_mode_with(image, entry, true) {
-                Some(mode) => sites(super::float_results::place((entry, mode))),
-                None => {
-                    let (arm, thumb) = (sites(entry), sites(entry | 1));
-                    if thumb.len() > arm.len() { thumb } else { arm }
-                }
-            }
-        } else {
-            sites(entry)
-        };
-        for next in sites {
-            let counts = !self.begins(image, next) && !self.conditional(image, next);
-            if counts && self.reads_first(image, analysis, next) {
-                return Some(SecondResult::Read { call: next });
+        let place = self.place(image, entry);
+        let call = self.read_behind(image, analysis, place, self.cpu.register())?;
+        Some(SecondResult::Read { call })
+    }
+
+    /// The first call of the ARM32 function at `entry` behind which its caller
+    /// reads R0, and the instruction set the function is called in.
+    pub(in super::super) fn result_read(
+        &self,
+        image: &Image,
+        analysis: AnalysisProfile,
+        entry: u64,
+    ) -> Option<(u64, ArmMode)> {
+        if self.cpu != Cpu::Arm32 {
+            return None;
+        }
+        let place = self.place(image, entry);
+        let behind = self.read_behind(image, analysis, place, FIRST)?;
+        // `bl` has four bytes in both sets.
+        Some((split(behind).0.wrapping_sub(4), split(place).1))
+    }
+
+    /// The function at `entry` as the calls name it.
+    fn place(&self, image: &Image, entry: u64) -> u64 {
+        if self.cpu != Cpu::Arm32 {
+            return entry;
+        }
+        // A branch to the same address in the other instruction set is data, or
+        // code read in the wrong one.
+        match crate::analysis::observed_arm_mode_with(image, entry, true) {
+            Some(mode) => super::float_results::place((entry, mode)),
+            None => {
+                let calls = |place| {
+                    let rows = self.calls.targeting(place);
+                    rows.iter().take(MAX_CALL_SITES).count()
+                };
+                entry | u64::from(calls(entry | 1) > calls(entry))
             }
         }
-        None
+    }
+
+    /// The address behind the first call of the function at `place` whose caller
+    /// reads the register `root` as the call left it.
+    fn read_behind(
+        &self,
+        image: &Image,
+        analysis: AnalysisProfile,
+        place: u64,
+        root: &str,
+    ) -> Option<u64> {
+        let rows = self.calls.targeting(place);
+        let mut behind = rows.iter().take(MAX_CALL_SITES).map(|row| row.1);
+        behind.find(|&next| {
+            let counts = !self.begins(image, next) && !self.conditional(image, next);
+            counts
+                && self.reads_first(image, analysis, next, root)
+                && !(root == FIRST && arm32::is_loaded(image, next))
+        })
     }
 
     /// Whether a function ends in front of `next`, or a function or data begins
@@ -211,17 +254,23 @@ impl DirectCalls {
     }
 
     /// Whether the code from `next`, the address behind a call, reads the
-    /// register at a place that no path from there has written it for.
-    fn reads_first(&self, image: &Image, analysis: AnalysisProfile, next: u64) -> bool {
+    /// register `root` at a place that no path from there has written it for.
+    fn reads_first(&self, image: &Image, analysis: AnalysisProfile, next: u64, root: &str) -> bool {
         let may = match self.cpu {
             Cpu::I386 => edx_may_be_read(image, next),
-            Cpu::Arm32 => arm32::may_be_read(image, next),
+            Cpu::Arm32 => arm32::may_be_read(image, next, u32::from(root != FIRST)),
             _ => true,
         };
-        may && self.reads_by_graph(image, analysis, next)
+        may && self.reads_by_graph(image, analysis, next, root)
     }
 
-    fn reads_by_graph(&self, image: &Image, analysis: AnalysisProfile, next: u64) -> bool {
+    fn reads_by_graph(
+        &self,
+        image: &Image,
+        analysis: AnalysisProfile,
+        next: u64,
+        root: &str,
+    ) -> bool {
         let (address, mode) = match self.cpu {
             Cpu::Arm32 if next & 1 == 1 => (next & !1, Some(ArmMode::Thumb)),
             Cpu::Arm32 => (next, Some(ArmMode::Arm)),
@@ -235,6 +284,15 @@ impl DirectCalls {
         let profile = super::super::profile::current();
         let profile = super::super::profile::for_graph(profile, &graph);
         let ir = crate::ir::lift_function_for_profile(&graph, profile);
+        // Behind a call LR holds the address there. Code that goes on with it, or
+        // saves it, is another function, whose argument is in R0: this call does
+        // not come back.
+        self.reads_as_left(&ir, root) && !(root == FIRST && self.reads_as_left(&ir, LINK))
+    }
+
+    /// Whether the code `ir` reads the register at a place that no path from its
+    /// start has written it for; of R0, in front of the first branch.
+    fn reads_as_left(&self, ir: &FunctionIr, root: &str) -> bool {
         let at = |start: u64| ir.blocks.iter().position(|block| block.start == start);
         // Whether a path comes to a block with the register as the call left
         // it, and whether one does after a write.
@@ -249,12 +307,15 @@ impl DirectCalls {
         while let Some(index) = waiting.pop() {
             let block = &ir.blocks[index];
             let (kept, written) = comes[index];
-            let access = self.first_access(block, ir.schema_version);
+            let access = self.first_access(block, ir.schema_version, root);
             if access == Access::Read {
                 reads.push(index);
             }
             let none = access == Access::None;
             let leaves = (kept && none, written || !none);
+            if root == FIRST && branches(block) {
+                continue;
+            }
             for to in block.successors.iter().filter_map(|&to| at(to)) {
                 // Behind the call again, the register is new.
                 if Some(to) == first {
@@ -271,9 +332,9 @@ impl DirectCalls {
         reads.into_iter().any(|index| comes[index] == (true, false))
     }
 
-    fn first_access(&self, block: &IrBlock, schema: u32) -> Access {
+    fn first_access(&self, block: &IrBlock, schema: u32, root: &str) -> Access {
         for instruction in &block.instructions {
-            match self.access(instruction, schema) {
+            match self.access(instruction, schema, root) {
                 Access::None => {}
                 access => return access,
             }
@@ -283,7 +344,7 @@ impl DirectCalls {
 
     /// What an instruction does with the register. One that is not modeled ends
     /// the path, and so does a call: what it is passed is not looked at.
-    fn access(&self, instruction: &InstructionIr, schema: u32) -> Access {
+    fn access(&self, instruction: &InstructionIr, schema: u32, root: &str) -> Access {
         if self.cpu == Cpu::I386 {
             let Some(bytes) = crate::ir::decode_hex(&instruction.bytes) else {
                 return Access::Ends;
@@ -301,7 +362,11 @@ impl DirectCalls {
         if instruction.status != LiftStatus::Exact {
             return Access::Ends;
         }
-        let root = self.cpu.register();
+        if root == FIRST
+            && let Some(access) = no_use_of_first(instruction)
+        {
+            return access;
+        }
         let is = |read: &Read<'_>| match read {
             Read::Root(name) => *name == root,
             Read::Variable(Variable::Register { root: name }) => name == root,
@@ -344,17 +409,69 @@ impl DirectCalls {
     }
 }
 
+/// Whether a block ends in a branch, and does not just run into the next one.
+fn branches(block: &IrBlock) -> bool {
+    let branch = |effect: &Effect| matches!(effect, Effect::Branch { .. });
+    let last = block.instructions.last();
+    block.successors.len() > 1 || last.is_some_and(|last| last.effects.iter().any(branch))
+}
+
 /// Whether an instruction writes a register or leaves it as it is.
 fn keeps(effect: &Effect, root: &str) -> bool {
-    let own = |value: &Value| {
-        matches!(value, Value::Read { location }
-            if matches!(&**location, Location::Register { slice } if slice.root == root))
-    };
+    let own = |value: &Value| is_read_of(value, root);
     matches!(effect, Effect::Write {
         destination: Location::Register { slice },
         value: Value::Select { when_true, when_false, .. },
         ..
     } if slice.root == root && (own(when_true) || own(when_false)))
+}
+
+fn is_read_of(value: &Value, root: &str) -> bool {
+    matches!(value, Value::Read { location }
+        if matches!(&**location, Location::Register { slice } if slice.root == root))
+}
+
+/// The link register of ARM code.
+const LINK: &str = "arm_r14";
+
+/// What an ARM32 instruction behind a call does with R0 where it names the
+/// register and uses no result in it.
+fn no_use_of_first(instruction: &InstructionIr) -> Option<Access> {
+    const STACK: &str = "arm_r13";
+    // Zeros are data, or fill the space up to the next function, and read as
+    // `movs r0, r0` or `andeq r0, r0, r0`.
+    if instruction.bytes.bytes().all(|digit| digit == b'0') {
+        return Some(Access::Ends);
+    }
+    match instruction.effects.as_slice() {
+        // `mov r0, r0`, the `nop` of earlier code.
+        [
+            Effect::Write {
+                destination: Location::Register { slice },
+                value,
+                ..
+            },
+        ] if slice.root == FIRST && is_read_of(value, FIRST) => Some(Access::None),
+        // `movne r3, r0` is as good as a branch around it.
+        [
+            effect @ Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            },
+        ] if slice.root != FIRST && keeps(effect, &slice.root) => Some(Access::None),
+        // A `push` or `sub sp` takes stack where a function begins. The register
+        // is saved there, or fills the space that keeps the stack aligned.
+        effects => effects
+            .iter()
+            .any(|effect| {
+                matches!(effect, Effect::Write {
+                    destination: Location::Register { slice },
+                    value: Value::Binary { op: BinaryOp::Subtract, left, .. },
+                    ..
+                } if slice.root == STACK && is_read_of(left, STACK))
+            })
+            .then_some(Access::Ends),
+    }
 }
 
 /// What a path does first with the register.

@@ -4002,13 +4002,9 @@ impl StoredReads {
                 }),
             // Only a profile with semantic bit 60 asks for 32-bit code
             // (`PairConvention::of`).
-            _ => {
-                let build = || super::return_uses::second_half::DirectCalls::build(image);
-                self.direct_calls
-                    .get_or_init(build)
-                    .as_ref()?
-                    .second_result(image, question_analysis_profile(), entry)
-            }
+            _ => self
+                .direct_calls(image)?
+                .second_result(image, question_analysis_profile(), entry),
         }
         .map(Arc::new);
         if self.capture_failed() {
@@ -4024,13 +4020,41 @@ impl StoredReads {
         found
     }
 
+    fn direct_calls(&self, image: &Image) -> Option<&super::return_uses::second_half::DirectCalls> {
+        let build = || super::return_uses::second_half::DirectCalls::build(image);
+        self.direct_calls.get_or_init(build).as_ref()
+    }
+
     /// What the code after a direct call of the AArch64 function at `entry`
-    /// does first with X0 (the shared-results layer, see `pair_results`).
+    /// does first with X0 (the shared-results layer, see `pair_results`), or
+    /// that of the ARM32 one with R0.
     pub fn result_read(&self, entry: u64) -> Option<super::pair_results::ResultRead> {
-        let mut read = self.a64_callers()?.result_read(entry)?;
         let image = self.image()?;
+        if image.info.architecture == "arm" {
+            return self.arm32_result_read(image, entry);
+        }
+        let mut read = self.a64_callers()?.result_read(entry)?;
         read.kept = !super::pair_results::sets_x0(&a64_word(image), entry);
         Some(read)
+    }
+
+    /// Not remembered: a function asks for itself, where its own code leaves the
+    /// question open.
+    fn arm32_result_read(
+        &self,
+        image: &Image,
+        entry: u64,
+    ) -> Option<super::pair_results::ResultRead> {
+        let analysis = question_analysis_profile();
+        let calls = self.direct_calls(image)?;
+        let (call, mode) = calls.result_read(image, analysis, entry)?;
+        let first = |start| self.second_register_body(image, start, analysis).first;
+        Some(super::pair_results::ResultRead {
+            call,
+            by: super::pair_results::ResultUse::Read,
+            low_half: false,
+            kept: second_registers::resolve((entry, mode), first) != AfterCall::GivenUp,
+        })
     }
 
     /// As `unread_result`, where a caller that hands the result on to
@@ -4655,29 +4679,7 @@ impl StoredReads {
         }
         let image = self.image()?;
         let analysis = question_analysis_profile();
-        let own = |start: ArmEntry| {
-            let key = (start, analysis);
-            if let Some(known) = self
-                .second_registers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&key)
-            {
-                return known.clone();
-            }
-            let found = second_register_code(image, start, analysis, |(address, mode)| {
-                image.arm32_symbol_mode(address) == Some(mode) || self.called_start(address, mode)
-            });
-            // As for `body`: what a failed read cut short is not kept.
-            if image.capture_failure().is_none() {
-                let mut known = self
-                    .second_registers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                keep(&mut known, MAX_CACHED, key, found.clone());
-            }
-            found
-        };
+        let own = |start: ArmEntry| self.second_register_body(image, start, analysis);
         let key = ((entry, analysis), std::mem::discriminant(&convention));
         Some(self.keep(&self.second_answers, key, || SecondRegister {
             after: second_registers::resolve(entry, |start| own(start).code),
@@ -4690,6 +4692,36 @@ impl StoredReads {
                 _ => AfterCall::Unsettled,
             },
         }))
+    }
+
+    /// What the body at `start` alone does with the two result registers.
+    fn second_register_body(
+        &self,
+        image: &Image,
+        start: ArmEntry,
+        analysis: crate::analysis::AnalysisProfile,
+    ) -> Own {
+        let key = (start, analysis);
+        if let Some(known) = self
+            .second_registers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let found = second_register_code(image, start, analysis, |(address, mode)| {
+            image.arm32_symbol_mode(address) == Some(mode) || self.called_start(address, mode)
+        });
+        // As for `body`: what a failed read cut short is not kept.
+        if image.capture_failure().is_none() {
+            let mut known = self
+                .second_registers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            keep(&mut known, MAX_CACHED, key, found.clone());
+        }
+        found
     }
 
     /// Whether a read of the image's verified capture failed.

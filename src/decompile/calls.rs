@@ -932,8 +932,9 @@ pub trait CalleeSource {
 
     /// What the code after a direct call of the AArch64 function at
     /// `address` does first with the X0 the function left there, where it
-    /// uses it (the shared-results layer, semantic profile bit 60). The
-    /// image and the address determine the answer.
+    /// uses it (the shared-results layer, semantic profile bit 60), and that
+    /// of the ARM32 one with R0 (bit 89). The image and the address determine
+    /// the answer.
     fn result_read(&self, _address: u64) -> Option<super::pair_results::ResultRead> {
         None
     }

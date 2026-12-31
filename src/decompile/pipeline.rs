@@ -3604,6 +3604,7 @@ fn typed_text(
         returned_under,
         side.map_or("", |side| side.format.as_str()),
         callees,
+        profile.has_arm32_result_reads(),
     );
     // The header of a text that shows more at its returns declares what
     // that reads: `return *(uint32_t*)arm_r1;` needs its `arm_r1`.

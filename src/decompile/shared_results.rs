@@ -37,19 +37,21 @@
 //!   stored in front of the call ([`Restart`]);
 //! - anything else keeps its text.
 //!
-//! An undecided function is asked about once more ([`told`]), and so is one
-//! whose every return leaves the register as received, `T *f(T *p) { ...;
-//! return p; }` or no result at all. A call that ends the function in another
-//! one of that kind leaves it as well. The prototype that the function's own
+//! An undecided function is asked about once more ([`told`]; the callers of
+//! ARM32 code since semantic profile bit 89), and so is one whose every return
+//! leaves the register as received, `T *f(T *p) { ...; return p; }` or no
+//! result at all. A call that ends the function in another one of that kind
+//! leaves it as well. The prototype that the function's own
 //! symbol names decides, and then its callers: where the code behind a direct
 //! call uses the register first, the function returns a result, and every
 //! return states it. The text says which of the two it was. A caller says
 //! nothing where neither the function nor what it calls sets the register
-//! (`pair_results::sets_x0`): a compiler that sees them all may keep the
-//! caller's own value there. A function that only leaves the register as
-//! received is undecided then, and the text names the call. The result is as
-//! wide as what the function leaves there, 32 bits only where every value of
-//! its own is and no caller uses more.
+//! (`pair_results::sets_x0`, `second_registers::resolve`): a compiler that
+//! sees them all may keep the caller's own value there. The same goes for an
+//! ARM32 function that saves the register and gives it back ([`gives_back`]).
+//! A function that only leaves the register as received is undecided then, and
+//! the text names the call. The result is as wide as what the function leaves
+//! there, 32 bits only where every value of its own is and no caller uses more.
 //!
 //! A write is no evidence where an instruction reads it (an address, a
 //! temporary, the counter of a loop), where it only moves a base register
@@ -115,7 +117,11 @@ pub(super) fn has_layer(format: &str, architecture: &str, mode: Option<ArmMode>)
 /// where that layer runs. Sets
 /// `Function::explicit_returns`, `Function::shared_result`,
 /// `Function::undecided_result`, `Function::undecided_value`,
-/// `Function::result_read` and `Function::result_declared`.
+/// `Function::result_read` and `Function::result_declared`. `arm32`, for ARM32
+/// code: its callers are asked ([`told`]), and where the second register of the
+/// result is proven to have the other half of a value (`pair_results::settle`),
+/// the first is for the caller, too, unless a `pop` puts back what it held
+/// (`push {r0-r3, lr}; ...; pop {r0-r3, pc}`).
 pub(crate) fn settle(
     function: &mut Function,
     ir: &FunctionIr,
@@ -123,6 +129,7 @@ pub(crate) fn settle(
     convention: Option<CallConvention>,
     format: &str,
     callees: &dyn CalleeSource,
+    arm32: bool,
 ) {
     function.shared_result = false;
     function.undecided_result = false;
@@ -133,17 +140,41 @@ pub(crate) fn settle(
     let Some(convention) = convention.filter(|_| enabled) else {
         return;
     };
+    let question = Question {
+        format,
+        convention,
+        // Go reloads a variable into the register it had, whether or not it is
+        // used again (see above).
+        go: matches!(
+            convention,
+            CallConvention::GoInternalArm64 | CallConvention::GoInternalAmd64
+        ),
+        callers: arm32 || !is_arm32(convention),
+    };
     let wide = super::calls::stack_argument_slot_bytes(convention) == 8;
     let entry = function.entry;
     let declared = || super::library_types::own_symbol_result(callees, format, wide, entry);
     let arm = leftover(function, ir, convention);
     if let Some(left) = arm.filter(|left| !left.entry) {
-        function.integer_left = Some(match (left.call, left.other) {
-            (true, true) => LeftInteger::Either,
-            (_, true) => LeftInteger::Used,
-            _ => LeftInteger::Call,
-        });
-        function.result_declared = declared() == Some(OwnResult::Integer);
+        let declared = declared();
+        function.result_declared = declared == Some(OwnResult::Integer);
+        let restores = |one: &InstructionIr| super::pair_results::pops(one, "arm_r0");
+        let paired = arm32
+            && emit::returned_pair_type(function).is_some()
+            && !ir
+                .blocks
+                .iter()
+                .any(|block| block.instructions.iter().any(restores));
+        // A caller that reads the value says for whom it is.
+        let used =
+            paired || declared.is_none() && used_by_caller(function, callees, question).is_some();
+        if function.result_declared || !used {
+            function.integer_left = Some(match (left.call, left.other) {
+                (true, true) => LeftInteger::Either,
+                (_, true) => LeftInteger::Used,
+                _ => LeftInteger::Call,
+            });
+        }
     }
     // A function may only have returns that lie behind a jump.
     if !super::explicit_returns::result_is_argument(function, convention)
@@ -154,7 +185,7 @@ pub(crate) fn settle(
         if second_argument(convention).is_some()
             && function.blocks.iter().all(exits)
             && declared().is_none()
-            && let Told::Kept(read) = told(function, callees, (format, convention), false)
+            && let Told::Kept(read) = told(function, callees, question)
         {
             function.undecided_result = true;
             function.result_read = Some(read);
@@ -170,8 +201,9 @@ pub(crate) fn settle(
         && (left.shown || function.explicit_returns)
         && declared().is_none()
     {
-        function.undecided_result = true;
-        function.undecided_value = left.other;
+        function.result_read = used_by_caller(function, callees, question);
+        function.undecided_result = function.result_read.is_none();
+        function.undecided_value = function.undecided_result && left.other;
         return;
     }
     let Some(root) = super::ssa_build::integer_return_register(convention) else {
@@ -204,19 +236,14 @@ pub(crate) fn settle(
     if !left.entry {
         return;
     }
-    // Go reloads a variable into the register it had, whether or not it is
-    // used again (see above).
-    let go = matches!(
-        convention,
-        CallConvention::GoInternalArm64 | CallConvention::GoInternalAmd64
-    );
+    let go = question.go;
     let written = sets_result(ir, convention, root, !go);
     let reloaded = go && written == Some(false) && written_unread(ir, root, true) == Some(true);
     if !left.unknown
         && written == Some(false)
         && (reloaded && !left.shown || left.call && !left.other && !(left.shown && left.restored))
     {
-        match told(function, callees, (format, convention), go) {
+        match told(function, callees, question) {
             Told::Result => function.shared_result = !left.shown,
             Told::Nothing | Told::Kept(_) => function.undecided_result = true,
         }
@@ -234,7 +261,7 @@ pub(crate) fn settle(
     let told = if left.unknown {
         Told::Nothing
     } else {
-        told(function, callees, (format, convention), go)
+        told(function, callees, question)
     };
     match told {
         Told::Result => function.shared_result = true,
@@ -256,10 +283,8 @@ pub(crate) fn settle(
 /// what the call left, and `int f(p) { return p->next = g(p); }` is the same code.
 /// `None` where it does no such thing, or the text says where the value is from.
 fn leftover(function: &Function, ir: &FunctionIr, convention: CallConvention) -> Option<Left> {
-    if !matches!(
-        convention,
-        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
-    ) || function.float_tail.is_some()
+    if !is_arm32(convention)
+        || function.float_tail.is_some()
         || !function.float_tails.is_empty()
         || function.result_of_pointer.is_some()
         || function.float_result_left.is_some()
@@ -301,6 +326,24 @@ pub(super) fn second_argument(convention: CallConvention) -> Option<&'static str
     matches!(convention, CallConvention::Ppc32Sysv).then_some("ppc32_r4")
 }
 
+fn is_arm32(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+    )
+}
+
+/// What [`told`] is asked about a function, beside its code.
+#[derive(Clone, Copy)]
+struct Question<'a> {
+    format: &'a str,
+    convention: CallConvention,
+    /// The convention is one of Go's.
+    go: bool,
+    /// Its callers are asked too.
+    callers: bool,
+}
+
 /// What is known of a function's result beside its own code.
 enum Told {
     Nothing,
@@ -321,17 +364,15 @@ enum Told {
 /// (`outlined`). Debug information is not known here: the types it gives are
 /// laid over the finished text.
 ///
-/// Callers are asked on AArch64, and on 32-bit PowerPC what they do with the
-/// second register of a result ([`second_argument`]): no index of the calls of
-/// another image has the answer.
-fn told(
-    function: &mut Function,
-    callees: &dyn CalleeSource,
-    (format, convention): (&str, CallConvention),
-    go: bool,
-) -> Told {
+/// Callers are asked on AArch64, on ARM32 where [`Question::callers`] says so, and
+/// on 32-bit PowerPC what they do with the second register of a result
+/// ([`second_argument`]): no index of the calls of another image has the answer.
+fn told(function: &mut Function, callees: &dyn CalleeSource, question: Question<'_>) -> Told {
+    let Question {
+        format, convention, ..
+    } = question;
     let entry = function.entry;
-    if super::outlined::hands_back(function, go) || callees.returns_void(&Callee::Address(entry)) {
+    if has_none(function, callees, question) {
         return Told::Nothing;
     }
     let second = || {
@@ -356,10 +397,7 @@ fn told(
         Some(OwnResult::Void | OwnResult::Other) => return Told::Nothing,
         None if second_argument(convention).is_some() => return second(),
         None => {
-            let read = callees
-                .result_read(entry)
-                .filter(|read| go || read.by != ResultUse::KeptWithOthers);
-            let Some(mut read) = read else {
+            let Some(mut read) = read_by_caller(function, callees, question) else {
                 return Told::Nothing;
             };
             if read.kept {
@@ -374,6 +412,95 @@ fn told(
     function.explicit_returns = true;
     function.explicit_entry_returns = true;
     Told::Result
+}
+
+/// Whether the function returns nothing whatever its callers do: it is a piece
+/// of code they share, or known to have no result.
+fn has_none(function: &Function, callees: &dyn CalleeSource, question: Question<'_>) -> bool {
+    // Without its callers an ARM32 function with a frame counts as such a piece, as
+    // it did before semantic profile bit 89.
+    let sp = if question.callers && is_arm32(question.convention) {
+        "arm_r13"
+    } else {
+        "sp"
+    };
+    super::outlined::hands_back(function, question.go, sp)
+        || callees.returns_void(&Callee::Address(function.entry))
+}
+
+/// What a caller does with the register behind a call of the function, where that
+/// counts.
+fn read_by_caller(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    question: Question<'_>,
+) -> Option<ResultRead> {
+    let read = question
+        .callers
+        .then(|| callees.result_read(function.entry))?;
+    let mut read = read.filter(|read| question.go || read.by != ResultUse::KeptWithOthers)?;
+    read.kept |= is_arm32(question.convention) && gives_back(function, question.convention);
+    Some(read)
+}
+
+/// Whether some way out of the function loads the result register from the frame of
+/// the function: `push {r0, lr}; bl count; pop {r0, pc}`. Code that is called in the
+/// middle of a function, as `mcount` is, saves the register for its caller, which
+/// goes on with its own value. A compiler loads a result it has there with an
+/// instruction for that alone.
+fn gives_back(function: &Function, convention: CallConvention) -> bool {
+    let Some(root) = super::ssa_build::integer_return_register(convention) else {
+        return false;
+    };
+    let named = |name| (0..function.vars.len() as VarId).find(|&var| function.var_is(var, name));
+    let Some(sp) = super::calls::stack_pointer(convention).and_then(named) else {
+        return false;
+    };
+    let saved = |value: ValueId| {
+        let mut seen: SmallVec<[ValueId; 16]> = SmallVec::new();
+        let mut work: SmallVec<[ValueId; 16]> = smallvec::smallvec![value];
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            match &function.value(id).op {
+                Op::Load { addr, .. } => {
+                    let offset = entry_stack_offset(function, *addr, sp);
+                    if offset.is_some_and(|offset| offset < 0) {
+                        return true;
+                    }
+                }
+                Op::Phi { inputs, .. } if seen.len() < 64 => {
+                    work.extend(inputs.iter().map(|&(_, input)| input));
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return { values, .. } => values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Integer(var) if function.var_is(var, root)) && saved(value)
+        }),
+        Terminator::TailCall { site, .. } => {
+            handed_on(function, site, root).is_some_and(|(_, value)| saved(value))
+        }
+        _ => false,
+    })
+}
+
+/// The same for a function whose text shows what it leaves in the register, where
+/// it returns that and no caller can have a value of its own there.
+fn used_by_caller(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    question: Question<'_>,
+) -> Option<ResultRead> {
+    if !question.callers || has_none(function, callees, question) {
+        return None;
+    }
+    read_by_caller(function, callees, question).filter(|read| !read.kept)
 }
 
 /// Whether every value of its own that the function leaves in the integer

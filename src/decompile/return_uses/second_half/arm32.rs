@@ -1,5 +1,5 @@
-//! Whether the ARM32 code behind a call may read R1 before it writes it, by
-//! the encodings alone. That is cheap: most code behind a call never names the
+//! Whether the ARM32 code behind a call may read R0 or R1 before it writes it,
+//! by the encodings alone. That is cheap: most code behind a call never names the
 //! register, writes it for the next call, or calls at once.
 
 use iced_x86::FlowControl;
@@ -9,9 +9,7 @@ use super::MAX_LOOKED_AT;
 use crate::arm32::ArmMode;
 use crate::image::Image;
 
-const R1: u32 = 1;
-
-/// What an instruction does with R1.
+/// What an instruction does with the register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Use {
     None,
@@ -21,9 +19,9 @@ pub(super) enum Use {
     Read,
 }
 
-/// As `edx_may_be_read`, from the place `start`: an address with the
-/// instruction set in bit 0.
-pub(super) fn may_be_read(image: &Image, start: u64) -> bool {
+/// As `edx_may_be_read`, of R0 or R1 by its number, from the place `start`: an
+/// address with the instruction set in bit 0.
+pub(super) fn may_be_read(image: &Image, start: u64, register: u32) -> bool {
     let (_, mode) = split(start);
     let mut seen = std::collections::HashSet::new();
     let mut waiting = vec![start & !1];
@@ -52,7 +50,7 @@ pub(super) fn may_be_read(image: &Image, start: u64) -> bool {
             }
             if let Some((target, to, flow)) = crate::arm32::direct(mode, &bytes[..size], at) {
                 // `cbz` names a register.
-                if size == 2 && word & 0xf500 == 0xb100 && word & 7 == R1 {
+                if size == 2 && word & 0xf500 == 0xb100 && word & 7 == register {
                     return true;
                 }
                 if to != mode && flow != FlowControl::Call {
@@ -74,9 +72,9 @@ pub(super) fn may_be_read(image: &Image, start: u64) -> bool {
                 continue;
             }
             let used = match (mode, size) {
-                (ArmMode::Arm, _) => a32(word),
-                (ArmMode::Thumb, 2) => t16(word),
-                _ => t32(word),
+                (ArmMode::Arm, _) => a32(word, register),
+                (ArmMode::Thumb, 2) => t16(word, register),
+                _ => t32(word, register),
             };
             match used {
                 Use::Read => return true,
@@ -95,6 +93,32 @@ pub(super) fn may_be_read(image: &Image, start: u64) -> bool {
     false
 }
 
+/// Whether an instruction in front of `next`, the place behind a call, loads a
+/// constant from there. The constants of a function stand behind its code, so that
+/// call does not come back.
+pub(super) fn is_loaded(image: &Image, next: u64) -> bool {
+    /// The farthest such a load reaches, from its own address.
+    const REACH: u64 = 4096 + 8;
+    let (address, mode) = split(next);
+    let segments = image.info.segments.iter().filter(|part| part.executable);
+    let starts = segments.map(|part| part.address);
+    let Some(start) = starts.filter(|&start| start < address).max() else {
+        return false;
+    };
+    let start = start.max(address.saturating_sub(REACH));
+    let Ok(code) = image.read_code(start, (address - start) as usize) else {
+        return false;
+    };
+    // A halfword may fill the space in front of them.
+    let constant = Some(address.next_multiple_of(4));
+    let step = if mode == ArmMode::Arm { 4 } else { 2 };
+    (0..code.len()).step_by(step).any(|at| {
+        let from = start + at as u64;
+        let load = |size| crate::arm32::literal_address(mode, code.get(at..at + size)?, from);
+        load(4) == constant || load(2) == constant
+    })
+}
+
 /// The size of an instruction and its bits, the first halfword on top.
 fn word(mode: ArmMode, bytes: &[u8]) -> Option<(usize, u32)> {
     match (mode, bytes) {
@@ -111,7 +135,7 @@ fn word(mode: ArmMode, bytes: &[u8]) -> Option<(usize, u32)> {
     }
 }
 
-/// `written` where the instruction writes R1, `read` where it reads it.
+/// `written` where the instruction writes the register, `read` where it reads it.
 fn used(read: bool, written: bool) -> Use {
     match (read, written) {
         (true, _) => Use::Read,
@@ -120,8 +144,8 @@ fn used(read: bool, written: bool) -> Use {
     }
 }
 
-pub(super) fn a32(word: u32) -> Use {
-    let field = |low: u32| word >> low & 15 == R1;
+pub(super) fn a32(word: u32, register: u32) -> Use {
+    let field = |low: u32| word >> low & 15 == register;
     let (rn, rd, rs, rm) = (field(16), field(12), field(8), field(0));
     // What is not told apart below may read all that it names.
     let named = used(rn || rd || rs || rm, false);
@@ -136,8 +160,9 @@ pub(super) fn a32(word: u32) -> Use {
             // shares the place of the comparisons.
             if kind == 0 && word & 0x90 == 0x90 {
                 // `strd` and `strexd` name the first of two registers.
-                let pair = word & 0x0010_00f0 == 0xf0 && word >> 12 & 15 == 0
-                    || word & 0x0ff0_00f0 == 0x01a0_0090 && word & 15 == 0;
+                let second = |low: u32| (word >> low & 15) + 1 == register;
+                let pair = word & 0x0010_00f0 == 0xf0 && second(12)
+                    || word & 0x0ff0_00f0 == 0x01a0_0090 && second(0);
                 return if pair { Use::Read } else { named };
             }
             if operation >> 2 == 2 && !load {
@@ -156,7 +181,7 @@ pub(super) fn a32(word: u32) -> Use {
         3 if word & 0x10 != 0 => named,
         3 => used(rn || rm || !load && rd, load && rd),
         4 => {
-            let listed = word >> R1 & 1 != 0;
+            let listed = word >> register & 1 != 0;
             used(rn || !load && listed, load && listed)
         }
         5 => Use::None,
@@ -168,8 +193,8 @@ pub(super) fn a32(word: u32) -> Use {
     }
 }
 
-pub(super) fn t16(word: u32) -> Use {
-    let field = |low: u32| word >> low & 7 == R1;
+pub(super) fn t16(word: u32, register: u32) -> Use {
+    let field = |low: u32| word >> low & 7 == register;
     let (low, middle, high, top) = (field(0), field(3), field(6), field(8));
     let load = word >> 11 & 1 != 0;
     match word >> 12 {
@@ -181,12 +206,12 @@ pub(super) fn t16(word: u32) -> Use {
             0 if matches!(word >> 6 & 15, 9 | 15) => used(middle, low),
             0 => used(low || middle, false),
             1 => {
-                let source = word >> 3 & 15 == R1;
+                let source = word >> 3 & 15 == register;
                 let target = word & 7 | word >> 4 & 8;
                 match word >> 8 & 3 {
-                    2 => used(source, target == R1),
+                    2 => used(source, target == register),
                     3 => used(source, false),
-                    _ => used(source || target == R1, false),
+                    _ => used(source || target == register, false),
                 }
             }
             _ => used(false, top),
@@ -201,12 +226,12 @@ pub(super) fn t16(word: u32) -> Use {
         11 => match word >> 8 & 15 {
             // `sxth` and its like, and the reversals.
             2 | 10 => used(middle, low),
-            4 | 5 => used(word >> R1 & 1 != 0, false),
-            12 | 13 => used(false, word >> R1 & 1 != 0),
+            4 | 5 => used(word >> register & 1 != 0, false),
+            12 | 13 => used(false, word >> register & 1 != 0),
             _ => Use::None,
         },
         12 => {
-            let listed = word >> R1 & 1 != 0;
+            let listed = word >> register & 1 != 0;
             used(top || !load && listed, load && listed)
         }
         // A system call takes it.
@@ -215,14 +240,14 @@ pub(super) fn t16(word: u32) -> Use {
     }
 }
 
-pub(super) fn t32(word: u32) -> Use {
-    let field = |low: u32| word >> low & 15 == R1;
+pub(super) fn t32(word: u32, register: u32) -> Use {
+    let field = |low: u32| word >> low & 15 == register;
     let (rn, rt, rd, rm) = (field(16), field(12), field(8), field(0));
     let load = word >> 20 & 1 != 0;
     match word >> 24 {
         // Several registers.
         0xe8 | 0xe9 if word >> 22 & 1 == 0 => {
-            let listed = word >> R1 & 1 != 0;
+            let listed = word >> register & 1 != 0;
             used(rn || !load && listed, load && listed)
         }
         // `ldrd` and `strd`.

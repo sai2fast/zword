@@ -636,8 +636,9 @@ impl PassSet {
     /// ARM32 graphs, which did not take the bit until 0.2.7, take it for the
     /// Thumb forms under an `IT` block of `arm32_predicated_ir` as well
     /// ([`SemanticProfile::has_thumb_predicated_effects`]), for what hides no
-    /// second half of a result ([`SemanticProfile::has_arm32_by_products`]), and
-    /// for the names of the run-time helpers
+    /// second half of a result ([`SemanticProfile::has_arm32_by_products`]), for
+    /// a result that a caller reads ([`SemanticProfile::has_arm32_result_reads`]),
+    /// and for the names of the run-time helpers
     /// ([`SemanticProfile::has_arm32_helpers`]).
     pub const OUTPUTS_026: Self = Self(1 << 91);
 
@@ -1447,6 +1448,16 @@ impl SemanticProfile {
     /// takes and returns (`arm32_helpers`), in the same graphs.
     pub(crate) const fn has_arm32_helpers(&self) -> bool {
         self.has_outputs_026()
+    }
+
+    /// Whether the callers of a function are asked whether they read R0
+    /// (`shared_results::told`), and a proven second half says that the first one is
+    /// for the caller (`shared_results::settle`), in the same graphs. The callee
+    /// source has a digest for it. No graph of x86-64 code, which has the bit since
+    /// 0.2.6, has the Thumb coprocessor layer, and a request for any graph has the
+    /// layers of both.
+    pub(crate) const fn has_arm32_result_reads(&self) -> bool {
+        self.has_outputs_026() && self.has_thumb_coprocessors() && !self.has_x64_call_evidence()
     }
 
     pub(crate) const fn has_shown_stores(&self) -> bool {

@@ -161,6 +161,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     // Bit 88: a question that 0.2.7 is the first to ask, whichever layer of it
     // does, is not answered by a log recorded without the bit.
     let outputs = semantic.has_outputs_027();
+    // Bit 89 asks `CalleeSource::result_read` of ARM32 images.
+    let arm_results = semantic.has_arm32_result_reads();
     if !coverage
         && !evidence
         && !code_addresses
@@ -181,10 +183,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !fixed
         && !arm_stubs
         && !outputs
+        && !arm_results
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 22]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 23]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -216,6 +219,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 fixed,
                 arm_stubs,
                 outputs,
+                arm_results,
             ],
         ))
         .or_insert_with(|| {
@@ -264,6 +268,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (fixed, "\0win64-fixed-prototypes/v1"),
                 (arm_stubs, "\0arm32-import-stubs/v1"),
                 (outputs, "\0outputs-027/v1"),
+                (arm_results, "\0arm32-result-reads/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -3596,6 +3601,11 @@ impl CalleeNames {
             convention.is_some_and(|convention| calls::stack_argument_slot_bytes(convention) == 8);
         if let Some(declared) = own_symbol_result(self, &self.format, wide, address) {
             return declared != OwnResult::Void;
+        }
+        // ARM32 callers are asked for the function's own text alone, since semantic
+        // profile bit 89. The answer here stays what it was before.
+        if self.architecture == "arm" {
+            return false;
         }
         let read = CalleeSource::result_read(self, address);
         read.is_some_and(|read| !read.kept && read.by != ResultUse::KeptWithOthers)

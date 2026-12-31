@@ -16,6 +16,7 @@ use crate::decompile::hir::{Function, IssueKind};
 use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
 use crate::decompile::profile::{self, SemanticProfile};
 use crate::decompile::return_uses::{CallerIndex, UnreadResult};
+use crate::decompile::shared_returns_tests::{BASE, CODE, Cpu, decompile_as, words};
 use crate::decompile::ssa_build::BuildOptions;
 use crate::ir::lift_function_for_schema;
 
@@ -1190,6 +1191,98 @@ fn a_popped_r3_or_the_flags_of_a_move_hide_no_second_half() {
             assert_eq!(partial, shown, "{text}");
         }
     }
+}
+
+/// What an image knows of the function that `decompile_as` lays out.
+#[derive(Default)]
+struct Known {
+    /// Its name, which is that of a declaration.
+    name: Option<&'static str>,
+    second: Option<SecondResult>,
+}
+
+impl CalleeSource for Known {
+    fn defined_name(&self, address: u64) -> Option<String> {
+        self.name
+            .filter(|_| address == u64::from(BASE + CODE))
+            .map(str::to_owned)
+    }
+
+    fn prototype(
+        &self,
+        callee: &crate::decompile::calls::Callee<'_>,
+    ) -> Option<crate::decompile::calls::Prototype> {
+        let own = crate::decompile::calls::Callee::Address(u64::from(BASE + CODE));
+        let name = self.name.filter(|_| *callee == own)?;
+        let row =
+            crate::decompile::protos::lookup_exact(crate::decompile::protos::Family::Posix, name)?;
+        Some(crate::decompile::calls::Prototype {
+            parameters: row.param_count() as u8,
+            variadic: row.is_variadic(),
+            row: row.row_id().0,
+        })
+    }
+
+    fn second_result(&self, address: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+        let second = self
+            .second
+            .clone()
+            .filter(|_| address == u64::from(BASE + CODE));
+        visible_second_result(second.map(Arc::new), view)
+    }
+}
+
+/// The answer of 0.2.7 for ARM32 code, and today's.
+fn before_and_now(cpu: Cpu, code: &[u8], callees: &dyn CalleeSource) -> [Run; 2] {
+    [profile::arm32_outputs_027(), profile::current()].map(|one| Run {
+        output: decompile_as(cpu, code, None, one, callees),
+    })
+}
+
+/// What the text says of an R0 that it takes for the result.
+const OPEN_R0: &str = "nothing shows that it is for the caller";
+
+/// Whether the answer says that the result is not decided.
+fn undecided(run: &Run) -> bool {
+    let confidence = &run.output.decompilation.confidence;
+    confidence.as_ref().is_some_and(|one| one.undecided_result)
+}
+
+/// adds r0, r0, r2; adc r1, r1, r3; bx lr
+const SUM: [u32; 3] = [0xe090_0002, 0xe0a1_1003, 0xe12f_ff1e];
+
+/// Where a caller reads R1, R0 is the other half of the result, whatever else
+/// reads its flags. What a declaration says of R0 stays in the text, and so does
+/// the note on one that a `pop` puts back: its caller may read what it had there.
+#[test]
+fn a_proven_pair_leaves_its_first_half_not_open() {
+    let read = Known {
+        second: Some(SecondResult::Read { call: 0x10474 }),
+        ..Known::default()
+    };
+    // push {r0, r1, r2, r3, lr}; pop {r0, r1, r2, r3, pc}
+    let kept = words(&[0xe92d_400f, 0xe8bd_800f]);
+    let [before, now] = before_and_now(Cpu::Arm, &kept, &read);
+    assert_eq!(now.text(), before.text());
+    assert!(now.text().contains(OPEN_R0) && undecided(&now));
+    let [before, now] = before_and_now(Cpu::Arm, &words(&SUM), &read);
+    for run in [&before, &now] {
+        let text = run.text();
+        assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+        assert!(run.signature().starts_with("uint64_t "), "{text}");
+    }
+    assert!(before.text().contains(OPEN_R0) && undecided(&before));
+    assert!(!now.text().contains(OPEN_R0) && !undecided(&now));
+    let declared = Known {
+        name: Some("atoll"),
+        ..Known::default()
+    };
+    let [before, now] = before_and_now(Cpu::Arm, &words(&SUM), &declared);
+    let text = now.text();
+    assert_eq!(text, before.text());
+    assert!(now.signature().starts_with("uint64_t "), "{text}");
+    let declared = "the declaration known for its name has one";
+    assert!(text.contains(declared) && !undecided(&now), "{text}");
 }
 
 /// The image's name for a datum at 0x5000.
