@@ -1377,7 +1377,8 @@ fn relocatable_note(path: &Path, kind: ArtifactKind) -> Result<Option<Relocatabl
     };
     let machine = match coff {
         crate::coff_obj::CoffKind::Object { machine, .. }
-        | crate::coff_obj::CoffKind::Import { machine } => crate::coff_obj::machine_name(machine),
+        | crate::coff_obj::CoffKind::Import { machine }
+        | crate::coff_obj::CoffKind::Linked { machine, .. } => crate::coff_obj::machine_name(machine),
     };
     Ok(Some(match crate::coff_obj::unsupported_reason(coff) {
         None => laid_out("COFF object", &machine),

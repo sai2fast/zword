@@ -1446,7 +1446,8 @@ impl Image {
             );
             let machine = match kind {
                 crate::coff_obj::CoffKind::Object { machine, .. }
-                | crate::coff_obj::CoffKind::Import { machine } => machine,
+                | crate::coff_obj::CoffKind::Import { machine }
+                | crate::coff_obj::CoffKind::Linked { machine, .. } => machine,
             };
             let info = ImageInfo {
                 format: "coff".to_owned(),
@@ -11854,7 +11855,13 @@ fn coff_object_kind(source: &mut ImageInput) -> Result<Option<crate::coff_obj::C
     let mut head = [0u8; 64];
     source.seek(SeekFrom::Start(0))?;
     let read = source.read(&mut head)?;
-    Ok(crate::coff_obj::probe(&head[..read], length))
+    if let Some(kind) = crate::coff_obj::probe(&head[..read], length) {
+        return Ok(Some(kind));
+    }
+    if read >= 2 && &head[..2] == b"MZ" {
+        return Ok(crate::coff_obj::probe_dos_go32(source, length)?);
+    }
+    Ok(None)
 }
 
 /// The length of a file recognized as a Game Boy Advance ROM (`crate::gba`).
@@ -12079,12 +12086,19 @@ pub fn relocatable_object(path: &Path) -> Result<Option<RelocatableObject>> {
     if crate::elf_rel::relocatable_architecture(head).is_some() {
         return Ok(Some(RelocatableObject::Elf));
     }
-    Ok(match crate::coff_obj::probe(head, length) {
-        Some(kind) if crate::coff_obj::unsupported_reason(kind).is_none() => {
-            Some(RelocatableObject::Coff)
-        }
-        _ => None,
-    })
+    if let Some(kind) = crate::coff_obj::probe(head, length)
+        && crate::coff_obj::unsupported_reason(kind).is_none()
+    {
+        return Ok(Some(RelocatableObject::Coff));
+    }
+    if head.starts_with(b"MZ")
+        && let Ok(mut file) = File::open(path)
+        && let Ok(Some(kind)) = crate::coff_obj::probe_dos_go32(&mut file, length)
+        && crate::coff_obj::unsupported_reason(kind).is_none()
+    {
+        return Ok(Some(RelocatableObject::Coff));
+    }
+    Ok(None)
 }
 
 /// The store root of a snapshot path `<root>/objects/<id[..2]>/<id>/input*.bin`,

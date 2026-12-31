@@ -6409,10 +6409,21 @@ fn snapshot_coff_object_machine(path: &Path) -> Option<u16> {
             Err(_) => return None,
         }
     }
-    match crate::coff_obj::probe(&head[..read], length)? {
-        crate::coff_obj::CoffKind::Object { machine, .. } => Some(machine),
-        crate::coff_obj::CoffKind::Import { .. } => None,
+    if let Some(kind) = crate::coff_obj::probe(&head[..read], length) {
+        return match kind {
+            crate::coff_obj::CoffKind::Object { machine, .. }
+            | crate::coff_obj::CoffKind::Linked { machine, .. } => Some(machine),
+            crate::coff_obj::CoffKind::Import { .. } => None,
+        };
     }
+    if read >= 2
+        && &head[..2] == b"MZ"
+        && let Ok(Some(crate::coff_obj::CoffKind::Linked { machine, .. })) =
+            crate::coff_obj::probe_dos_go32(&mut file, length)
+    {
+        return Some(machine);
+    }
+    None
 }
 
 const MACHO_AES_HEADER_BYTES: usize = 32;
@@ -6559,6 +6570,7 @@ fn snapshot_sweep_profile_for_id(
             return Ok((COFF_X64_OBJECT_SWEEP_PROFILE, false, SnapshotCpu::X64));
         }
         Some(0xaa64) => return ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
+        Some(0x014c) => return x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
         _ => {}
     }
     if file.read_exact(&mut header[4..8]).is_err() {
