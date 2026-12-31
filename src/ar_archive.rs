@@ -240,7 +240,7 @@ fn role_of(name: &str, head: &[u8], length: u64) -> MemberRole {
     }
     match crate::coff_obj::probe(head, length) {
         Some(crate::coff_obj::CoffKind::Import { .. }) => MemberRole::ImportObject,
-        Some(crate::coff_obj::CoffKind::Object { .. }) => MemberRole::CoffObject,
+        Some(crate::coff_obj::CoffKind::Object { .. } | crate::coff_obj::CoffKind::Linked { .. }) => MemberRole::CoffObject,
         None => MemberRole::Other,
     }
 }
