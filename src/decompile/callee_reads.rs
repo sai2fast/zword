@@ -2794,6 +2794,8 @@ pub struct StoredReads {
     /// Whether the image holds no code of the Go compiler
     /// (`Image::holds_no_go`).
     no_go: OnceLock<bool>,
+    /// Whether an ARM32 image is code of GCC alone, from [`WHOLE_SUMS_SINCE`] on.
+    gcc_code: OnceLock<bool>,
     /// The answers of [`Self::left_by`] and of the bodies it reads.
     left_answers: Mutex<HashMap<LeftKey, Left>>,
     /// Whether a function is known not to leave the register of its result as it
@@ -2829,6 +2831,10 @@ type LeftKey = (u64, crate::analysis::AnalysisProfile, bool);
 
 /// The key of [`StoredReads::thumb_unread_result`].
 type ThumbKey = (u64, crate::analysis::AnalysisProfile);
+
+/// The first version of GCC that makes the two words of a 64-bit ARM32 sum apart
+/// before it looks for code without a use (`pair_results::leaves_a_sum`).
+const WHOLE_SUMS_SINCE: u32 = 10;
 
 /// The key of [`StoredReads::x8_code`].
 type X8CodeKey = (u64, crate::analysis::AnalysisProfile, bool);
@@ -3038,6 +3044,7 @@ impl StoredReads {
             thumb_calls: OnceLock::new(),
             thumb_unread: Mutex::new(HashMap::new()),
             no_go: OnceLock::new(),
+            gcc_code: OnceLock::new(),
             left_answers: Mutex::new(HashMap::new()),
             never_kept: Mutex::new(HashMap::new()),
             register_answers: Mutex::new(HashMap::new()),
@@ -4025,8 +4032,12 @@ impl StoredReads {
             // Only a profile with semantic bit 60 asks for 32-bit code
             // (`PairConvention::of`).
             _ => self
-                .direct_calls(image)?
-                .second_result(image, question_analysis_profile(), entry),
+                .direct_calls(image)
+                .and_then(|calls| calls.second_result(image, question_analysis_profile(), entry))
+                .or_else(|| {
+                    let gcc = || image.is_arm32_gcc_code(WHOLE_SUMS_SINCE);
+                    (*self.gcc_code.get_or_init(gcc)).then_some(SecondResult::GccCode)
+                }),
         }
         .map(Arc::new);
         if self.capture_failed() {

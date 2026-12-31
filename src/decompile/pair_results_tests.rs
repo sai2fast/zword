@@ -8,12 +8,15 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::analysis::{AnalysisStatus, Block, FunctionGraph};
+use crate::analysis::{
+    AnalysisProfile, AnalysisStatus, Block, FunctionGraph, Limits, analyze_function_with_profile,
+};
 use crate::decompile::DecompilationStatus;
 use crate::decompile::arm32_predicated_tests;
+use crate::decompile::callee_reads::StoredReads;
 use crate::decompile::calls::{CalleeSource, NoCallees};
 use crate::decompile::hir::{Function, IssueKind};
-use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
+use crate::decompile::pipeline::{self, GraphSideInfo, Output, SsaDocument, native};
 use crate::decompile::profile::{self, SemanticProfile};
 use crate::decompile::return_uses::{CallerIndex, UnreadResult};
 use crate::decompile::shared_returns_tests::{BASE, CODE, Cpu, decompile_as, words};
@@ -1248,8 +1251,279 @@ fn undecided(run: &Run) -> bool {
     confidence.as_ref().is_some_and(|one| one.undecided_result)
 }
 
+/// The image is code of GCC 10 or later alone.
+fn gcc_code() -> Known {
+    Known {
+        second: Some(SecondResult::GccCode),
+        ..Known::default()
+    }
+}
+
+/// What the text takes for granted where no caller reads R1.
+const BY_THE_CARRY: &str = "arm_r1 is taken for the second half of the result: ";
+
+/// `adds r0, r0, r2; adc r1, r1, r3` is a 64-bit sum. R1 takes the carry of the
+/// instruction that wrote R0, and nothing reads it: GCC leaves such an `ADC` out of
+/// a function with a result of 32 bits.
+#[test]
+fn a_sum_or_a_difference_with_its_carry_is_a_result() {
+    let halves =
+        |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|half| half.to_le_bytes()).collect() };
+    let rows = [
+        // adds r0, r0, r2; adc r1, r1, r3; bx lr
+        (Cpu::Arm, words(&[0xe090_0002, 0xe0a1_1003, 0xe12f_ff1e])),
+        // subs r0, r0, r2; sbc r1, r1, r3; bx lr
+        (Cpu::Arm, words(&[0xe050_0002, 0xe0c1_1003, 0xe12f_ff1e])),
+        // rsbs r0, r0, #0; rsc r1, r1, #0; bx lr
+        (Cpu::Arm, words(&[0xe270_0000, 0xe2e1_1000, 0xe12f_ff1e])),
+        // adds r0, r0, r1; mov r1, #0; adc r1, r1, #0; bx lr
+        (
+            Cpu::Arm,
+            words(&[0xe090_0001, 0xe3a0_1000, 0xe2a1_1000, 0xe12f_ff1e]),
+        ),
+        // adds r0, r0, r2; b next; next: adc r1, r1, r3; bx lr
+        (
+            Cpu::Arm,
+            words(&[0xe090_0002, 0xeaff_ffff, 0xe0a1_1003, 0xe12f_ff1e]),
+        ),
+        // adds r0, r0, r2; adc.w r1, r3, r1; bx lr
+        (Cpu::Thumb, halves(&[0x1880, 0xeb43, 0x0101, 0x4770])),
+        // subs r0, r0, r1; sbc.w r1, r1, r1; bx lr
+        (Cpu::Thumb, halves(&[0x1a40, 0xeb61, 0x0101, 0x4770])),
+    ];
+    for (cpu, code) in rows {
+        let [before, now] = before_and_now(cpu, &code, &gcc_code());
+        let text = before.text();
+        assert_eq!(before.status(), DecompilationStatus::Partial, "{text}");
+        assert!(before.signature().starts_with("uint32_t "), "{text}");
+        assert!(text.contains("/* arm_r1 = "), "{text}");
+        assert!(text.contains(OPEN_R0) && undecided(&before), "{text}");
+        let text = now.text();
+        assert_eq!(now.status(), DecompilationStatus::Complete, "{text}");
+        assert!(now.signature().starts_with("uint64_t "), "{text}");
+        assert!(text.contains(" << 32 | (uint32_t)"), "{text}");
+        assert!(!text.contains("/* arm_r1 = "), "{text}");
+        assert!(!text.contains(OPEN_R0) && !undecided(&now), "{text}");
+        assert!(text.contains(BY_THE_CARRY), "{text}");
+        // Of another compiler the same code says nothing.
+        let [before, now] = before_and_now(cpu, &code, &NoCallees);
+        assert_eq!(now.text(), before.text());
+    }
+}
+
+/// `low_elapsed` and `whole_elapsed` are the same instructions in code for a
+/// Cortex-M0 and in that of Clang. One of them returns 32 bits, so none is said to
+/// return 64.
+#[test]
+fn the_same_code_of_a_half_and_of_a_whole_sum_stays_open() {
+    struct Callers(StoredReads);
+    impl CalleeSource for Callers {
+        fn second_result(&self, address: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+            visible_second_result(self.0.second_result(address), view)
+        }
+    }
+    let whole = ["whole_sum", "sum_or_error", "whole_elapsed"];
+    let files: [(&[u8], &[&str]); 3] = [
+        (
+            include_bytes!("../../tests/fixtures/arm32_sums/gcc-m3.elf"),
+            &whole,
+        ),
+        (
+            include_bytes!("../../tests/fixtures/arm32_sums/gcc-m0.elf"),
+            &[],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/arm32_sums/clang-a32.elf"),
+            &[],
+        ),
+    ];
+    for (file, proven) in files {
+        let image = Image::open_snapshot_bytes("sums".as_ref(), file.into()).unwrap();
+        let symbols = image.function_symbols(1 << 10).unwrap().entries;
+        let callees = Callers(StoredReads::of_image(image));
+        let image = callees.0.image().unwrap();
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        for name in whole.iter().chain(&["low_sum", "low_elapsed"]) {
+            let mut symbols = symbols.values();
+            let symbol = symbols.find(|symbol| symbol.name.as_deref() == Some(name));
+            let start = symbol.unwrap().address;
+            let analysis = AnalysisProfile::Current;
+            let graph =
+                analyze_function_with_profile(image, start, limits, analysis, None).unwrap();
+            let context = pipeline::Context::for_profile(profile::current());
+            let text = pipeline::run_with(&graph, &context, &callees)
+                .decompilation
+                .text();
+            let is_wide = text.contains(&format!("uint64_t sub_{start:x}("));
+            assert_eq!(is_wide, proven.contains(name), "{name}: {text}");
+        }
+    }
+}
+
+/// Each breaks one condition of the rule, and its text is that of 0.2.7.
+#[test]
+fn what_is_no_sum_with_its_own_carry_stays_open() {
+    // Whether the text names what is left in R1.
+    let rows: [(&[u32], bool); 13] = [
+        // adds r0, r0, r2; cmp r2, r3; adc r1, r1, r3: the carry of the CMP.
+        (&[0xe090_0002, 0xe152_0003, 0xe0a1_1003], true),
+        // adds r0, r0, r2; mov r0, r2; adc r1, r1, r3
+        (&[0xe090_0002, 0xe1a0_0002, 0xe0a1_1003], true),
+        // adds r0, r0, r2; adc r1, r1, r3; mov r0, r2
+        (&[0xe090_0002, 0xe0a1_1003, 0xe1a0_0002], true),
+        // adds r0, r0, r2; adc r1, r1, r3; mov r1, r2
+        (&[0xe090_0002, 0xe0a1_1003, 0xe1a0_1002], true),
+        // eor r0, r0, r2; adds r12, r0, r3; adc r1, r1, r3: the sum is in R12.
+        (&[0xe020_0002, 0xe090_c003, 0xe0a1_1003], true),
+        // subs r0, r0, r2; adc r1, r1, r1: a rest and a quotient.
+        (&[0xe050_0002, 0xe0a1_1001], true),
+        // adds r0, r0, r0; adc r1, r1, r1: a shift by one, which GCC can keep whole.
+        (&[0xe090_0000, 0xe0a1_1001], true),
+        // adds r0, r0, r2; adcs r1, r1, r3: as all of Thumb-1 code is.
+        (&[0xe090_0002, 0xe0b1_1003], true),
+        // adds r0, r0, r2; sbc r1, r1, r3
+        (&[0xe090_0002, 0xe0c1_1003], true),
+        // ands r0, r0, r2; adc r1, r1, r3
+        (&[0xe010_0002, 0xe0a1_1003], true),
+        // adds r0, r0, r2; adc r1, r1, r3; mov r2, #1: a list of arguments.
+        (&[0xe090_0002, 0xe0a1_1003, 0xe3a0_2001], false),
+        // adds r0, r0, r2; adc r1, r1, r3; str r1, [r3]
+        (&[0xe090_0002, 0xe0a1_1003, 0xe583_1000], false),
+        // adds r0, r0, r2; adc r1, r1, r3; movcs r0, #0
+        (&[0xe090_0002, 0xe0a1_1003, 0x23a0_0000], true),
+    ];
+    for (code, named) in rows {
+        let code = words(&[code, &[0xe12f_ff1e]].concat());
+        let [before, now] = before_and_now(Cpu::Arm, &code, &gcc_code());
+        let text = now.text();
+        assert_eq!(text, before.text());
+        assert!(now.signature().starts_with("uint32_t "), "{text}");
+        assert_eq!(text.contains("/* arm_r1 = "), named, "{text}");
+        assert_eq!(undecided(&now), undecided(&before), "{text}");
+    }
+}
+
+/// The function has one type: a sum at one return says what the R1 of the others
+/// is, a constant or a loaded word. One that leaves R1 to the argument, to a call
+/// or to the function it jumps to says that there may be no second half.
+#[test]
+fn one_sum_speaks_for_every_return() {
+    // cmp r3, #0; beq other; adds r0, r0, r2; adc r1, r1, r3; bx lr; other:
+    let sum = [
+        0xe353_0000,
+        0x0a00_0002,
+        0xe090_0002,
+        0xe0a1_1003,
+        0xe12f_ff1e,
+    ];
+    let with = |other: &[u32]| [&sum[..], other].concat();
+    let rows = [
+        // mvn r0, #0; mvn r1, #0; bx lr
+        (with(&[0xe3e0_0000, 0xe3e0_1000, 0xe12f_ff1e]), true),
+        // ldr r0, [r2]; ldr r1, [r2, #4]; bx lr
+        (with(&[0xe592_0000, 0xe592_1004, 0xe12f_ff1e]), true),
+        // The first with one return: b out; other: ...; out: bx lr
+        (
+            vec![
+                0xe353_0000,
+                0x0a00_0002,
+                0xe090_0002,
+                0xe0a1_1003,
+                0xea00_0001,
+                0xe3e0_0000,
+                0xe3e0_1000,
+                0xe12f_ff1e,
+            ],
+            true,
+        ),
+        // mov r0, #0; bx lr
+        (with(&[0xe3a0_0000, 0xe12f_ff1e]), false),
+        // ldr r12, [r2]; bx r12
+        (with(&[0xe592_c000, 0xe12f_ff1c]), false),
+        // push {r4, lr}; cmp r3, #0; beq other; adds r0, r0, r2;
+        // adc r1, r1, r3; pop {r4, pc}; other: bl g; pop {r4, pc}; g: bx lr
+        (
+            vec![
+                0xe92d_4010,
+                0xe353_0000,
+                0x0a00_0002,
+                0xe090_0002,
+                0xe0a1_1003,
+                0xe8bd_8010,
+                0xeb00_0000,
+                0xe8bd_8010,
+                0xe12f_ff1e,
+            ],
+            false,
+        ),
+        // The same with other: cmp r2, #0; beq third; bl g; mov r1, r3;
+        // pop {r4, pc}; third: mov r0, #0; pop {r4, pc}; g: mov r3, #0; bx lr
+        (
+            vec![
+                0xe92d_4010,
+                0xe353_0000,
+                0x0a00_0002,
+                0xe090_0002,
+                0xe0a1_1003,
+                0xe8bd_8010,
+                0xe352_0000,
+                0x0a00_0002,
+                0xeb00_0003,
+                0xe1a0_1003,
+                0xe8bd_8010,
+                0xe3a0_0000,
+                0xe8bd_8010,
+                0xe3a0_3000,
+                0xe12f_ff1e,
+            ],
+            false,
+        ),
+    ];
+    for (code, proven) in rows {
+        let [before, now] = before_and_now(Cpu::Arm, &words(&code), &gcc_code());
+        let text = now.text();
+        assert_eq!(now.signature().starts_with("uint64_t "), proven, "{text}");
+        assert_eq!(text.contains(" << 32 | (uint32_t)"), proven, "{text}");
+        if proven {
+            assert_eq!(now.status(), DecompilationStatus::Complete, "{text}");
+            assert!(before.text().contains("/* arm_r1 = "), "{text}");
+        } else {
+            assert_eq!(text, before.text());
+            assert_eq!(now.reasons(), before.reasons(), "{text}");
+        }
+    }
+}
+
 /// adds r0, r0, r2; adc r1, r1, r3; bx lr
 const SUM: [u32; 3] = [0xe090_0002, 0xe0a1_1003, 0xe12f_ff1e];
+
+/// The declaration of the function and callers that overwrite R1 come before what
+/// its code looks like.
+#[test]
+fn a_declaration_or_the_callers_say_that_a_sum_is_no_result() {
+    let declared = Known {
+        name: Some("strlen"),
+        ..Known::default()
+    };
+    let unread = Known {
+        second: Some(SecondResult::Unread {
+            calls: vec![0x10474],
+            jumps: Vec::new(),
+        }),
+        ..Known::default()
+    };
+    for known in [declared, unread] {
+        let [before, now] = before_and_now(Cpu::Arm, &words(&SUM), &known);
+        let text = now.text();
+        assert_eq!(text, before.text());
+        assert_eq!(now.status(), DecompilationStatus::Complete, "{text}");
+        assert!(!now.signature().starts_with("uint64_t "), "{text}");
+        assert!(!text.contains("arm_r1 = "), "{text}");
+    }
+}
 
 /// Where a caller reads R1, R0 is the other half of the result, whatever else
 /// reads its flags. What a declaration says of R0 stays in the text, and so does
@@ -1273,6 +1547,7 @@ fn a_proven_pair_leaves_its_first_half_not_open() {
     }
     assert!(before.text().contains(OPEN_R0) && undecided(&before));
     assert!(!now.text().contains(OPEN_R0) && !undecided(&now));
+    assert!(!now.text().contains(BY_THE_CARRY));
     let declared = Known {
         name: Some("atoll"),
         ..Known::default()
@@ -1478,6 +1753,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         call_reads: false,
         rdx_calls: false,
         entries: false,
+        sums: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);

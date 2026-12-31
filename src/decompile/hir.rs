@@ -1404,6 +1404,10 @@ pub struct Function {
     /// big-endian code returns a 64-bit integer that way (`pair_results`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair_high_first: bool,
+    /// Only the form of the code says that the function returns a pair
+    /// (`pair_results::leaves_a_sum`). The text says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair_by_sum: bool,
     /// The instruction that cleared the floating-point return register, where
     /// the register then only cleared memory and is taken for a leftover at
     /// the returns (`float_returns`, semantic profile bit 60). The text says

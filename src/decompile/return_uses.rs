@@ -4259,6 +4259,7 @@ const RDX_FORWARDING: SecondResultView = SecondResultView {
     call_reads: false,
     rdx_calls: false,
     entries: false,
+    sums: false,
 };
 
 /// The ordinary unread-result walk follows RAX. A caller can replace

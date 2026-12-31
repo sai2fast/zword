@@ -161,7 +161,8 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     // Bit 88: a question that 0.2.7 is the first to ask, whichever layer of it
     // does, is not answered by a log recorded without the bit.
     let outputs = semantic.has_outputs_027();
-    // Bit 89 asks `CalleeSource::result_read` of ARM32 images.
+    // Bit 89 asks `CalleeSource::result_read` of ARM32 images, and
+    // `CalleeSource::second_result` for their compiler.
     let arm_results = semantic.has_arm32_result_reads();
     if !coverage
         && !evidence

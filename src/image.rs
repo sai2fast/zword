@@ -4080,8 +4080,20 @@ impl Image {
     /// The ordinary Go index does not parse ARM32. A named section is
     /// enough to decline AAPCS inference without trusting its contents.
     fn arm32_go_sections(&self) -> Result<bool> {
+        let found = self.arm32_section(|name| {
+            matches!(
+                GoSectionKind::elf(Some(name)),
+                Some(GoSectionKind::Table | GoSectionKind::BuildInfo | GoSectionKind::Module)
+            ) || name == b".note.go.buildid"
+        });
+        Ok(found?.is_some())
+    }
+
+    /// The place in the file of the first section of a linked ARM32 ELF file
+    /// whose name is `wanted`; its size is 0 where the file has nothing for it.
+    fn arm32_section(&self, wanted: impl Fn(&[u8]) -> bool) -> Result<Option<(u64, u64)>> {
         if !self.elf_metadata.linked_sections {
-            return Ok(false);
+            return Ok(None);
         }
         // File clones can share the position used for seek + read.
         // Serialize the entire parse with other readers of this handle.
@@ -4104,15 +4116,28 @@ impl Image {
             remaining = remaining
                 .checked_sub(name.len())
                 .context("ARM ELF section names exceed the scan limit")?;
-            if matches!(
-                GoSectionKind::elf(Some(name)),
-                Some(GoSectionKind::Table | GoSectionKind::BuildInfo | GoSectionKind::Module)
-            ) || name == b".note.go.buildid"
-            {
-                return Ok(true);
+            if wanted(name) {
+                return Ok(Some(section.file_range().unwrap_or_default()));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Whether every compiler that a linked ARM32 ELF file names is GCC, version
+    /// `oldest` or a later one. The linker keeps one line of each in `.comment`,
+    /// which `strip` leaves there. Assembly code has none.
+    pub(crate) fn is_arm32_gcc_code(&self, oldest: u32) -> bool {
+        const MAX_BYTES: u64 = 64 << 10;
+        if !self.elf_metadata.arm32 {
+            return false;
+        }
+        let Ok(Some((offset, size @ 1..=MAX_BYTES))) =
+            self.arm32_section(|name| name == b".comment")
+        else {
+            return false;
+        };
+        let mut comment = vec![0; size as usize];
+        self.read_source(0, offset, &mut comment).is_ok() && names_gcc_alone(&comment, oldest)
     }
 
     /// Read an inline ARM32 dispatch table under a fixed ELF load map.
@@ -9361,6 +9386,19 @@ fn arm32_symbol_words<'data, R: ReadRef<'data>>(
     Some(words)
 }
 
+/// Whether the lines of a `.comment` section are those of GCC alone, version
+/// `oldest` or a later one: `GCC: (GNU Tools for STM32 14.3.rel1) 14.3.1 20250623`.
+fn names_gcc_alone(comment: &[u8], oldest: u32) -> bool {
+    let is_new = |line: &[u8]| {
+        let line = std::str::from_utf8(line).ok()?;
+        let (_, version) = line.strip_prefix("GCC: (")?.split_once(") ")?;
+        Some(version.split('.').next()?.parse::<u32>().ok()? >= oldest)
+    };
+    let lines = comment.split(|&byte| byte == 0);
+    let mut lines = lines.filter(|line| !line.is_empty()).peekable();
+    lines.peek().is_some() && lines.all(|line| is_new(line) == Some(true))
+}
+
 /// The build attributes of the one well-formed `.ARM.attributes` section of
 /// a linked ARM ELF. A missing, repeated, oversized or malformed section is
 /// no evidence (`None`); it never fails the mode index, whose other rows
@@ -13924,6 +13962,38 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn the_comment_of_an_elf_file_says_whether_all_of_it_is_code_of_gcc() {
+        let stm = "GCC: (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623";
+        let arm = "GCC: (Arm GNU Toolchain 12.2.Rel1 (Build arm-12.24)) 12.2.1 20221205";
+        let clang = "clang version 22.1.8";
+        let rows: [(&[&str], bool); 10] = [
+            (&[stm], true),
+            (&[stm, arm], true),
+            (&["GCC: (GNU) 10.1.0"], true),
+            (&["GCC: (GNU) 9.4.0"], false),
+            (&[stm, "GCC: (GNU) 7.2.1"], false),
+            (&[stm, clang], false),
+            (&[clang, stm], false),
+            (&["GCC: 14.3.1"], false),
+            (&[], false),
+            (&[""], false),
+        ];
+        for (lines, alone) in rows {
+            let comment: String = lines.iter().map(|line| format!("{line}\0")).collect();
+            let found = names_gcc_alone(comment.as_bytes(), 10);
+            assert_eq!(found, alone, "{lines:?}");
+        }
+        let gcc = include_bytes!("../tests/fixtures/arm32_sums/gcc-m3.elf");
+        assert!(arm32_fixture("gcc", gcc).is_arm32_gcc_code(14));
+        assert!(!arm32_fixture("gcc", gcc).is_arm32_gcc_code(15));
+        let clang = include_bytes!("../tests/fixtures/arm32_sums/clang-a32.elf");
+        assert!(!arm32_fixture("clang", clang).is_arm32_gcc_code(10));
+        // Hand-written code names no compiler.
+        let none = include_bytes!("../tests/fixtures/thumb_it/forms.elf");
+        assert!(!arm32_fixture("none", none).is_arm32_gcc_code(10));
     }
 
     /// What an ELF file of GCC says of floating-point parameters: as built

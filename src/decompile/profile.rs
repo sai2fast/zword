@@ -638,7 +638,8 @@ impl PassSet {
     /// ([`SemanticProfile::has_thumb_predicated_effects`]), for what hides no
     /// second half of a result ([`SemanticProfile::has_arm32_by_products`]), for
     /// a result that a caller reads ([`SemanticProfile::has_arm32_result_reads`])
-    /// or that none does ([`SemanticProfile::has_arm32_unread_results`]),
+    /// or that none does ([`SemanticProfile::has_arm32_unread_results`]), for a
+    /// half that a carry proves ([`SemanticProfile::has_arm32_sums`]),
     /// and for the names of the run-time helpers
     /// ([`SemanticProfile::has_arm32_helpers`]).
     pub const OUTPUTS_026: Self = Self(1 << 91);
@@ -1467,6 +1468,12 @@ impl SemanticProfile {
     /// the same graphs.
     pub(crate) const fn has_arm32_unread_results(&self) -> bool {
         self.has_outputs_026()
+    }
+
+    /// Whether a 64-bit sum or difference in R0 and R1 at a return is a result in
+    /// code of GCC (`pair_results::leaves_a_sum`), in the same graphs.
+    pub(crate) const fn has_arm32_sums(&self) -> bool {
+        self.has_arm32_result_reads()
     }
 
     pub(crate) const fn has_shown_stores(&self) -> bool {
