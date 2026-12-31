@@ -2495,6 +2495,11 @@ trait CodeSource {
         None
     }
 
+    /// Whether the Thumb code is that of a core whose `B` reaches 2 KiB.
+    fn arm32_short_branches(&self) -> bool {
+        false
+    }
+
     fn arm32_mode_boundary(&self, _address: u64) -> Option<u64> {
         None
     }
@@ -2575,6 +2580,10 @@ impl CodeSource for Image {
 
     fn arm32_location(&self, address: u64) -> Option<ArmLocation> {
         self.arm32_location(address)
+    }
+
+    fn arm32_short_branches(&self) -> bool {
+        self.arm32_short_branches()
     }
 
     fn arm32_mode_boundary(&self, address: u64) -> Option<u64> {
@@ -4382,7 +4391,9 @@ pub(crate) fn takes_outputs_026(format: &str, architecture: &str) -> bool {
 /// is such a view too, did not change; its graphs only have the new name.
 ///
 /// ARM32 ELF images and raw views, after 0.2.7: a Thumb return under an `IT`
-/// condition has a block that returns ([`thumb_return_site`]).
+/// condition has a block that returns ([`thumb_return_site`]), and the jump
+/// tables of ARMv6-M code are read as those of GBA ROMs are
+/// ([`crate::gba_flow::infer_all`]).
 ///
 /// PE images: a jump table is read whatever the size of the loader metadata
 /// ([`large_pe_metadata`]). The graphs of a smaller image only have the new
@@ -6949,6 +6960,9 @@ fn infer_dispatches(
             crate::riscv_jump_table::infer_all(image, graph)
         }
         (crate::gba::FORMAT, _) => crate::gba_flow::infer_all(image, graph),
+        ("elf" | "raw_firmware", "arm") if outputs_027::active() => {
+            crate::gba_flow::infer_all(image, graph)
+        }
         ("elf" | "pe", "i386") if i386_table_scope::active() => {
             crate::i386_jump_table::infer_all(image, graph, finished)
         }
@@ -9384,7 +9398,13 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 | AnalysisProfile::PreArm32Parallel
         );
     // Only the rendered traversal, as `tindex_changes` above.
-    let thumb_it_returns = RENDER_TEXT && enable_thumb_it && outputs_027::active();
+    let thumb_outputs_027 = RENDER_TEXT && enable_thumb_it && outputs_027::active();
+    // A raw view does not say for which core its code is, but a table does.
+    let far_jumps = thumb_outputs_027
+        && (source.arm32_short_branches()
+            || tables
+                .iter()
+                .any(|table| crate::gba_flow::is_table(&table.evidence.encoding)));
     let arm32_profile = match profile {
         // A frame return is trusted where the function's own frame push
         // is in sight (`arm32_apcs`).
@@ -9683,6 +9703,17 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     } else {
                         (None, original_flow, false, false)
                     };
+                    if thumb_outputs_027
+                        && slot.is_none()
+                        && flow == Some(FlowControl::Call)
+                        && instruction.arm_target_mode() == Some(ArmMode::Thumb)
+                        && let Some(target) = instruction.direct_target(current)
+                    {
+                        let read = |address, size| source.read_code(address, size).ok();
+                        flow = Some(crate::gba_flow::call_flow(
+                            current, target, far_jumps, &read,
+                        ));
+                    }
                     if let Some(mode) = gba_mode {
                         let read = |address, size| source.read_code(address, size).ok();
                         let target = instruction.direct_target(current);
@@ -9933,16 +9964,12 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                     arm32_return_site(source, &instruction, current, read_end)
                                 })
                                 .or_else(|| {
-                                    (thumb_it_returns && original_flow == Some(FlowControl::Return))
-                                        .then(|| {
-                                            thumb_return_site(
-                                                source,
-                                                source_bytes,
-                                                current,
-                                                read_end,
-                                            )
-                                        })
-                                        .flatten()
+                                    (thumb_outputs_027
+                                        && original_flow == Some(FlowControl::Return))
+                                    .then(|| {
+                                        thumb_return_site(source, source_bytes, current, read_end)
+                                    })
+                                    .flatten()
                                 })
                             {
                                 successors.push(target);

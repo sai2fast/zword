@@ -26,13 +26,19 @@ use crate::{
     gba_flow::{self, CaseHelper},
     ir::{
         Arm32SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts,
-        InstructionIr, LiftStatus, Location, RegisterSlice, Value, decode_hex_into,
+        InstructionIr, LiftStatus, Location, RegisterSlice, Value, decode_hex_into, opaque,
     },
 };
 
 /// Why a call through a register is partial: as `BL` and `BLX` in the ARM32
 /// lifter.
 const CALL_REASON: &str = "ARM32 link register, execution mode and ABI effects are unsupported";
+
+/// Why the call of a libgcc case routine without a table is opaque.
+const UNREAD_TABLE: &str = "the jump table behind the call was not recovered";
+
+/// Why a far jump is under a profile that has it as a call.
+const FAR_JUMP: &str = "the call is a jump within the function";
 
 type Lifted = (LiftStatus, Vec<Effect>);
 
@@ -154,6 +160,27 @@ pub(crate) fn lift(
         effects,
         pe_import: None,
     })
+}
+
+/// The jump of a Thumb `switch` in an image that is no ROM
+/// (`gba_flow::infer_all`), and a far one (`gba_flow::call_flow`), with
+/// `recovered` where the profile has them. A `BL` the graph has as a jump does
+/// not come back, so without the table nothing says where it goes.
+pub(crate) fn lift_jump(record: &InstructionRecord, recovered: bool) -> Option<InstructionIr> {
+    if recovered && record.jump_table.is_some() {
+        return lift(record, ArmMode::Thumb, &[]);
+    }
+    let mut bytes = [0; 4];
+    let length = decode_hex_into(&record.bytes, &mut bytes)?;
+    if length != 4 || bytes[1] & 0xf8 != 0xf0 || bytes[3] & 0xd0 != 0xd0 {
+        return None;
+    }
+    match record.flow.as_ref() {
+        "indirect_branch" => Some(opaque(record, UNREAD_TABLE)),
+        "branch" if recovered => lift(record, ArmMode::Thumb, &[]),
+        "branch" => Some(opaque(record, FAR_JUMP)),
+        _ => None,
+    }
 }
 
 /// The effects of a BIOS call, or of a call through a pointer and the `MOV

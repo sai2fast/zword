@@ -5553,6 +5553,12 @@ fn lift_function_with_layers(
                         {
                             guarded = true;
                             bios
+                        } else if let Some(switch) = (graph.format != crate::gba::FORMAT
+                            && mode == crate::arm32::ArmMode::Thumb)
+                            .then(|| crate::gba_ir::lift_jump(record, thumb_effects))
+                            .flatten()
+                        {
+                            switch
                         } else {
                             let apcs_frames = apcs_frames
                                 && (apcs_prologue || !arm32_ir::apcs_frame_restore(record));

@@ -231,6 +231,9 @@ struct Evaluate<'a> {
     /// (`x`, where the selector is `x - 97`), as a byte table right after
     /// its jump is: that value and the constant added to it.
     unbiased: Option<(ValueId, u128)>,
+    /// The address of the table, where the code reads it from its literal pool:
+    /// the word at the one fixed address the target expression loads from.
+    literal: Option<u32>,
 }
 
 /// The value and constant whose sum `sel` is.
@@ -449,10 +452,17 @@ impl Evaluate<'_> {
                 if bits % 8 != 0 || size == 0 || size > MAX_LOAD_BYTES {
                     return None;
                 }
+                let literal = self
+                    .literal
+                    .filter(|_| bits == 32 && matches!(self.function.value(*addr).op, Op::Const(_)))
+                    .map(u32::to_le_bytes);
                 let mut loaded = 0u128;
                 for index in 0..size {
                     let at = address.checked_add(index)?;
-                    let byte = *self.table.get(&at)?;
+                    let byte = match literal {
+                        Some(word) => word[index as usize],
+                        None => *self.table.get(&at)?,
+                    };
                     self.read.insert(at, byte);
                     loaded |= u128::from(byte) << (8 * index);
                 }
@@ -522,12 +532,15 @@ fn admitted_on_every_way(function: &Function, dispatch: BlockId) -> Option<(Valu
 /// variable in memory and reads it again for the dispatch. With `clamps`
 /// (the guarded clamp layer) a guarded table's target expression is
 /// evaluated through comparisons and selections, as a clamped table's is.
+/// With `literals` (bit 89 of ARM32 graphs) the address of a Thumb table may be
+/// a word the text does not fold.
 fn recover_one(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
     reloads: bool,
     clamps: bool,
+    literals: bool,
 ) -> Option<Switch> {
     // The HIR rule below proves a condition on an incoming branch; a table
     // without a default is bounded by a mask instead. A clamped table has
@@ -586,6 +599,9 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    let literal = (literals && evidence.encoding == crate::gba_flow::ABSOLUTE)
+        .then(|| u32::try_from(evidence.table_address).ok())
+        .flatten();
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -611,6 +627,7 @@ fn recover_one(
             selects: clamped || clamps,
             unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
                 .and_then(|_| unbiased(function, sel)),
+            literal,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -698,6 +715,7 @@ fn recover_masked(
             memo: Default::default(),
             selects: false,
             unbiased: None,
+            literal: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -768,18 +786,19 @@ fn masked_selector(function: &Function, target: ValueId, low: u64) -> Option<Val
 
 /// The switches of a function from the jump tables of its graph.
 pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
-    recover_with(function, jump_tables, false, false)
+    recover_with(function, jump_tables, false, false, false)
 }
 
 /// [`recover`], with `reloads` (the unoptimized-switches layer) also
-/// accepting a dispatch that loads the guard's selector again, and
-/// `clamps` (the guarded clamp layer) one that clamps its row after the
-/// guard.
+/// accepting a dispatch that loads the guard's selector again, `clamps`
+/// (the guarded clamp layer) one that clamps its row after the guard, and
+/// `literals` one that loads the address of its table.
 pub fn recover_with(
     function: &Function,
     jump_tables: &[(u64, JumpTableEvidence)],
     reloads: bool,
     clamps: bool,
+    literals: bool,
 ) -> Switches {
     let mut switches = Default::default();
     if jump_tables.is_empty() {
@@ -798,8 +817,9 @@ pub fn recover_with(
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloads, clamps) {
-            switches.insert(index as BlockId, switch);
+        let dispatch = index as BlockId;
+        if let Some(switch) = recover_one(function, dispatch, evidence, reloads, clamps, literals) {
+            switches.insert(dispatch, switch);
         }
     }
     switches

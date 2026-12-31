@@ -4521,6 +4521,19 @@ impl Image {
         .then_some(ArmMode::Thumb)
     }
 
+    /// Whether the Thumb code of a linked ARM ELF has the 16-bit instructions and
+    /// `BL` alone (`Tag_THUMB_ISA_use` 1), as that of ARMv6-M: its `B` reaches
+    /// 2 KiB.
+    pub(crate) fn arm32_short_branches(&self) -> bool {
+        self.info.format == "elf"
+            && self.elf_metadata.arm32
+            && self.arm32_mode_index().is_ok_and(|index| {
+                index
+                    .attributes
+                    .is_some_and(|attributes| attributes.thumb_isa_use == 1)
+            })
+    }
+
     fn read_arm32_elf_thumb_only(&self) -> bool {
         if self.info.format != "elf" || !self.elf_metadata.arm32 {
             return false;

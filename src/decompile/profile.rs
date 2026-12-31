@@ -1427,8 +1427,9 @@ impl SemanticProfile {
     }
 
     /// Whether the memory accesses, returns and register forms of a Thumb
-    /// `IT` block are lifted under their condition, and a Thumb `BX Rm` as the
-    /// branch it is, in the ARM32 graphs that take bit 89
+    /// `IT` block are lifted under their condition, a Thumb `BX Rm` as the
+    /// branch it is, and the jump of a `switch` of ARMv6-M code
+    /// (`gba_flow::infer_all`), in the ARM32 graphs that take bit 89
     /// ([`with_outputs_026_for_graph`]).
     pub(crate) const fn has_thumb_predicated_effects(&self) -> bool {
         self.has_outputs_026() && self.has_arm32_predicated_effects()
