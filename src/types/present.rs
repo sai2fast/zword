@@ -10250,6 +10250,31 @@ impl Context<'_> {
         })
     }
 
+    /// The member `offset` bytes into what the global `g_<hex>` points to,
+    /// where a type is applied to that global. The page keeps the
+    /// declaration of the code (`extern uint64_t g_3000;`), so the pointer
+    /// type is a cast: `((struct conn *)g_3000)->state`.
+    fn through_global(&mut self, ident: &str, offset: i64, size: u64) -> Option<Shown> {
+        if self.globals.is_empty() {
+            return None;
+        }
+        let address = u64::from_str_radix(ident.strip_prefix("g_")?, 16).ok()?;
+        let width = *self.named_widths.get(ident)?;
+        let (name, ty) = self.global(address, width)?;
+        let Ty::Pointer { to, .. } = self.strip(&ty) else {
+            return None;
+        };
+        let pointer = format!("(({}){name})", c::render(&safe_ty(&ty), ""));
+        let (text, ty) = self.member(&pointer, &to, offset, size)?;
+        Some(Shown {
+            text,
+            ty: Some(ty),
+            rewritten: true,
+            kind: "field",
+            address: None,
+        })
+    }
+
     fn eval(&mut self, node: &Node, depth: usize) -> Option<Shown> {
         if depth > MAX_EXPR_DEPTH {
             return None;
@@ -10331,7 +10356,9 @@ impl Context<'_> {
                 // anything else is left as printed, without building its
                 // text.
                 match base {
-                    Node::Ident(ident) if !self.vars.contains_key(ident) => return None,
+                    Node::Ident(ident) if !self.vars.contains_key(ident) => {
+                        return self.through_global(ident, offset, *size);
+                    }
                     Node::Number(_) if self.globals.is_empty() => return None,
                     _ => {}
                 }
@@ -11465,6 +11492,81 @@ mod tests {
         shown.push_str(&text[last..]);
         assert_eq!(shown, "    return g_account.balance;");
         assert_eq!(applied.summary["globals_used"], json!(["0x3000"]));
+    }
+
+    /// A set whose global at 0x3000, `g_settings`, has the type `ty`.
+    fn settings_global(ty: &str) -> AnnotationSet {
+        let mut set = pointer_set(
+            "struct settings { unsigned long id; unsigned rate; unsigned char enabled; };",
+            "unused",
+            "unsigned",
+        );
+        let abi = Abi::SYSV_X86_64;
+        let resolver = store::SetResolver::new(&set);
+        let ty = c::parse_type(ty, &abi, &resolver).unwrap();
+        set.insert_for_tests(
+            store::GLOBAL,
+            "0x3000",
+            entry(json!({
+                "source": "declared",
+                "name": "g_settings",
+                "type": store::ty_to_json(&ty),
+            })),
+        );
+        set
+    }
+
+    /// `use_line` as shown below the declaration a program without symbols
+    /// gives the global.
+    fn below_global_declaration(set: &AnnotationSet, use_line: &str) -> String {
+        let mut lines = [line("    extern uint64_t g_3000;"), line(use_line)];
+        for token in lines.iter_mut().flat_map(|line| &mut line.tokens) {
+            if token.kind == TokenKind::Local {
+                token.kind = TokenKind::Global;
+            }
+        }
+        let (shown, _) = shown_lines(set, &lines, true);
+        // The declaration keeps the type of the code, so each use has a cast.
+        assert_eq!(shown[0], "    extern uint64_t g_settings;");
+        shown[1].clone()
+    }
+
+    #[test]
+    fn a_member_behind_a_named_global_pointer_is_shown() {
+        let set = settings_global("struct settings *");
+        assert_eq!(
+            below_global_declaration(&set, "    return *(uint8_t*)(g_3000 + 0xc);"),
+            "    return ((struct settings *)g_settings)->enabled;"
+        );
+        assert_eq!(
+            below_global_declaration(&set, "    return *(uint64_t*)g_3000;"),
+            "    return ((struct settings *)g_settings)->id;"
+        );
+    }
+
+    #[test]
+    fn a_read_behind_a_named_global_that_is_no_member_keeps_its_offset() {
+        // `rate` at 8 has four bytes, and nothing starts at 0xa.
+        let set = settings_global("struct settings *");
+        for access in [
+            "*(uint8_t*)(g_settings + 8)",
+            "*(uint16_t*)(g_settings + 0xa)",
+        ] {
+            let stored = format!("    return {access};").replace("g_settings", "g_3000");
+            assert_eq!(
+                below_global_declaration(&set, &stored),
+                format!("    return {access};")
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_global_that_is_no_pointer_has_no_member_behind_it() {
+        let set = settings_global("unsigned long");
+        assert_eq!(
+            below_global_declaration(&set, "    return *(uint8_t*)(g_3000 + 0xc);"),
+            "    return *(uint8_t*)(g_settings + 0xc);"
+        );
     }
 
     /// A variable in a pseudocode page without token spans is reported with
