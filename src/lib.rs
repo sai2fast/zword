@@ -255,6 +255,7 @@ pub mod swift;
 pub mod symbols;
 pub mod thread_starts;
 mod thumb_it;
+pub mod traits;
 pub mod trustcache;
 mod unwind_fragments;
 pub mod vita;

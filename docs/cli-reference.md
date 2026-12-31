@@ -20,6 +20,7 @@ zword pe-imports <binary-id> [--store DIR] [--offset N] [--limit N]
 zword pe-delay-imports <binary-id> [--store DIR] [--offset N] [--limit N]
 zword pe-exports <binary-id> [--store DIR] [--offset N] [--limit N]
 zword resources <file> [--type T] [--id ID] [--lang LANG] [--decode] [--items N] [--hex OFFSET:LENGTH] [--string ID | --message ID] [--mui FILE]... [--no-auto-mui] [--offset N] [--limit N]
+zword traits <file-or-folder> [--only CRITERION]... | --list
 zword cil-instructions <binary-id> <method-token-hex> [--store DIR] [--offset N] [--limit N]
 zword cil-control-flow <binary-id> <method-token-hex> [--store DIR] [--offset N] [--limit N]
 zword cil-persist <binary-id> <method-token-hex> [--store DIR]

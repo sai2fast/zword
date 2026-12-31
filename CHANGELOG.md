@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`zword traits` says what a program is made with.** One JSON answer names what was found and the bytes, import or neighbouring file each finding rests on. What does not apply and what could not be checked are listed apart from what was checked without a finding. The first criterion names the graphics interfaces (Direct3D, DirectDraw, OpenGL, Vulkan, Metal, Glide).
+
 ## 0.2.7 · 2026-12-29
 
 ### Added
