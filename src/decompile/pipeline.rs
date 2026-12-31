@@ -2212,6 +2212,7 @@ fn native_forked(
             profile.has_a64_gaps(),
             profile.has_call_reads(),
             profile.unread_view(),
+            profile.has_arm32_by_products(),
         )
     };
     let results_i386 = calls_pass && profile.has_outputs_025_later();
