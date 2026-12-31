@@ -19,6 +19,8 @@ use zword::{
     sweep::{self, SweepStatus},
 };
 
+// With `--features mimalloc`, `zword` installs its own `#[global_allocator]`.
+#[cfg(not(feature = "mimalloc"))]
 #[global_allocator]
 static ALLOCATOR: common::CountingAllocator = common::CountingAllocator;
 
@@ -60,7 +62,15 @@ fn a_hundred_thousand_functions_are_covered_in_bounded_memory() -> Result<()> {
     drop(image_bytes);
     let snapshot = store::snapshot_input(&source, &root, 1 << 30)?;
     let binary = snapshot.binary_id;
-    let (_, before) = allocation_peaks().expect("the counting allocator is installed");
+    let before = if cfg!(not(feature = "mimalloc")) {
+        Some(
+            allocation_peaks()
+                .expect("the counting allocator is installed")
+                .1,
+        )
+    } else {
+        None
+    };
 
     // The limits of every profile before v46 stop at 20,000 candidates and
     // say so; they never return a silently shortened list.
@@ -180,21 +190,23 @@ fn a_hundred_thousand_functions_are_covered_in_bounded_memory() -> Result<()> {
     // rows dominate it (a map and a vector of 300,000 candidates, about 300
     // bytes each). The decoded-instruction sets add three bits per code
     // byte and the reference index one sort run.
-    let (largest, peak) = allocation_peaks().expect("the counting allocator is installed");
-    let used = peak.saturating_sub(before);
-    eprintln!(
-        "scale: {FUNCTIONS} functions, {code_bytes} code bytes, prepare {prepare_time:?}, \
-         index {index_time:?} ({} bytes), heap high-water {used} bytes, largest request {largest} bytes",
-        index.file_bytes
-    );
-    assert!(
-        used <= 160 * 1024 * 1024,
-        "the live heap grew by {used} bytes for {FUNCTIONS} functions"
-    );
-    assert!(
-        largest <= 32 * 1024 * 1024,
-        "a single allocation of {largest} bytes was requested"
-    );
+    if let Some(before) = before {
+        let (largest, peak) = allocation_peaks().expect("the counting allocator is installed");
+        let used = peak.saturating_sub(before);
+        eprintln!(
+            "scale: {FUNCTIONS} functions, {code_bytes} code bytes, prepare {prepare_time:?}, \
+             index {index_time:?} ({} bytes), heap high-water {used} bytes, largest request {largest} bytes",
+            index.file_bytes
+        );
+        assert!(
+            used <= 160 * 1024 * 1024,
+            "the live heap grew by {used} bytes for {FUNCTIONS} functions"
+        );
+        assert!(
+            largest <= 32 * 1024 * 1024,
+            "a single allocation of {largest} bytes was requested"
+        );
+    }
     Ok(())
 }
 

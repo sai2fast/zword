@@ -18,6 +18,8 @@ mod common;
 use std::io::Cursor;
 
 /// Observe every allocation request made while the families run.
+// With `--features mimalloc`, `zword` installs its own `#[global_allocator]`.
+#[cfg(not(feature = "mimalloc"))]
 #[global_allocator]
 static ALLOCATOR: common::CountingAllocator = common::CountingAllocator;
 
@@ -466,6 +468,7 @@ fn corpus_seeds_decode_to_independently_known_values() {
 
 /// The allocation bound is only evidence if the counting allocator is
 /// installed in this binary and sees requests of every kind.
+#[cfg(not(feature = "mimalloc"))]
 #[test]
 fn counting_allocator_observes_requests() {
     const REQUEST: usize = (3 << 20) + 4_099;

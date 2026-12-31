@@ -4,6 +4,10 @@
 //! inputs are sized so that the unfixed code used tens to a few hundred
 //! megabytes here (not the gigabytes of the review's full-size triggers).
 
+// With `--features mimalloc`, `zword` itself installs a `#[global_allocator]`,
+// so this binary cannot install its counting allocator; every test here
+// depends on those counters to check peak live heap bytes.
+#![cfg(not(feature = "mimalloc"))]
 // The counting global allocator below wraps `System`; this test binary is
 // the only code it affects (the package denies unsafe code elsewhere).
 #![allow(unsafe_code)]

@@ -18,6 +18,8 @@ use zword::{
     image::Image,
 };
 
+// With `--features mimalloc`, `zword` installs its own `#[global_allocator]`.
+#[cfg(not(feature = "mimalloc"))]
 #[global_allocator]
 static ALLOCATOR: common::CountingAllocator = common::CountingAllocator;
 
@@ -251,9 +253,13 @@ fn assert_refused(name: &str, graphs: &[FunctionGraph], reason: &str) {
     }
 }
 
-/// The live heap high-water mark, in bytes.
-fn peak() -> usize {
-    allocation_peaks().expect("the counting allocator").1
+/// The live heap high-water mark, in bytes, when the counting allocator is installed.
+fn peak() -> Option<usize> {
+    if cfg!(not(feature = "mimalloc")) {
+        Some(allocation_peaks().expect("the counting allocator").1)
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -368,11 +374,13 @@ fn a_large_exception_directory_is_indexed_in_bounded_time_and_memory() {
     // The three hostile claims and the overlap are refused within a few
     // copies of the 2.2 MB image (the test's own copies included), not in
     // proportion to the 4 GiB or 36 MB they claim.
-    let hostile = peak() - before_hostile;
-    assert!(
-        hostile < 8 * small_bytes,
-        "refusing hostile directories held {hostile} bytes"
-    );
+    if let (Some(before), Some(after)) = (before_hostile, peak()) {
+        let hostile = after - before;
+        assert!(
+            hostile < 8 * small_bytes,
+            "refusing hostile directories held {hostile} bytes"
+        );
+    }
 
     // 70,000 rows in address order: indexed.
     let graphs = analyze(&scratch, "rows-70000.dll", &small, &small_layout);
@@ -418,9 +426,11 @@ fn a_large_exception_directory_is_indexed_in_bounded_time_and_memory() {
     // (about 2 x 24 N, one of them kept for the image's lifetime), the
     // sorted unwind record addresses (8 N) and the file windows that hold
     // the unwind records. 256 bytes a row is more than twice that.
-    let held = peak().saturating_sub(before_large);
-    assert!(
-        held < 200_000 * 256,
-        "indexing 200,000 rows of a {path_bytes} byte image held {held} bytes"
-    );
+    if let (Some(before), Some(after)) = (before_large, peak()) {
+        let held = after.saturating_sub(before);
+        assert!(
+            held < 200_000 * 256,
+            "indexing 200,000 rows of a {path_bytes} byte image held {held} bytes"
+        );
+    }
 }

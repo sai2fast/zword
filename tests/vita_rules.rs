@@ -16,6 +16,8 @@ use ask_again::Answer as _;
 
 mod common;
 
+// With `--features mimalloc`, `zword` installs its own `#[global_allocator]`.
+#[cfg(not(feature = "mimalloc"))]
 #[global_allocator]
 static ALLOCATOR: common::CountingAllocator = common::CountingAllocator;
 
