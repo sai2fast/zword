@@ -1006,7 +1006,7 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: crate::analysis::RecordBytes::new(&bytes),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
             flow: Default::default(),
             successors: smallvec::SmallVec::new(),

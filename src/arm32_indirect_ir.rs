@@ -280,7 +280,7 @@ mod tests {
         InstructionRecord {
             address: ADDRESS,
             size: (hex.len() / 2) as u32,
-            bytes: crate::analysis::RecordBytes::from_hex(&hex.to_owned()).unwrap(),
+            bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
             text: String::new(),
             flow: flow.to_owned().into(),
             successors: successors.into(),

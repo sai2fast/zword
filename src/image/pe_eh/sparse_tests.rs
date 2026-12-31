@@ -354,7 +354,9 @@ fn throws_again() -> Vec<u8> {
     let layout = Builder::new();
     let pdata = layout.offset(0x740000, 0x400);
     let row = bytes[pdata..pdata + 0x400]
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .position(|row| super::dword(row, 0) == u64::from(CATCH))
         .unwrap();
     let end = pdata + row * 12 + 4;

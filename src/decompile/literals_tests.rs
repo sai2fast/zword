@@ -84,7 +84,7 @@ fn record(address: u64, bytes: &str, flow: &str, successors: &[u64]) -> Instruct
     InstructionRecord {
         address,
         size: (bytes.len() / 2) as u32,
-        bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+        bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
         text: String::new(),
         flow: flow.to_owned().into(),
         successors: successors.into(),
@@ -485,7 +485,8 @@ fn hostile_strings_print_as_plain_ascii_literals() {
         Some(r#""\xff""ab\xfeg""#)
     );
     // Every character of the text is printable ASCII.
-    for text in [&comment] {
+    {
+        let text = &comment;
         assert!(text.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
     }
 }

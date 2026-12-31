@@ -2285,7 +2285,7 @@ mod tests {
             successors: successors.clone().into(),
             instructions: vec![InstructionRecord {
                 address,
-                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                 size: (bytes.len() / 2) as u32,
                 text: String::new(),
                 flow: flow.to_owned().into(),
@@ -3568,7 +3568,7 @@ mod tests {
             assert_eq!(index.metadata.coverage.graphs_indexed, graphs);
             assert_eq!(
                 listed(&root, &binary)?,
-                [index.index_id.clone()],
+                std::slice::from_ref(&index.index_id),
                 "{graphs}"
             );
             assert_eq!(chosen(&root, &binary)?.index_id, index.index_id);
@@ -3726,7 +3726,10 @@ mod tests {
         for graphs in (1..FUNCTIONS).rev().chain(1..FUNCTIONS) {
             let index = build(true, graphs)?;
             assert_eq!(index.metadata.coverage.graphs_indexed, graphs);
-            assert_eq!(listed(&root, &binary)?, [index.index_id.clone()]);
+            assert_eq!(
+                listed(&root, &binary)?,
+                std::slice::from_ref(&index.index_id)
+            );
             built.push(index.index_id);
         }
         let last = built.last().context("built")?;
@@ -3859,7 +3862,7 @@ mod tests {
         drop(reader);
         // Its ID is gone for everyone else, here and on Windows.
         assert!(is_absent(&root, &binary, &old.index_id));
-        assert_eq!(listed(&root, &binary)?, [new.index_id.clone()]);
+        assert_eq!(listed(&root, &binary)?, std::slice::from_ref(&new.index_id));
         let error = match open(&root, &binary, &old.index_id) {
             Ok(_) => anyhow::bail!("the replaced index opened"),
             Err(error) => format!("{error:#}"),

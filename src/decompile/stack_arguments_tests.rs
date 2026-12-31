@@ -185,7 +185,7 @@ fn a_tail_jump_at_the_entry_stack_pointer_hands_its_slots_on() {
         },
     ]);
     let (_, forwarded) = slots(&ir, CallConvention::MicrosoftX64, &[1]);
-    assert_eq!(forwarded, vec![(0x5000, u32::MAX & !1)]);
+    assert_eq!(forwarded, vec![(0x5000, !1)]);
     // A jump made with the stack pointer moved hands nothing on: the slots
     // are elsewhere.
     let ir = program(vec![

@@ -327,7 +327,7 @@ fn a_store_behind_an_assignment_writes_the_earlier_value() {
     let successors = graph.blocks[1].successors.clone();
     let branch = &mut graph.blocks[1].instructions[4];
     branch.flow = "conditional_branch".into();
-    branch.successors = successors.into();
+    branch.successors = successors;
     // The address and the value of the one store.
     let parts = |text: &str| {
         let store = body(text)

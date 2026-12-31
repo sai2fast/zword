@@ -1182,7 +1182,9 @@ mod tests {
         map[24..32].copy_from_slice(&3u64.to_be_bytes());
         map[200..204].copy_from_slice(&(runs.len() as u32 + 1).to_be_bytes());
         for (record, &(code, offset, count, start, length)) in map[BLOCK_MAP_HEADER_SIZE..]
-            .chunks_exact_mut(RUN_SIZE)
+            .as_chunks_mut::<RUN_SIZE>()
+            .0
+            .iter_mut()
             .zip(runs)
         {
             record[..4].copy_from_slice(&code.to_be_bytes());

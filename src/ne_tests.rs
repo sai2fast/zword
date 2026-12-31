@@ -33,7 +33,7 @@ fn put16(bytes: &mut [u8], at: usize, value: u16) {
 }
 
 fn align(bytes: &mut Vec<u8>) {
-    while bytes.len() % (1 << SHIFT) != 0 {
+    while !bytes.len().is_multiple_of(1 << SHIFT) {
         bytes.push(0);
     }
 }
@@ -508,7 +508,7 @@ fn mutated_modules_never_panic_from_parse_to_pseudocode() {
         for _ in 0..flips {
             let at = (random.next() as usize) % file.len();
             // Header and tables most of the time, anywhere otherwise.
-            let at = if random.next() % 4 == 0 {
+            let at = if random.next().is_multiple_of(4) {
                 at
             } else {
                 at % 0x100

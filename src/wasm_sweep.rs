@@ -605,6 +605,7 @@ mod tests {
         }
 
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = fs::metadata(&snapshot.path).unwrap().permissions();
             permissions.set_readonly(false);

@@ -1420,7 +1420,7 @@ mod tests {
             &InstructionRecord {
                 address: 0x1000,
                 size: (hex.len() / 2) as u32,
-                bytes: crate::analysis::RecordBytes::from_hex(&hex.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
                 text: String::new(),
                 flow: Default::default(),
                 successors: smallvec::SmallVec::new(),
@@ -1444,7 +1444,7 @@ mod tests {
         InstructionRecord {
             address: 0x1000,
             size: (hex.len() / 2) as u32,
-            bytes: crate::analysis::RecordBytes::from_hex(&hex.to_owned()).unwrap(),
+            bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
             text: String::new(),
             flow: flow.to_owned().into(),
             successors: successors.into(),
@@ -1829,7 +1829,7 @@ mod tests {
             let record = InstructionRecord {
                 address: 0x1000,
                 size,
-                bytes: crate::analysis::RecordBytes::from_hex(&hex.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
                 text: String::new(),
                 flow: "next".into(),
                 successors: smallvec::smallvec![0x1004],

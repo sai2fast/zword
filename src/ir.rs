@@ -7326,7 +7326,7 @@ mod tests {
             let bytes = InstructionBytes::from(text);
             assert_eq!(bytes.as_str(), text);
             assert_eq!(bytes.len(), text.len());
-            assert!(bytes == text && bytes == *text && bytes == text.to_owned());
+            assert!(bytes == text && bytes == *text && bytes == text);
             assert_eq!(bytes, InstructionBytes::from(text.to_owned()));
             assert_eq!(
                 matches!(bytes.0, InstructionText::Inline { .. }),
@@ -7372,8 +7372,8 @@ mod tests {
         assert!(Arc::ptr_eq(&first.0, &again.0));
         assert_eq!(first, again);
         assert_ne!(first, RegisterName::new("rbx"));
-        assert!(first == "rax" && first == *"rax" && first == "rax".to_owned());
-        assert!("rax" == first && "rax".to_owned() == first);
+        assert!(first == "rax" && first == *"rax" && first == "rax");
+        assert!("rax" == first && "rax" == first);
         assert_eq!(first.as_str(), "rax");
         assert_eq!(first.len(), 3);
         assert!(RegisterName::new("r10") < RegisterName::new("r9"));
@@ -7413,7 +7413,7 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: crate::analysis::RecordBytes::new(&bytes),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
             flow: Default::default(),
             successors: smallvec::SmallVec::new(),
@@ -7556,7 +7556,7 @@ mod tests {
                 instructions: vec![InstructionRecord {
                     address: 0x1000,
                     size: 2,
-                    bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                    bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                     text: String::new(),
                     flow: "next".into(),
                     successors: smallvec::smallvec![0x1002],
@@ -7864,7 +7864,8 @@ mod tests {
 
     #[test]
     fn oversized_x86_bytes_preserve_encoding_diagnostics() {
-        for (suffix, expected) in [("90", "source byte length does not match instruction record")] {
+        {
+            let (suffix, expected) = ("90", "source byte length does not match instruction record");
             let record = InstructionRecord {
                 address: 0x1000,
                 size: 16,
@@ -8604,7 +8605,7 @@ mod tests {
         let record = |address: u64, bytes: &[u8]| InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: crate::analysis::RecordBytes::new(&bytes),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
             flow: Default::default(),
             successors: smallvec::SmallVec::new(),
@@ -8937,7 +8938,7 @@ mod oversized_record_tests {
                 instructions: vec![InstructionRecord {
                     address: 0x1000,
                     size: (bytes.len() / 2) as u32,
-                    bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                    bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                     text: String::new(),
                     flow: "next".into(),
                     successors: smallvec::smallvec![0x1000 + bytes.len() as u64 / 2],

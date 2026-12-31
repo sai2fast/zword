@@ -24,7 +24,8 @@ struct Helpers(&'static [Option<MsvcX64Helper>]);
 impl CalleeSource for Helpers {
     fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
         let index = address.checked_sub(CALLEES)? / 0x10;
-        (address % 0x10 == 0)
+        address
+            .is_multiple_of(0x10)
             .then(|| self.0.get(index as usize).copied().flatten())
             .flatten()
     }
@@ -66,7 +67,7 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = code.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&code);
+        record.bytes = crate::analysis::RecordBytes::new(code);
         record.flow = match transfer {
             Some((_, true)) => "call",
             Some((_, false)) => "branch",

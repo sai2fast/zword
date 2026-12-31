@@ -3134,7 +3134,7 @@ mod tests {
         let published = runner.publish_prepared_wave(&results, &mut wave, &mut archive);
         let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
         published?;
-        assert_eq!(synced, [results.clone()]);
+        assert_eq!(synced, std::slice::from_ref(&results));
         assert!(
             wave.iter()
                 .all(|group| group.linked == MAX_PACK_GROUP_BATCHES)
@@ -3244,7 +3244,7 @@ mod tests {
 
         let (foreign, requested) = observe(&scanned);
         assert_eq!(foreign?.pending, store.candidates - 2);
-        assert_eq!(requested, [results.clone()]);
+        assert_eq!(requested, std::slice::from_ref(&results));
 
         // Ordinary single-run progress skips the extra directory sync even
         // when the scan has already seen another unacknowledged own row.

@@ -14855,7 +14855,7 @@ mod tests {
             let mut set = arm_debug_signature("int f(void)", true, false);
             let mut info = four_doubles(language, result);
             let file = store::debug_ref(&sha);
-            for (kind, key, value) in debug::entries(&mut info, &Abi::AAPCS32, &file) {
+            for (kind, key, value) in debug::entries(&mut info, &Abi::AAPCS32, file) {
                 set.insert_for_tests(&kind, &key, entry(value));
             }
             let file = json!({"sha256": sha, "reader": reader});
@@ -14900,7 +14900,7 @@ mod tests {
             let mut set = arm_debug_signature("int f(void)", true, false);
             if let Some((language, reader)) = import {
                 let mut info = four_doubles(language, false);
-                for (kind, key, value) in debug::entries(&mut info, &abi, &store::debug_ref(&sha)) {
+                for (kind, key, value) in debug::entries(&mut info, &abi, store::debug_ref(&sha)) {
                     set.insert_for_tests(&kind, &key, entry(value));
                 }
                 let file = json!({"sha256": sha, "reader": reader});
@@ -17055,7 +17055,7 @@ mod tests {
     fn a_call_that_keeps_the_order_of_the_registers_is_partial() {
         const TWO: &str = "struct two { double re; double im; }; struct one { int a; };";
         let shown = |abi: &Abi, machine: &str, prototype: &str, list: &str| {
-            let mut set = elf_signature_set(abi.clone(), machine, TWO, "int f(int a)");
+            let mut set = elf_signature_set(*abi, machine, TWO, "int f(int a)");
             let resolver = store::SetResolver::new(&set);
             let (name, sig) = c::parse_prototype(prototype, abi, &resolver).unwrap();
             let value = store::signature_to_json(Some(&name), &sig, store::DECLARED);

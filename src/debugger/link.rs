@@ -457,11 +457,8 @@ mod tests {
         let read = |endpoint: Endpoint| {
             let mut link = Link::connect(&endpoint).unwrap();
             let mut output = Vec::new();
-            loop {
-                match link.read(Instant::now() + Duration::from_secs(10)) {
-                    Received::Bytes(bytes) => output.extend(bytes),
-                    Received::Timeout | Received::Closed => break,
-                }
+            while let Received::Bytes(bytes) = link.read(Instant::now() + Duration::from_secs(10)) {
+                output.extend(bytes);
             }
             String::from_utf8_lossy(&output).into_owned()
         };

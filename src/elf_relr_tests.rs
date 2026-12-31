@@ -804,7 +804,7 @@ fn the_pointer_scan_sees_the_slots_of_both_tags() {
     let found: Vec<_> = scanned.hits[0]
         .1
         .iter()
-        .map(|hit| (hit.slot, hit.relocation.clone()))
+        .map(|hit| (hit.slot, hit.relocation))
         .collect();
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!(

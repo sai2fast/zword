@@ -7641,6 +7641,13 @@ mod tests {
         );
 
         let mut permissions = fs::metadata(&snapshot.path)?.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o200);
+        }
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&snapshot.path, permissions)?;
         fs::write(&snapshot.path, b"originaX binary bytes")?;
@@ -10733,7 +10740,7 @@ mod tests {
             |address: u64, bytes: &str, text: &str, flow: &str, next: &[u64]| InstructionRecord {
                 address,
                 size: 4,
-                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                 text: text.to_owned(),
                 flow: flow.to_owned().into(),
                 successors: next.into(),

@@ -339,7 +339,7 @@ mod tests {
             let record = InstructionRecord {
                 address: pc,
                 size: 4,
-                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                 text: String::new(),
                 flow: "next".into(),
                 successors: smallvec::smallvec![pc + 4],

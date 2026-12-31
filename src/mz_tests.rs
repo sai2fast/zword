@@ -1625,7 +1625,7 @@ fn mutated_programs_never_panic_from_the_header_to_pseudocode() {
         for _ in 0..1 + random.next() % 8 {
             let at = random.next() as usize;
             // The header most of the time, anywhere otherwise.
-            let within = if random.next() % 4 == 0 {
+            let within = if random.next().is_multiple_of(4) {
                 file.len()
             } else {
                 0x24

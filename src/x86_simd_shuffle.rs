@@ -543,7 +543,7 @@ mod tests {
         InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: crate::analysis::RecordBytes::new(&bytes),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
             flow: "next".into(),
             successors: smallvec::smallvec![0x1000 + bytes.len() as u64],

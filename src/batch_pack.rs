@@ -5081,7 +5081,7 @@ mod tests {
         let rows_end = 8 + segment_count * ROW_BYTES;
         let mut rebuilt = index[..8].to_vec();
         let mut offset = 0;
-        for row in index[8..rows_end].chunks_exact(ROW_BYTES) {
+        for row in index[8..rows_end].as_chunks::<ROW_BYTES>().0 {
             let code = u32::from_le_bytes(row[1..5].try_into().unwrap());
             let stored = (code & !RAW_FLAG) as usize;
             rebuilt.push(row[0]);
@@ -6241,7 +6241,7 @@ mod tests {
                 addresses.sort_unstable();
                 addresses.dedup();
                 let mut digest = [0; 32];
-                if index > 0 && xorshift(&mut state) % 8 == 0 {
+                if index > 0 && xorshift(&mut state).is_multiple_of(8) {
                     digest = contents[(xorshift(&mut state) % index) as usize].0;
                 } else {
                     digest[..8].copy_from_slice(&xorshift(&mut state).to_le_bytes());
@@ -6261,8 +6261,7 @@ mod tests {
                 });
                 contents.push((digest, addresses));
             }
-            containers
-                .sort_by(|a, b| (a.first, a.last, a.digest).cmp(&(b.first, b.last, b.digest)));
+            containers.sort_by_key(|a| (a.first, a.last, a.digest));
             let same = |held: &HeldAddresses, places: &mut Option<Places>| {
                 for address in 0x0ff8..0x1034 {
                     let sought = any_graph(address);
@@ -6278,7 +6277,7 @@ mod tests {
             };
             let mut later = Vec::new();
             for (digest, addresses) in &contents {
-                if xorshift(&mut state) % 2 == 0 {
+                if xorshift(&mut state).is_multiple_of(2) {
                     held.remember(*digest, graphs(addresses), max);
                 } else {
                     later.push((*digest, addresses));
@@ -6288,7 +6287,7 @@ mod tests {
             same(&held, &mut places);
             // Containers remembered after the listing was first asked.
             for (digest, addresses) in later {
-                if xorshift(&mut state) % 3 != 0 {
+                if !xorshift(&mut state).is_multiple_of(3) {
                     held.remember(digest, graphs(addresses), max);
                     same(&held, &mut places);
                 }

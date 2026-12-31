@@ -3949,7 +3949,7 @@ mod tests {
                 let flips = 1 + (xorshift(&mut seed) % 8) as usize;
                 for _ in 0..flips {
                     let r = xorshift(&mut seed);
-                    let i = if r % 4 == 0 {
+                    let i = if r.is_multiple_of(4) {
                         (r >> 8) as usize % m.len()
                     } else {
                         used[(r >> 8) as usize % used.len()]
@@ -4582,7 +4582,7 @@ mod tests {
         m[36..40].copy_from_slice(&size.to_le_bytes());
         m.extend(name.as_bytes());
         m.extend(b"\0obj\0");
-        while m.len() % 4 != 0 {
+        while !m.len().is_multiple_of(4) {
             m.push(0);
         }
         m

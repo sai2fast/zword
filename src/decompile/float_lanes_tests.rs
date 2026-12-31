@@ -203,7 +203,7 @@ fn an_arm32_sum_that_skips_rounds_is_the_result() {
             } else if next.is_empty() {
                 one.flow = "return".into();
             } else {
-                one.successors = next.clone().into();
+                one.successors = next.clone();
             }
         }
     }

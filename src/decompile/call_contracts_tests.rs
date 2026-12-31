@@ -76,7 +76,7 @@ fn graph_of(format: &str, before: &[&[u8]], calls: bool, after: &[&[u8]]) -> Fun
         let mut record = template.clone();
         record.address = *address;
         record.size = bytes.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.bytes = crate::analysis::RecordBytes::new(bytes);
         record.flow = if calls { "call" } else { "next" }.into();
         record.text = String::new();
         record.successors.clear();
@@ -421,7 +421,7 @@ fn a_returned_result_beside_a_wide_constant_keeps_the_register_type() {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.bytes = crate::analysis::RecordBytes::new(bytes);
         record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();

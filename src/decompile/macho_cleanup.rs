@@ -835,7 +835,7 @@ pub(crate) mod tests {
         InstructionRecord {
             address,
             size: 4,
-            bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+            bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
             text: String::new(), // Display text is deliberately unavailable.
             flow: flow.to_owned().into(),
             successors: successors.into(),

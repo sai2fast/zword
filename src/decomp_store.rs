@@ -15589,7 +15589,7 @@ mod tests {
                 .iter()
                 .find(|line| !line.call_sites.is_empty())
                 .unwrap();
-            assert_eq!(line.call_sites, [site.clone()]);
+            assert_eq!(line.call_sites, std::slice::from_ref(&site));
             assert_ne!(line.source.as_ref(), Some(&site.source));
             assert!(line.tokens.is_empty());
             assert_eq!(

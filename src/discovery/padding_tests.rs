@@ -154,12 +154,7 @@ fn starts(bytes: &[u8], text: u64, hotpatch: bool) -> Vec<(u64, Vec<CandidateEvi
     discover_with_policy(&image, DiscoveryLimits::default(), policy)
         .candidates
         .iter()
-        .map(|found| {
-            (
-                found.address - text,
-                found.evidence.iter().cloned().collect(),
-            )
-        })
+        .map(|found| (found.address - text, found.evidence.to_vec()))
         .collect()
 }
 

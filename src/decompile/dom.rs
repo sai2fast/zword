@@ -578,11 +578,11 @@ pub(crate) mod tests {
             let mut budget = Budget::new(WORK_BUDGET);
             let tree = dominators(&successors, &preds, 0, &mut budget).unwrap();
             let expected = dominance_by_definition(&successors);
-            for a in 0..nodes {
-                for b in 0..nodes {
+            for (a, expected_row) in expected.iter().enumerate().take(nodes) {
+                for (b, &dom) in expected_row.iter().enumerate().take(nodes) {
                     assert_eq!(
                         tree.dominates(a as u32, b as u32),
-                        expected[a][b],
+                        dom,
                         "round {round}: {a} dom {b} in {successors:?}"
                     );
                 }
@@ -600,9 +600,9 @@ pub(crate) mod tests {
                 // The immediate dominator is the strict dominator that every
                 // other strict dominator dominates.
                 assert!(expected[idom as usize][node] && idom as usize != node);
-                for other in 0..nodes {
-                    if other != node && expected[other][node] {
-                        assert!(expected[other][idom as usize]);
+                for (other, expected_row) in expected.iter().enumerate().take(nodes) {
+                    if other != node && expected_row[node] {
+                        assert!(expected_row[idom as usize]);
                     }
                 }
             }

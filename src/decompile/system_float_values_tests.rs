@@ -60,7 +60,7 @@ pub(super) fn graph(
             let mut record = template.clone();
             record.address = address;
             record.size = bytes.len() as u32;
-            record.bytes = crate::analysis::RecordBytes::new(&bytes);
+            record.bytes = crate::analysis::RecordBytes::new(bytes);
             record.flow = "next".into();
             record.text = String::new();
             record.successors.clear();
@@ -92,7 +92,7 @@ fn aapcs(words: &[u32]) -> FunctionGraph {
         .map(|word| word.to_le_bytes().to_vec())
         .collect();
     let bytes: Vec<&[u8]> = instructions.iter().map(Vec::as_slice).collect();
-    graph("elf", "aarch64", ENTRY, &[(&bytes.as_slice(), &[])])
+    graph("elf", "aarch64", ENTRY, &[(bytes.as_slice(), &[])])
 }
 
 struct Run {
@@ -218,7 +218,7 @@ fn row_83_is_selected_for_system_v_and_aapcs64_graphs_only() {
     // A PE32+ x86-64 function is Microsoft x64 and keeps its row: rows 72
     // to 82 render or report its floating-point values already.
     let pe_instructions: &[&[u8]] = &[&[0x8b, 0xc7], RET];
-    let pe = graph("pe", "x86_64", ENTRY, &[(&pe_instructions, &[])]);
+    let pe = graph("pe", "x86_64", ENTRY, &[(pe_instructions, &[])]);
     let selected = profile::for_graph(dispatcher(), &pe);
     assert_ne!(
         profile::base_profile_id(selected.id),
@@ -226,7 +226,7 @@ fn row_83_is_selected_for_system_v_and_aapcs64_graphs_only() {
     );
     // A 32-bit function has no such row.
     let i386_instructions: &[&[u8]] = &[&[0x89, 0xc8], RET];
-    let i386 = graph("elf", "i386", ENTRY, &[(&i386_instructions, &[])]);
+    let i386 = graph("elf", "i386", ENTRY, &[(i386_instructions, &[])]);
     let selected = profile::for_graph(dispatcher(), &i386);
     assert_ne!(
         profile::base_profile_id(selected.id),

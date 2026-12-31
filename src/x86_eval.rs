@@ -655,7 +655,7 @@ impl Machine {
                 bmi(result, false, None, Some(msb(result, bits)))
             }
             FlagRule::X86Blsi => {
-                let result = left.wrapping_neg() & left & mask(bits);
+                let result = left.isolate_lowest_one() & mask(bits);
                 bmi(result, left != 0, None, Some(msb(result, bits)))
             }
             FlagRule::X86Blsr => {

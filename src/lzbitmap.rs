@@ -261,7 +261,7 @@ mod tests {
         let periods = [3u8, 0];
         let bitmaps = [0x00u8, 0x01];
         // opcodes: 3 (entry 0), 0 (area-2 bitmap, no new period), 2 (area-2 bitmap, 2-byte period)
-        let opcodes = [0x03u8 | 0x00 << 4, 0x02];
+        let opcodes = [0x03u8, 0x02];
         let mut table = [0u8; 17];
         table[0] = 0xff; // entry 0: bitmap 0xff, period bytes 0
         let mut chunk = vec![0u8; 15];

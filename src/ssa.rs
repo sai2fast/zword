@@ -2942,7 +2942,7 @@ mod tests {
         // STD defines the direction flag on its own variable, so the ADD
         // flags in between do not hide it from the string store.
         assert_eq!(written(11), [Variable::DirectionFlag]);
-        assert_eq!(written(12), [flags.clone()]);
+        assert_eq!(written(12), std::slice::from_ref(&flags));
         let instructions = &result.blocks[0].instructions;
         let direction = instructions[11].effects[0].writes[0];
         assert!(instructions[13].effects[0].reads.contains(&direction));

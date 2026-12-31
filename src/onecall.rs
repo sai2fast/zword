@@ -10892,7 +10892,7 @@ mod tests {
         (answer, binary_id)
     }
 
-    fn field<'a>(row: &'a Value, offset: i64) -> &'a Value {
+    fn field(row: &Value, offset: i64) -> &Value {
         row["record_fields"]
             .as_array()
             .unwrap()

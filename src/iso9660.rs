@@ -1238,7 +1238,7 @@ mod tests {
             copy_entry(&mut Cursor::new(&image), size, layout, &entry, &mut output)?,
             entry.materialized_size()
         );
-        for (offset, block) in output.chunks_exact(2336).enumerate() {
+        for (offset, block) in output.as_chunks::<2336>().0.iter().enumerate() {
             let p = (26 + offset) * 2352;
             assert_eq!(block, &image[p + 16..p + 2352]);
         }

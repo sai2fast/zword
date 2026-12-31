@@ -21,7 +21,7 @@ fn a64(words: &[u32]) -> FunctionGraph {
         .map(|word| word.to_le_bytes().to_vec())
         .collect();
     let bytes: Vec<&[u8]> = instructions.iter().map(Vec::as_slice).collect();
-    graph("elf", "aarch64", ENTRY, &[(&bytes.as_slice(), &[])])
+    graph("elf", "aarch64", ENTRY, &[(bytes.as_slice(), &[])])
 }
 
 /// One block of a Thumb ELF function, each instruction two or four bytes.
@@ -200,7 +200,7 @@ fn a64_macho(words: &[u32]) -> FunctionGraph {
         .map(|word| word.to_le_bytes().to_vec())
         .collect();
     let bytes: Vec<&[u8]> = instructions.iter().map(Vec::as_slice).collect();
-    graph("macho", "aarch64", ENTRY, &[(&bytes.as_slice(), &[])])
+    graph("macho", "aarch64", ENTRY, &[(bytes.as_slice(), &[])])
 }
 
 /// The text under the current dispatcher and under the profile before

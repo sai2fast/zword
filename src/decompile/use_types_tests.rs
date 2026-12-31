@@ -76,7 +76,7 @@ fn block(target: Option<u64>, rest: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.bytes = crate::analysis::RecordBytes::new(bytes);
         let calls = index == 0 && target.is_some();
         record.flow = if calls { "call" } else { "next" }.into();
         record.text = String::new();

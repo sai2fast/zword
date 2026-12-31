@@ -245,7 +245,7 @@ mod tests {
                 let record = InstructionRecord {
                     address,
                     size,
-                    bytes: crate::analysis::RecordBytes::new(&bytes),
+                    bytes: crate::analysis::RecordBytes::new(bytes),
                     text: "untrusted disassembly text".to_owned(),
                     flow: Default::default(),
                     successors: smallvec::SmallVec::new(),

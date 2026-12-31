@@ -1526,7 +1526,7 @@ mod tests {
         let mut bytes = crate::dex_store::tests::fixture(units.len());
         bytes[220] = 1;
         bytes[224] = 0;
-        for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+        for (chunk, unit) in bytes[244..].as_chunks_mut::<2>().0.iter_mut().zip(units) {
             chunk.copy_from_slice(&unit.to_le_bytes());
         }
         fs::write(&source, bytes)?;
@@ -1973,6 +1973,7 @@ mod tests {
         assert_eq!((last.pending, last.unsupported, last.failed), (0, 1, 0));
         fs::remove_file(source)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);

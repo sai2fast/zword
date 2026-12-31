@@ -296,6 +296,7 @@ mod tests {
         })();
         // The store publishes readonly snapshots, which need clearing on Windows.
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         for shard in fs::read_dir(directory.join("store/objects"))?.flatten() {
             for object in fs::read_dir(shard.path())?.flatten() {
                 for file in fs::read_dir(object.path())?.flatten() {

@@ -480,7 +480,7 @@ impl Traversal<'_> {
 pub(crate) fn thumb_call_fixture() -> Vec<u8> {
     let mut bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-m.elf").to_vec();
     let code = &mut bytes[0x100..0x152];
-    for half in code[16..].chunks_exact_mut(2) {
+    for half in code[16..].as_chunks_mut::<2>().0 {
         half.copy_from_slice(&0xbf00u16.to_le_bytes());
     }
     for (at, word) in [

@@ -47,7 +47,7 @@ pub(crate) fn graph_of(
                     let record = InstructionRecord {
                         address,
                         size,
-                        bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                        bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                         text: String::new(),
                         flow: flow.to_owned().into(),
                         successors: successors[..].into(),

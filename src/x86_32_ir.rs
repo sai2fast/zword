@@ -662,7 +662,7 @@ mod tests {
             &InstructionRecord {
                 address: 0x401000,
                 size: (bytes.len() / 2) as u32,
-                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                 text: String::new(),
                 flow: Default::default(),
                 successors: smallvec::SmallVec::new(),

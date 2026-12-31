@@ -680,7 +680,8 @@ fn the_pipeline_prints_decoded_names_only_under_bit_98() {
         assert_eq!(text(profile::before_itanium_names()), after, "{format}");
         assert!(after.contains("_ZN3fooIiE3barEv("), "{format}:\n{after}");
     }
-    for format in ["elf"] {
+    {
+        let format = "elf";
         let graph = graph(format);
         let prior = profile::for_graph(profile::before_itanium_names(), &graph);
         let now = profile::for_graph(profile::current(), &graph);

@@ -1099,7 +1099,8 @@ fn register_idioms_fold_to_what_they_compute() {
         after.value(observed(&after, 0, "rax")).op,
         Op::Insert { lo: 8, .. }
     ));
-    for (name, ir) in [("high byte", &ir)] {
+    {
+        let (name, ir) = ("high byte", &ir);
         let mut tally = Tally::default();
         check_traces(name, ir, 1..5, &mut tally);
         assert_eq!(tally.compared, 8);

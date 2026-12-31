@@ -643,6 +643,13 @@ mod tests {
         let first = store::open_snapshot(&store_root, &manifest.ranges[0].pack_sha256).unwrap();
         let source = SparseSource::open(&store_root, manifest.clone()).unwrap();
         let mut permissions = fs::metadata(&first).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o200);
+        }
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&first, permissions).unwrap();
         fs::write(&first, b"EVIL!!").unwrap();

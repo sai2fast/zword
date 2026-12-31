@@ -475,7 +475,7 @@ mod tests {
 
     fn sector(channel: u8, submode: u8, coding: u8) -> [u8; SECTOR_BYTES] {
         let mut bytes = [0; SECTOR_BYTES];
-        for header in bytes[..SUBHEADER_BYTES].chunks_exact_mut(4) {
+        for header in bytes[..SUBHEADER_BYTES].as_chunks_mut::<4>().0 {
             header.copy_from_slice(&[1, channel, submode, coding]);
         }
         bytes

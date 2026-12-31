@@ -1389,9 +1389,7 @@ mod tests {
                 open_image_in_store(&target.0, &binary_id)
             })
         };
-        let error = decompile()
-            .err()
-            .expect("the occupied pack must be refused");
+        let error = decompile().expect_err("the occupied pack must be refused");
         let details = format!("{error:#}");
         assert!(details.contains("expected regular pack"), "{details}");
         assert!(

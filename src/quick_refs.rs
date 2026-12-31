@@ -3272,8 +3272,7 @@ pub(crate) mod tests {
                 let current = std::fs::File::open(path).unwrap();
                 crate::store::trust::admit_local_cached_file(&root, path, &current).unwrap();
                 let error = crate::store::trust::admit_local_cached_file(&root, path, opened)
-                    .err()
-                    .expect("replaced file must fail identity admission");
+                    .expect_err("replaced file must fail identity admission");
                 assert!(error.is::<crate::store::trust::UnsafeLocalCache>());
                 observed.store(true, std::sync::atomic::Ordering::Relaxed);
             }));
@@ -3955,7 +3954,9 @@ pub(crate) mod tests {
             };
             decode_words_for_test(&mut scan, &code, 0x1_0000);
             lengths
-                .chunks_exact(LENGTH_BYTES)
+                .as_chunks::<LENGTH_BYTES>()
+                .0
+                .iter()
                 .map(|entry| (u64_at(entry, 0), u32_at(entry, 8)))
                 .collect::<Vec<_>>()
         };

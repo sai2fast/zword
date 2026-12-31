@@ -233,8 +233,8 @@ mod tests {
         );
         assert_eq!(relative_dispatch(words, 0), None);
         assert_eq!(relative_dispatch(words, 0x3002), None);
-        assert_eq!(relative_dispatch(words, u64::MAX & !3), None);
+        assert_eq!(relative_dispatch(words, !3), None);
         words[0] = 0xb000_0011; // ADRP X17, #4096
-        assert_eq!(relative_dispatch(words, u64::MAX & !0xfff), None);
+        assert_eq!(relative_dispatch(words, !0xfff), None);
     }
 }

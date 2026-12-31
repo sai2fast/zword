@@ -1328,7 +1328,7 @@ mod tests {
         ] {
             assert!(Pattern::parse(bad, Arch::X86_64).is_err(), "{bad:?}");
         }
-        let long = vec!["nop"; MAX_SEQUENCE + 1].join(";");
+        let long = ["nop"; MAX_SEQUENCE + 1].join(";");
         assert!(Pattern::parse(&long, Arch::X86_64).is_err());
         assert!(Pattern::parse("ldr x0, w99", Arch::A64).is_err());
         assert!(Pattern::parse(&"x".repeat(5000), Arch::A64).is_err());

@@ -13098,7 +13098,7 @@ mod tests {
 
     #[test]
     fn warning_inventory_is_bounded() {
-        let mut bytes = vec![0xff, 0xd0].repeat(MAX_WARNINGS + 20); // call rax
+        let mut bytes = [0xff, 0xd0].repeat(MAX_WARNINGS + 20); // call rax
         bytes.push(0xc3);
         let graph = analyze_with_source(
             &TestCode(bytes),

@@ -1147,6 +1147,7 @@ mod tests {
 
         fs::remove_file(&path)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);
@@ -1315,6 +1316,7 @@ mod tests {
 
         fs::remove_file(&input)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);

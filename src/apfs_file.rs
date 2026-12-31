@@ -1732,6 +1732,6 @@ mod tests {
             reason,
             "symbolic link target is 60000 bytes, more than 4096"
         );
-        assert!(MAX_RESOLVE_COMPONENTS >= MAX_PATH_BYTES / 2);
+        const { assert!(MAX_RESOLVE_COMPONENTS >= MAX_PATH_BYTES / 2) };
     }
 }

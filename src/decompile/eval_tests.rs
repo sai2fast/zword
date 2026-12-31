@@ -2392,10 +2392,7 @@ fn aarch64_schema_33_effects_follow_the_architecture() {
             set("x0", u64::MAX),
             divide(signed, dividend, divisor, bits),
         ]);
-        assert_eq!(
-            trace.machine.register("x0"),
-            Some(u128::from(quotient as u64))
-        );
+        assert_eq!(trace.machine.register("x0"), Some(u128::from(quotient)));
     }
     // CMP 5, 5 sets Z and C. CCMP 1, 2, #4, NE then fails its condition and
     // loads #4 (Z only); CCMP 1, 2, #4, EQ compares: 1 - 2 sets N only.

@@ -328,7 +328,12 @@ mod arm64e_x1_tests {
             0xa8c1_7bfd,     // ldp x29, x30, [sp], #16
             0xd65f_03c0,     // ret
         ];
-        for (slot, word) in bytes[0x4000..0x4014].chunks_exact_mut(4).zip(caller) {
+        for (slot, word) in bytes[0x4000..0x4014]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(caller)
+        {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         // The callee sets X19 to 1 and returns with X3 unchanged.

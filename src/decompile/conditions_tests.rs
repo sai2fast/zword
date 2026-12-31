@@ -490,14 +490,13 @@ fn shift_recipes_equal_the_flag_formula_for_every_count() {
                         )
                         .unwrap();
                         let expected = eval::condition(cc, &tuple).unwrap();
-                        match form {
-                            Some(form) => assert_eq!(
+                        // Kept exact (`None`) is allowed whether or not defined.
+                        if let Some(form) = form {
+                            assert_eq!(
                                 form_value(form, Some(op), a, raw, 8, on_previous),
                                 expected,
                                 "{op:?} count {raw} {code:?} as {form:?}: a={a:#x}"
-                            ),
-                            // Kept exact: allowed whether or not defined.
-                            None => {}
+                            );
                         }
                     }
                 }

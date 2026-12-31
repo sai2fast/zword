@@ -650,8 +650,8 @@ fn mach_header(
     };
     let mut header = Vec::new();
     header.extend(MH_MAGIC_64.to_le_bytes());
-    header.extend((cpu as u32).to_le_bytes());
-    header.extend((subtype as u32).to_le_bytes());
+    header.extend(cpu.to_le_bytes());
+    header.extend(subtype.to_le_bytes());
     header.extend(MH_DYLIB.to_le_bytes());
     header.extend(count.to_le_bytes());
     header.extend((commands.len() as u32).to_le_bytes());

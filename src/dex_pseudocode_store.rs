@@ -1434,7 +1434,7 @@ mod tests {
             let units = [0x26u16, 4, 0, 0x0e]
                 .into_iter()
                 .chain(payload.iter().copied());
-            for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+            for (chunk, unit) in bytes[244..].as_chunks_mut::<2>().0.iter_mut().zip(units) {
                 chunk.copy_from_slice(&unit.to_le_bytes());
             }
             let inventory = method_inventory(&bytes).unwrap();
@@ -1959,6 +1959,7 @@ mod tests {
         let artifact_id = &artifact.artifact_id;
         fs::remove_file(path)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);

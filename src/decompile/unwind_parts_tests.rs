@@ -85,7 +85,7 @@ impl Frames {
     }
 
     fn entry(&mut self, mut body: Vec<u8>) {
-        while (body.len() + 4) % 8 != 0 {
+        while !(body.len() + 4).is_multiple_of(8) {
             body.push(0); // DW_CFA_nop
         }
         self.0.extend((body.len() as u32).to_le_bytes());

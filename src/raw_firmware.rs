@@ -1561,7 +1561,7 @@ mod tests {
 
     fn iboot_plaintext() -> Vec<u8> {
         let mut image = vec![0_u8; 0x4000];
-        for word in image[..0x200].chunks_exact_mut(4) {
+        for word in image[..0x200].as_chunks_mut::<4>().0 {
             word.copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
         }
         image[..4].copy_from_slice(&0x1400_0100_u32.to_le_bytes());

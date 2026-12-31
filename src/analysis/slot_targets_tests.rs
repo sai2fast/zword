@@ -108,7 +108,7 @@ const BLRAA_X16_X17: u32 = 0xd73f_0a11;
 
 fn patch_words(bytes: &mut [u8], offset: u64, words: &[u32]) {
     let start = (fixture::CODE + offset) as usize;
-    for (chunk, word) in bytes[start..].chunks_exact_mut(4).zip(words) {
+    for (chunk, word) in bytes[start..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
 }

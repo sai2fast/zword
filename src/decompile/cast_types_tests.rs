@@ -30,7 +30,7 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.bytes = crate::analysis::RecordBytes::new(bytes);
         record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();

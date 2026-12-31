@@ -2719,8 +2719,8 @@ mod tests {
             .map(|(index, result)| (*index, JsonValidated(row(result.address))))
             .collect::<Vec<_>>();
         assert!(bounded.iter().all(|(_, row)| row.compact_json_is_bounded()));
-        let fast = stage_compressed_batch(&root, &bounded)?;
-        let measured = stage_compressed_batch(&root, &checked)?;
+        let fast = stage_compressed_batch(root, &bounded)?;
+        let measured = stage_compressed_batch(root, &checked)?;
         assert!(fast.name().ends_with(COMPACT_SUFFIX));
         assert_eq!(fast.name(), measured.name());
         assert_eq!(fs::read(&fast.temporary)?, fs::read(&measured.temporary)?);
@@ -2732,7 +2732,7 @@ mod tests {
             ..complete(1)
         };
         assert!(escaped.encode_compact(None, &mut Vec::new()));
-        let error = stage_compressed_batch(&root, &[(0, escaped)])
+        let error = stage_compressed_batch(root, &[(0, escaped)])
             .err()
             .context("expected the JSON row limit to reject the batch")?;
         assert!(error.to_string().contains("sweep batch row exceeds"));

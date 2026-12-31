@@ -10715,8 +10715,8 @@ mod tests {
             LAZY_OFFSETS,
         ]);
         // Keep every pre-LDG combination, including the exact old all-bits row.
-        for i in rendering_start..combinations.len() {
-            combinations[i] &= !(AARCH64_LDG_PROFILE_OFFSET
+        for combo in &mut combinations[rendering_start..] {
+            *combo &= !(AARCH64_LDG_PROFILE_OFFSET
                 | OUTPUTS_025_PROFILE_OFFSET
                 | OUTPUTS_026_PROFILE_OFFSET
                 | OUTPUTS_027_PROFILE_OFFSET);

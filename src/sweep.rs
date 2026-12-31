@@ -13153,6 +13153,7 @@ user-definitions
     impl Drop for Fixture {
         fn drop(&mut self) {
             #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
             if let Ok(metadata) = self.snapshot.metadata() {
                 let mut permissions = metadata.permissions();
                 permissions.set_readonly(false);
@@ -15790,6 +15791,7 @@ user-definitions
         );
 
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = fs::metadata(&snapshot)?.permissions();
             permissions.set_readonly(false);
@@ -15998,6 +16000,7 @@ user-definitions
         let quick_pin = &quick.decompilation.artifact.artifact_id;
 
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = fs::metadata(&snapshot)?.permissions();
             permissions.set_readonly(false);
@@ -16183,6 +16186,7 @@ user-definitions
 
     fn remove_pinned_store(root: &Path, snapshot: &Path) {
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         if let Ok(metadata) = snapshot.metadata() {
             let mut permissions = metadata.permissions();
             permissions.set_readonly(false);

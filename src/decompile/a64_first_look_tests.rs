@@ -124,15 +124,15 @@ fn the_look_follows_the_ways_and_the_calls() {
     // ldr x4, [x0, x5, lsl #3] it can be a `switch`, and all is open behind it.
     let (load, jump) = (0xf940_0004, 0xd61f_0080);
     assert_eq!(of(&[load, jump], &[]), 0b1);
-    assert_eq!(of(&[load, 0x8b05_0084, jump], &[]), 0xff & !0b1_0000);
-    assert_eq!(of(&[0xf865_7804, jump], &[]), 0xff & !0b1_0000);
+    assert_eq!(of(&[load, 0x8b05_0084, jump], &[]), !0b1_0000);
+    assert_eq!(of(&[0xf865_7804, jump], &[]), !0b1_0000);
     // cbz x0, 8; bl f; bl f; and f: ret in the end of a long function. It is
     // looked at once for the same registers.
     let long = vec![0xd503_201f; MAX_INSTRUCTIONS / 2 + 8];
     let twice = [&[0xb400_0040, 0x9400_0002, 0x9400_0001], &long[..], &[RET]].concat();
     assert_eq!(of(&twice, &[0, 3]), 0b1);
     // Where the code ends, and behind the bound, everything is open.
-    assert_eq!(of(&[0xaa00_03e1], &[]), 0xff & !0b10);
+    assert_eq!(of(&[0xaa00_03e1], &[]), !0b10);
     let nops = vec![0xd503_201f; MAX_INSTRUCTIONS];
     assert_eq!(of(&[&nops[1..], &[RET]].concat(), &[]), 0);
     assert_eq!(of(&[&nops[..], &[RET]].concat(), &[]), 0xff);

@@ -355,7 +355,7 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size,
-            bytes: crate::analysis::RecordBytes::from_hex(&hex.to_owned()).unwrap(),
+            bytes: crate::analysis::RecordBytes::from_hex(hex).unwrap(),
             text: String::new(),
             flow: flow.to_owned().into(),
             successors: if flow == "next" {

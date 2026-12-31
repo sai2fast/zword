@@ -227,7 +227,7 @@ pub(crate) fn parse_hex(text: &str) -> Result<Vec<u8>> {
         .filter(|byte| !matches!(byte, b' ' | b':' | b'-'))
         .collect();
     ensure!(
-        digits.len() % 2 == 0,
+        digits.len().is_multiple_of(2),
         "hex text has an odd number of digits"
     );
     ensure!(digits.len() <= 4096, "hex text is too long");

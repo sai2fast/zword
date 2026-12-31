@@ -1048,7 +1048,7 @@ mod tests {
         let mut at = 0;
         while at < chars.len() {
             let c = chars[at];
-            if c == '\\' && run % 2 == 0 && chars.get(at + 1) == Some(&'u') {
+            if c == '\\' && run.is_multiple_of(2) && chars.get(at + 1) == Some(&'u') {
                 let mut digits = at + 1;
                 while chars.get(digits) == Some(&'u') {
                     digits += 1;

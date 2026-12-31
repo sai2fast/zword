@@ -257,7 +257,7 @@ pub(crate) mod tests {
             InstructionRecord {
                 address,
                 size: WORD_BYTES as u32,
-                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
                 text: text.to_owned(),
                 flow: flow.to_owned().into(),
                 successors: if flow == "return" {

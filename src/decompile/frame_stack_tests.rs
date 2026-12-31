@@ -28,7 +28,8 @@ pub(super) struct Named {
 impl Named {
     fn named(&self, address: u64) -> Option<&'static str> {
         let index = address.checked_sub(CALLEES)? / 0x10;
-        (address % 0x10 == 0)
+        address
+            .is_multiple_of(0x10)
             .then(|| self.names.get(index as usize).copied())
             .flatten()
     }
@@ -79,7 +80,7 @@ pub(super) fn block(format: &str, instructions: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.bytes = crate::analysis::RecordBytes::new(bytes);
         record.flow = if call.is_some() { "call" } else { "next" }.into();
         record.text = String::new();
         record.successors.clear();

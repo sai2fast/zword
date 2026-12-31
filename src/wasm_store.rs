@@ -703,6 +703,7 @@ mod tests {
         fs::remove_file(&path)?;
         let input = directory.join("input.bin");
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             // Windows requires writable attributes when deleting test files.
             let mut permissions = input.metadata()?.permissions();
@@ -811,6 +812,7 @@ mod tests {
 
         fs::remove_file(&path)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);

@@ -43,7 +43,7 @@ pub(crate) fn elf_with_rows(
     assert!(code.len() <= 0x800 && rows.len() <= 24);
     let mut frames: Vec<u8> = Vec::new();
     let entry = |frames: &mut Vec<u8>, mut body: Vec<u8>| {
-        while (body.len() + 4) % 8 != 0 {
+        while !(body.len() + 4).is_multiple_of(8) {
             body.push(0); // DW_CFA_nop
         }
         frames.extend((body.len() as u32).to_le_bytes());

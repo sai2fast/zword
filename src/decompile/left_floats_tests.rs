@@ -55,7 +55,7 @@ fn arm(units: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
             if insn.bytes.as_slice() == RETURN {
                 insn.flow = "return".into();
             } else if position == last {
-                insn.successors = successors.clone().into();
+                insn.successors = successors.clone();
                 if insn.bytes.as_slice() == SKIP_ONE {
                     insn.flow = "conditional_branch".into();
                 }

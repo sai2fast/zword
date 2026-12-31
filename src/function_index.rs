@@ -3838,7 +3838,7 @@ mod tests {
             crafted(&|header| header.function_count += 1 << 61),
             crafted(&|header| header.name_count += 1 << 59),
         ] {
-            let refusal = refused.err().expect("a wrapping count must be refused");
+            let refusal = refused.expect_err("a wrapping count must be refused");
             assert!(
                 refusal.to_string().contains("do not match their header"),
                 "{refusal:#}"
@@ -5020,7 +5020,7 @@ mod tests {
         let mut header = index.header.clone();
         header.name_count += 1;
         let mut functions = index.loaded.section(1).to_vec();
-        for record in functions.chunks_exact_mut(FUNCTION_BYTES) {
+        for record in functions.as_chunks_mut::<FUNCTION_BYTES>().0 {
             let name = u32_at(record, 16);
             if name != NONE {
                 record[16..20].copy_from_slice(&(name + 1).to_le_bytes());

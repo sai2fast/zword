@@ -97,7 +97,7 @@ pub fn add_imm(rd: u32, rn: u32, imm: u64) -> u32 {
 }
 
 pub fn ldr_imm(rt: u32, rn: u32, offset: u64) -> u32 {
-    assert!(offset % 8 == 0 && offset / 8 < 0x1000);
+    assert!(offset.is_multiple_of(8) && offset / 8 < 0x1000);
     0xf940_0000 | (((offset / 8) as u32) << 10) | (rn << 5) | rt
 }
 
@@ -400,8 +400,8 @@ fn siphash(key: &[u8; 16], message: &[u8]) -> u64 {
     padded.resize(message.len() / 8 * 8 + 8, 0);
     let last = padded.len() - 1;
     padded[last] = message.len() as u8;
-    for block in padded.chunks_exact(8) {
-        let m = u64::from_le_bytes(block.try_into().unwrap());
+    for &block in padded.as_chunks::<8>().0 {
+        let m = u64::from_le_bytes(block);
         v[3] ^= m;
         sip_round(&mut v);
         sip_round(&mut v);

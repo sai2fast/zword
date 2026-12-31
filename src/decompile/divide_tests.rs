@@ -31,7 +31,7 @@ fn linked(mut graph: FunctionGraph) -> FunctionGraph {
             } else if block.successors.is_empty() {
                 record.flow = "return".into();
             } else {
-                record.successors = block.successors.clone().into();
+                record.successors = block.successors.clone();
                 if block.successors.len() == 2 {
                     record.flow = "conditional_branch".into();
                 }

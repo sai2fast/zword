@@ -203,7 +203,7 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: crate::analysis::RecordBytes::new(&bytes),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
             flow: Default::default(),
             successors: successors.into(),

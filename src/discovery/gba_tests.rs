@@ -286,7 +286,7 @@ fn an_odd_number_inside_arm_code_is_no_function() {
 }
 
 fn repeat(bytes: &mut [u8], half: u16) {
-    for pair in bytes.chunks_exact_mut(2) {
+    for pair in bytes.as_chunks_mut::<2>().0 {
         pair.copy_from_slice(&half.to_le_bytes());
     }
 }
@@ -307,7 +307,7 @@ fn pointers(bytes: &mut [u8]) {
     let start = 0x0800_0000 + table.len();
     let span = code.len() / 2 - 4096;
     repeat(code, ADDS);
-    for (index, word) in table[0x100..].chunks_exact_mut(4).enumerate() {
+    for (index, word) in table[0x100..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let target = start + index * 7 % span * 2 + 1;
         word.copy_from_slice(&(target as u32).to_le_bytes());
     }
@@ -341,7 +341,7 @@ fn the_scans_of_a_crafted_rom_read_each_byte_a_few_times() {
             }),
             ("saves", |bytes: &mut [u8]| {
                 // PUSH of every register list in turn, and no POP.
-                for (index, pair) in bytes[0xc8..].chunks_exact_mut(2).enumerate() {
+                for (index, pair) in bytes[0xc8..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     pair.copy_from_slice(&(0xb500 | index as u16 & 0xff).to_le_bytes());
                 }
             }),

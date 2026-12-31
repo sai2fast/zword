@@ -539,6 +539,7 @@ pub(crate) mod tests {
         assert_eq!(artifact.metadata.status, DexStatus::Partial);
         fs::remove_file(path)?;
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = snapshot.path.metadata()?.permissions();
             permissions.set_readonly(false);
@@ -587,7 +588,7 @@ pub(crate) mod tests {
         let path = root.join("sample.dex");
         let units = [0x29u16, 8, 0x0300, 3, 1, 0, 0x0201, 3, 0x0e];
         let mut bytes = fixture(units.len());
-        for (chunk, unit) in bytes[244..].chunks_exact_mut(2).zip(units) {
+        for (chunk, unit) in bytes[244..].as_chunks_mut::<2>().0.iter_mut().zip(units) {
             chunk.copy_from_slice(&unit.to_le_bytes());
         }
         fs::write(&path, bytes)?;

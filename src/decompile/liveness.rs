@@ -339,7 +339,7 @@ mod tests {
             let mut uses = BitMatrix::new(blocks, variables);
             let mut defs = BitMatrix::new(blocks, variables);
             let mut exits = BitMatrix::new(blocks, variables);
-            for block in 0..blocks {
+            for (block, succs) in successors.iter().enumerate().take(blocks) {
                 for variable in 0..variables {
                     match rng.below(8) {
                         0 => uses.set(block, variable),
@@ -348,7 +348,7 @@ mod tests {
                             uses.set(block, variable);
                             defs.set(block, variable);
                         }
-                        3 if successors[block].is_empty() => exits.set(block, variable),
+                        3 if succs.is_empty() => exits.set(block, variable),
                         _ => {}
                     }
                 }

@@ -539,7 +539,7 @@ fn is_x86_shift(op: BinaryOp) -> bool {
 /// each operator's definition in `ir.rs`.
 fn moves_nothing(op: BinaryOp, count: u128, bits: u16) -> bool {
     match op {
-        BinaryOp::RotateLeft | BinaryOp::RotateRight => count % u128::from(bits) == 0,
+        BinaryOp::RotateLeft | BinaryOp::RotateRight => count.is_multiple_of(u128::from(bits)),
         op if is_x86_shift(op) => x86_masked(count, bits) == 0,
         _ => count == 0,
     }
@@ -2086,7 +2086,7 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
         // Debug builds are an order of magnitude slower and check every
         // seventh vector; release builds, which the suite runs in, check
         // every one.
-        if !cfg!(debug_assertions) || visited % 7 == 0 {
+        if !cfg!(debug_assertions) || visited.is_multiple_of(7) {
             compare_on(&pair, &mut runs, roots, &vector, &context);
             compared += 1;
         }

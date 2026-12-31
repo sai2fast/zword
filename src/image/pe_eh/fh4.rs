@@ -1135,7 +1135,7 @@ mod tests {
             BASE,
             OWNER,
             |rva, size| {
-                if rva >= INFO && rva < INFO + 13 {
+                if (INFO..INFO + 13).contains(&rva) {
                     return original(&valid, rva, size);
                 }
                 Some((rva + 0x800, page.get(..size as usize)?))

@@ -57,7 +57,7 @@ fn flow(mut graph: FunctionGraph, returns: &[u8]) -> FunctionGraph {
                 insn.flow = "branch".into();
                 jumps.push((insn.address, insn.address + 5 + 0x1000));
             } else if position == last {
-                insn.successors = successors.clone().into();
+                insn.successors = successors.clone();
             } else {
                 insn.successors = vec![insn.address + u64::from(insn.size)].into();
             }

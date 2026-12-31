@@ -2201,7 +2201,7 @@ impl Generator {
                     successors.push(target);
                     branch(target, None)
                 }
-                3 | 4 | 5 => {
+                3..=5 => {
                     successors.push(target);
                     if has_next && target != next {
                         successors.push(next);

@@ -279,12 +279,12 @@ fn version_block() -> Vec<u8> {
         let mut out = vec![0; 6];
         out.extend_from_slice(&wide(key));
         out.extend_from_slice(&[0, 0]);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
         out.extend_from_slice(value);
         for child in children {
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
             out.extend_from_slice(child);
@@ -956,8 +956,11 @@ fn mui_linkage_resolves_across_the_pair() {
     let directory = temp_dir("match");
     let (base, mui) = base_and_mui(&directory, 7, 7);
     let candidates = mui_candidates(&base, None);
-    assert_eq!(candidates, [mui.clone()]);
-    assert_eq!(mui_candidates(&base, Some("en-US")), [mui.clone()]);
+    assert_eq!(candidates, std::slice::from_ref(&mui));
+    assert_eq!(
+        mui_candidates(&base, Some("en-US")),
+        std::slice::from_ref(&mui)
+    );
     assert!(mui_candidates(&base, Some("de-DE")).is_empty());
     assert_eq!(code_presence(&mui), Some(CodePresence::ResourceOnly));
     assert_eq!(code_presence(&base), Some(CodePresence::HasCode));
