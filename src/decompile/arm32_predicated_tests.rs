@@ -415,6 +415,44 @@ fn a_predicated_load_is_behind_a_branch() {
     );
 }
 
+/// The equal return that the graph names may be the whole of another function,
+/// which a jump there would call, as the text of 0.2.7 does.
+#[test]
+fn a_return_behind_a_run_on_its_condition_is_no_jump() {
+    let graph = graph_in(WAYS, "b_return");
+    let last = |dispatcher| {
+        let (ir, _) = decompile(&graph, dispatcher);
+        // cmp r1, r2; strgt r3, [r0]; bxgt lr
+        let block = ir.blocks.iter().find(|block| {
+            let last = block.instructions.last();
+            last.is_some_and(|last| last.address == graph.entry + 8)
+        });
+        let block = block.unwrap();
+        let effects = block.instructions.last().unwrap().effects.clone();
+        (effects, block.successors.is_empty())
+    };
+    let (effects, ends) = last(profile::current());
+    assert!(matches!(effects[..], [Effect::Arm32Return { .. }]) && ends);
+    let (effects, ends) = last(profile::arm32_outputs_027());
+    assert!(matches!(effects[..], [Effect::Branch { .. }]) && !ends);
+
+    // With `b .` in place of the last `bx lr`, the next one is in `n_flags`,
+    // and nothing of it is left here.
+    let elf = Image::open_snapshot_bytes("ways.elf".as_ref(), WAYS.into()).unwrap();
+    let code = elf.info.segments.iter().find(|segment| segment.executable);
+    let code = code.unwrap();
+    let mut file = WAYS.to_vec();
+    let at = (graph.entry + 16 - code.address + code.file_offset) as usize;
+    assert_eq!(file[at..at + 4], [0x1e, 0xff, 0x2f, 0xe1]);
+    file[at..at + 4].copy_from_slice(&[0xfe, 0xff, 0xff, 0xea]);
+    let graph = graph_in(file.leak(), "b_return");
+    let (ir, output) = decompile(&graph, profile::current());
+    let text = output.decompilation.text();
+    let status = output.decompilation.status;
+    assert_eq!(status, DecompilationStatus::Complete, "{text}");
+    assert!(ir.blocks.iter().all(|block| block.start < graph.entry + 20));
+}
+
 /// A branch right behind a run asks the same question, or the inverse one:
 /// each side goes on where it leads, and nothing asks twice. In the near
 /// misses the flags or the condition are others, or the branch leads to one

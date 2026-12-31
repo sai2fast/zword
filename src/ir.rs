@@ -5260,14 +5260,15 @@ fn lift_function_with_layers(
         );
     let predicated_effects = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Arm);
     let thumb_carry = arm32_effects && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb);
-    // Thumb code of the formats that take bit 89, which a GBA ROM does not.
-    let thumb_effects =
-        thumb_carry && thumb_predicated_effects && graph.format != crate::gba::FORMAT;
+    // Code of the formats that take bit 89, which a GBA ROM does not.
+    let returns = thumb_predicated_effects && graph.format != crate::gba::FORMAT;
+    let thumb_effects = thumb_carry && returns;
     let layer = |mode| arm32_ir::predicated::Layer {
         mode,
         schema: schema_version,
         thumb_coprocessors,
         apcs_frames,
+        returns,
     };
     // Per block, the instructions whose effects run under a branch on their
     // condition (`arm32_ir::predicated`).
@@ -5721,7 +5722,7 @@ fn lift_function_with_layers(
                 }
             })
             .collect();
-        if thumb_effects {
+        if returns {
             arm32_ir::predicated::drop_borrowed_returns(graph, &mut blocks);
         }
     }

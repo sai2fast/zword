@@ -14,7 +14,8 @@
 //!   share the one branch, as long as none of them writes the flags. A
 //!   branch of the program right behind them that asks the same question
 //!   (`VLDREQ d0, [sp]; BNE 1f`) is answered already: each side goes on
-//!   where the branch leads it.
+//!   where the branch leads it, and returns where it is a return
+//!   ([`Layer::returns`]).
 //! - A predicated data-processing instruction that sets the flags
 //!   (`CMPNE`, `SUBSNE`): its result as a select and its flags as
 //!   `Effect::Arm32GuardedFlags`, as a Thumb IT block has them.
@@ -98,6 +99,9 @@ pub(in crate::ir) struct Layer {
     pub(in crate::ir) schema: u32,
     pub(in crate::ir) thumb_coprocessors: bool,
     pub(in crate::ir) apcs_frames: bool,
+    /// Whether a conditional return behind guarded instructions stays one
+    /// ([`decided`]).
+    pub(in crate::ir) returns: bool,
 }
 
 impl Layer {
@@ -203,6 +207,10 @@ fn unconditional(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     always.bytes = RecordBytes::from_hex(&hex)?;
+    if record.flow == "conditional_branch" {
+        always.flow = "return".into();
+        always.successors = Default::default();
+    }
     let mut ir = lift_record_with(&always, ArmMode::Arm, schema, false, apcs_frames);
     if let Some(carried) = carry::lift(&always, ArmMode::Arm, &ir) {
         ir = carried;
@@ -497,9 +505,9 @@ struct Decided {
 
 /// The branch `record`, right behind a run on the condition `held` and its
 /// inverse, where it is on one of the two as well and ends a block with the
-/// `successors` it names. `lifted` is its lift. A Thumb return is no jump to
-/// the equal one the graph names: that one can be a whole function, which the
-/// jump would call.
+/// `successors` it names. `lifted` is its lift. A return is no jump to the
+/// equal one the graph names: that one can be a whole function, which the jump
+/// would call.
 fn decided(
     layer: Layer,
     record: &InstructionRecord,
@@ -521,7 +529,8 @@ fn decided(
     if lifted.status != LiftStatus::Exact || code >> 1 != held >> 1 || !ways || target == next {
         return None;
     }
-    let returned = (layer.mode == ArmMode::Thumb && record.thumb_it.is_some())
+    let returned = layer
+        .returns
         .then(|| layer.unconditional(record))
         .flatten()
         .filter(|ir| ir.status == LiftStatus::Exact && ends_path(ir));
