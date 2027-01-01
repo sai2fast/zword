@@ -106,6 +106,16 @@ pub enum ArtifactKind {
     Unknown,
 }
 
+/// What `inspect` answers with when no known format matched, so that
+/// `kind: "unknown"` is not a dead end. Raw memory images are the common
+/// case; the hint names the route each kind of file has.
+pub const UNKNOWN_FORMAT_HINT: &str = "no known format was recognized. Raw images \
+of ARM64, 32-bit ARM, Cortex-M, 68000-family and Game Boy Advance programs open \
+with CLI firmware select <file> --arch (Intel HEX, Motorola S-record and UF2 files, \
+which carry addresses, are read directly); a raw memory image of another architecture, \
+such as a debugger or emulator dump, must first be wrapped in a container such as \
+ELF, PE or Mach-O";
+
 #[derive(Serialize)]
 pub struct ArchiveEntry {
     pub index: usize,
@@ -257,6 +267,10 @@ pub struct ArtifactInfo {
     /// code to analyse, and the message names the resources command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_only: Option<&'static str>,
+    /// Set when no known format matched: the message names the route each
+    /// kind of unrecognized file has (see [`UNKNOWN_FORMAT_HINT`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<&'static str>,
     /// The observed PE header identity (see `pe_header`). Not serialized
     /// with the rest: `inspect` prints its summary, or the whole report on
     /// request, through [`crate::pe_header::shape`].
@@ -1331,6 +1345,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
             && crate::pe_resources::code_presence(path)
                 == Some(crate::pe_resources::CodePresence::ResourceOnly))
         .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
+        format_hint: (kind == ArtifactKind::Unknown).then_some(UNKNOWN_FORMAT_HINT),
         pe_header,
         legacy_executable,
         dos_program,
@@ -3979,6 +3994,38 @@ mod tests {
                 Some(io::ErrorKind::Unsupported),
             );
             assert!(!output.exists());
+            Ok(())
+        })();
+        fs::remove_dir_all(directory)?;
+        result
+    }
+
+    #[test]
+    fn unrecognized_format_reports_actionable_hint() -> Result<()> {
+        let directory = temporary_path(&std::env::temp_dir());
+        fs::create_dir(&directory)?;
+        let result = (|| -> Result<()> {
+            // A raw memory image: no container magic, the dead end the hint
+            // answers.
+            let path = directory.join("memory-dump.bin");
+            fs::write(
+                &path,
+                b"plain data bytes without any container magic 0123456789",
+            )?;
+            assert_eq!(kind(&path)?, ArtifactKind::Unknown);
+            let info = serde_json::to_value(inspect(&path, 1)?)?;
+            assert_eq!(info["kind"], "unknown");
+            let hint = info["format_hint"]
+                .as_str()
+                .context("unrecognized format carries no hint")?;
+            assert!(hint.contains("firmware select"));
+            assert!(hint.contains("ELF"));
+            // A recognized format carries no hint.
+            let sfo = directory.join("param-without-extension");
+            fs::write(&sfo, b"\0PSF")?;
+            let info = serde_json::to_value(inspect(&sfo, 1)?)?;
+            assert_eq!(info["kind"], "playstation_sfo");
+            assert!(info.get("format_hint").is_none());
             Ok(())
         })();
         fs::remove_dir_all(directory)?;
