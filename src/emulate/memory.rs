@@ -162,6 +162,9 @@ pub(crate) struct Loader<'a> {
     pub image: Option<&'a Image>,
     /// Readable image segments: start, end of file backing, end.
     segments: Vec<(u64, u64, u64)>,
+    /// Non-overlapping read-only dyld shared-cache backing ranges outside the
+    /// selected image's own segments (for cross-subcache GOT/data reads).
+    cache_segments: Vec<(u64, u64)>,
     /// Slot to the value the loader writes there, and its width.
     fixups: BTreeMap<u64, (u64, u8)>,
     /// Names of import slots the image's tables give (PE IAT), checked on
@@ -174,6 +177,7 @@ impl<'a> Loader<'a> {
         Self {
             image,
             segments: Vec::new(),
+            cache_segments: Vec::new(),
             fixups: BTreeMap::new(),
             slot_name: None,
         }
@@ -334,6 +338,72 @@ impl<'a> Memory<'a> {
                 freed: false,
             });
         }
+        // For dyld shared-cache views, expose non-overlapping readable cache
+        // mappings read-only so cross-subcache GOT/data reads (such as
+        // `__stack_chk_guard`) succeed without widening executable code bounds.
+        if let Some(view) = image.dyld_cache_view() {
+            let mut mappings: Vec<(u64, u64)> = view
+                .files
+                .mappings
+                .iter()
+                .filter(|m| m.size > 0 && m.initial_protection & 1 != 0)
+                .filter_map(|m| {
+                    let end = m.address.checked_add(m.size)?;
+                    (end <= THREAD_BASE).then_some((m.address, end))
+                })
+                .collect();
+            mappings.sort_unstable();
+            region_order(&mut self.regions);
+            let existing: Vec<(u64, u64)> = self.regions.iter().map(|r| (r.start, r.end)).collect();
+            let mut last_cache_end = 0u64;
+            for (mut start, end) in mappings {
+                if start < last_cache_end {
+                    start = last_cache_end;
+                }
+                if start >= end {
+                    continue;
+                }
+                for &(ex_start, ex_end) in &existing {
+                    if ex_end <= start {
+                        continue;
+                    }
+                    if ex_start >= end {
+                        break;
+                    }
+                    if start < ex_start {
+                        self.loader.cache_segments.push((start, ex_start));
+                        self.regions.push(Region {
+                            start,
+                            end: ex_start,
+                            writable: false,
+                            kind: RegionKind::Image {
+                                name: "dyld_cache".to_owned(),
+                                executable: false,
+                            },
+                            freed: false,
+                        });
+                    }
+                    start = ex_end.max(start);
+                    if start >= end {
+                        break;
+                    }
+                }
+                if start < end {
+                    self.loader.cache_segments.push((start, end));
+                    self.regions.push(Region {
+                        start,
+                        end,
+                        writable: false,
+                        kind: RegionKind::Image {
+                            name: "dyld_cache".to_owned(),
+                            executable: false,
+                        },
+                        freed: false,
+                    });
+                }
+                last_cache_end = last_cache_end.max(end);
+            }
+        }
         region_order(&mut self.regions);
     }
 
@@ -475,6 +545,31 @@ impl<'a> Memory<'a> {
                 })?;
             let offset = (from - start) as usize;
             data[offset..offset + read.bytes.len()].copy_from_slice(&read.bytes);
+        }
+        if !self.loader.cache_segments.is_empty()
+            && let Some(view) = image.dyld_cache_view()
+        {
+            for &(seg_start, seg_end) in &self.loader.cache_segments {
+                let from = seg_start.max(start);
+                let to = seg_end.min(end);
+                if from >= to {
+                    continue;
+                }
+                let offset = (from - start) as usize;
+                let len = (to - from) as usize;
+                let slice = &mut data[offset..offset + len];
+                view.files
+                    .read_vm(from, slice)
+                    .map_err(|error| MemoryError::ImageRead {
+                        address: from,
+                        message: format!("{error:#}"),
+                    })?;
+                view.fix_data(from, slice)
+                    .map_err(|error| MemoryError::ImageRead {
+                        address: from,
+                        message: format!("{error:#}"),
+                    })?;
+            }
         }
         for (&slot, &(value, width)) in self.loader.fixups.range(start..end) {
             let offset = (slot - start) as usize;
