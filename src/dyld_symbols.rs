@@ -40,10 +40,16 @@ const MAX_NAME_BYTES: usize = 16 * 1024;
 /// symbol for the heaviest Swift images); names past the budget are not
 /// kept, and the image's symbols are marked incomplete with the reason.
 pub const MAX_IMAGE_NAME_BYTES: usize = 128 << 20;
-/// Names kept at one address per image. More than a few aliases at one
-/// address do not occur; without a bound, rows that all carry one address
-/// made the duplicate check quadratic.
-pub const MAX_NAMES_PER_ADDRESS: usize = 64;
+/// Names kept at one address per image. Once an address grows past
+/// `CROWDED_ADDRESS_THRESHOLD`, duplicate checks switch to a per-address hash
+/// set to stay O(1); this generous cap bounds hostile inputs with millions of
+/// distinct aliases at one address while avoiding truncation on real macOS
+/// shared-cache frameworks.
+pub const MAX_NAMES_PER_ADDRESS: usize = 4096;
+/// Per-address alias count above which `ImageSymbols::add` promotes an address
+/// from a linear scan to a hash set, avoiding duplicate `String` allocations on
+/// ordinary single-name addresses.
+const CROWDED_ADDRESS_THRESHOLD: usize = 16;
 /// Bytes of export names one trie walk builds, as a multiple of the trie
 /// and in all. A trie shares prefixes, so names add up to a few times its
 /// size in real images (under 10 MB of names for the largest); a 16 KiB
@@ -556,6 +562,10 @@ pub struct ImageSymbols {
     pub names: Vec<NamedAddress>,
     #[serde(skip)]
     by_address: BTreeMap<u64, Vec<usize>>,
+    /// Lazy per-address O(1) duplicate guard populated only once an address
+    /// reaches `CROWDED_ADDRESS_THRESHOLD` names.
+    #[serde(skip)]
+    crowded_seen: HashMap<u64, HashSet<(NameSource, String)>>,
     pub exports: Vec<Export>,
     /// Undefined external names in the image's symbol table.
     pub imports: Vec<String>,
@@ -578,6 +588,7 @@ impl ImageSymbols {
             image_index,
             names: Vec::new(),
             by_address: BTreeMap::new(),
+            crowded_seen: HashMap::new(),
             exports: Vec::new(),
             imports: Vec::new(),
             sources: BTreeMap::new(),
@@ -643,16 +654,20 @@ impl ImageSymbols {
         if entry.name.is_empty() || entry.name == "<redacted>" {
             return;
         }
-        let at_address = self.by_address.get(&entry.address);
-        let duplicate = at_address.is_some_and(|indices| {
+        let duplicate = if let Some(seen) = self.crowded_seen.get(&entry.address) {
+            seen.contains(&(entry.source, entry.name.clone()))
+        } else if let Some(indices) = self.by_address.get(&entry.address) {
             indices.iter().any(|index| {
                 self.names[*index].name == entry.name && self.names[*index].source == entry.source
             })
-        });
+        } else {
+            false
+        };
         if duplicate {
             return;
         }
-        if at_address.is_some_and(|indices| indices.len() >= MAX_NAMES_PER_ADDRESS) {
+        let existing_len = self.by_address.get(&entry.address).map_or(0, Vec::len);
+        if existing_len >= MAX_NAMES_PER_ADDRESS {
             self.complete = false;
             if !self.crowded_reported {
                 self.crowded_reported = true;
@@ -666,6 +681,19 @@ impl ImageSymbols {
         }
         if !self.charge_name(entry.name.len()) {
             return;
+        }
+        if let Some(seen) = self.crowded_seen.get_mut(&entry.address) {
+            seen.insert((entry.source, entry.name.clone()));
+        } else if existing_len + 1 >= CROWDED_ADDRESS_THRESHOLD {
+            let mut seen = HashSet::with_capacity(existing_len + 1);
+            if let Some(indices) = self.by_address.get(&entry.address) {
+                for &index in indices {
+                    let prior = &self.names[index];
+                    seen.insert((prior.source, prior.name.clone()));
+                }
+            }
+            seen.insert((entry.source, entry.name.clone()));
+            self.crowded_seen.insert(entry.address, seen);
         }
         *self
             .sources
@@ -1139,5 +1167,24 @@ mod tests {
                 .any(|issue| issue.contains("names exceed"))
         );
         assert!(fits >= 8192, "the budget holds thousands of longest names");
+    }
+
+    #[test]
+    fn crowded_address_deduplicates_past_threshold_without_truncating_under_cap() {
+        let mut symbols = ImageSymbols::new(0);
+        for index in 0..128 {
+            symbols.add(named(0x1000, format!("alias{index}")));
+            // Re-insert both an early name (pre-threshold) and the latest name (post-threshold).
+            symbols.add(named(0x1000, "alias0".into()));
+            symbols.add(named(0x1000, format!("alias{index}")));
+        }
+        assert!(symbols.complete, "{:?}", symbols.issues);
+        assert_eq!(symbols.names.len(), 128);
+        assert!(symbols.crowded_seen.contains_key(&0x1000));
+        // Ordinary single-alias addresses stay out of `crowded_seen`.
+        symbols.add(named(0x2000, "single".into()));
+        symbols.add(named(0x2000, "single".into()));
+        assert_eq!(symbols.names.len(), 129);
+        assert!(!symbols.crowded_seen.contains_key(&0x2000));
     }
 }
